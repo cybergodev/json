@@ -141,7 +141,7 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 	if preserveNumbers {
 		// Use numberPreservingDecoder to keep json.Number as-is
 		decoder := newNumberPreservingDecoder(true)
-		data, err := decoder.DecodeToAny(jsonStr)
+		data, err := decoder.decodeToAny(jsonStr)
 		if err != nil {
 			return &JsonsError{
 				Op:      "parse",
@@ -161,9 +161,9 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 		config.PreserveNumbers = true
 
 		encoder := newCustomEncoder(config)
-		defer encoder.Close()
+		defer encoder.close()
 
-		encodedJSON, err := encoder.Encode(data)
+		encodedJSON, err := encoder.encode(data)
 		if err != nil {
 			return &JsonsError{
 				Op:      "parse",
@@ -222,7 +222,10 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 	return data, nil
 }
 
-// Valid validates JSON format without parsing the entire structure.
+// Valid validates JSON format. Despite the historical wording below, this
+// FULLY parses and materializes the document tree (via the number-preserving
+// decoder), so it is far heavier than encoding/json.Valid's pure syntax scan;
+// the cost buys the security-limit and error-detail behavior of this package.
 // Returns (true, nil) if valid, (false, error) if invalid.
 // The error contains details about what makes the JSON invalid.
 //
@@ -277,7 +280,7 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
 
 	// Valid JSON by attempting to parse
 	decoder := newNumberPreservingDecoder(options.PreserveNumbers)
-	_, err = decoder.DecodeToAny(jsonStr)
+	_, err = decoder.decodeToAny(jsonStr)
 
 	if err != nil {
 		// Return error for invalid JSON
@@ -295,10 +298,13 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
 }
 
 // ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature)
-// This method provides compatibility with the standard library's json.Valid function
+// This method provides compatibility with the standard library's json.Valid function.
+// The conversion is zero-copy (unsafe string view — Valid only reads).
+// SEMANTICS (AD-002 disclosure): unlike encoding/json.Valid, this runs the
+// processor's full validation funnel (security limits + governance), so it is
+// considerably heavier than a pure syntax scan.
 func (p *Processor) ValidBytes(data []byte) bool {
-	jsonStr := string(data)
-	valid, err := p.Valid(jsonStr)
+	valid, err := p.Valid(internal.BytesToString(data))
 	return err == nil && valid
 }
 
@@ -329,28 +335,33 @@ func parsePathGuarded(parser PathParser, path string) (segments []internal.PathS
 }
 
 // splitPath splits a path into segments for the segment-based walkers
-// (Set's operation path, Delete's dot notation). D-002 (M33): when
-// Config.CustomPathParser is installed it replaces the standard splitter
-// entirely — its dot/bracket assumptions do not hold for custom syntaxes,
-// and the caller-provided scratch slice is not reused (custom parsers
-// return their own storage).
+// (Set's operation path, Delete's dot notation). M20 (AD-002): the standard
+// branch delegates to the single canonical parser (internal.ParsePath) — the
+// former SplitPathIntoSegments chain was a second, diverging parser: it
+// silently accepted step-0 slices and empty extraction keys where ParsePath
+// errors, and mis-parsed "[*]" as index 0. Those two accepted-shape inputs
+// now error exactly like Get on the same path; every other validated shape
+// parsed identically (verified by the M20 differential harness).
+// D-002 (M33): when Config.CustomPathParser is installed it replaces the
+// standard splitter entirely — its dot/bracket assumptions do not hold for
+// custom syntaxes, and the caller-provided scratch slice is not reused
+// (custom parsers return their own storage).
 func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]internal.PathSegment, error) {
 	if p.config.CustomPathParser != nil {
 		return parsePathGuarded(p.config.CustomPathParser, path)
 	}
 
-	segments = segments[:0]
-
-	// Direct call to internal package - reduces method call overhead
-	if !internal.NeedsPathPreprocessing(path) {
-		return internal.SplitPathIntoSegments(path, segments), nil
+	// ParsePath returns SHARED cached segments on hit — clone into the
+	// caller's scratch buffer so the pooled storage is reused and the parse
+	// cache is never aliased by walker-visible slices. The caller assigns the
+	// returned slice back into its pooled pointer.
+	parsed, err := internal.ParsePath(path)
+	if err != nil {
+		return nil, err
 	}
-
-	sb := p.getStringBuilder()
-	defer p.putStringBuilder(sb)
-
-	processedPath := internal.PreprocessPath(path, sb)
-	return internal.SplitPathIntoSegments(processedPath, segments), nil
+	out := segments[:0]
+	out = append(out, parsed...)
+	return out, nil
 }
 
 // parsePath splits a path into string segments. Non-complex (pure dot
@@ -480,8 +491,8 @@ func decodeSingleValue(decoder *json.Decoder, v any) error {
 	return nil
 }
 
-// DecodeToAny decodes JSON string to any type with performance and number preservation
-func (d *numberPreservingDecoder) DecodeToAny(jsonStr string) (any, error) {
+// decodeToAny decodes JSON string to any type with performance and number preservation
+func (d *numberPreservingDecoder) decodeToAny(jsonStr string) (any, error) {
 	if !d.preserveNumbers {
 		// Fast path: use standard JSON decoding without number preservation
 		var result any
@@ -704,7 +715,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 			return err
 		}
 		// Convert json.Number to our Number type for consistency
-		*anyPtr = newNumberPreservingDecoder(true).convertNumbers(temp)
+		*anyPtr = decoderPreserve.convertNumbers(temp)
 		return nil
 	}
 
@@ -717,7 +728,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	}
 
 	// Convert numbers and then marshal/unmarshal to target type
-	converted := newNumberPreservingDecoder(true).convertNumbers(temp)
+	converted := decoderPreserve.convertNumbers(temp)
 
 	// OPTIMIZED: For map[string]any and []any targets, use direct type assertion
 	// to avoid the marshal/unmarshal overhead

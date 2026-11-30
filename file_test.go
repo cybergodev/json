@@ -3,9 +3,11 @@ package json
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -37,30 +39,6 @@ func TestLoadFromFile(t *testing.T) {
 		}
 		if loaded != testData {
 			t.Errorf("Loaded data = %q, want %q", loaded, testData)
-		}
-	})
-
-	t.Run("LoadFromFileAsData", func(t *testing.T) {
-		tempDir := t.TempDir()
-		filePath := filepath.Join(tempDir, "test_data.json")
-		testData := `{"name":"test","nested":{"key":"value"}}`
-
-		err := os.WriteFile(filePath, []byte(testData), 0644)
-		if err != nil {
-			t.Fatalf("Failed to write test file: %v", err)
-		}
-
-		data, err := processor.loadFromFileAsData(filePath)
-		if err != nil {
-			t.Errorf("loadFromFileAsData failed: %v", err)
-		}
-
-		result, ok := data.(map[string]interface{})
-		if !ok {
-			t.Errorf("Expected map[string]interface{}, got %T", data)
-		}
-		if result["name"] != "test" {
-			t.Errorf("name = %v, want test", result["name"])
 		}
 	})
 
@@ -179,21 +157,6 @@ func TestLoadFromReader(t *testing.T) {
 		}
 		if loaded != testData {
 			t.Errorf("Loaded data = %q, want %q", loaded, testData)
-		}
-	})
-
-	t.Run("LoadFromReaderAsData", func(t *testing.T) {
-		testData := `{"key":"value","number":42}`
-		reader := strings.NewReader(testData)
-
-		data, err := processor.loadFromReaderAsData(reader)
-		if err != nil {
-			t.Errorf("loadFromReaderAsData failed: %v", err)
-		}
-
-		_, ok := data.(map[string]interface{})
-		if !ok {
-			t.Errorf("Expected map[string]interface{}, got %T", data)
 		}
 	})
 }
@@ -761,6 +724,201 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 		}
 		if count == 0 {
 			t.Error("ForeachFileNested should iterate at least once")
+		}
+	})
+}
+
+// ============================================================================
+// PATH-VALIDATION TABLES (FIX-001 gap fill: validateWindowsPath branches,
+// validatePathFileSize, validateFilePathForWrite)
+// ============================================================================
+
+// TestFilePath_PlatformRejections drives the platform validator through the
+// public Load/Save API. Validation runs before any disk access, so reserved
+// device names, alternate data streams, UNC paths, and traversal never touch
+// the filesystem. On Windows the validateWindowsPath branches are exercised
+// for real; on other platforms the traversal/basic checks still reject the
+// same inputs, so the table is portable.
+func TestFilePath_PlatformRejections(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	// Universal rows: rejected by the platform-independent checks
+	// (traversal pattern, null byte, empty) on every GOOS.
+	universal := []struct {
+		name string
+		path string
+	}{
+		{"parent traversal", `..\..\evil.json`},
+		{"parent traversal slash", "../../evil.json"},
+		{"null byte", "good\x00.json"},
+		{"empty", ""},
+	}
+	for _, tc := range universal {
+		t.Run("load/"+tc.name, func(t *testing.T) {
+			if _, err := p.LoadFromFile(tc.path); err == nil {
+				t.Errorf("LoadFromFile(%q) must be rejected", tc.path)
+			}
+		})
+		t.Run("save/"+tc.name, func(t *testing.T) {
+			if err := p.SaveToFile(tc.path, map[string]any{"k": 1}); err == nil {
+				t.Errorf("SaveToFile(%q) must be rejected", tc.path)
+			}
+		})
+	}
+
+	// Windows-only rows: validateWindowsPath runs only on windows; on other
+	// platforms these are legal filenames and the validator accepts them.
+	if runtime.GOOS != goosWindows {
+		t.Skip("reserved-name/ADS/UNC validation is Windows-specific")
+	}
+	windowsOnly := []struct {
+		name string
+		path string
+	}{
+		{"reserved CON", "CON.json"},
+		{"reserved lowercase con", "con"},
+		{"reserved NUL", "NUL.txt"},
+		{"reserved COM range", "COM10.bin"},
+		{"reserved LPT range", "LPT11.log"},
+		{"ADS single", "file.txt:stream"},
+		{"ADS drive double colon", `C:\dir\file.txt:s`},
+		{"colon at position 0", ":stream"},
+		{"non-drive letter before colon", `1:\x.json`},
+		{"UNC backslash", `\\srv\share\f.json`},
+		{"UNC slash", "//srv/share/f.json"},
+	}
+	for _, tc := range windowsOnly {
+		t.Run("load/"+tc.name, func(t *testing.T) {
+			if _, err := p.LoadFromFile(tc.path); err == nil {
+				t.Errorf("LoadFromFile(%q) must be rejected", tc.path)
+			}
+		})
+		t.Run("save/"+tc.name, func(t *testing.T) {
+			if err := p.SaveToFile(tc.path, map[string]any{"k": 1}); err == nil {
+				t.Errorf("SaveToFile(%q) must be rejected", tc.path)
+			}
+		})
+	}
+
+	// Allowed-but-nonexistent: a drive-relative path passes the Windows
+	// validator (colon at position 1 is a drive letter, not an ADS) and then
+	// fails downstream with a plain file error, not a security rejection.
+	t.Run("load/driveRelativePassesValidation", func(t *testing.T) {
+		if err := p.validateFilePath(`C:definitely-missing-file.json`); err != nil {
+			t.Errorf("drive-relative path must pass validateFilePath: %v", err)
+		}
+	})
+}
+
+// TestFilePath_SizeLimit pins validatePathFileSize through LoadFromFile:
+// oversize files are rejected with ErrSizeLimit, at-limit files load fine,
+// and the symlink leaf falls back to Stat (skipped where symlink creation
+// is not permitted).
+func TestFilePath_SizeLimit(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("oversizeRejected", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 64
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		big := filepath.Join(dir, "big.json")
+		if err := os.WriteFile(big, []byte(`"`+strings.Repeat("x", 128)+`"`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		_, err = p.LoadFromFile(big)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("err = %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("atLimitLoads", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 10 // `"xxxxxxxx"` is exactly 10 bytes
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		exact := filepath.Join(dir, "exact.json")
+		if err := os.WriteFile(exact, []byte(`"`+strings.Repeat("x", 8)+`"`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		got, err := p.LoadFromFile(exact)
+		if err != nil {
+			t.Fatalf("at-limit load failed: %v", err)
+		}
+		if got != `"`+strings.Repeat("x", 8)+`"` {
+			t.Errorf("loaded %q, want the exact file content", got)
+		}
+	})
+
+	t.Run("symlinkLeafStatFallback", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 16
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		target := filepath.Join(dir, "target.json")
+		if err := os.WriteFile(target, []byte(`"`+strings.Repeat("x", 64)+`"`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		link := filepath.Join(dir, "link.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink not permitted on this environment: %v", err)
+		}
+		_, err = p.LoadFromFile(link)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("oversize symlink target: err = %v, want ErrSizeLimit", err)
+		}
+	})
+}
+
+// TestFilePath_WriteValidation pins the write-side validator
+// (validateFilePathForWrite) through SaveToFile: an existing DIRECTORY at the
+// target path and a disallowed directory (AllowedFileDirs) are rejected
+// before any write; SaveFileMode validation still accepts a normal temp dir.
+func TestFilePath_WriteValidation(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("existingDirectoryRejected", func(t *testing.T) {
+		if err := p.SaveToFile(t.TempDir(), map[string]any{"k": 1}); err == nil {
+			t.Error("SaveToFile onto an existing directory must fail")
+		}
+	})
+
+	t.Run("allowedFileDirsRestricts", func(t *testing.T) {
+		allowed := t.TempDir()
+		outside := t.TempDir()
+		cfg := DefaultConfig()
+		cfg.AllowedFileDirs = []string{allowed}
+		restricted, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer restricted.Close()
+
+		if err := restricted.SaveToFile(filepath.Join(outside, "x.json"), map[string]any{"k": 1}); err == nil {
+			t.Error("write outside AllowedFileDirs must be rejected")
+		}
+		if err := restricted.SaveToFile(filepath.Join(allowed, "ok.json"), map[string]any{"k": 1}); err != nil {
+			t.Errorf("write inside AllowedFileDirs must succeed: %v", err)
 		}
 	})
 }

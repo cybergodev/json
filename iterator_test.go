@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2303,4 +2304,58 @@ func TestIterableValueReleaseDoubleGuard(t *testing.T) {
 	// A released value handed out again by the pool must still be usable.
 	iv2 := newIterableValue([]any{1, 2})
 	iv2.Release()
+}
+
+// safeTypeAssert is a test-only helper moved out of iterator.go (AD-002
+// minor: zero production callers — unifiedTypeConversion is the live
+// conversion path). Mirrors the deleted production version verbatim.
+func safeTypeAssert[T any](value any) (T, bool) {
+	var zero T
+
+	if value == nil {
+		return zero, false
+	}
+
+	if result, ok := value.(T); ok {
+		return result, true
+	}
+
+	val := reflect.ValueOf(value)
+	targetType := reflect.TypeOf(zero)
+
+	if targetType != nil && val.Type().ConvertibleTo(targetType) {
+		converted := val.Convert(targetType)
+		if result, ok := converted.Interface().(T); ok {
+			return result, true
+		}
+	}
+
+	return zero, false
+}
+
+// TestBatchIterator_TotalBatchesEdges covers TotalBatches' division and
+// degenerate rows. NewBatchIterator clamps non-positive sizes to 100, so the
+// <=0 branch is reachable only via in-package construction.
+func TestBatchIterator_TotalBatchesEdges(t *testing.T) {
+	data := []any{1, 2, 3, 4, 5}
+
+	cases := []struct {
+		name      string
+		batchSize int
+		want      int
+	}{
+		{"zero batch size", 0, 0},
+		{"negative batch size", -3, 0},
+		{"exact division", 5, 1},
+		{"ragged tail", 2, 3},
+		{"batch larger than data", 10, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			it := &BatchIterator{data: data, batchSize: tc.batchSize}
+			if got := it.TotalBatches(); got != tc.want {
+				t.Errorf("TotalBatches(batchSize=%d) = %d, want %d", tc.batchSize, got, tc.want)
+			}
+		})
+	}
 }

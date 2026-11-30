@@ -21,9 +21,8 @@ func BenchmarkConcurrentPools(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			sb := internal.GetStringBuilder()
-			sb.WriteString("test")
-			internal.PutStringBuilder(sb)
+			seg := internal.GetPathSegmentSlice(8)
+			internal.PutPathSegmentSlice(seg)
 		}
 	})
 }
@@ -60,12 +59,12 @@ func BenchmarkPathSegmentPool(b *testing.B) {
 	}
 }
 
-func BenchmarkStringBuilderPool(b *testing.B) {
+func BenchmarkPathSegmentSlicePool(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		sb := internal.GetStringBuilder()
-		sb.WriteString("benchmark test data")
-		internal.PutStringBuilder(sb)
+		seg := internal.GetPathSegmentSlice(8)
+		*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
+		internal.PutPathSegmentSlice(seg)
 	}
 }
 
@@ -897,32 +896,10 @@ func TestErrorMessages(t *testing.T) {
 	})
 }
 
-// TestErrorRecovery tests error recovery scenarios
-func TestErrorRecovery(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("ContinueAfterError", func(t *testing.T) {
-		testData := `{
-			"valid1": "value1",
-			"invalid": null,
-			"valid2": "value2"
-		}`
-
-		// Get multiple paths, some may fail
-		paths := []string{"valid1", "invalid", "valid2"}
-
-		successCount := 0
-		for _, path := range paths {
-			value := GetString(testData, path, "")
-			if value != "" {
-				successCount++
-			}
-		}
-
-		// Should have succeeded for valid paths
-		helper.AssertTrue(successCount >= 2)
-	})
-}
+// The former TestErrorRecovery was removed in the FIX-001 consolidation: it
+// asserted an always-true property (sequential independent GetString calls);
+// the default-on-missing contract it relied on is pinned by
+// TestTypedGetters_DefaultContract (coverage_test.go).
 
 // TestErrorScenarios tests various error scenarios
 func TestErrorScenarios(t *testing.T) {
@@ -1204,26 +1181,75 @@ func TestMarshalerError(t *testing.T) {
 	}
 }
 
-// TestOperation_String tests operation.String method
-func TestOperation_String(t *testing.T) {
-	tests := []struct {
-		op       operation
-		expected string
-	}{
-		{opGet, "get"},
-		{opSet, "set"},
-		{opDelete, "delete"},
-		{operation(3), "unknown"},
-		{operation(999), "unknown"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			if got := tt.op.String(); got != tt.expected {
-				t.Errorf("operation.String() = %v, want %v", got, tt.expected)
+// TestStringers_Table covers every small Stringer in one table. FIX-001
+// consolidation of TestOperation_String (types_test.go),
+// TestDelim_TypeMethods (core_test.go), TestPatternLevel (coverage_test.go),
+// and TestMergeMode_String (production_readiness_test.go).
+func TestStringers_Table(t *testing.T) {
+	t.Run("operation", func(t *testing.T) {
+		cases := []struct {
+			op   operation
+			want string
+		}{
+			{opGet, "get"},
+			{opSet, "set"},
+			{opDelete, "delete"},
+			{operation(3), "unknown"},
+			{operation(999), "unknown"},
+		}
+		for _, c := range cases {
+			if got := c.op.String(); got != c.want {
+				t.Errorf("operation(%d).String() = %q, want %q", c.op, got, c.want)
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("delim", func(t *testing.T) {
+		for delim, want := range map[Delim]string{
+			Delim('['): "[",
+			Delim(']'): "]",
+			Delim('{'): "{",
+			Delim('}'): "}",
+		} {
+			if got := delim.String(); got != want {
+				t.Errorf("Delim(%q).String() = %q, want %q", rune(delim), got, want)
+			}
+		}
+	})
+
+	t.Run("patternLevel", func(t *testing.T) {
+		cases := []struct {
+			level PatternLevel
+			want  string
+		}{
+			{PatternLevelCritical, "critical"},
+			{PatternLevelWarning, "warning"},
+			{PatternLevelInfo, "info"},
+			{PatternLevel(99), "unknown"},
+		}
+		for _, c := range cases {
+			if got := c.level.String(); got != c.want {
+				t.Errorf("PatternLevel(%d).String() = %q, want %q", c.level, got, c.want)
+			}
+		}
+	})
+
+	t.Run("mergeMode", func(t *testing.T) {
+		cases := []struct {
+			mode MergeMode
+			want string
+		}{
+			{MergeUnion, "union"},
+			{MergeIntersection, "intersection"},
+			{MergeDifference, "difference"},
+			{MergeMode(99), "unknown(99)"},
+		}
+		for _, c := range cases {
+			if got := c.mode.String(); got != c.want {
+				t.Errorf("MergeMode(%d).String() = %q, want %q", c.mode, got, c.want)
+			}
+		}
+	})
 }
 
 // TestProcessorConcurrencyComprehensive consolidates processor and concurrency tests
@@ -1830,7 +1856,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 func TestResourceManager(t *testing.T) {
 	helper := newTestHelper(t)
 
-	t.Run("StringBuilderPool", func(t *testing.T) {
+	t.Run("ResourcePools", func(t *testing.T) {
 		processor, _ := New()
 		defer processor.Close()
 
@@ -2235,25 +2261,18 @@ func TestResult_UnwrapOr(t *testing.T) {
 
 // TestUnifiedResourceManager tests the internal pool functionality
 func TestUnifiedResourceManager(t *testing.T) {
-	t.Run("StringBuilderPool", func(t *testing.T) {
-		sb1 := internal.GetStringBuilder()
-		if sb1 == nil {
-			t.Fatal("GetStringBuilder returned nil")
+	t.Run("PathSegmentPoolReuse", func(t *testing.T) {
+		seg1 := internal.GetPathSegmentSlice(8)
+		if seg1 == nil {
+			t.Fatal("GetPathSegmentSlice returned nil")
 		}
+		internal.PutPathSegmentSlice(seg1)
 
-		sb1.WriteString("test data")
-		if sb1.String() != "test data" {
-			t.Errorf("StringBuilder write failed, got: %s", sb1.String())
+		seg2 := internal.GetPathSegmentSlice(8)
+		if seg2 == nil {
+			t.Fatal("GetPathSegmentSlice returned nil on second call")
 		}
-
-		internal.PutStringBuilder(sb1)
-
-		sb2 := internal.GetStringBuilder()
-		if sb2 == nil {
-			t.Fatal("GetStringBuilder returned nil on second call")
-		}
-		sb2.Reset()
-		internal.PutStringBuilder(sb2)
+		internal.PutPathSegmentSlice(seg2)
 	})
 
 	t.Run("PathSegmentPool", func(t *testing.T) {
@@ -2285,9 +2304,9 @@ func TestUnifiedResourceManager(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < opsPerGoroutine; j++ {
-					sb := internal.GetStringBuilder()
-					sb.WriteString("concurrent test")
-					internal.PutStringBuilder(sb)
+					seg := internal.GetPathSegmentSlice(8)
+					*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "y"})
+					internal.PutPathSegmentSlice(seg)
 				}
 			}()
 		}
@@ -2317,14 +2336,12 @@ func TestUnifiedResourceManager(t *testing.T) {
 	})
 
 	t.Run("SizeLimits", func(t *testing.T) {
-		// Test oversized builder is handled without panic
-		oversizedSb := &strings.Builder{}
-		oversizedSb.Grow(100000)
-		internal.PutStringBuilder(oversizedSb)
+		// Oversized slices are handled without panic (cap > 32 is simply not pooled)
+		oversized := make([]internal.PathSegment, 64)
+		internal.PutPathSegmentSlice(&oversized)
 
-		undersizedSb := &strings.Builder{}
-		undersizedSb.Grow(10)
-		internal.PutStringBuilder(undersizedSb)
+		normal := make([]internal.PathSegment, 0, 8)
+		internal.PutPathSegmentSlice(&normal)
 	})
 
 }
@@ -2928,3 +2945,186 @@ func TestUnifiedTypeConversion_Boundary(t *testing.T) {
 		// If !ok, the pointer branch still executed and returned zero — acceptable.
 	})
 }
+
+// ============================================================================
+// AccessResult Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// AccessResult.Ok / Unwrap / UnwrapOr (types.go)
+// -----------------------------------------------------------------------------
+
+// TestAccessResultOkUnwrapUnwrapOr covers the three plain accessors that had
+// no coverage, plus their interaction with a real SafeGet result.
+func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	hit := p.SafeGet(`{"a":1}`, "a")
+	if !hit.Ok() || hit.Unwrap() != float64(1) || hit.UnwrapOr(9) != float64(1) {
+		t.Errorf("hit: Ok=%v Unwrap=%v UnwrapOr=%v", hit.Ok(), hit.Unwrap(), hit.UnwrapOr(9))
+	}
+
+	miss := p.SafeGet(`{"a":1}`, "b")
+	if miss.Ok() || miss.Unwrap() != nil || miss.UnwrapOr(9) != 9 {
+		t.Errorf("miss: Ok=%v Unwrap=%v UnwrapOr=%v", miss.Ok(), miss.Unwrap(), miss.UnwrapOr(9))
+	}
+
+	// Zero-value AccessResult behaves as a miss.
+	var zero AccessResult
+	if zero.Ok() || zero.Unwrap() != nil || zero.UnwrapOr("d") != "d" {
+		t.Error("zero AccessResult must behave as a miss")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// sizeLimitedReader probe paths + streamMaxSize (iterator_stream.go)
+// -----------------------------------------------------------------------------
+
+// ============================================================================
+// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// deepCopySliceWithDepth (helpers.go)
+// -----------------------------------------------------------------------------
+
+// TestDeepCopySliceWithDepth covers isolation (mutating the copy leaves the
+// original untouched) and the depth-limit error branch.
+func TestDeepCopySliceWithDepth(t *testing.T) {
+	original := []any{
+		map[string]any{"k": "v"},
+		[]any{1.0, 2.0},
+		"scalar",
+	}
+	copied, err := deepCopySliceWithDepth(original, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied[0].(map[string]any)["k"] = "mutated"
+	copied[1].([]any)[0] = 99.0
+	if original[0].(map[string]any)["k"] != "v" || original[1].([]any)[0] != 1.0 {
+		t.Error("mutating the copy leaked into the original")
+	}
+
+	if _, err := deepCopySliceWithDepth(original, deepCopyMaxDepth+1); err == nil {
+		t.Error("depth beyond deepCopyMaxDepth: expected error")
+	}
+}
+
+// ============================================================================
+// deepCopy helper tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
+// ============================================================================
+
+// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the
+// marshal/unmarshal fallback, including its error branch.
+func TestDeepCopyValueWithDepth_Types(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"nil", nil},
+		{"json.Number", json.Number("1.5")},
+		{"Number alias", Number("2.5")},
+		{"map[string]string", map[string]string{"k": "v"}},
+		{"[]string", []string{"a"}},
+		{"[]int", []int{1}},
+		{"[]float64", []float64{1.5}},
+		{"[]bool", []bool{true}},
+		{"struct via fallback", struct{ X int }{7}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := deepCopyValueWithDepth(tt.value, 0)
+			if err != nil {
+				t.Fatalf("deepCopyValueWithDepth(%v): %v", tt.value, err)
+			}
+			if tt.value == nil && got != nil {
+				t.Errorf("nil should copy to nil, got %v", got)
+			}
+		})
+	}
+
+	// Unmarshalable values must surface the marshal error, not panic.
+	if _, err := deepCopyValueWithDepth(make(chan int), 0); err == nil {
+		t.Error("channel should fail to deep-copy via the marshal fallback")
+	}
+
+	// The depth limit must trigger instead of recursing to stack overflow.
+	deep := any(map[string]any{})
+	for range deepCopyMaxDepth + 5 {
+		deep = map[string]any{"child": deep}
+	}
+	if _, err := deepCopyValueWithDepth(deep, 0); err == nil {
+		t.Error("deeply nested value should exceed the copy depth limit")
+	} else if !strings.Contains(err.Error(), "depth limit") {
+		t.Errorf("unexpected depth error: %v", err)
+	}
+}
+
+// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the
+// JSON-specialized fast path and its fallback for non-JSON types.
+func TestDeepCopy_FastPathAndFallback(t *testing.T) {
+	fast := map[string]any{"list": []any{1, "two", false}, "nested": map[string]any{"x": 1.5}}
+	got, err := deepCopy(fast)
+	if err != nil {
+		t.Fatalf("deepCopy(fast): %v", err)
+	}
+	gotMap := got.(map[string]any)
+	gotMap["mutated"] = true
+	if _, exists := fast["mutated"]; exists {
+		t.Error("deepCopy result shares state with the source map")
+	}
+
+	slow, err := deepCopy(struct{ A []int }{A: []int{1, 2}})
+	if err != nil {
+		t.Fatalf("deepCopy(fallback): %v", err)
+	}
+	if b, err := json.Marshal(slow); err != nil || string(b) != `{"A":[1,2]}` {
+		t.Errorf("fallback copy marshaled to %s (err %v), want {\"A\":[1,2]}", b, err)
+	}
+}
+
+// TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow)
+// copies of arrays with nested containers. The copy flows through the
+// deepCopySubtree fast path (Get's cache isolation uses this). The
+// deepCopySliceWithDepth fallback branch is unreachable for []any — the fast
+// path succeeds first — see the GEN-001 dead-code finding in changes.log.
+func TestDeepCopySliceBranch(t *testing.T) {
+	original := []any{
+		1, "two", 3.5, true, nil,
+		[]any{4, map[string]any{"k": "v"}},
+		map[string]any{"nested": []any{5}},
+	}
+	copied, err := deepCopy(original)
+	if err != nil {
+		t.Fatalf("deepCopy error: %v", err)
+	}
+	arr, ok := copied.([]any)
+	if !ok {
+		t.Fatalf("deepCopy([]any) returned %T, want []any", copied)
+	}
+	if len(arr) != len(original) {
+		t.Errorf("copied length = %d, want %d", len(arr), len(original))
+	}
+
+	// Mutating the copy must not affect the original — deep, not shallow.
+	if inner, ok := arr[5].([]any); ok {
+		if m, ok := inner[1].(map[string]any); ok {
+			m["k"] = "mutated"
+		}
+	}
+	if inner, ok := original[5].([]any); ok {
+		if m, ok := inner[1].(map[string]any); ok {
+			if m["k"] != "v" {
+				t.Errorf("deepCopy is not deep: mutating the copy changed the original (k=%q)", m["k"])
+			}
+		}
+	}
+}
+
+// TestDeleteFastPathErrorBranches covers the fast-path error branches of
+// Delete (invalid JSON, missing key), reached only when caching is disabled —
+// the default config enables the cache, so these branches (and the
+// newOperationPathError context they build) were never exercised.

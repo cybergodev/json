@@ -10,6 +10,13 @@ import (
 // This method is idempotent and thread-safe.
 // After Close is called, all operations on the processor will return ErrProcessorClosed.
 //
+// RETURN VALUE (AD-002 disclosure): Close returns nil both on a fully
+// reclaimed shutdown and on the closeOperationTimeout path — when in-flight
+// operations exceed the timeout the processor enters CloseTimedOut and the
+// last draining operation finishes the deferred teardown, but the caller
+// cannot distinguish the two by the return value alone (IsClosed() is true
+// either way).
+//
 // IMPORTANT: Always call Close() to release resources:
 //
 //	processor, err := json.New()

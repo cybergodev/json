@@ -95,7 +95,8 @@ age := results["user.age"]
 // Set single value
 result, err := json.Set(data, "user.name", "Alice")
 
-// Auto-create paths using Config
+// Auto-create paths using Config (CreatePaths is already true by default;
+// SetCreate/SetMultipleCreate are the explicit no-Config forms)
 cfg := json.DefaultConfig()
 cfg.CreatePaths = true
 result, err := json.Set(data, "user.profile.city", "NYC", cfg)
@@ -235,8 +236,8 @@ json.ForeachWithPath(data, basePath, func(key any, item *json.IterableValue) {
 
 | Function | Description | Use Case |
 |----------|-------------|----------|
-| `Foreach(data, callback)` | Basic iteration | Simple read-only traversal |
-| `ForeachNested(data, callback)` | Recursive iteration | All nested levels |
+| `Foreach(data, callback)` | Basic iteration *(deprecated — drops errors; use `ForeachWithError`)* | Simple read-only traversal |
+| `ForeachNested(data, callback)` | Recursive iteration *(deprecated — drops errors; use `ForeachNestedWithError`)* | All nested levels |
 | `ForeachWithPath(data, path, callback)` | Path-specific iteration | Specific JSON subset |
 | `ForeachWithPathAndControl(data, path, callback)` | With flow control | Early termination |
 | `ForeachWithPathAndIterator(data, path, callback)` | With path tracking | Path-aware iteration |
@@ -370,7 +371,8 @@ config.EnableCache = true              // Already true by default; shown for cla
 config.MaxCacheSize = 256              // Default is 128; raise for read-heavy workloads
 config.CacheTTL = 10 * time.Minute     // Default is 5 minutes
 config.MaxJSONSize = 50 * 1024 * 1024  // Default is 100MB; tighten to your payload size
-config.MaxPathDepth = 50               // Default is 50; shown for clarity
+// NOTE: MaxPathDepth is a legacy no-op field — path length/depth are enforced
+// by fixed internal limits (5,000 chars / 100 segments). Setting it has no effect.
 config.CreatePaths = true              // Already true by default; lets Set create missing keys
 config.CleanupNulls = true             // Default is false; when true, Delete output contains no nulls at all (every null in the document is removed, including pre-existing ones)
 processor, err := json.New(config)

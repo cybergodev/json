@@ -1,6 +1,7 @@
 package json
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -446,17 +447,10 @@ func unifiedTypeConversion[T any](value any) (T, bool) {
 		return zero, false
 	}
 
-	// Handle pointer types
-	if targetType.Kind() == reflect.Pointer {
-		elemType := targetType.Elem()
-		elemValue := reflect.New(elemType).Interface()
-		if converted, ok := convertValue(value, elemValue); ok {
-			if result, ok := converted.(T); ok {
-				return result, true
-			}
-		}
-		return zero, false
-	}
+	// Pointer targets are intentionally not handled here: convertValueWithDepth
+	// has no reflect.Pointer case, so the branch below could never succeed and
+	// was removed as misleading dead code (AD-002). Pointer-typed targets are
+	// served by convertToTypedCore's marshal/unmarshal fallback.
 
 	// Convert to target type
 	if converted, ok := convertValue(value, zero); ok {
@@ -483,6 +477,14 @@ func convertValueWithDepth(value any, target any, depth int) (any, bool) {
 
 	switch targetType.Kind() {
 	case reflect.String:
+		// AD-002 M10: a JSON null inside a container must fail the element
+		// conversion (falling through to the caller's marshal/unmarshal
+		// fallback, which zeroes it like stdlib) instead of producing the
+		// literal "<nil>". The IterableValue reader already guards this at its
+		// call site; this is the shared implementation, so the guard belongs here.
+		if value == nil {
+			return nil, false
+		}
 		// Single implementation shared with IterableValue (order matters:
 		// json.Number before fmt.Stringer).
 		return convertToString(value), true
@@ -592,7 +594,7 @@ func convertToString(value any) string {
 // For detailed error information, use Processor.Valid() instead.
 func isValidJSON(jsonStr string) bool {
 	decoder := newNumberPreservingDecoder(false)
-	_, err := decoder.DecodeToAny(jsonStr)
+	_, err := decoder.decodeToAny(jsonStr)
 	return err == nil
 }
 
@@ -629,26 +631,118 @@ func containerDeleteProperty(container any, key string) bool {
 }
 
 // containerSetProperty sets a property on a map container (map[string]any or map[any]any).
-// Returns true if the container type was recognized.
+// Returns true if the container type was recognized AND is writable — a
+// typed-nil map is JSON null by contract, so it reports false instead of
+// panicking on assignment (AD-002 C6).
 func containerSetProperty(container any, key string, value any) bool {
 	switch m := container.(type) {
 	case map[string]any:
+		if m == nil {
+			return false
+		}
 		m[key] = value
 		return true
 	case map[any]any:
+		if m == nil {
+			return false
+		}
 		m[key] = value
 		return true
 	}
 	return false
 }
 
-// containerIsMap checks if a value is a map[string]any or map[any]any.
+// containerIsMap checks if a value is a NON-nil map[string]any or map[any]any.
+// A typed-nil map is JSON null — treating it as a navigable map lets callers
+// reach write paths that would panic (AD-002 C6).
 func containerIsMap(v any) bool {
-	switch v.(type) {
-	case map[string]any, map[any]any:
-		return true
+	switch m := v.(type) {
+	case map[string]any:
+		return m != nil
+	case map[any]any:
+		return m != nil
 	}
 	return false
+}
+
+// normalizeJSONNullContainers rewrites typed-nil maps/slices inside a
+// user-supplied value to untyped nil so they are indistinguishable from JSON
+// null downstream. SetMultiple applies updates sequentially to one tree, so a
+// later path can navigate into an earlier value — and writing into a typed-nil
+// map panics (AD-002 C6). Copy-on-write: values free of typed-nils are stored
+// exactly as passed, preserving the library's store-the-caller's-value
+// aliasing semantics; only a value that actually contains a typed-nil
+// container is copied.
+func normalizeJSONNullContainers(v any) any {
+	normalized, changed := normalizeNilContainers(v)
+	if !changed {
+		return v
+	}
+	return normalized
+}
+
+func normalizeNilContainers(v any) (any, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		if t == nil {
+			return nil, true
+		}
+		var out map[string]any
+		for k, e := range t {
+			ne, changed := normalizeNilContainers(e)
+			if changed {
+				if out == nil {
+					out = make(map[string]any, len(t))
+					maps.Copy(out, t)
+				}
+				out[k] = ne
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return t, false
+	case []any:
+		if t == nil {
+			return nil, true
+		}
+		var out []any
+		for i, e := range t {
+			ne, changed := normalizeNilContainers(e)
+			if changed {
+				if out == nil {
+					out = make([]any, len(t))
+					copy(out, t)
+				}
+				out[i] = ne
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return t, false
+	case map[any]any:
+		if t == nil {
+			return nil, true
+		}
+		var out map[any]any
+		for k, e := range t {
+			ne, changed := normalizeNilContainers(e)
+			if changed {
+				if out == nil {
+					out = make(map[any]any, len(t))
+					maps.Copy(out, t)
+				}
+				out[k] = ne
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return t, false
+	default:
+		return v, false
+	}
 }
 
 // deepCopyMaxDepth is the maximum recursion depth for DeepCopy operations.
@@ -875,7 +969,8 @@ func deepCopySubtreeWithDepth(data any, depth int) (any, error) {
 	return deepCopyValueWithDepth(data, depth)
 }
 
-// deepCopyJSONMap copies a map[string]any that contains only JSON-compatible values.
+// deepCopyJSONMapWithDepth copies a map[string]any that contains only
+// JSON-compatible values, bounded by the depth limit.
 // PERFORMANCE: Inlined leaf-value copy avoids function call overhead for the
 // common case where most values are JSON primitives (bool, float64, string).
 // No fmt.Errorf wrapping — errors propagate directly.
@@ -918,7 +1013,8 @@ func deepCopyJSONMapWithDepth(m map[string]any, depth int) (map[string]any, erro
 	return result, nil
 }
 
-// deepCopyJSONSlice copies a []any that contains only JSON-compatible values.
+// deepCopyJSONSliceWithDepth copies a []any that contains only
+// JSON-compatible values, bounded by the depth limit.
 // PERFORMANCE: Same inline leaf-value optimization as deepCopyJSONMapWithDepth.
 func deepCopyJSONSliceWithDepth(s []any, depth int) ([]any, error) {
 	if depth > deepCopyMaxDepth {
@@ -1060,12 +1156,12 @@ func (p *Processor) CompareJSON(json1, json2 string, cfg ...Config) (bool, error
 func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bool, error) {
 	decoder := newNumberPreservingDecoder(true)
 
-	data1, err := decoder.DecodeToAny(json1)
+	data1, err := decoder.decodeToAny(json1)
 	if err != nil {
 		return false, fmt.Errorf("invalid JSON in first argument: %w", err)
 	}
 
-	data2, err := decoder.DecodeToAny(json2)
+	data2, err := decoder.decodeToAny(json2)
 	if err != nil {
 		return false, fmt.Errorf("invalid JSON in second argument: %w", err)
 	}
@@ -1090,7 +1186,7 @@ func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bo
 		return false, err
 	}
 
-	return string(bytes1) == string(bytes2), nil
+	return bytes.Equal(bytes1, bytes2), nil
 }
 
 // MergeJSON merges two JSON objects using deep merge strategy.
@@ -1181,12 +1277,12 @@ func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (string, error
 func mergeJSONWithMode(json1, json2 string, mode MergeMode, marshal func(any) (string, error)) (string, error) {
 	decoder := newNumberPreservingDecoder(true)
 
-	data1, err := decoder.DecodeToAny(json1)
+	data1, err := decoder.decodeToAny(json1)
 	if err != nil {
 		return "", fmt.Errorf("invalid JSON in first argument: %w", err)
 	}
 
-	data2, err := decoder.DecodeToAny(json2)
+	data2, err := decoder.decodeToAny(json2)
 	if err != nil {
 		return "", fmt.Errorf("invalid JSON in second argument: %w", err)
 	}
@@ -1277,8 +1373,10 @@ func MergeMany(jsons []string, cfg ...Config) (string, error) {
 }
 
 // MergeMany is the Processor method equivalent of the package-level MergeMany.
-// It folds the slice left-to-right via MergeJSON, using Config.MergeMode to determine
-// the merge strategy (default: MergeUnion).
+// It folds the slice left-to-right IN MEMORY (pairwise DeepMergeWithMode under
+// Config.MergeMode, with the previous pipeline's per-step Number→float64
+// normalization) and encodes the result once — identical semantics to the old
+// per-step MergeJSON loop without its O(n²) decode/encode string round trips.
 //
 // Example:
 //
@@ -1302,16 +1400,123 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (string, error) {
 		return "", fmt.Errorf("MergeMany requires at least 2 JSON strings, got %d", len(jsons))
 	}
 
-	result := jsons[0]
+	options, err := p.prepareOptions(cfg...)
+	if err != nil {
+		return "", err
+	}
+	defer releaseConfig(options)
+
+	// AD-002 (M5): the previous implementation folded via MergeJSON, which
+	// re-decoded and re-encoded the accumulated STRING at every step — O(n²)
+	// in the total document size. The trees are now folded in memory with the
+	// same left-to-right pairwise order, the same MergeMode, and the same
+	// object-only requirement.
+	mergeMode := options.MergeMode
+	if options == &defaultConfigSingleton {
+		mergeMode = p.config.MergeMode
+	}
+
+	decoder := newNumberPreservingDecoder(true)
+
+	// The old loop's first step decoded jsons[0] as MergeJSON's first argument;
+	// its error text is kept for contract stability.
+	mergedAny, decErr := decoder.decodeToAny(jsons[0])
+	if decErr != nil {
+		return "", fmt.Errorf("merge failed at index 1: invalid JSON in first argument: %w", decErr)
+	}
+	merged, ok := mergedAny.(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("merge failed at index 1: first JSON is not an object")
+	}
+
 	for i := 1; i < len(jsons); i++ {
-		var err error
-		result, err = p.MergeJSON(result, jsons[i], cfg...)
-		if err != nil {
-			return "", fmt.Errorf("merge failed at index %d: %w", i, err)
+		nextAny, decErr := decoder.decodeToAny(jsons[i])
+		if decErr != nil {
+			return "", fmt.Errorf("merge failed at index %d: invalid JSON in second argument: %w", i, decErr)
+		}
+		next, ok := nextAny.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("merge failed at index %d: second JSON is not an object", i)
+		}
+		mergedAny := internal.DeepMergeWithMode(merged, next, internal.MergeMode(mergeMode))
+		nextMerged, ok := mergedAny.(map[string]any)
+		if !ok {
+			// Unreachable for two map inputs (every merge mode returns a map),
+			// kept defensive so the fold can never panic on a map.
+			return "", fmt.Errorf("merge failed at index %d: merge result is not an object", i)
+		}
+
+		// Normalize numbers exactly like the old pipeline's per-step
+		// encode/decode round trip: every numeric leaf became the library's
+		// Number holding the SHORTEST encoding of its float64 value, and
+		// array-dedup keys were computed from THAT type/text. Keeping raw
+		// literals (Number("1.0")) or bare float64s in the accumulator changes
+		// union/intersection dedup results versus the old fold.
+		normalized := normalizeMergedNumbers(nextMerged)
+		merged, ok = normalized.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("merge failed at index %d: normalized merge result is not an object", i)
 		}
 	}
 
-	return result, nil
+	// The old final step encoded the float64-converted tree (numbers formatted
+	// per the effective config, e.g. FloatPrecision). Encode once through the
+	// same funnel MergeJSON used: no cfg encodes with the processor's baked
+	// configuration (D-006), a supplied cfg REPLACES it.
+	converted, convErr := convertLibraryNumbers(merged)
+	if convErr != nil {
+		return "", fmt.Errorf("number conversion failed: %w", convErr)
+	}
+	if options == &defaultConfigSingleton {
+		return p.Encode(converted, p.config)
+	}
+	return p.Encode(converted, *options)
+}
+
+// normalizeMergedNumbers rewrites every numeric leaf to Number(shortest
+// float64 encoding) — the in-memory equivalent of the old MergeMany fold's
+// per-step encode→decode round trip. Number("1.0") → Number("1"),
+// float64(1.5) → Number("1.5"); values Float64 cannot represent stay as-is,
+// matching convertLibraryNumbers' keep-original rule. Pure: builds new
+// containers, never mutates the merge inputs.
+func normalizeMergedNumbers(v any) any {
+	switch t := v.(type) {
+	case Number:
+		return numberLikeRoundTrip(t)
+	case json.Number:
+		return numberLikeRoundTrip(Number(t))
+	case float64:
+		return numberFromFloat(t)
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = normalizeMergedNumbers(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = normalizeMergedNumbers(e)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// numberLikeRoundTrip reproduces the old pipeline's Number lifecycle: parse
+// (exact literal) → float64 → encode (shortest text) → Number. Non-numeric
+// literals are kept verbatim, like the old decode/convert round trip.
+func numberLikeRoundTrip(n Number) Number {
+	f, err := n.Float64()
+	if err != nil {
+		return n
+	}
+	return numberFromFloat(f)
+}
+
+func numberFromFloat(f float64) Number {
+	return Number(internal.AppendJSONFloat(make([]byte, 0, 24), f, 64))
 }
 
 // convertToTypedCore is the shared core logic for converting a value to type T.

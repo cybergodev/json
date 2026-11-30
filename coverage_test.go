@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -337,16 +338,6 @@ func TestValidateFormats(t *testing.T) {
 // Clone (57%), withProcessor (60%)
 // ============================================================================
 
-// testValidatorImpl is a simple Validator implementation for testing
-type testValidatorImpl struct {
-	validateCalled bool
-}
-
-func (v *testValidatorImpl) Validate(jsonStr string) error {
-	v.validateCalled = true
-	return nil
-}
-
 // TestMaybeEvictConfigCache tests the cache eviction logic
 func TestMaybeEvictConfigCache(t *testing.T) {
 	// Clear cache before testing
@@ -583,81 +574,13 @@ func TestParseEdgeCases(t *testing.T) {
 	})
 }
 
-// TestFormatJSONStringEdgeCases tests Processor.formatJSONString edge cases
-func TestFormatJSONStringEdgeCases(t *testing.T) {
-	p, _ := New()
-	defer p.Close()
-
-	t.Run("InvalidJSONIsQuotedAsScalarString", func(t *testing.T) {
-		// formatJSONString treats non-JSON input as a bare string scalar and
-		// quotes it rather than erroring.
-		result, err := p.formatJSONString("{invalid}", false)
-		if err != nil {
-			t.Fatalf("formatJSONString on invalid JSON: %v", err)
-		}
-		if result != "\"{invalid}\"" {
-			t.Errorf("formatJSONString on invalid JSON = %q, want quoted input", result)
-		}
-	})
-
-	t.Run("ValidJSON", func(t *testing.T) {
-		result, err := p.formatJSONString(`{"key":"value"}`, false)
-		if err != nil {
-			t.Errorf("Processor.formatJSONString failed: %v", err)
-		}
-		if result == "" {
-			t.Error("Processor.formatJSONString should return non-empty result")
-		}
-	})
-}
-
 // ============================================================================
 // HELPER FUNCTION TESTS
 // ============================================================================
-
-// TestHelperFunctions tests various helper functions
-func TestHelperFunctions(t *testing.T) {
-	t.Run("isValidJSON", func(t *testing.T) {
-		if !isValidJSON(`{"key":"value"}`) {
-			t.Error("isValidJSON should return true for valid JSON")
-		}
-		if isValidJSON(`{invalid}`) {
-			t.Error("isValidJSON should return false for invalid JSON")
-		}
-	})
-
-	t.Run("validatePath", func(t *testing.T) {
-		if err := internal.ValidatePath("key.nested"); err != nil {
-			t.Errorf("validatePath should return nil for valid path: %v", err)
-		}
-	})
-
-	t.Run("CompareJSON", func(t *testing.T) {
-		equal, err := CompareJSON(`{"a":1}`, `{"a":1}`)
-		if err != nil || !equal {
-			t.Errorf("CompareJSON should return true for equal JSON: %v, %v", equal, err)
-		}
-	})
-}
-
-// TestValidationChain tests validationChain
-func TestValidationChain(t *testing.T) {
-	t.Run("EmptyChain", func(t *testing.T) {
-		chain := validationChain{}
-		err := chain.Validate(`{"key":"value"}`)
-		if err != nil {
-			t.Errorf("Empty chain should pass: %v", err)
-		}
-	})
-
-	t.Run("ChainWithValidators", func(t *testing.T) {
-		chain := validationChain{&testValidatorImpl{}}
-		err := chain.Validate(`{"key":"value"}`)
-		if err != nil {
-			t.Errorf("Chain should pass: %v", err)
-		}
-	})
-}
+// The former TestHelperFunctions was removed in the FIX-001 consolidation:
+// its isValidJSON rows live in TestIsValidJSON (core_test.go), its
+// ValidatePath row is covered by internal/path_test.go, and its CompareJSON
+// happy path by merge_test.go.
 
 // TestHookFunc tests HookFunc
 func TestHookFunc(t *testing.T) {
@@ -678,83 +601,16 @@ func TestHookFunc(t *testing.T) {
 	})
 }
 
-// TestPatternLevel tests PatternLevel.String
-func TestPatternLevel(t *testing.T) {
-	tests := []struct {
-		level    PatternLevel
-		expected string
-	}{
-		{PatternLevelCritical, "critical"},
-		{PatternLevelWarning, "warning"},
-		{PatternLevelInfo, "info"},
-		{PatternLevel(99), "unknown"},
-	}
-
-	for _, tt := range tests {
-		result := tt.level.String()
-		if result != tt.expected {
-			t.Errorf("PatternLevel(%d).String() = %q, want %q", tt.level, result, tt.expected)
-		}
-	}
-}
-
-// TestNewSegmentFunctions tests segment creation functions
-// TestNewSegmentFunctions covers the one segment constructor not already
-// asserted by the internal package tests; the other subtests (Type-only
-// checks duplicating internal tests) were removed in the FIX-001 cleanup.
-func TestNewSegmentFunctions(t *testing.T) {
-	t.Run("newPropertySegment", func(t *testing.T) {
-		seg := newPropertySegment("name")
-		if seg.Type != internal.PropertySegment || seg.Key != "name" {
-			t.Errorf("newPropertySegment = {%v %q}, want property segment with key \"name\"", seg.Type, seg.Key)
-		}
-	})
-	t.Run("newAppendSegment", func(t *testing.T) {
-		seg := newAppendSegment()
-		if seg.Type != internal.AppendSegment {
-			t.Error("newAppendSegment should create append segment")
-		}
-	})
-}
+// The former TestPatternLevel was removed in the FIX-001 consolidation:
+// its rows live in TestStringers_Table (types_test.go).
 
 // ============================================================================
 // FILE LOW-COVERAGE TESTS
-// Target: hasPrefixIgnoreCase, validateUnixPath, containsConsecutiveDots,
+// Target: validateUnixPath, containsConsecutiveDots,
 //         validatePathSymlinks, validatePathPlatform
 // ============================================================================
-
-// TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase function
-func TestHasPrefixIgnoreCase(t *testing.T) {
-	tests := []struct {
-		s, prefix string
-		expected  bool
-	}{
-		{"Hello", "He", true},
-		{"Hello", "he", true},
-		{"HELLO", "he", true},
-		{"hello", "HE", true},
-		{"Hello", "World", false},
-		{"Hi", "Hello", false},
-		{"", "", true},
-		{"a", "", true},
-		{"", "a", false},
-		{"ABC", "abc", true},
-		{"abc", "ABC", true},
-		{"AbCdEf", "aBc", true},
-		{"Test123", "TEST", true},
-		{"Test123", "test", true},
-		{"123Test", "123", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.s+"_"+tt.prefix, func(t *testing.T) {
-			result := hasPrefixIgnoreCase(tt.s, tt.prefix)
-			if result != tt.expected {
-				t.Errorf("hasPrefixIgnoreCase(%q, %q) = %v, want %v", tt.s, tt.prefix, result, tt.expected)
-			}
-		})
-	}
-}
+// The former TestHasPrefixIgnoreCase was moved to security_test.go in the
+// FIX-001 consolidation (hasPrefixIgnoreCase backs the path-traversal checks).
 
 // TestAPI_UnmarshalFromFile tests the top-level UnmarshalFromFile function
 // Note: LoadFromFile, SaveToFile, MarshalToFile are tested in file_test.go
@@ -901,39 +757,9 @@ func TestEncode(t *testing.T) {
 // PROCESSOR METHODS TESTS - Additional coverage
 // ============================================================================
 
-// TestProcessorClosedState tests processor operations when closed
-func TestProcessorClosedState(t *testing.T) {
-	t.Run("ClosedProcessorOperations", func(t *testing.T) {
-		processor, _ := New()
-		processor.Close()
-
-		// All operations should fail on closed processor
-		_, err := processor.Get(`{"key":"value"}`, "key")
-		if err == nil {
-			t.Error("Get should fail on closed processor")
-		}
-
-		_, err = processor.Set(`{"key":"value"}`, "key", "new")
-		if err == nil {
-			t.Error("Set should fail on closed processor")
-		}
-
-		_, err = processor.Delete(`{"key":"value"}`, "key")
-		if err == nil {
-			t.Error("Delete should fail on closed processor")
-		}
-
-		_, err = processor.Marshal(map[string]any{"key": "value"})
-		if err == nil {
-			t.Error("Marshal should fail on closed processor")
-		}
-
-		err = processor.Unmarshal([]byte(`{"key":"value"}`), &map[string]any{})
-		if err == nil {
-			t.Error("Unmarshal should fail on closed processor")
-		}
-	})
-}
+// The former TestProcessorClosedState was merged into
+// TestProcessor_ClosedGuard_Table (core_test.go) in the FIX-001 consolidation,
+// which asserts errors.Is(err, ErrProcessorClosed) across every guarded method.
 
 // TestProcessorValidBytes tests ValidBytes method
 func TestProcessorValidBytes(t *testing.T) {
@@ -1080,9 +906,9 @@ func TestNumberPreservingDecoder(t *testing.T) {
 	decoder := newNumberPreservingDecoder(true)
 
 	t.Run("DecodeInteger", func(t *testing.T) {
-		result, err := decoder.DecodeToAny(`42`)
+		result, err := decoder.decodeToAny(`42`)
 		if err != nil {
-			t.Fatalf("DecodeToAny failed: %v", err)
+			t.Fatalf("decodeToAny failed: %v", err)
 		}
 		// Number preservation means the literal must NOT collapse to float64.
 		if _, isFloat := result.(float64); isFloat {
@@ -1091,9 +917,9 @@ func TestNumberPreservingDecoder(t *testing.T) {
 	})
 
 	t.Run("DecodeFloat", func(t *testing.T) {
-		result, err := decoder.DecodeToAny(`3.14`)
+		result, err := decoder.decodeToAny(`3.14`)
 		if err != nil {
-			t.Fatalf("DecodeToAny failed: %v", err)
+			t.Fatalf("decodeToAny failed: %v", err)
 		}
 		if _, isFloat := result.(float64); isFloat {
 			t.Errorf("float 3.14 decoded as float64; number preservation broken: %#v", result)
@@ -1101,9 +927,9 @@ func TestNumberPreservingDecoder(t *testing.T) {
 	})
 
 	t.Run("DecodeObject", func(t *testing.T) {
-		result, err := decoder.DecodeToAny(`{"num":42}`)
+		result, err := decoder.decodeToAny(`{"num":42}`)
 		if err != nil {
-			t.Errorf("DecodeToAny failed: %v", err)
+			t.Errorf("decodeToAny failed: %v", err)
 		}
 		m, ok := result.(map[string]any)
 		if !ok {
@@ -1115,9 +941,9 @@ func TestNumberPreservingDecoder(t *testing.T) {
 	})
 
 	t.Run("DecodeArray", func(t *testing.T) {
-		result, err := decoder.DecodeToAny(`[1,2,3]`)
+		result, err := decoder.decodeToAny(`[1,2,3]`)
 		if err != nil {
-			t.Errorf("DecodeToAny failed: %v", err)
+			t.Errorf("decodeToAny failed: %v", err)
 		}
 		arr, ok := result.([]any)
 		if !ok {
@@ -1129,9 +955,9 @@ func TestNumberPreservingDecoder(t *testing.T) {
 	})
 
 	t.Run("DecodeInvalidJSON", func(t *testing.T) {
-		_, err := decoder.DecodeToAny(`{invalid}`)
+		_, err := decoder.decodeToAny(`{invalid}`)
 		if err == nil {
-			t.Error("DecodeToAny should return error for invalid JSON")
+			t.Error("decodeToAny should return error for invalid JSON")
 		}
 	})
 }
@@ -1842,7 +1668,7 @@ func TestCustomEncoderEdgeCases(t *testing.T) {
 			"num":  42,
 		}
 
-		result, err := encoder.Encode(data)
+		result, err := encoder.encode(data)
 		if err != nil {
 			t.Errorf("Encode failed: %v", err)
 		}
@@ -1851,14 +1677,14 @@ func TestCustomEncoderEdgeCases(t *testing.T) {
 			t.Error("Result should contain html key")
 		}
 
-		encoder.Close()
+		encoder.close()
 	})
 
 	t.Run("EncodeNil", func(t *testing.T) {
 		config := DefaultConfig()
 		encoder := newCustomEncoder(config)
 
-		result, err := encoder.Encode(nil)
+		result, err := encoder.encode(nil)
 		if err != nil {
 			t.Errorf("Encode failed: %v", err)
 		}
@@ -1867,11 +1693,12 @@ func TestCustomEncoderEdgeCases(t *testing.T) {
 			t.Errorf("Result = %s, want null", result)
 		}
 
-		encoder.Close()
+		encoder.close()
 	})
 }
 
-// TestStringFormatValidation tests string format validation
+// TestTypedGetters_DefaultContract pins the typed-getter default contract:
+// found / not-found / invalid-JSON / type-mismatch inputs return the default.
 func TestTypedGetters_DefaultContract(t *testing.T) {
 	t.Run("string", func(t *testing.T) {
 		cases := []struct{ name, in, path, def, want string }{
@@ -1893,6 +1720,7 @@ func TestTypedGetters_DefaultContract(t *testing.T) {
 		}{
 			{"Found", `{"count":42}`, "count", -1, 42},
 			{"NotFound", `{"count":42}`, "missing", -1, -1},
+			{"TypeMismatch", `{"count":"not_int"}`, "count", -1, -1},
 		}
 		for _, c := range cases {
 			if got := GetInt(c.in, c.path, c.def); got != c.want {
@@ -2962,44 +2790,6 @@ func TestProcessorValuesEqual(t *testing.T) {
 	}
 }
 
-// TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow)
-// copies of arrays with nested containers. The copy flows through the
-// deepCopySubtree fast path (Get's cache isolation uses this). The
-// deepCopySliceWithDepth fallback branch is unreachable for []any — the fast
-// path succeeds first — see the GEN-001 dead-code finding in changes.log.
-func TestDeepCopySliceBranch(t *testing.T) {
-	original := []any{
-		1, "two", 3.5, true, nil,
-		[]any{4, map[string]any{"k": "v"}},
-		map[string]any{"nested": []any{5}},
-	}
-	copied, err := deepCopy(original)
-	if err != nil {
-		t.Fatalf("deepCopy error: %v", err)
-	}
-	arr, ok := copied.([]any)
-	if !ok {
-		t.Fatalf("deepCopy([]any) returned %T, want []any", copied)
-	}
-	if len(arr) != len(original) {
-		t.Errorf("copied length = %d, want %d", len(arr), len(original))
-	}
-
-	// Mutating the copy must not affect the original — deep, not shallow.
-	if inner, ok := arr[5].([]any); ok {
-		if m, ok := inner[1].(map[string]any); ok {
-			m["k"] = "mutated"
-		}
-	}
-	if inner, ok := original[5].([]any); ok {
-		if m, ok := inner[1].(map[string]any); ok {
-			if m["k"] != "v" {
-				t.Errorf("deepCopy is not deep: mutating the copy changed the original (k=%q)", m["k"])
-			}
-		}
-	}
-}
-
 // TestDeleteFastPathErrorBranches covers the fast-path error branches of
 // Delete (invalid JSON, missing key), reached only when caching is disabled —
 // the default config enables the cache, so these branches (and the
@@ -3575,4 +3365,409 @@ func TestArrayExtractHandlers_Coverage(t *testing.T) {
 			t.Errorf("non-nil pointer field = %v, want p", v)
 		}
 	})
+}
+
+// ============================================================================
+// Number.UnmarshalJSON kind errors (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// Number.UnmarshalJSON / jsonKindOfLiteral (encoding.go)
+// -----------------------------------------------------------------------------
+
+// TestNumberUnmarshalJSONKindErrors covers the Number unmarshal contract: the
+// raw literal is stored verbatim, null is a no-op, and non-number literals
+// fail with an encoding/json-style type error naming the actual JSON kind.
+func TestNumberUnmarshalJSONKindErrors(t *testing.T) {
+	valid := []struct {
+		input string
+		want  Number
+	}{
+		{"42", "42"},
+		{"-1.5e3", "-1.5e3"},
+		{"0.10", "0.10"},
+		{"null", ""},
+	}
+	for _, tc := range valid {
+		var n Number
+		if err := json.Unmarshal([]byte(tc.input), &n); err != nil {
+			t.Errorf("Unmarshal(%s): %v", tc.input, err)
+			continue
+		}
+		if n != tc.want {
+			t.Errorf("Unmarshal(%s) = %q, want %q", tc.input, n, tc.want)
+		}
+	}
+
+	invalid := []struct {
+		input      string
+		wantKindIn string // substring expected in the error, e.g. "string"
+	}{
+		{`"s"`, "string"},
+		{`{}`, "object"},
+		{`[]`, "array"},
+		{`true`, "bool"},
+		{`nan`, ""}, // invalid number literal, any message
+		{`12x`, ""},
+	}
+	for _, tc := range invalid {
+		var n Number
+		err := json.Unmarshal([]byte(tc.input), &n)
+		if err == nil {
+			t.Errorf("Unmarshal(%s): expected error, got Number(%q)", tc.input, n)
+			continue
+		}
+		if tc.wantKindIn != "" && !strings.Contains(err.Error(), tc.wantKindIn) {
+			t.Errorf("Unmarshal(%s) error %q does not mention kind %q", tc.input, err.Error(), tc.wantKindIn)
+		}
+	}
+
+	// Direct jsonKindOfLiteral branch coverage (empty + null + number kinds).
+	if got := jsonKindOfLiteral(nil); got != "value" {
+		t.Errorf("jsonKindOfLiteral(empty) = %q, want value", got)
+	}
+	if got := jsonKindOfLiteral([]byte("null")); got != "null" {
+		t.Errorf("jsonKindOfLiteral(null) = %q, want null", got)
+	}
+	if got := jsonKindOfLiteral([]byte("-1")); got != "number" {
+		t.Errorf("jsonKindOfLiteral(-1) = %q, want number", got)
+	}
+}
+
+// ============================================================================
+// Validation-cache behavior cluster (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+func TestValidationCacheLRUEviction(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	sv := p.securityValidator
+	if sv == nil {
+		t.Fatal("processor has no security validator")
+	}
+
+	// Distinct valid inputs, each small enough to qualify for caching
+	// (validationCacheMaxInputSize = 2MB).
+	const inserts = securityCacheHighWatermark + 300
+	for i := range inserts {
+		input := fmt.Sprintf(`{"evict":%d,"pad":"%06d"}`, i, i)
+		if err := sv.validateJSONInput(input); err != nil {
+			t.Fatalf("input %d unexpectedly rejected: %v", i, err)
+		}
+	}
+
+	sv.cache.Load().mu.Lock()
+	size := len(sv.cache.Load().entries)
+	sv.cache.Load().mu.Unlock()
+
+	if size > inserts {
+		t.Errorf("cache size %d exceeds inserts %d", size, inserts)
+	}
+	if size >= inserts {
+		t.Errorf("cache size %d == inserts; eviction never ran (want <= ~75%% of %d)", size, inserts)
+	}
+	if size < securityCacheHighWatermark/2 {
+		t.Errorf("cache size %d collapsed below half the watermark; eviction too aggressive", size)
+	}
+}
+
+// TestValidationCacheLargeInputCached (P-003): inputs between the historical
+// 256KB cutoff and the current per-entry cap are cached, so the full security
+// scan no longer re-runs on every operation for mid-sized documents.
+// cachedBytes must track the pinned input exactly after the first insert.
+func TestValidationCacheLargeInputCached(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sv := p.securityValidator
+
+	// 300KB document: above the old 256KB cutoff, below the 2MB per-entry cap.
+	input := `{"pad":"` + strings.Repeat("a", 300*1024) + `"}`
+	if err := sv.validateJSONInput(input); err != nil {
+		t.Fatalf("valid input rejected: %v", err)
+	}
+
+	sv.cache.Load().mu.RLock()
+	entry, ok := sv.cache.Load().entries[validationCacheKeyFor(input)]
+	pinned := sv.cache.Load().cachedBytes
+	sv.cache.Load().mu.RUnlock()
+
+	if !ok || !entry.validated {
+		t.Fatal("300KB input not cached after successful validation (P-003 regression)")
+	}
+	if pinned != len(input) {
+		t.Errorf("cachedBytes = %d, want %d (len of pinned input)", pinned, len(input))
+	}
+}
+
+// TestValidationCacheInputSizeCutoff: inputs above validationCacheMaxInputSize
+// are never cached (revalidated on every use) and never counted in cachedBytes.
+func TestValidationCacheInputSizeCutoff(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sv := p.securityValidator
+
+	tooBig := `{"pad":"` + strings.Repeat("a", validationCacheMaxInputSize+1024) + `"}`
+	if err := sv.validateJSONInput(tooBig); err != nil {
+		t.Fatalf("valid input rejected: %v", err)
+	}
+
+	// The oversized input never reaches the cache: store() returns before the
+	// lazy map is created, so sv.cache is still nil here.
+	var n, pinned int
+	if c := sv.cache.Load(); c != nil {
+		c.mu.RLock()
+		n, pinned = len(c.entries), c.cachedBytes
+		c.mu.RUnlock()
+	}
+
+	if n != 0 || pinned != 0 {
+		t.Errorf("oversized input cached: entries=%d cachedBytes=%d, want 0/0", n, pinned)
+	}
+}
+
+// TestValidationCacheByteBudget (P-003): pinned bytes stay within
+// validationCacheBytesBudget (plus one in-flight insert), and cachedBytes
+// always equals the sum of live entry input lengths (no accounting drift).
+// Drives validationCache.store directly so 40 inserts of 1MB inputs skip the
+// O(size) validation scan.
+func TestValidationCacheByteBudget(t *testing.T) {
+	sv := newSecurityValidator(
+		100*1024*1024, // maxJSONSize
+		internal.MaxPathLength,
+		200,    // maxNestingDepth
+		false,  // fullSecurityScan
+		false,  // disableDefaultPatterns
+		false,  // detectDuplicateKeys
+		nil,    // additionalPatterns
+		100000, // maxObjectKeys
+		100000, // maxArrayElements
+	)
+	defer sv.Close()
+
+	input := strings.Repeat("x", 1024*1024)
+	for i := range 40 {
+		sv.cacheForStore().store(validationKey{length: len(input), h1: uint64(i + 1)}, input)
+	}
+
+	vc := sv.cache.Load()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+
+	if vc.cachedBytes > validationCacheBytesBudget+validationCacheMaxInputSize {
+		t.Errorf("cachedBytes %d exceeds budget %d (+ one in-flight entry %d)",
+			vc.cachedBytes, validationCacheBytesBudget, validationCacheMaxInputSize)
+	}
+	sum := 0
+	for _, e := range vc.entries {
+		sum += len(e.input)
+	}
+	if sum != vc.cachedBytes {
+		t.Errorf("cachedBytes %d != sum of entry sizes %d (accounting drift)", vc.cachedBytes, sum)
+	}
+	if len(vc.entries) >= 40 {
+		t.Error("no entries evicted despite exceeding the byte budget")
+	}
+}
+
+// TestP003InvalidateJSONCacheHashed (P-003 round 4): the hash-threaded
+// invalidation used by Set/Delete/SetMultiple must remove the mutated
+// document's cache entries exactly like the former re-hashing path — a
+// subsequent Get re-parses rather than serving the stale tree — and a
+// cache-disabled processor must be unaffected.
+func TestP003InvalidateJSONCacheHashed(t *testing.T) {
+	// >256KB so the document also exercises the P-003 validation cache path.
+	doc := `{"a":1,"pad":"` + strings.Repeat("x", 300*1024) + `"}`
+
+	mutate := []struct {
+		name string
+		run  func(p *Processor) (string, error)
+	}{
+		{"Set", func(p *Processor) (string, error) {
+			return p.Set(doc, "a", 2)
+		}},
+		{"Delete", func(p *Processor) (string, error) {
+			return p.Delete(doc, "a")
+		}},
+		{"SetMultiple", func(p *Processor) (string, error) {
+			return p.SetMultiple(doc, map[string]any{"a": 3})
+		}},
+	}
+
+	for _, m := range mutate {
+		t.Run(m.name, func(t *testing.T) {
+			p, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			// Populate parse + result entries for the document.
+			if _, err := p.Get(doc, "."); err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if n := p.cache.EntryCount(); n == 0 {
+				t.Fatal("no cache entries after Get; cannot test invalidation")
+			}
+
+			mutated, err := m.run(p)
+			if err != nil {
+				t.Fatalf("%s: %v", m.name, err)
+			}
+			if n := p.cache.EntryCount(); n != 0 {
+				t.Errorf("%s left %d cache entries; invalidation via shared hash failed", m.name, n)
+			}
+
+			// Post-invalidation Get on the ORIGINAL string must re-parse it
+			// and answer from the true content (a==1: mutations return a new
+			// string; the input string itself never changes), proving no stale
+			// tree is served through the invalidated keys.
+			v, err := p.Get(doc, "a")
+			if err != nil {
+				t.Fatalf("Get after %s: %v", m.name, err)
+			}
+			if v != float64(1) {
+				t.Errorf("Get(a) on original doc after %s = %v, want 1 (re-parsed original content)", m.name, v)
+			}
+
+			// The mutation's RETURNED string carries the new value (and its
+			// own distinct cache identity must not collide with the original's
+			// invalidated entries).
+			if m.name != "Delete" {
+				want := float64(2)
+				if m.name == "SetMultiple" {
+					want = 3
+				}
+				v2, err := p.Get(mutated, "a")
+				if err != nil {
+					t.Fatalf("Get(mutated) after %s: %v", m.name, err)
+				}
+				if v2 != want {
+					t.Errorf("Get(a) on mutated doc after %s = %v, want %v", m.name, v2, want)
+				}
+			}
+		})
+	}
+
+	t.Run("cache-disabled", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EnableCache = false
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if _, err := p.Set(doc, "a", 9); err != nil {
+			t.Fatalf("Set with cache disabled: %v", err)
+		}
+		if _, err := p.Delete(doc, "a"); err != nil {
+			t.Fatalf("Delete with cache disabled: %v", err)
+		}
+	})
+}
+
+// TestValidationCacheReplacementAccounting (P-003): re-inserting an existing
+// key with a different input (the hash-collision path) releases the old
+// entry's bytes, so cachedBytes cannot drift upward across replacements.
+func TestValidationCacheReplacementAccounting(t *testing.T) {
+	sv := newSecurityValidator(
+		100*1024*1024,
+		internal.MaxPathLength,
+		200,
+		false,
+		false,
+		false,
+		nil,
+		100000,
+		100000,
+	)
+	defer sv.Close()
+
+	key := validationKey{length: 8, h1: 42}
+	sv.cacheForStore().store(key, "12345678")
+	sv.cacheForStore().store(key, "1234567890") // same key, longer input
+
+	vc := sv.cache.Load()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+
+	if n := len(vc.entries); n != 1 {
+		t.Fatalf("replacement produced %d entries, want 1", n)
+	}
+	if vc.cachedBytes != 10 {
+		t.Errorf("cachedBytes = %d after replacement, want 10 (new input only)", vc.cachedBytes)
+	}
+}
+
+// ============================================================================
+// Result-cache invalidation + truncateString (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// Processor cache invalidation + truncateString (processor_cache.go / processor_stats.go)
+// -----------------------------------------------------------------------------
+
+// TestInvalidateCachedResult covers the cache-invalidation helper and the
+// disabled-cache no-op guard.
+func TestInvalidateCachedResult(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableCache = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	seedKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "invalidate/me"}
+	p.setCachedResultInternal(seedKey, "v")
+	if v, ok := p.getCachedResult(seedKey); !ok || v != "v" {
+		t.Fatalf("seed failed: got (%v, %v)", v, ok)
+	}
+
+	p.invalidateCachedResult(seedKey)
+	if _, ok := p.getCachedResult(seedKey); ok {
+		t.Error("entry survived invalidateCachedResult")
+	}
+
+	// No-op when caching is disabled.
+	cfg2 := DefaultConfig()
+	cfg2.EnableCache = false
+	p2, err := New(cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	disabledKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "k"}
+	p2.setCachedResultInternal(disabledKey, "v") // must be dropped
+	p2.invalidateCachedResult(disabledKey)       // must not panic
+	if _, ok := p2.getCachedResult(disabledKey); ok {
+		t.Error("disabled cache returned an entry")
+	}
+}
+
+// TestTruncateString covers all three branches of the ellipsis truncater.
+func TestTruncateString(t *testing.T) {
+	cases := []struct {
+		s      string
+		maxLen int
+		want   string
+	}{
+		{"hello", 10, "hello"}, // under limit
+		{"hello", 5, "hello"},  // exactly at limit
+		{"abcdef", 3, "abc"},   // maxLen <= 3: hard cut
+		{"abcdef", 2, "ab"},
+		{"abcdefgh", 6, "abc..."}, // room for ellipsis
+		{"abcdefgh", 0, ""},
+	}
+	for _, tc := range cases {
+		if got := truncateString(tc.s, tc.maxLen); got != tc.want {
+			t.Errorf("truncateString(%q, %d) = %q, want %q", tc.s, tc.maxLen, got, tc.want)
+		}
+	}
 }

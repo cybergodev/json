@@ -16,10 +16,10 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 	// precise custom paths (batch-style custom paths tolerate misses, same
 	// as built-in wildcard/extract paths).
 	if p.config.CustomPathParser != nil {
-		if _, err := p.recursiveProcessor.ProcessRecursively(data, path, opGet, nil); err != nil {
+		if _, err := p.recursiveProcessor.processRecursively(data, path, opGet, nil); err != nil {
 			return err
 		}
-		_, err := p.recursiveProcessor.ProcessRecursively(data, path, opDelete, nil)
+		_, err := p.recursiveProcessor.processRecursively(data, path, opDelete, nil)
 		return err
 	}
 
@@ -39,11 +39,11 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 		// tolerant semantics where missing targets are skipped, so they skip the
 		// pre-check; out-of-bounds indices are still caught by opDelete itself.
 		if p.isPreciseComplexPath(path) {
-			if _, err := p.recursiveProcessor.ProcessRecursively(data, path, opGet, nil); err != nil {
+			if _, err := p.recursiveProcessor.processRecursively(data, path, opGet, nil); err != nil {
 				return err
 			}
 		}
-		_, err := p.recursiveProcessor.ProcessRecursively(data, path, opDelete, nil)
+		_, err := p.recursiveProcessor.processRecursively(data, path, opDelete, nil)
 		return err
 	}
 

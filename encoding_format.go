@@ -2,8 +2,7 @@ package json
 
 import (
 	"bytes"
-	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 
 	"github.com/cybergodev/json/internal"
@@ -192,12 +191,20 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
 	}
 
 	// Syntax-check via the same decoder as before (identical error surface).
-	decoder := newNumberPreservingDecoder(options.PreserveNumbers)
-	if _, err := decoder.DecodeToAny(jsonStr); err != nil {
-		return "", &JsonsError{
-			Op:      "pretty",
-			Message: fmt.Sprintf("failed to parse JSON: %v", err),
-			Err:     ErrInvalidJSON,
+	// SP-001: decodeToAny fully materialized the document (~44k allocs on a
+	// 160KB doc) only to discard the tree. The allocation-free stdlib scan
+	// gates the fast path; on its failure the decoder re-runs so the error —
+	// including its parse-offset detail — stays byte-identical, and if the
+	// decoder accepts what the scan rejected, the historical outcome (format)
+	// is kept.
+	if !json.Valid(internal.StringToBytes(jsonStr)) {
+		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
+		if _, err := decoder.decodeToAny(jsonStr); err != nil {
+			return "", &JsonsError{
+				Op:      "pretty",
+				Message: fmt.Sprintf("failed to parse JSON: %v", err),
+				Err:     ErrInvalidJSON,
+			}
 		}
 	}
 
@@ -217,30 +224,6 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
 	p.setCachedResult(cacheKey, result, options)
 
 	return result, nil
-}
-
-// formatJSONString formats a JSON string or encodes a non-JSON string.
-//
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
-func (p *Processor) formatJSONString(jsonStr string, pretty bool) (string, error) {
-	isValid, validErr := p.Valid(jsonStr)
-	if validErr != nil {
-		// Distinguish processor errors (closed, context) from invalid JSON
-		// Processor errors should propagate; invalid JSON falls through to string encoding
-		if errors.Is(validErr, ErrProcessorClosed) || errors.Is(validErr, context.Canceled) {
-			return "", validErr
-		}
-	}
-	if isValid {
-		if pretty {
-			return p.Prettify(jsonStr)
-		}
-		return p.Compact(jsonStr)
-	}
-	// Not valid JSON - encode as a string value
-	cfg := DefaultConfig()
-	cfg.Pretty = pretty
-	return p.EncodeWithConfig(jsonStr, cfg)
 }
 
 // Compact removes whitespace from JSON string.
@@ -294,12 +277,16 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (string, error) {
 	}
 
 	// Syntax-check via the same decoder as before (identical error surface).
-	decoder := newNumberPreservingDecoder(options.PreserveNumbers)
-	if _, err := decoder.DecodeToAny(jsonStr); err != nil {
-		return "", &JsonsError{
-			Op:      "compact",
-			Message: fmt.Sprintf("failed to parse JSON: %v", err),
-			Err:     ErrInvalidJSON,
+	// SP-001: see Prettify — allocation-free scan gates the fast path; the
+	// decoder re-runs only to produce the identical error on failure.
+	if !json.Valid(internal.StringToBytes(jsonStr)) {
+		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
+		if _, err := decoder.decodeToAny(jsonStr); err != nil {
+			return "", &JsonsError{
+				Op:      "compact",
+				Message: fmt.Sprintf("failed to parse JSON: %v", err),
+				Err:     ErrInvalidJSON,
+			}
 		}
 	}
 
@@ -363,19 +350,68 @@ func (p *Processor) CompactString(jsonStr string, cfg ...Config) (string, error)
 //   - ErrInvalidJSON: src is not valid JSON
 //   - UnmarshalTypeError: a JSON value does not match the intermediate Go type
 //   - UnsupportedTypeError / UnsupportedValueError / MarshalerError: value cannot be encoded
-//   - ErrSizeLimit: input or output exceeds MaxJSONSize
+//   - ErrSizeLimit: input exceeds MaxJSONSize (the re-indented output is not
+//     size-checked and can exceed the limit for inputs near it)
 //   - ErrDepthLimit: encoding exceeds the maximum nesting depth
 //   - any error returned while writing to dst
 func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) error {
-	// Validate via the same gate as before (security limits + syntax), then
-	// re-indent with a byte-preserving pass: values, key order, number
-	// literals, and escapes are untouched — matching encoding/json.Indent.
-	// The previous unmarshal→re-marshal pipeline corrupted integers beyond
-	// 2^53 and resorted keys (D-002).
-	var data any
-	if err := p.Unmarshal(src, &data, cfg...); err != nil {
+	// SECURITY: same gates as the historical p.Unmarshal call (closed check,
+	// size/depth/pattern limits), then re-indent with a byte-preserving pass:
+	// values, key order, number literals, and escapes are untouched — matching
+	// encoding/json.Indent. The unmarshal→re-marshal pipeline corrupted
+	// integers beyond 2^53 and resorted keys (D-002).
+	//
+	// SP-001: the gate's syntax check historically ran a FULL parse into any
+	// (p.Unmarshal with a discarded result) — ~44k allocs / ~6ms on a 160KB
+	// document, ~25x the byte-pass that follows. The security funnel is
+	// unchanged; the syntax check is now the allocation-free stdlib scan, and
+	// invalid input falls back to the original Unmarshal call so the error
+	// surface stays identical.
+	if err := p.checkClosed(); err != nil {
 		return err
 	}
+
+	if len(cfg) == 0 {
+		// Mirror Unmarshal's no-cfg validation (deliberately ungoverned —
+		// D-002/R11 m1: gating the stdlib drop-in on the semaphore would
+		// newly reject calls that always succeeded).
+		if p.config.SkipValidation {
+			if err := p.validateInputEssential(string(src)); err != nil {
+				return err
+			}
+		} else if err := p.validateInput(string(src)); err != nil {
+			return err
+		}
+	} else {
+		// Mirror Unmarshal's cfg path (Parse funnel): governed, options-validated.
+		if err := p.beginGovernedOp(); err != nil {
+			return err
+		}
+		options, err := p.prepareOptions(cfg...)
+		if err == nil {
+			if options.SkipValidation {
+				err = p.validateInputEssential(string(src))
+			} else {
+				err = p.validateInputForOptions(string(src), options)
+			}
+			releaseConfig(options)
+		}
+		p.endGovernedOp()
+		if err != nil {
+			return err
+		}
+	}
+
+	// Syntax gate. On failure the original Unmarshal re-runs so its exact
+	// error surfaces; if the decoder accepts what the strict scan rejected
+	// (permissive-decoder edge), keep the historical outcome and format.
+	if !json.Valid(src) {
+		var data any
+		if err := p.Unmarshal(src, &data, cfg...); err != nil {
+			return err
+		}
+	}
+
 	_, err := dst.Write(appendIndentJSON(make([]byte, 0, len(src)+len(src)/4), src, prefix, indent))
 	return err
 }

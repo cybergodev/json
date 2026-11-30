@@ -4,8 +4,13 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// ClearCache clears all cached data
+// ClearCache clears all cached data. No-op on a nil Processor (SEC-003: every
+// exported method must be nil-receiver safe — the checkClosed funnel covers the
+// rest of the API, this method bypasses it).
 func (p *Processor) ClearCache() {
+	if p == nil {
+		return
+	}
 	if p.cache != nil {
 		p.cache.Clear()
 	}
@@ -41,7 +46,7 @@ func (p *Processor) invalidateJSONCacheHashed(jsonHash uint64) {
 	p.cache.DeleteByJSONHash(jsonHash)
 }
 
-// hashStringToUint64 generates a 64-bit FNV-1a hash used as cache identity for
+// hashStringToUint64 generates a 64-bit identity hash used as cache identity for
 // result/parse caches and cache invalidation.
 //
 // CORRECTNESS: Always hashes the FULL string. This function is the identity for
@@ -51,8 +56,12 @@ func (p *Processor) invalidateJSONCacheHashed(jsonHash uint64) {
 // two equal-length documents that differ outside the sample windows collide.
 // The full scan is negligible compared to the JSON parse it guards, so
 // correctness wins over the micro-optimization.
+//
+// PERFORMANCE (SP-001): runtime memhash（AES 硬件加速）替代 FNV-1a——pprof 实测
+// FNV 逐块乘法链占 Get CPU ~30%，memhash 全文档扫描快一个量级。值仅作进程内键；
+// 与 validationCacheKeyFor 的 h1 同源配对（见该处注释），切换必须双侧一致。
 func hashStringToUint64(s string) uint64 {
-	return internal.HashStringFNV1a(s)
+	return internal.HashStringIdentity(s)
 }
 
 // createCacheKeyWithHash creates a cache key using a pre-computed document hash.
@@ -204,5 +213,5 @@ func (p *Processor) invalidateCachedResult(key internal.CacheKey) {
 // containsSensitiveData checks if the result contains sensitive information
 // SECURITY: Delegates to securityValidator for consistent detection logic
 func (p *Processor) containsSensitiveData(result any) bool {
-	return p.securityValidator.ContainsSensitiveData(result)
+	return p.securityValidator.containsSensitiveData(result)
 }

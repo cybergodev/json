@@ -3,8 +3,6 @@ package json
 import (
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/cybergodev/json/internal"
@@ -318,7 +316,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// and therefore the returned error — nondeterministic.
 	// The sorted path slice is computed once and reused by the application
 	// loop below (it previously sorted the same keys a second time).
-	sortedPaths := slices.Sorted(maps.Keys(updates))
+	sortedPaths := sortedMapKeys(updates)
 	for _, path := range sortedPaths {
 		var pathErr error
 		if options.SkipValidation {
@@ -388,8 +386,16 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// "a.b") the final document previously depended on random map order.
 	// Ascending order is deterministic: "a" is set before "a.b", so the
 	// deeper path always lands in the freshly created container.
+	//
+	// Values are normalized at READ time, not written back into `updates`
+	// (AD-002 M1: normalizing into the caller's map was a hidden, undocumented
+	// side effect on caller-owned data). The property that matters is preserved:
+	// a later path can navigate into an earlier value on the shared tree, and a
+	// typed-nil map stored by an earlier update would panic that navigation
+	// (assignment to entry in nil map, AD-002 C6). Copy-on-write — nil-free
+	// values are stored as passed.
 	for _, path := range sortedPaths {
-		value := updates[path]
+		value := normalizeJSONNullContainers(updates[path])
 		err := p.setValueAtPathWithOptions(data, path, value, createPaths)
 		if err != nil {
 			// Handle root data type conversion errors

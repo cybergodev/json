@@ -194,7 +194,10 @@ func (mc *MetricsCollector) Reset() {
 	atomic.StoreInt64(&mc.totalMemoryAllocated, 0)
 	atomic.StoreInt64(&mc.peakMemoryUsage, 0)
 	atomic.StoreInt64(&mc.cumulativeMemoryUsage, 0)
-	atomic.StoreInt64(&mc.activeConcurrentOps, 0)
+	// activeConcurrentOps is deliberately NOT reset: it tracks LIVE in-flight
+	// operations, not a cumulative total. Resetting it to 0 while operations
+	// are still running made every subsequent EndConcurrentOperation push the
+	// counter negative (AD-002 minor).
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
 	// Replace errorsByType and startTime atomically. GetMetrics() reads both
 	// under errorsMu.RLock(), so the writes must occur under the matching Lock

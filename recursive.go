@@ -28,13 +28,13 @@ func newRecursiveProcessor(provider pathSegmentProvider) *recursiveProcessor {
 	}
 }
 
-// ProcessRecursively performs recursive processing for any op
-func (urp *recursiveProcessor) ProcessRecursively(data any, path string, op operation, value any) (any, error) {
-	return urp.ProcessRecursivelyWithOptions(data, path, op, value, false)
+// processRecursively performs recursive processing for any op
+func (urp *recursiveProcessor) processRecursively(data any, path string, op operation, value any) (any, error) {
+	return urp.processRecursivelyWithOptions(data, path, op, value, false)
 }
 
-// ProcessRecursivelyWithOptions performs recursive processing with path creation options
-func (urp *recursiveProcessor) ProcessRecursivelyWithOptions(data any, path string, op operation, value any, createPaths bool) (any, error) {
+// processRecursivelyWithOptions performs recursive processing with path creation options
+func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path string, op operation, value any, createPaths bool) (any, error) {
 	// Parse path into segments using cached parsing
 	segments, err := urp.provider.getCachedPathSegments(path)
 	if err != nil {
@@ -56,8 +56,16 @@ func (urp *recursiveProcessor) ProcessRecursivelyWithOptions(data any, path stri
 		}
 	}
 
-	// Start recursive processing from root
-	result, err := urp.processRecursivelyAtSegmentsWithOptions(data, segments, 0, op, value, createPaths)
+	// Start recursive processing from root. budget caps the TOTAL elements
+	// this operation may allocate across all create-path branches: the
+	// per-call maxArrayExtension check at each make bounds one allocation,
+	// but a distributed path (`items[*].x[999999]`) repeats it per element —
+	// without an aggregate cap a small document drives terabytes of
+	// allocation (AD-002 C3). The budget is shared by pointer down the whole
+	// recursion; the recursiveProcessor stays stateless so concurrent
+	// operations each carry their own.
+	budget := int64(maxArrayExtension)
+	result, err := urp.processRecursivelyAtSegmentsWithOptions(data, segments, 0, op, value, createPaths, &budget)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +107,7 @@ func (urp *recursiveProcessor) ProcessRecursivelyWithOptions(data any, path stri
 
 				// Step 1: Process up to and including the flat segment
 				preFlatSegments := segments[:flatSegmentIndex+1]
-				preFlatResult, err := urp.processRecursivelyAtSegmentsWithOptions(data, preFlatSegments, 0, op, value, createPaths)
+				preFlatResult, err := urp.processRecursivelyAtSegmentsWithOptions(data, preFlatSegments, 0, op, value, createPaths, &budget)
 				if err != nil {
 					return nil, err
 				}
@@ -115,7 +123,7 @@ func (urp *recursiveProcessor) ProcessRecursivelyWithOptions(data any, path stri
 				// Step 3: Process remaining segments on the flattened result
 				postFlatSegments := segments[flatSegmentIndex+1:]
 				if len(postFlatSegments) > 0 {
-					finalResult, err := urp.processRecursivelyAtSegmentsWithOptions(flattened, postFlatSegments, 0, op, value, createPaths)
+					finalResult, err := urp.processRecursivelyAtSegmentsWithOptions(flattened, postFlatSegments, 0, op, value, createPaths, &budget)
 					if err != nil {
 						return nil, err
 					}
@@ -135,7 +143,9 @@ func (urp *recursiveProcessor) ProcessRecursivelyWithOptions(data any, path stri
 }
 
 // processRecursivelyAtSegmentsWithOptions recursively processes path segments with path creation options
-func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any, segments []internal.PathSegment, segmentIndex int, op operation, value any, createPaths bool) (any, error) {
+// budget is the operation-wide create-path allocation budget in elements,
+// shared by pointer across the whole recursion (see processRecursivelyWithOptions).
+func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any, segments []internal.PathSegment, segmentIndex int, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	// Base case: no more segments to process
 	if segmentIndex >= len(segments) {
 		switch op {
@@ -155,7 +165,7 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any,
 
 		// Special handling for {extract}[slice] pattern
 		if currentSegment.Type == internal.ExtractSegment && nextSegment.Type == internal.ArraySliceSegment {
-			return urp.handleExtractThenSlice(data, currentSegment, nextSegment, segments, segmentIndex, op, value)
+			return urp.handleExtractThenSlice(data, currentSegment, nextSegment, segments, segmentIndex, op, value, budget)
 		}
 	}
 
@@ -164,19 +174,19 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any,
 
 	switch currentSegment.Type {
 	case internal.PropertySegment:
-		return urp.handlePropertySegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handlePropertySegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	case internal.ArrayIndexSegment:
-		return urp.handleArrayIndexSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handleArrayIndexSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	case internal.ArraySliceSegment:
-		return urp.handleArraySliceSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handleArraySliceSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	case internal.ExtractSegment:
-		return urp.handleExtractSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handleExtractSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	case internal.WildcardSegment:
-		return urp.handleWildcardSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handleWildcardSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	default:
 		return nil, fmt.Errorf("unsupported segment type: %v", currentSegment.Type)
@@ -184,7 +194,7 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any,
 }
 
 // handleArrayIndexSegmentUnified handles array index access segments for all ops
-func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
 	case []any:
 		// Determine if this should be a distributed op based on actual data structure
@@ -223,7 +233,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 						}
 					} else {
 						// Recursively process next segment
-						result, err := urp.processRecursivelyAtSegmentsWithOptions(targetArray[index], segments, segmentIndex+1, op, value, createPaths)
+						result, err := urp.processRecursivelyAtSegmentsWithOptions(targetArray[index], segments, segmentIndex+1, op, value, createPaths, budget)
 						if err != nil {
 							errs = append(errs, err)
 							continue
@@ -277,7 +287,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		}
 
 		// Recursively process next segment
-		return urp.processRecursivelyAtSegmentsWithOptions(container[index], segments, segmentIndex+1, op, value, createPaths)
+		return urp.processRecursivelyAtSegmentsWithOptions(container[index], segments, segmentIndex+1, op, value, createPaths, budget)
 
 	case map[string]any:
 		// Backward-compat fallback: if the map contains a numeric-string key
@@ -290,7 +300,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 				if isLastSegment {
 					return val, nil
 				}
-				return urp.processRecursivelyAtSegmentsWithOptions(val, segments, segmentIndex+1, op, value, createPaths)
+				return urp.processRecursivelyAtSegmentsWithOptions(val, segments, segmentIndex+1, op, value, createPaths, budget)
 			}
 		}
 
@@ -303,7 +313,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		// so collect values in sorted key order (see sortedMapKeys).
 		for _, key := range sortedMapKeys(container) {
 			mapValue := container[key]
-			result, err := urp.handleArrayIndexSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+			result, err := urp.handleArrayIndexSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -334,7 +344,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 }
 
 // handlePropertySegmentUnified handles property access segments for all ops
-func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
 	case map[string]any:
 		if isLastSegment {
@@ -356,7 +366,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 
 		// Recursively process next segment
 		if nextValue, exists := container[segment.Key]; exists {
-			return urp.processRecursivelyAtSegmentsWithOptions(nextValue, segments, segmentIndex+1, op, value, createPaths)
+			return urp.processRecursivelyAtSegmentsWithOptions(nextValue, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
 		// Handle path creation for Set ops
@@ -380,6 +390,12 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 						Err:     ErrSizeLimit,
 					}
 				}
+				// SECURITY: charge the operation-wide budget — the per-call cap
+				// above bounds ONE allocation; distributed paths repeat it per
+				// element (AD-002 C3).
+				if err := reserveCreateBudget(budget, int64(requiredSize)); err != nil {
+					return nil, err
+				}
 				newContainer = make([]any, requiredSize)
 			case internal.ArraySliceSegment:
 				// For array slice, create array with sufficient size based on slice end
@@ -398,13 +414,17 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 						Err:     ErrSizeLimit,
 					}
 				}
+				// SECURITY: charge the operation-wide budget (AD-002 C3).
+				if err := reserveCreateBudget(budget, int64(requiredSize)); err != nil {
+					return nil, err
+				}
 				newContainer = make([]any, requiredSize)
 			default:
 				newContainer = make(map[string]any)
 			}
 
 			container[segment.Key] = newContainer
-			return urp.processRecursivelyAtSegmentsWithOptions(newContainer, segments, segmentIndex+1, op, value, createPaths)
+			return urp.processRecursivelyAtSegmentsWithOptions(newContainer, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
 		// Path doesn't exist and we're not creating paths
@@ -426,7 +446,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 		errs := make([]error, 0, 4)
 
 		for _, item := range container {
-			result, err := urp.handlePropertySegmentUnified(item, segment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+			result, err := urp.handlePropertySegmentUnified(item, segment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -468,6 +488,25 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 	}
 }
 
+// reserveCreateBudget charges n elements against the operation's create-path
+// allocation budget and returns ErrSizeLimit once exhausted. budget is shared
+// by pointer across one operation's entire recursion (each concurrent
+// operation carries its own), so plain dereference is race-free.
+func reserveCreateBudget(budget *int64, n int64) error {
+	if budget == nil || n <= 0 {
+		return nil
+	}
+	*budget -= n
+	if *budget < 0 {
+		return &JsonsError{
+			Op:      "create_path",
+			Message: fmt.Sprintf("aggregated create-path allocation exceeds the operation budget (%d elements)", maxArrayExtension),
+			Err:     ErrSizeLimit,
+		}
+	}
+	return nil
+}
+
 // sliceSegmentIndices returns the array indices that the given slice segment
 // resolves to on container, honoring start/end/step — including negative step
 // (reverse slices such as [::-1]). Shared by the opSet and opDelete
@@ -493,7 +532,7 @@ func sliceSegmentIndices(container []any, segment internal.PathSegment, startVal
 }
 
 // handleArraySliceSegmentUnified handles array slice segments for all ops
-func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
 	case []any:
 		// Check if this should be a distributed op
@@ -562,7 +601,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 					}
 					sliceResult := internal.PerformArraySlice(targetArray, startPtr, endPtr, stepPtr)
 
-					result, err := urp.processRecursivelyAtSegmentsWithOptions(sliceResult, segments, segmentIndex+1, op, value, createPaths)
+					result, err := urp.processRecursivelyAtSegmentsWithOptions(sliceResult, segments, segmentIndex+1, op, value, createPaths, budget)
 					if err != nil {
 						errs = append(errs, err)
 						continue
@@ -598,11 +637,12 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 			endVal = len(container)
 		}
 
-		// D-002: NormalizeSlice clamps end to len(container), so the extension
-		// check must run on the RAW requested end — with the clamped value the
-		// opSet branch below could never fire, and out-of-range slice writes
-		// on complex paths were silent partial no-ops (Set(doc, "x[0][3:6]", v)
-		// returned the document unchanged with no error).
+		// D-002: the generic slice path clamps end to len(container), so the
+		// extension check must run on the RAW requested end — with the clamped
+		// value the opSet branch below could never fire, and out-of-range
+		// slice writes on complex paths were silent partial no-ops
+		// (Set(doc, "x[0][3:6]", v) returned the document unchanged with no
+		// error).
 		needsSliceExtension := segment.HasEnd() && endVal > len(container)
 
 		if isLastSegment {
@@ -695,7 +735,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		errs := make([]error, 0, 4)
 
 		for _, item := range slicedContainer {
-			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths)
+			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -725,7 +765,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		for _, key := range sortedMapKeys(container) {
 			mapValue := container[key]
-			result, err := urp.handleArraySliceSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, value, createPaths)
+			result, err := urp.handleArraySliceSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -755,7 +795,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 }
 
 // handleExtractSegmentUnified handles extraction segments for all ops
-func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	// Check for special flat extraction syntax - use the IsFlat flag from parsing
 	isFlat := segment.IsFlatExtract()
 	actualKey := segment.Key
@@ -766,7 +806,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 
 	// Check for multi-field extraction (comma-separated fields)
 	if strings.Contains(actualKey, ",") {
-		return urp.handleMultiFieldExtractSegment(data, actualKey, isFlat, segments, segmentIndex, isLastSegment, op, value, createPaths)
+		return urp.handleMultiFieldExtractSegment(data, actualKey, isFlat, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 	}
 
 	switch container := data.(type) {
@@ -809,7 +849,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 								results = append(results, extractedValue)
 							} else {
 								// For non-array ops, process recursively
-								result, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+								result, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 								if err != nil {
 									errs = append(errs, err)
 									continue
@@ -840,7 +880,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 									// If it's an array, delete from the array; if it's a scalar, delete the field
 									if _, isArray := extractedValue.([]any); isArray {
 										// The extracted value is an array, apply the array op to it
-										_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+										_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 										if err != nil {
 											errs = append(errs, err)
 											continue
@@ -852,7 +892,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 									}
 								} else {
 									// For other delete ops, process recursively
-									_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+									_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 									if err != nil {
 										errs = append(errs, err)
 										continue
@@ -860,7 +900,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 								}
 							} else {
 								// For other delete ops, process recursively
-								_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+								_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 								if err != nil {
 									errs = append(errs, err)
 									continue
@@ -868,7 +908,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 							}
 						} else {
 							// For Set ops, always process recursively
-							_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+							_, err := urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 							if err != nil {
 								errs = append(errs, err)
 								continue
@@ -887,7 +927,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 				nextSegmentIndex := segmentIndex + 1
 				if nextSegmentIndex < len(segments) && segments[nextSegmentIndex].Type == internal.ArrayIndexSegment {
 					// Process the collected results with the remaining segments
-					result, err := urp.processRecursivelyAtSegmentsWithOptions(results, segments, nextSegmentIndex, op, value, createPaths)
+					result, err := urp.processRecursivelyAtSegmentsWithOptions(results, segments, nextSegmentIndex, op, value, createPaths, budget)
 					if err != nil {
 						return nil, err
 					}
@@ -967,7 +1007,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 
 		// Recursively process extracted value
 		if extractedValue, exists := container[actualKey]; exists {
-			return urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths)
+			return urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
 		return nil, nil
@@ -984,7 +1024,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 // Returns a new object (or array of objects) containing only the specified fields.
 // Note: isFlat is unused for multi-field extraction as flattening doesn't apply when
 // extracting multiple fields into an object (only applicable to single-field extraction).
-func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsStr string, _ bool, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsStr string, _ bool, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	fields := strings.Split(fieldsStr, ",")
 
 	// Trim whitespace from field names
@@ -1067,7 +1107,7 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 
 		// If not last segment, continue processing
 		if !isLastSegment && len(results) > 0 {
-			return urp.processRecursivelyAtSegmentsWithOptions(results, segments, segmentIndex+1, op, value, createPaths)
+			return urp.processRecursivelyAtSegmentsWithOptions(results, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
 		return results, nil
@@ -1080,7 +1120,7 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 
 		// If not last segment, continue processing
 		if !isLastSegment {
-			return urp.processRecursivelyAtSegmentsWithOptions(extracted, segments, segmentIndex+1, op, value, createPaths)
+			return urp.processRecursivelyAtSegmentsWithOptions(extracted, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
 		return extracted, nil
@@ -1114,7 +1154,7 @@ func (urp *recursiveProcessor) extractMultipleFieldsFromMap(source map[string]an
 }
 
 // handleExtractThenSlice handles the special case of {extract}[slice] pattern
-func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, sliceSegment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, op operation, value any) (any, error) {
+func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, sliceSegment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, op operation, value any, budget *int64) (any, error) {
 	// For Delete ops on {extract}[slice] patterns, we need to apply the slice op
 	// to each extracted array individually, not to the collection of extracted results
 	if op == opDelete {
@@ -1123,7 +1163,7 @@ func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, 
 	// For Set ops, apply the slice assignment to each extracted array
 	// individually (mirroring Delete). Without this branch Set fell through to
 	// the Get logic, extracted+sliced the data, and returned it — but
-	// ProcessRecursively ignores the return value for Set, so nothing was
+	// processRecursively ignores the return value for Set, so nothing was
 	// written and the document came back unchanged (silent no-op).
 	if op == opSet {
 		return urp.handleExtractThenSliceSet(data, extractSegment, sliceSegment, value)
@@ -1203,7 +1243,7 @@ func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, 
 		var errs []error
 
 		for _, item := range slicedData {
-			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+2, op, value, false)
+			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+2, op, value, false, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -1319,7 +1359,8 @@ func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment intern
 	// Routes through sliceSegmentIndices (and thus PerformArraySliceIndices)
 	// for the same reason handleArraySliceSegmentUnified's opDelete does: a
 	// hand-rolled `for i := start; i < end; i += step` panics on negative step
-	// and silently no-ops on reverse bounds (NormalizeSlice forces start<=end).
+	// and silently no-ops on reverse bounds (negative bounds force an
+	// ascending-only loop).
 	startVal := sliceSegment.Index // valid only when HasStart
 	endVal := sliceSegment.End     // valid only when HasEnd
 	for _, i := range sliceSegmentIndices(arr, sliceSegment, startVal, endVal) {
@@ -1330,7 +1371,7 @@ func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment intern
 
 // handleWildcardSegmentUnified handles wildcard segments for all ops.
 // Note: segment parameter is unused as wildcard operations don't need segment-specific data.
-func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool) (any, error) {
+func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
 	case []any:
 		if isLastSegment {
@@ -1358,7 +1399,7 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 		errs := make([]error, 0, 4)
 
 		for _, item := range container {
-			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths)
+			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -1414,7 +1455,7 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		for _, key := range sortedMapKeys(container) {
 			mapValue := container[key]
-			result, err := urp.processRecursivelyAtSegmentsWithOptions(mapValue, segments, segmentIndex+1, op, value, createPaths)
+			result, err := urp.processRecursivelyAtSegmentsWithOptions(mapValue, segments, segmentIndex+1, op, value, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -1542,6 +1583,13 @@ func (urp *recursiveProcessor) deepFlattenResults(results []any, flattened *[]an
 
 // shouldUseDistributedArrayOp determines if an array op should be distributed
 // based on the actual data structure. Optimized with early exit and sampling.
+//
+// SEMANTIC DISCLOSURE (AD-002 M11): the heuristic decides by DATA SHAPE, not
+// by path context — a plain document whose arrays of arrays all contain
+// objects ([[{"r":1}],[{"r":3}]]) is indistinguishable here from an extraction
+// result, so a plain index into it is DISTRIBUTED (Get("[0]") yields each
+// inner array's element 0, not the first row). This is pinned behavior with
+// tests; changing it to context-driven semantics is a v2 consideration.
 func (urp *recursiveProcessor) shouldUseDistributedArrayOp(container []any) bool {
 	// Distributed ops should ONLY be used for extraction results, not regular nested arrays
 	// Regular nested arrays like [[1,2,3], [4,5,6]] should use normal array indexing

@@ -26,8 +26,9 @@ import (
 // - Processor JSONL streaming methods
 // - Package-level streaming: StreamJSONL, ForeachJSONL, StreamJSONLChunked,
 //   StreamJSONLFile, StreamJSONLParallel, StreamJSONLParallelWithContext,
-//   StreamLinesInto[T], and the JSONL mirror family (FilterJSONL, MapJSONL,
-//   ReduceJSONL, FirstJSONL, CollectJSONL)
+//   StreamLinesInto[T] (+ its Processor form StreamLinesIntoWithProcessor[T]),
+//   and the JSONL mirror family (FilterJSONL, MapJSONL, ReduceJSONL, FirstJSONL,
+//   CollectJSONL)
 //
 // Run: go run -tags=example ./examples/15_jsonl_processing
 
@@ -227,6 +228,22 @@ func demonstrateProcessorJSONL() {
 	} else {
 		fmt.Println("   No matching record found")
 	}
+
+	// StreamLinesIntoWithProcessor is the Processor-layer form of
+	// StreamLinesInto[T]: each line unmarshals straight into the struct and the
+	// typed results are returned — running on the processor from section 3 so
+	// its JSONL config knobs and limits apply.
+	typed, err := json.StreamLinesIntoWithProcessor[ScoreRecord](processor, strings.NewReader(jsonlData),
+		func(lineNum int, rec ScoreRecord) error {
+			_ = rec // per-line side effect (e.g. write to a typed sink)
+			return nil
+		})
+	if err != nil {
+		fmt.Printf("   StreamLinesIntoWithProcessor error: %v\n", err)
+		return
+	}
+	fmt.Printf("\n   StreamLinesIntoWithProcessor[ScoreRecord]: %d typed records, first=%+v\n",
+		len(typed), typed[0])
 }
 
 func demonstrateNDJSONReplacement() {
@@ -274,6 +291,13 @@ func demonstrateNDJSONReplacement() {
 type LogRecord struct {
 	Level string `json:"level"`
 	Msg   string `json:"msg"`
+}
+
+// ScoreRecord is the typed struct used by the StreamLinesIntoWithProcessor demo.
+type ScoreRecord struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Score int    `json:"score"`
 }
 
 func demonstratePackageStreaming() {

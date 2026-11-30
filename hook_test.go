@@ -1,9 +1,7 @@
 package json
 
 import (
-	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -766,20 +764,53 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 	})
 }
 
-// helper: parse JSON string into map for structural comparison.
-func mustParseMap(t *testing.T, jsonStr string) map[string]any {
-	t.Helper()
-	var m map[string]any
-	if err := json.Unmarshal([]byte(jsonStr), &m); err != nil {
-		t.Fatalf("invalid JSON %q: %v", jsonStr, err)
-	}
-	return m
+// mustParseMap and assertContains moved to test_helpers_test.go in the
+// FIX-001 retrospective (generic helpers; main consumer is operation_test.go).
+
+// ============================================================================
+// Hook result coercion (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// executeAfterString (interfaces.go)
+// -----------------------------------------------------------------------------
+
+// afterStringHook records calls and controls its After return.
+type afterStringHook struct {
+	returnVal any
+	returnErr error
 }
 
-// helper: check that a JSON string contains a given substring.
-func assertContains(t *testing.T, jsonStr, substr string) {
-	t.Helper()
-	if !strings.Contains(jsonStr, substr) {
-		t.Errorf("expected JSON to contain %q, got %q", substr, jsonStr)
+func (h *afterStringHook) Before(HookContext) error { return nil }
+
+func (h *afterStringHook) After(_ HookContext, result any, err error) (any, error) {
+	if h.returnErr != nil {
+		return result, h.returnErr
+	}
+	if h.returnVal != nil {
+		return h.returnVal, err
+	}
+	return result, err
+}
+
+// TestExecuteAfterStringHookResultCoercion covers the string-result coercion:
+// a string-transforming hook applies, a non-string result keeps the original,
+// and errors still propagate.
+func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
+	ctx := HookContext{Operation: "set"}
+
+	hc := hookChain{&afterStringHook{returnVal: "transformed"}}
+	if got, err := hc.executeAfterString(ctx, "original", nil); err != nil || got != "transformed" {
+		t.Errorf("string transform: got (%q, %v)", got, err)
+	}
+
+	hc = hookChain{&afterStringHook{returnVal: 123}} // non-string: no-op on result
+	if got, err := hc.executeAfterString(ctx, "original", nil); err != nil || got != "original" {
+		t.Errorf("non-string result: got (%q, %v), want original kept", got, err)
+	}
+
+	custom := errors.New("hook-failed")
+	hc = hookChain{&afterStringHook{returnErr: custom}}
+	if got, err := hc.executeAfterString(ctx, "original", nil); err == nil || !errors.Is(err, custom) || got != "original" {
+		t.Errorf("error path: got (%q, %v)", got, err)
 	}
 }

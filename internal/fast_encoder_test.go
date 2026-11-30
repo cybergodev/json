@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"math/rand"
 	"reflect"
 	"strconv"
 	"testing"
@@ -543,6 +544,83 @@ func TestFastEncoder_EncodeFloat(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCommonFloatsTableIntegrity pins every commonFloats entry to its exact
+// IEEE 754 roundtrip: the table previously shipped hand-written 2.x/3.x blocks
+// whose keys were built with a wrong exponent, silently encoding 2.2 as 2.4 on
+// the default encode path (AD-002 C1). The table is now generated from
+// commonFloatValues via AppendJSONFloat; this test keeps any regression to
+// hand-written keys impossible to miss, including against stdlib.
+func TestCommonFloatsTableIntegrity(t *testing.T) {
+	if len(commonFloats) != len(commonFloatValues) {
+		t.Fatalf("commonFloats has %d entries, commonFloatValues lists %d", len(commonFloats), len(commonFloatValues))
+	}
+	for bits, encoded := range commonFloats {
+		f := math.Float64frombits(bits)
+		want := string(AppendJSONFloat(nil, f, 64))
+		if string(encoded) != want {
+			t.Errorf("commonFloats[0x%x] = %q, but %v formats as %q", bits, encoded, f, want)
+		}
+		std, err := json.Marshal(f)
+		if err != nil {
+			t.Fatalf("encoding/json failed on %v: %v", f, err)
+		}
+		if string(std) != want {
+			t.Errorf("table entry %q diverges from encoding/json %q for %v", want, std, f)
+		}
+	}
+
+	// Exact encodings for the values that were corrupted before the fix.
+	for _, v := range []float64{2.1, 2.2, 2.25, 2.4, 3.1, 3.25, 3.3} {
+		e := GetEncoder()
+		if err := e.EncodeFloat(v, 64); err != nil {
+			PutEncoder(e)
+			t.Fatalf("EncodeFloat(%v) errored: %v", v, err)
+		}
+		got := string(e.buf)
+		PutEncoder(e)
+		if want := strconv.FormatFloat(v, 'f', -1, 64); got != want {
+			t.Errorf("EncodeFloat(%v) = %q, want %q", v, got, want)
+		}
+	}
+}
+
+// TestFastEncoder_FloatCrossCheckStdlib cross-checks EncodeFloat against
+// encoding/json over seeded pseudo-random magnitudes, float32-widened values
+// and every table value. Roundtrip-only tests cannot see silent numeric
+// corruption (the AD-002 C1 failure mode: "2.4" parses back to a valid float).
+func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
+	rng := rand.New(rand.NewSource(1)) // deterministic
+	values := make([]float64, 0, 2000)
+	for range 1500 {
+		magnitude := math.Pow(10, float64(rng.Intn(24)-12))
+		values = append(values, rng.Float64()*magnitude)
+	}
+	for _, f32 := range []float32{2.2, 2.1, 3.3, 0.1, 1.5, 1234.5678, 98765.4321} {
+		values = append(values, float64(f32))
+	}
+	values = append(values, commonFloatValues...)
+
+	for _, v := range values {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		e := GetEncoder()
+		err := e.EncodeFloat(v, 64)
+		got := string(e.buf)
+		PutEncoder(e)
+		if err != nil {
+			t.Fatalf("EncodeFloat(%v) errored: %v", v, err)
+		}
+		want, merr := json.Marshal(v)
+		if merr != nil {
+			t.Fatalf("encoding/json failed on %v: %v", v, merr)
+		}
+		if got != string(want) {
+			t.Fatalf("EncodeFloat(%v) = %q, encoding/json = %q", v, got, want)
+		}
 	}
 }
 
@@ -1574,6 +1652,10 @@ func TestClearStructEncoderCache(t *testing.T) {
 	if _, err := FastMarshal(cached{A: 2, B: "y"}); err != nil {
 		t.Fatalf("FastMarshal after clear err: %v", err)
 	}
+	fields := GetStructEncoder(reflect.TypeOf(cached{}))
+	if len(fields) == 0 {
+		t.Error("GetStructEncoder returned empty fields after cache clear")
+	}
 }
 
 // --- isEmptyValue (fast_encoder.go:1580, 0% coverage) ---
@@ -1883,5 +1965,42 @@ func TestGetEncodeFn_FieldClosures(t *testing.T) {
 				t.Errorf("field %s (%s) mismatch:\n got %s\nwant %s", f.Name, f.Type, got, want)
 			}
 		}
+	}
+}
+
+// M6: GetStructEncoder/getEncodeFn used to recurse infinitely on a
+// self-referential struct (cache write happened after field construction, and
+// the pointer/struct branches resolved children eagerly). Deferred resolution
+// must make the chain terminate and produce sane output.
+func TestGetStructEncoderRecursiveType_M6(t *testing.T) {
+	type Node struct {
+		Name string
+		Next *Node
+	}
+	ClearStructEncoderCache()
+	defer ClearStructEncoderCache()
+
+	n := &Node{Name: "leaf"}
+	root := &Node{Name: "root", Next: n}
+
+	fields := GetStructEncoder(reflect.TypeOf(Node{}))
+	if len(fields) != 2 {
+		t.Fatalf("expected 2 fields, got %d", len(fields))
+	}
+	for _, f := range fields {
+		if f.EncodeFn == nil {
+			t.Errorf("field %s has nil EncodeFn", f.Name)
+		}
+	}
+
+	// Encode a recursive value through the generated field encoders.
+	e := GetEncoder()
+	defer PutEncoder(e)
+	if err := e.EncodeValue(root); err != nil {
+		t.Fatalf("EncodeValue errored: %v", err)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal(e.buf, &roundTrip); err != nil {
+		t.Fatalf("output is not valid JSON: %v (%s)", err, e.buf)
 	}
 }

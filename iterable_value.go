@@ -115,8 +115,11 @@ func (iv *IterableValue) Get(path string) any {
 
 	// Use enhanced path navigation for complex paths
 	if isComplexPathIterator(path) {
-		// Use compiled path cache for complex paths
-		// NOTE: Do NOT call Release() on cached paths - they are shared!
+		// Use compiled path cache for complex paths. Get returns an
+		// INDEPENDENT CLONE (compiled_path.go) — callers may Release() it for
+		// pool reuse; skipping the Release is harmless (GC). (AD-002 m9: the
+		// old "do NOT Release cached paths" note described the pre-clone
+		// design and contradicted the cache's contract.)
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
 			return nil
@@ -175,16 +178,11 @@ func (iv *IterableValue) resolveValue(key string) (any, bool) {
 }
 
 // getTypedValue resolves a value and applies a type conversion function.
-// Returns the converted value on success, or the provided zero value on failure.
+// Returns the converted value on success, or the provided zero value on
+// failure. AD-002 (m4): the zero-value special case of
+// getTypedValueWithDefault — one implementation, two names.
 func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
-	val, found := iv.resolveValue(key)
-	if !found || val == nil {
-		return zero
-	}
-	if result, ok := convert(val); ok {
-		return result
-	}
-	return zero
+	return getTypedValueWithDefault(iv, key, convert, zero)
 }
 
 // getTypedValueWithDefault resolves a value and applies a type conversion function.
@@ -287,6 +285,9 @@ func (iv *IterableValue) IsNullData() bool {
 }
 
 // IsNull checks if a specific key's or path's value is null.
+// AD-002 (m4, disclosure): a MISSING key also reports true — missing and
+// JSON-null are conflated by this historical behavior. Distinguish the two
+// with SafeGet/Get + Exists-style checks if it matters.
 func (iv *IterableValue) IsNull(key string) bool {
 	val, found := iv.resolveValue(key)
 	if !found {
@@ -383,7 +384,13 @@ func navigateToPathSimple(data any, path string) (any, error) {
 	return current, nil
 }
 
-// isComplexPathIterator checks if the path contains array indices or other complex syntax
+// isComplexPathIterator checks if the path contains array indices or other
+// complex syntax. AD-002 (m5, disclosure): this classifier recognizes only
+// '[' / ']' — NARROWER than internal.IsComplexPath (which also counts '{',
+// '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
+// like "{flat:field}" or "users[*]" is NOT treated as complex here and
+// degrades to a literal-key lookup; the full path language lives on
+// Processor.Get. Keep the two classifiers' scopes in mind when adding syntax.
 func isComplexPathIterator(path string) bool {
 	return strings.ContainsAny(path, "[]")
 }

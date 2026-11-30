@@ -109,11 +109,12 @@ func (p *Processor) navigateToArrayIndexWithNegative(current any, index int, cre
 		}
 
 		if idx >= len(v) {
-			if createPaths && idx == len(v) {
-				// Extend array by one element
-				return nil, nil // Placeholder for new element
-			}
-			return nil, fmt.Errorf("array index %d out of bounds (length %d)", idx, len(v))
+			// AD-002 M9: the old branch returned (nil, nil) labeled "extend
+			// array by one element" without extending anything — callers then
+			// failed on <nil> with a misleading type error. Mid-path index
+			// extension has no parent write-back in this navigation helper;
+			// fail explicitly, mirroring the JSON-Pointer navigation path.
+			return nil, fmt.Errorf("array index %d out of bounds (length %d): mid-path extension is not supported; append with [+] instead", idx, len(v))
 		}
 		return v[idx], nil
 	default:
@@ -128,6 +129,14 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 
 	if step <= 0 {
 		return fmt.Errorf("step must be positive: %d", step)
+	}
+
+	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past
+	// MinInt and indexes the array out of range (AD-002 C4). A step >= the
+	// range width writes only position start, so the clamp is semantically
+	// identical.
+	if step > end-start {
+		step = end - start
 	}
 
 	// Assign value to each position in the slice

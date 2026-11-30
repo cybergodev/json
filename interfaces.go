@@ -57,35 +57,6 @@ type Validator interface {
 	Validate(jsonStr string) error
 }
 
-// validationChain runs multiple validators in sequence.
-// Stops at the first error encountered.
-//
-// NOTE (D-002/R8 M5): no production caller — Config.CustomValidators are
-// deprecated and never executed (see the Validator interface doc); retained
-// for tests/future use.
-type validationChain []Validator
-
-// Validate executes all validators in order, stopping at first error.
-// Recovers from panics to prevent a misbehaving validator from crashing the
-// processor (SEC-003), mirroring hookChain.executeBefore.
-func (vc validationChain) Validate(jsonStr string) error {
-	for _, v := range vc {
-		var validatorErr error
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					validatorErr = fmt.Errorf("validator panicked: %v", r)
-				}
-			}()
-			validatorErr = v.Validate(jsonStr)
-		}()
-		if validatorErr != nil {
-			return validatorErr
-		}
-	}
-	return nil
-}
-
 // =============================================================================
 // 3. Security Pattern Registration
 // =============================================================================
@@ -148,7 +119,8 @@ type PathSegment = internal.PathSegment
 // HookContext provides context for operation hooks.
 type HookContext struct {
 	// Operation is the type of operation being performed.
-	// Values: "get", "set", "delete", "marshal", "unmarshal"
+	// Values: "get", "get_multiple", "set", "set_multiple", "delete"
+	// (hooks fire only on path operations; Marshal/Unmarshal do not invoke them)
 	Operation string
 
 	// JSONStr is the input JSON string (may be empty for marshal).
@@ -398,34 +370,4 @@ type PathParser interface {
 	// ParsePath parses a path string into segments.
 	// Returns an error if path is syntactically invalid.
 	ParsePath(path string) ([]PathSegment, error)
-}
-
-// =============================================================================
-// Convenience Functions for Path Segments
-// These delegate to internal package constructors.
-// =============================================================================
-
-// newPropertySegment creates a property access segment.
-//
-// NOTE (D-002/R8 M5): no production caller — parsing builds segments via
-// struct literals; retained for tests/future use.
-func newPropertySegment(key string) PathSegment {
-	return internal.NewPropertySegment(key)
-}
-
-// newArraySliceSegment creates an array slice segment.
-//
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
-func newArraySliceSegment(start, end, step int, hasStart, hasEnd, hasStep bool) PathSegment {
-	return internal.NewArraySliceSegment(start, end, step, hasStart, hasEnd, hasStep)
-}
-
-// newAppendSegment creates an append segment.
-//
-// NOTE (D-002/R8 M5): no production caller — parseArrayAccess builds the
-// segment directly; retained for tests/future use.
-func newAppendSegment() PathSegment {
-	return internal.PathSegment{
-		Type: internal.AppendSegment,
-	}
 }

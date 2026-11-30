@@ -40,7 +40,7 @@ func (p *Processor) setValueAdvancedPath(data any, path string, value any, creat
 	// But exclude simple array slice paths that need array extension support
 	if p.isComplexPath(path) && !p.isSimpleArraySlicePath(path) {
 		// Use cached RecursiveProcessor for complex paths like flat extraction
-		_, err := p.recursiveProcessor.ProcessRecursivelyWithOptions(data, path, opSet, value, createPaths)
+		_, err := p.recursiveProcessor.processRecursivelyWithOptions(data, path, opSet, value, createPaths)
 		return err
 	}
 
@@ -136,10 +136,11 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	}
 
 	// Wildcard segments ([*] or a bare *) must go through the RecursiveProcessor,
-	// which distributes the Set across every matching element. The dot-notation
-	// path's splitPath mis-parses [*] as index 0, so routing a wildcard here would
-	// only mutate the first element. See handleWildcardSegmentUnified for the
-	// correct all-elements behavior.
+	// which distributes the Set across every matching element. This is SEMANTIC
+	// dispatch (single-value vs all-elements semantics), no longer a parser
+	// compensation: since M20 (AD-002) splitPath delegates to the canonical
+	// parser and represents [*] correctly as WildcardSegment — but the
+	// dot-notation walker has no wildcard handler, so the route stays.
 	if strings.Contains(path, "*") {
 		return false
 	}
@@ -360,6 +361,14 @@ func (p *Processor) setValueForArraySliceWithAutoExtension(current any, segment 
 	// Get slice parameters
 	start, end, step := p.getSliceParameters(segment, len(arr))
 
+	// AD-002 M8: an empty range must not silently grow the array — the old
+	// path either no-op'd (in bounds) or made([]any, end) and wrote nothing
+	// (extension), both reporting success while the CreatePaths=false sibling
+	// rejects the same input with "invalid slice range".
+	if start >= end {
+		return fmt.Errorf("invalid slice range: [%d:%d] for array length %d", start, end, len(arr))
+	}
+
 	// Check if we need to extend the array
 	maxIndex := end - 1
 	if maxIndex >= len(arr) {
@@ -432,6 +441,13 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 			Message: fmt.Sprintf("slice end %d out of allowed range [0, %d]", end, maxArrayExtension),
 			Err:     ErrSizeLimit,
 		}
+	}
+
+	// AD-002 M8: never grow an array for an empty range — the write loop below
+	// would run zero iterations and report success on a silently-modified
+	// document (e.g. [] became [null,null,null] for a[5:3]).
+	if start >= end {
+		return fmt.Errorf("invalid slice range: [%d:%d]", start, end)
 	}
 
 	// D-002/R9 (m12): a single-segment slice path targets the ROOT container

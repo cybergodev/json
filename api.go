@@ -835,8 +835,10 @@ func MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error) 
 }
 
 // Compact appends to dst the JSON-encoded src with insignificant space characters elided.
-// This function is 100% compatible with encoding/json.Compact.
-// Accepts optional Config to control compact behavior (e.g., number preservation).
+// This function is 100% compatible with encoding/json.Compact: a pure
+// whitespace filter, so key order, number literals, and existing escapes are
+// preserved byte-for-byte. The optional Config governs the validation gates
+// (size/depth/pattern limits); it does not alter the compacted output.
 //
 // This is the buffer form: json.Compact(dst, src) mirrors Processor.CompactBuffer.
 // For a string-in/string-out form, see CompactString, which mirrors Processor.Compact.
@@ -847,10 +849,8 @@ func MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error) 
 //	var buf bytes.Buffer
 //	err := json.Compact(&buf, []byte(`{"name": "Alice"}`))
 //
-//	// With configuration
-//	cfg := json.DefaultConfig()
-//	cfg.PreserveNumbers = true
-//	err = json.Compact(&buf, []byte(jsonStr), cfg)
+//	// With tightened validation gates (output unchanged)
+//	err = json.Compact(&buf, []byte(jsonStr), json.SecurityConfig())
 func Compact(dst *bytes.Buffer, src []byte, cfg ...Config) error {
 	return withProcessorError(func(p *Processor) error {
 		return p.CompactBuffer(dst, src, cfg...)
@@ -886,8 +886,10 @@ func CompactString(jsonStr string, cfg ...Config) (string, error) {
 }
 
 // Indent appends to dst an indented form of the JSON-encoded src.
-// This function is 100% compatible with encoding/json.Indent.
-// Accepts optional Config for controlling indentation behavior.
+// This function is 100% compatible with encoding/json.Indent: indentation
+// comes solely from the prefix and indent arguments; the optional Config
+// governs the validation gates (size/depth/pattern limits), not the output
+// layout.
 //
 // Example:
 //
@@ -1265,20 +1267,84 @@ func EncodeStream(values any, cfg ...Config) (string, error) {
 	})
 }
 
+// =============================================================================
+// PreParse / CompiledPath - Unified API mirrors (D-005 Phase 3.2)
+// =============================================================================
+
+// PreParse parses a JSON document once and returns a reusable ParsedJSON.
+// This is the package-level mirror of Processor.PreParse (D-005 Phase 3.2):
+// json.PreParse(s, cfg) behaves like p.PreParse(s, cfg) on the matching
+// processor. Repeated GetFromParsed calls on the result avoid re-parsing.
+//
+// Example:
+//
+//	parsed, err := json.PreParse(jsonStr)
+//	if err != nil {
+//	    // Handle error
+//	}
+//	v, err := json.GetFromParsed(parsed, "user.name")
+func PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
+	return withProcessor(func(p *Processor) (*ParsedJSON, error) {
+		return p.PreParse(jsonStr, cfg...)
+	})
+}
+
+// GetFromParsed retrieves a value from a pre-parsed document at the specified
+// path. This is the package-level mirror of Processor.GetFromParsed (D-005
+// Phase 3.2).
+//
+// P-002 CONTRACT: the parsed tree is shared with the processor's parse cache
+// and must not be mutated (see ParsedJSON.Data).
+func GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
+	return withProcessor(func(p *Processor) (any, error) {
+		return p.GetFromParsed(parsed, path, cfg...)
+	})
+}
+
+// SetFromParsed sets a value in a pre-parsed document at the specified path,
+// returning the updated ParsedJSON. This is the package-level mirror of
+// Processor.SetFromParsed (D-005 Phase 3.2).
+func SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (*ParsedJSON, error) {
+	return withProcessor(func(p *Processor) (*ParsedJSON, error) {
+		return p.SetFromParsed(parsed, path, value, cfg...)
+	})
+}
+
+// CompilePath compiles a path string for reuse with GetCompiled.
+// This is the package-level mirror of Processor.CompilePath (D-005 Phase 3.2);
+// the compiled-path cache is process-global, so both layers share entries.
+// Call Release() on the result when done.
+func CompilePath(path string) (*CompiledPath, error) {
+	return withProcessor(func(p *Processor) (*CompiledPath, error) {
+		return p.CompilePath(path)
+	})
+}
+
+// GetCompiled retrieves a value from JSON using a pre-compiled path.
+// This is the package-level mirror of Processor.GetCompiled (D-005 Phase 3.2).
+// Validation follows the processor's own configuration — the method takes no
+// per-call Config, so construct json.New(cfg) for Config-controlled validation.
+func GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
+	return withProcessor(func(p *Processor) (any, error) {
+		return p.GetCompiled(jsonStr, cp)
+	})
+}
+
 // asyncCloseSem limits concurrent async close goroutines to prevent unbounded
 // goroutine growth when many stale processors are replaced simultaneously.
 var asyncCloseSem = make(chan struct{}, maxConcurrentCloses)
 
-// asyncCloseProcessor closes a processor asynchronously with bounded concurrency.
+// asyncCloseProcessor closes a processor asynchronously (in a detached
+// goroutine) with soft-bounded concurrency.
 //
-// Close() is internally bounded by waitForActiveOps(closeOperationTimeout), so a
-// synchronous call here cannot hang indefinitely. The previous design spawned a
-// second goroutine to run Close() and raced it against an inner time.After: when
-// the timeout fired, the outer goroutine released the semaphore and exited while
+// Close() is internally bounded by waitForActiveOps(closeOperationTimeout), so
+// the goroutine cannot hang indefinitely. The previous design spawned a second
+// goroutine to run Close() and raced it against an inner time.After: when the
+// timeout fired, the outer goroutine released the semaphore and exited while
 // the inner Close() goroutine was orphaned with no one to join it — an unbounded
 // goroutine leak under cache-churn eviction (maybeEvictConfigCache calls this on
-// every pressure event). Collapsing to a single synchronous Close() removes the
-// leak and the redundant double-timeout.
+// every pressure event). The goroutine now performs exactly one Close() with no
+// nested timeout, removing the leak; the semaphore is soft (see below).
 func asyncCloseProcessor(p *Processor) {
 	go func() {
 		// SAFETY (SEC-003): this goroutine runs library cleanup as a side effect of
@@ -1396,6 +1462,14 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 // goroutine could retrieve a processor being closed. Closes asynchronously to avoid
 // blocking eviction on Close() timeout (5s). Any goroutine that retrieves a processor
 // between our delete and their new creation will get a fresh processor, which is safe.
+// ACCEPTED RESIDUAL WINDOW (AD-002 M4): the fast path in getProcessorWithConfig
+// Loads a LIVE processor and returns it with no lease — a concurrent eviction
+// (needs ≥64 concurrent distinct configs) can asyncClose that exact processor
+// after the Load but before the caller's beginGovernedOp registers, producing
+// one spurious ErrProcessorClosed. Closing only waits for REGISTERED in-flight
+// ops, so no close-side ordering can cover this gap; a full fix needs reference
+// counting or generational eviction. Accepted under churn as the D-002 protect
+// mechanism accepted its own narrower window.
 // GOROUTINE FIX: Uses buffered channel as semaphore to limit concurrent close goroutines
 // and prevent unbounded goroutine growth.
 // DETERMINISM FIX: Uses hash-based eviction order instead of random map iteration

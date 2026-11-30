@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -40,7 +39,8 @@ const (
 
 // pathTypeCacheShard represents a single shard of the path type cache
 // PERFORMANCE: Sharding reduces lock contention for concurrent access
-// SECURITY: Added size limit with LRU-style eviction to prevent unbounded growth
+// SECURITY: Added size limit with deterministic hash-based eviction to prevent
+// unbounded growth (the eviction is NOT least-recently-used; see evict below).
 type pathTypeCacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]pathType
@@ -85,6 +85,11 @@ func getPathTypeShard(path string) *pathTypeCacheShard {
 // SECURITY: Added size limit with eviction to prevent unbounded memory growth
 // FIX: Added double-check pattern to prevent race condition between RLock and Lock
 // FIX: Use deterministic eviction based on hash to avoid unpredictable map iteration
+// AD-002 (m5, disclosure): this classifier feeds IterableValue.resolveValue.
+// A path classified complex here is served by IterableValue.Get, whose own
+// classifier (isComplexPathIterator) recognizes only '[' / ']' — so {…} and
+// wildcard paths degrade to literal-key lookups on IterableValue even though
+// Processor.Get treats them as path syntax. See isComplexPathIterator.
 func getPathType(path string) pathType {
 	// Check cache first (only for short paths to avoid memory bloat)
 	if len(path) <= 64 {
@@ -152,37 +157,6 @@ func getPathType(path string) pathType {
 	}
 
 	return pt
-}
-
-// safeTypeAssert performs a safe type assertion with generics
-//
-// NOTE (D-002/R8 M5): no production caller — unifiedTypeConversion
-// (helpers.go) is the live conversion path; retained for tests/future use.
-func safeTypeAssert[T any](value any) (T, bool) {
-	var zero T
-
-	if value == nil {
-		return zero, false
-	}
-
-	// Direct type assertion
-	if result, ok := value.(T); ok {
-		return result, true
-	}
-
-	// Try conversion via reflection
-	val := reflect.ValueOf(value)
-	targetType := reflect.TypeOf(zero)
-
-	if targetType != nil && val.Type().ConvertibleTo(targetType) {
-		converted := val.Convert(targetType)
-		// Use comma-ok to avoid panic if converted value doesn't satisfy T
-		if result, ok := converted.Interface().(T); ok {
-			return result, true
-		}
-	}
-
-	return zero, false
 }
 
 // Iterator represents an iterator over JSON data for sequential access.

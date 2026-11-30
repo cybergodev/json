@@ -490,52 +490,6 @@ func TestDeepMerge_NonObjectOverride(t *testing.T) {
 	})
 }
 
-// ============================================================================
-// EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// FLATTEN ARRAY OPTIMIZED TESTS
-// ============================================================================
-
-// TestFlattenArrayOptimized tests the FlattenArrayOptimized function
-func TestNormalizeSlice(t *testing.T) {
-	tests := []struct {
-		name        string
-		length      int
-		start       int
-		end         int
-		expectStart int
-		expectEnd   int
-	}{
-		{"full slice", 5, 0, 5, 0, 5},
-		{"partial slice", 5, 1, 4, 1, 4},
-		{"negative start", 5, -2, 5, 3, 5},
-		{"negative end", 5, 0, -1, 0, 4},
-		{"both negative", 5, -3, -1, 2, 4},
-		{"start clamped", 5, -10, 5, 0, 5},
-		{"end clamped", 5, 0, 10, 0, 5},
-		{"start > end", 5, 4, 2, 2, 2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			start, end := NormalizeSlice(tt.start, tt.end, tt.length)
-			if start != tt.expectStart {
-				t.Errorf("start = %d, want %d", start, tt.expectStart)
-			}
-			if end != tt.expectEnd {
-				t.Errorf("end = %d, want %d", end, tt.expectEnd)
-			}
-		})
-	}
-}
-
-// ============================================================================
-// PERFORM ARRAY SLICE TESTS
-// ============================================================================
-
-// TestPerformArraySlice tests the PerformArraySlice function
 func TestPerformArraySlice(t *testing.T) {
 	arr := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 

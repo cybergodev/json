@@ -1,10 +1,28 @@
 package internal
 
+import "hash/maphash"
+
 const (
 	// FNV-1a algorithm constants - single source of truth
 	FNVOffsetBasis uint64 = 14695981039346656037
 	FNVPrime       uint64 = 1099511628211
 )
+
+// identityHashSeed 是进程级 memhash 种子。身份哈希只作进程内缓存/校验键
+// （不序列化、不持久化、不出进程），跨进程值稳定性不是契约——运行期随机种子无碍正确性。
+var identityHashSeed = maphash.MakeSeed()
+
+// HashStringIdentity 计算进程内身份哈希（缓存键/校验键）。
+// PERFORMANCE: 走 runtime memhash（amd64 AES-NI 硬件加速、字级吞吐）——对比 FNV-1a
+// 逐块串行乘法链（每块 ~5 cycle，延迟受限），全文档扫描（EnableCache 下每次 Get 一遍）
+// 的 CPU 占比从 ~30% 降至个位数（pprof 实测）。64 位非加密哈希，碰撞语义与 FNV 全扫
+// 同级：结果缓存键碰撞 → 进程内错误命中（64 位碰撞概率与原实现同级）；校验缓存键
+// 碰撞 → 一次冗余重校验（validationCache.lookup 以精确字符串复核，绝不误信）。
+// 值不作跨进程序列化——换算法须同批身份调用点（hashStringToUint64 /
+// validationCacheKeyFor / validateJSONInputPrehashed）一致切换，禁止只改一侧。
+func HashStringIdentity(s string) uint64 {
+	return maphash.String(identityHashSeed, s)
+}
 
 // loadUint64LE loads 8 bytes from s[i:] as a little-endian uint64.
 func loadUint64LE(s string, i int) uint64 {
@@ -88,9 +106,24 @@ func HashStringFNV1a(s string) uint64 {
 // HashBytesFNV1a computes FNV-1a hash for a byte slice.
 // This is a fast, non-cryptographic hash function suitable for cache keys.
 // PERFORMANCE: Uses 8-byte batch loading for ~40% improvement.
+// CORRECTNESS (AD-002 M6): the <16-byte fast path MUST match
+// HashStringFNV1a's byte-for-byte — the two were used as shard keys for the
+// same intern table (Intern stores under HashStringFNV1a, InternBytes probes
+// under HashBytesFNV1a), and without the fast path the interleaved per-byte
+// mixing vs one word-XOR/multiply disagreed for lengths 8-15, so every
+// common-length key missed its shard and paid the string conversion fallback.
 func HashBytesFNV1a(b []byte) uint64 {
 	h := FNVOffsetBasis
 	n := len(b)
+
+	// Fast path for small inputs — identical arithmetic to HashStringFNV1a's
+	if n < 16 {
+		for i := 0; i < n; i++ {
+			h ^= uint64(b[i])
+			h *= FNVPrime
+		}
+		return h
+	}
 
 	// Process 8 bytes at a time with batch loading
 	for i := 0; i < n-7; i += 8 {

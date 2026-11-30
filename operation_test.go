@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -997,23 +999,8 @@ func TestDecoderDepthLimit(t *testing.T) {
 // ============================================================================
 // Helpers
 // ============================================================================
-
-// assertJSONEqual compares two JSON strings by normalizing both.
-func assertJSONEqual(t *testing.T, expected, actual string) {
-	t.Helper()
-	var expData, actData any
-	if err := json.Unmarshal([]byte(expected), &expData); err != nil {
-		t.Fatalf("failed to parse expected JSON %q: %v", expected, err)
-	}
-	if err := json.Unmarshal([]byte(actual), &actData); err != nil {
-		t.Fatalf("failed to parse actual JSON %q: %v", actual, err)
-	}
-	expBytes, _ := json.Marshal(expData)
-	actBytes, _ := json.Marshal(actData)
-	if string(expBytes) != string(actBytes) {
-		t.Fatalf("JSON mismatch:\nexpected: %s\nactual:   %s", string(expBytes), string(actBytes))
-	}
-}
+// assertJSONEqual moved to test_helpers_test.go in the FIX-001 consolidation
+// (shared with encoding_test.go).
 
 // ============================================================================
 // Coverage tests for internal operation functions
@@ -2629,4 +2616,1218 @@ func TestOperationSet_ArrayExtractFlat_Boundary(t *testing.T) {
 			t.Errorf("non-map item: output %s changed from input %s", out, in)
 		}
 	})
+}
+
+// ============================================================================
+// SetCreate / SetMultipleCreate / DeleteClean tables (folded from processor_create_test.go in the FIX-001 consolidation)
+// ============================================================================
+// ============================================================================
+// TestProcessorSetCreate
+// ============================================================================
+
+func TestProcessorSetCreate(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("CreateNestedPathInEmptyObject", func(t *testing.T) {
+		result, err := p.SetCreate(`{}`, "a.b.c", 42)
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		a, ok := m["a"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected a to be a map, got %T", m["a"])
+		}
+		b, ok := a["b"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected a.b to be a map, got %T", a["b"])
+		}
+		if b["c"] != float64(42) {
+			t.Errorf("expected a.b.c = 42, got %v", b["c"])
+		}
+	})
+
+	t.Run("CreatePathAlongsideExistingData", func(t *testing.T) {
+		result, err := p.SetCreate(`{"x":1}`, "y.z", "hello")
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["x"] != float64(1) {
+			t.Errorf("expected x=1, got %v", m["x"])
+		}
+		y, ok := m["y"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected y to be a map, got %T", m["y"])
+		}
+		if y["z"] != "hello" {
+			t.Errorf("expected y.z = 'hello', got %v", y["z"])
+		}
+	})
+
+	t.Run("OverwriteExistingPath", func(t *testing.T) {
+		result, err := p.SetCreate(`{"a":1}`, "a", 99)
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["a"] != float64(99) {
+			t.Errorf("expected a=99, got %v", m["a"])
+		}
+	})
+
+	t.Run("OverwriteNestedExistingPath", func(t *testing.T) {
+		result, err := p.SetCreate(`{"a":{"b":"old"}}`, "a.b", "new")
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		a := m["a"].(map[string]any)
+		if a["b"] != "new" {
+			t.Errorf("expected a.b='new', got %v", a["b"])
+		}
+	})
+
+	t.Run("InvalidJSONReturnsError", func(t *testing.T) {
+		_, err := p.SetCreate(`{invalid}`, "a.b", 1)
+		if err == nil {
+			t.Error("expected error for invalid JSON")
+		}
+	})
+
+	t.Run("EmptyPathReplacesDocument", func(t *testing.T) {
+		// GEN-001: a root path replaces the whole document with the value.
+		result, err := p.SetCreate(`{"a":1}`, "", 42)
+		if err != nil {
+			t.Fatalf("expected root replacement, got error: %v", err)
+		}
+		if result != "42" {
+			t.Errorf("expected document replaced with 42, got %s", result)
+		}
+	})
+
+	t.Run("DeepNestedPathCreation", func(t *testing.T) {
+		result, err := p.SetCreate(`{}`, "a.b.c.d.e", "deep")
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		assertContains(t, result, `"deep"`)
+		m := mustParseMap(t, result)
+		// Walk down the chain: a -> b -> c -> d -> e
+		current := m
+		for _, key := range []string{"a", "b", "c", "d"} {
+			next, ok := current[key].(map[string]any)
+			if !ok {
+				t.Fatalf("expected %s to be a map, got %T", key, current[key])
+			}
+			current = next
+		}
+		if current["e"] != "deep" {
+			t.Errorf("expected a.b.c.d.e = 'deep', got %v", current["e"])
+		}
+	})
+
+	t.Run("SetCreateArrayValue", func(t *testing.T) {
+		result, err := p.SetCreate(`{}`, "items", []any{1, 2, 3})
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		arr, ok := m["items"].([]any)
+		if !ok {
+			t.Fatalf("expected items to be an array, got %T", m["items"])
+		}
+		if len(arr) != 3 {
+			t.Errorf("expected 3 items, got %d", len(arr))
+		}
+	})
+
+	t.Run("SetCreateNullValue", func(t *testing.T) {
+		result, err := p.SetCreate(`{}`, "a", nil)
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["a"] != nil {
+			t.Errorf("expected a=null, got %v", m["a"])
+		}
+	})
+
+	t.Run("SetCreateBoolValue", func(t *testing.T) {
+		result, err := p.SetCreate(`{}`, "active", true)
+		if err != nil {
+			t.Fatalf("SetCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["active"] != true {
+			t.Errorf("expected active=true, got %v", m["active"])
+		}
+	})
+
+	t.Run("SetCreateWithConfigOverride", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+
+		result, err := p.SetCreate(`{"x":1}`, "y", 2, cfg)
+		if err != nil {
+			t.Fatalf("SetCreate with config error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["x"] != float64(1) {
+			t.Errorf("expected x=1, got %v", m["x"])
+		}
+		if m["y"] != float64(2) {
+			t.Errorf("expected y=2, got %v", m["y"])
+		}
+	})
+}
+
+// ============================================================================
+// TestProcessorSetMultipleCreate
+// ============================================================================
+
+func TestProcessorSetMultipleCreate(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("CreateNestedPaths", func(t *testing.T) {
+		updates := map[string]any{
+			"a.x": 1,
+			"a.y": 2,
+		}
+
+		result, err := p.SetMultipleCreate(`{}`, updates)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		a, ok := m["a"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected a to be a map, got %T", m["a"])
+		}
+		if a["x"] != float64(1) {
+			t.Errorf("expected a.x=1, got %v", a["x"])
+		}
+		if a["y"] != float64(2) {
+			t.Errorf("expected a.y=2, got %v", a["y"])
+		}
+	})
+
+	t.Run("EmptyUpdatesReturnsOriginal", func(t *testing.T) {
+		original := `{"a":1}`
+		result, err := p.SetMultipleCreate(original, map[string]any{})
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["a"] != float64(1) {
+			t.Errorf("expected a=1, got %v", m["a"])
+		}
+	})
+
+	t.Run("MultipleDeepPaths", func(t *testing.T) {
+		updates := map[string]any{
+			"user.name":         "Alice",
+			"user.age":          30,
+			"user.address.city": "Wonderland",
+		}
+
+		result, err := p.SetMultipleCreate(`{}`, updates)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		user, ok := m["user"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected user to be a map, got %T", m["user"])
+		}
+		if user["name"] != "Alice" {
+			t.Errorf("expected user.name='Alice', got %v", user["name"])
+		}
+		if user["age"] != float64(30) {
+			t.Errorf("expected user.age=30, got %v", user["age"])
+		}
+		addr, ok := user["address"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected user.address to be a map, got %T", user["address"])
+		}
+		if addr["city"] != "Wonderland" {
+			t.Errorf("expected user.address.city='Wonderland', got %v", addr["city"])
+		}
+	})
+
+	t.Run("PreservesExistingData", func(t *testing.T) {
+		updates := map[string]any{
+			"b": 2,
+		}
+
+		result, err := p.SetMultipleCreate(`{"a":1}`, updates)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["a"] != float64(1) {
+			t.Errorf("expected existing a=1 preserved, got %v", m["a"])
+		}
+		if m["b"] != float64(2) {
+			t.Errorf("expected b=2, got %v", m["b"])
+		}
+	})
+
+	t.Run("InvalidJSONReturnsError", func(t *testing.T) {
+		updates := map[string]any{"a": 1}
+		_, err := p.SetMultipleCreate(`not json`, updates)
+		if err == nil {
+			t.Error("expected error for invalid JSON")
+		}
+	})
+
+	t.Run("OverwriteExistingValues", func(t *testing.T) {
+		updates := map[string]any{
+			"x": "updated",
+		}
+
+		result, err := p.SetMultipleCreate(`{"x":"original"}`, updates)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["x"] != "updated" {
+			t.Errorf("expected x='updated', got %v", m["x"])
+		}
+	})
+
+	t.Run("MixedTypesInUpdates", func(t *testing.T) {
+		updates := map[string]any{
+			"str":   "hello",
+			"num":   42,
+			"flag":  true,
+			"null":  nil,
+			"array": []any{1, 2, 3},
+		}
+
+		result, err := p.SetMultipleCreate(`{}`, updates)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["str"] != "hello" {
+			t.Errorf("expected str='hello', got %v", m["str"])
+		}
+		if m["num"] != float64(42) {
+			t.Errorf("expected num=42, got %v", m["num"])
+		}
+		if m["flag"] != true {
+			t.Errorf("expected flag=true, got %v", m["flag"])
+		}
+		if m["null"] != nil {
+			t.Errorf("expected null=nil, got %v", m["null"])
+		}
+		arr, ok := m["array"].([]any)
+		if !ok || len(arr) != 3 {
+			t.Errorf("expected array of length 3, got %v", m["array"])
+		}
+	})
+
+	t.Run("SetMultipleCreateWithConfig", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+
+		updates := map[string]any{"z": 99}
+		result, err := p.SetMultipleCreate(`{"a":1}`, updates, cfg)
+		if err != nil {
+			t.Fatalf("SetMultipleCreate with config error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if m["a"] != float64(1) {
+			t.Errorf("expected a=1, got %v", m["a"])
+		}
+		if m["z"] != float64(99) {
+			t.Errorf("expected z=99, got %v", m["z"])
+		}
+	})
+}
+
+// ============================================================================
+// TestProcessorDeleteClean
+// ============================================================================
+
+func TestProcessorDeleteClean(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("DeleteKeyNoNullGaps", func(t *testing.T) {
+		result, err := p.DeleteClean(`{"a":1,"b":2,"c":3}`, "b")
+		if err != nil {
+			t.Fatalf("DeleteClean error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+
+		// b should be gone entirely, not null.
+		if _, exists := m["b"]; exists {
+			t.Error("key 'b' should not exist in result")
+		}
+		if m["a"] != float64(1) {
+			t.Errorf("expected a=1, got %v", m["a"])
+		}
+		if m["c"] != float64(3) {
+			t.Errorf("expected c=3, got %v", m["c"])
+		}
+
+		// Ensure no "null" appears in the raw JSON string.
+		if strings.Contains(result, "null") {
+			t.Errorf("result should not contain 'null': %s", result)
+		}
+	})
+
+	t.Run("DeleteArrayElementCompactsArray", func(t *testing.T) {
+		result, err := p.DeleteClean(`{"arr":[1,2,3]}`, "arr[1]")
+		if err != nil {
+			t.Fatalf("DeleteClean error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		arr, ok := m["arr"].([]any)
+		if !ok {
+			t.Fatalf("expected arr to be an array, got %T", m["arr"])
+		}
+
+		// Array should be compacted: [1,3] not [1,null,3]
+		if len(arr) != 2 {
+			t.Fatalf("expected array length 2, got %d: %v", len(arr), arr)
+		}
+		if arr[0] != float64(1) {
+			t.Errorf("expected arr[0]=1, got %v", arr[0])
+		}
+		if arr[1] != float64(3) {
+			t.Errorf("expected arr[1]=3, got %v", arr[1])
+		}
+
+		// Ensure no null in the raw JSON string.
+		if strings.Contains(result, "null") {
+			t.Errorf("result should not contain 'null' (compact array expected): %s", result)
+		}
+	})
+
+	t.Run("NonExistentPathReturnsError", func(t *testing.T) {
+		_, err := p.DeleteClean(`{"a":1}`, "nonexistent")
+		if err == nil {
+			t.Error("expected error for non-existent path")
+		}
+	})
+
+	t.Run("DeleteNestedKeyCleansUp", func(t *testing.T) {
+		result, err := p.DeleteClean(
+			`{"user":{"name":"Alice","email":"alice@example.com","temp":null}}`,
+			"user.temp",
+		)
+		if err != nil {
+			t.Fatalf("DeleteClean error: %v", err)
+		}
+
+		// The temp field was already null, so delete should remove it cleanly.
+		m := mustParseMap(t, result)
+		user := m["user"].(map[string]any)
+		if _, exists := user["temp"]; exists {
+			t.Error("user.temp should not exist after delete")
+		}
+		if user["name"] != "Alice" {
+			t.Errorf("expected user.name='Alice', got %v", user["name"])
+		}
+	})
+
+	t.Run("DeleteFromEmptyObject", func(t *testing.T) {
+		_, err := p.DeleteClean(`{}`, "a")
+		if err == nil {
+			t.Error("expected error when deleting from empty object")
+		}
+	})
+
+	t.Run("InvalidJSONReturnsError", func(t *testing.T) {
+		_, err := p.DeleteClean(`{invalid}`, "a")
+		if err == nil {
+			t.Error("expected error for invalid JSON")
+		}
+	})
+
+	t.Run("DeleteFirstArrayElement", func(t *testing.T) {
+		result, err := p.DeleteClean(`{"arr":[10,20,30]}`, "arr[0]")
+		if err != nil {
+			t.Fatalf("DeleteClean error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		arr := m["arr"].([]any)
+		if len(arr) != 2 {
+			t.Fatalf("expected array length 2, got %d", len(arr))
+		}
+		if arr[0] != float64(20) {
+			t.Errorf("expected arr[0]=20, got %v", arr[0])
+		}
+		if arr[1] != float64(30) {
+			t.Errorf("expected arr[1]=30, got %v", arr[1])
+		}
+	})
+
+	t.Run("DeleteLastArrayElement", func(t *testing.T) {
+		result, err := p.DeleteClean(`{"arr":[10,20,30]}`, "arr[2]")
+		if err != nil {
+			t.Fatalf("DeleteClean error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		arr := m["arr"].([]any)
+		if len(arr) != 2 {
+			t.Fatalf("expected array length 2, got %d", len(arr))
+		}
+		if arr[0] != float64(10) {
+			t.Errorf("expected arr[0]=10, got %v", arr[0])
+		}
+		if arr[1] != float64(20) {
+			t.Errorf("expected arr[1]=20, got %v", arr[1])
+		}
+	})
+
+	t.Run("DeleteCleanWithConfigOverride", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+
+		result, err := p.DeleteClean(`{"a":1,"b":2,"c":3}`, "b", cfg)
+		if err != nil {
+			t.Fatalf("DeleteClean with config error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if _, exists := m["b"]; exists {
+			t.Error("key 'b' should not exist after delete")
+		}
+		if m["a"] != float64(1) {
+			t.Errorf("expected a=1, got %v", m["a"])
+		}
+		if m["c"] != float64(3) {
+			t.Errorf("expected c=3, got %v", m["c"])
+		}
+	})
+
+	t.Run("DeleteAllKeysFromObject", func(t *testing.T) {
+		// Deleting all keys one by one should eventually leave an empty object.
+		input := `{"a":1,"b":2,"c":3}`
+
+		result, err := p.DeleteClean(input, "a")
+		if err != nil {
+			t.Fatalf("DeleteClean 'a' error: %v", err)
+		}
+		result, err = p.DeleteClean(result, "b")
+		if err != nil {
+			t.Fatalf("DeleteClean 'b' error: %v", err)
+		}
+		result, err = p.DeleteClean(result, "c")
+		if err != nil {
+			t.Fatalf("DeleteClean 'c' error: %v", err)
+		}
+
+		m := mustParseMap(t, result)
+		if len(m) != 0 {
+			t.Errorf("expected empty object, got %v", m)
+		}
+	})
+}
+
+// ============================================================================
+// Array-engine coverage (folded from production_readiness_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestHandleArraySlice_Coverage covers handleArraySlice (0% coverage).
+func TestHandleArraySlice_Coverage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer p.Close()
+
+	arr := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+
+	tests := []struct {
+		name      string
+		hasStart  bool
+		start     int
+		hasEnd    bool
+		end       int
+		hasStep   bool
+		step      int
+		wantLen   int
+		wantFirst any
+	}{
+		{name: "basic [2:5]", hasStart: true, start: 2, hasEnd: true, end: 5, wantLen: 3, wantFirst: 2},
+		{name: "step [0:10:3]", hasStart: true, start: 0, hasEnd: true, end: 10, hasStep: true, step: 3, wantLen: 4, wantFirst: 0},
+		{name: "no bounds", wantLen: 10, wantFirst: 0},
+		{name: "start only", hasStart: true, start: 7, wantLen: 3, wantFirst: 7},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			seg := newArraySliceSegment(tt.start, tt.end, tt.step, tt.hasStart, tt.hasEnd, tt.hasStep)
+			result := p.handleArraySlice(arr, seg)
+			if !result.exists {
+				t.Fatal("expected exists=true")
+			}
+			got, ok := result.value.([]any)
+			if !ok {
+				t.Fatalf("expected []any, got %T", result.value)
+			}
+			if len(got) != tt.wantLen {
+				t.Fatalf("expected %d elements, got %d", tt.wantLen, len(got))
+			}
+			if tt.wantLen > 0 && got[0] != tt.wantFirst {
+				t.Fatalf("first element: expected %v, got %v", tt.wantFirst, got[0])
+			}
+		})
+	}
+
+	t.Run("non-array", func(t *testing.T) {
+		seg := newArraySliceSegment(0, 2, 1, true, true, false)
+		result := p.handleArraySlice("not array", seg)
+		if result.exists {
+			t.Fatal("expected exists=false for non-array")
+		}
+	})
+}
+
+// TestAssignValueToSlice_Coverage covers assignValueToSlice (0% coverage).
+func TestAssignValueToSlice_Coverage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("basic range", func(t *testing.T) {
+		arr := []any{0, 1, 2, 3, 4}
+		if err := p.assignValueToSlice(arr, 1, 4, 1, "x"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, want := range []any{0, "x", "x", "x", 4} {
+			if arr[i] != want {
+				t.Fatalf("index %d: expected %v, got %v", i, want, arr[i])
+			}
+		}
+	})
+
+	t.Run("stepped", func(t *testing.T) {
+		arr := []any{0, 1, 2, 3, 4, 5}
+		if err := p.assignValueToSlice(arr, 0, 6, 2, "z"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, want := range []any{"z", 1, "z", 3, "z", 5} {
+			if arr[i] != want {
+				t.Fatalf("index %d: expected %v, got %v", i, want, arr[i])
+			}
+		}
+	})
+
+	t.Run("invalid start>=end", func(t *testing.T) {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 2, 1, 1, "x"); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("negative start", func(t *testing.T) {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, -1, 2, 1, "x"); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("end > len", func(t *testing.T) {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 10, 1, "x"); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("zero step", func(t *testing.T) {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 2, 0, "x"); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
+
+// TestDeleteArrayElement_Coverage covers deleteArrayElement (0% coverage).
+func TestDeleteArrayElement_Coverage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("valid index", func(t *testing.T) {
+		arr := []any{0, 1, 2, 3, 4}
+		container := map[string]any{"arr": arr}
+		if err := p.deleteArrayElement(container["arr"], "2"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("invalid index string", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		if err := p.deleteArrayElement(arr, "abc"); err == nil {
+			t.Fatal("expected error for invalid index")
+		}
+	})
+}
+
+// TestSetValueForArrayIndex_Coverage covers setValueForArrayIndex (0%).
+func TestSetValueForArrayIndex_Coverage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("valid", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		if err := p.setValueForArrayIndex(arr, 1, "new", false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if arr[1] != "new" {
+			t.Fatalf("expected 'new', got %v", arr[1])
+		}
+	})
+
+	t.Run("negative", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		if err := p.setValueForArrayIndex(arr, -1, "last", false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if arr[2] != "last" {
+			t.Fatalf("expected 'last', got %v", arr[2])
+		}
+	})
+
+	t.Run("oob no create", func(t *testing.T) {
+		if err := p.setValueForArrayIndex([]any{0, 1, 2}, 10, "x", false); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("oob with create returns error", func(t *testing.T) {
+		// D-002: arrayExtensionSignal was removed (unreachable from Set);
+		// out-of-bounds is now a plain error on every path.
+		if err := p.setValueForArrayIndex([]any{0, 1, 2}, 5, "x", true); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("non-array", func(t *testing.T) {
+		if err := p.setValueForArrayIndex("str", 0, "x", false); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
+
+// TestSetValueForArraySlice_Coverage covers setValueForArraySlice (0%).
+func TestSetValueForArraySlice_Coverage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("basic slice set", func(t *testing.T) {
+		arr := []any{0, 1, 2, 3, 4}
+		seg := newArraySliceSegment(1, 4, 1, true, true, false)
+		if err := p.setValueForArraySlice(arr, seg, "x", false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, want := range []any{0, "x", "x", "x", 4} {
+			if arr[i] != want {
+				t.Fatalf("index %d: expected %v, got %v", i, want, arr[i])
+			}
+		}
+	})
+
+	t.Run("stepped slice set", func(t *testing.T) {
+		arr := []any{0, 1, 2, 3, 4, 5}
+		seg := newArraySliceSegment(0, 6, 2, true, true, true)
+		if err := p.setValueForArraySlice(arr, seg, "z", false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, want := range []any{"z", 1, "z", 3, "z", 5} {
+			if arr[i] != want {
+				t.Fatalf("index %d: expected %v, got %v", i, want, arr[i])
+			}
+		}
+	})
+
+	t.Run("end oob no create", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		seg := newArraySliceSegment(0, 10, 1, true, true, false)
+		if err := p.setValueForArraySlice(arr, seg, "x", false); err == nil {
+			t.Fatal("expected error for end > len")
+		}
+	})
+
+	t.Run("end oob with create returns error", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		seg := newArraySliceSegment(0, 10, 1, true, true, false)
+		if err := p.setValueForArraySlice(arr, seg, "x", true); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("non-array", func(t *testing.T) {
+		seg := newArraySliceSegment(0, 2, 1, true, true, false)
+		if err := p.setValueForArraySlice("str", seg, "x", false); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("invalid range", func(t *testing.T) {
+		arr := []any{0, 1, 2}
+		seg := newArraySliceSegment(2, 1, 1, true, true, false)
+		if err := p.setValueForArraySlice(arr, seg, "x", false); err == nil {
+			t.Fatal("expected error for start >= end")
+		}
+	})
+}
+
+// TestHandleArrayExtensionAndSet_Coverage was removed with the
+// arrayExtensionSignal machinery (D-002): the dispatch was unreachable — Set
+// intercepts createPaths index/slice finals via setValueForArrayIndexWithExtension.
+
+// newArraySliceSegment builds an array-slice segment directly for these tests.
+// The former production helper was removed as dead code (AD-002 GEN-005); the
+// tests that exercise slice handling still need a segment constructor.
+func newArraySliceSegment(start, end, step int, hasStart, hasEnd, hasStep bool) internal.PathSegment {
+	var flags internal.PathSegmentFlags
+	if hasStart {
+		flags |= internal.FlagHasStart
+	}
+	if hasEnd {
+		flags |= internal.FlagHasEnd
+	}
+	if hasStep {
+		flags |= internal.FlagHasStep
+	}
+	return internal.PathSegment{Type: internal.ArraySliceSegment, Index: start, End: end, Step: step, Flags: flags}
+}
+
+// ============================================================================
+// ENGINE NAVIGATION BRANCHES (FIX-001 gap fill)
+// ============================================================================
+
+// TestEngine_Navigation_Branches pins the set/delete engine branches the
+// happy-path tables skip, via the public API. Disclosed behaviors pinned
+// here (current contract, not a permanent guarantee):
+//   - mid-chain array extension is rejected ("append with [+] instead")
+//   - extract-set on a missing key CREATES the key inside matched elements
+//   - extract-then-slice on a non-array extracted value silently skips
+//   - wildcard spread works on objects, not just arrays
+func TestEngine_Navigation_Branches(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("extractSetOnWildcard", func(t *testing.T) {
+		got, err := p.Set(`{"items":[{"t":1},{"t":2}]}`, "items[*]{t}", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if strings.Count(got, `"t":9`) != 2 {
+			t.Errorf("extract-set applied %d times, want 2: %s", strings.Count(got, `"t":9`), got)
+		}
+	})
+
+	t.Run("flatExtractSetAndRoundTrip", func(t *testing.T) {
+		got, err := p.Set(`{"items":[{"t":1},{"t":2}]}`, "items[*]{flat:t}", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"items":[{"t":9},{"t":9}]}` {
+			t.Errorf("flat extract-set = %s", got)
+		}
+		vals, err := p.Get(`{"items":[{"t":1},{"t":2}]}`, "items[*]{flat:t}")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		arr, ok := vals.([]any)
+		if !ok || len(arr) != 2 || arr[0] != float64(1) || arr[1] != float64(2) {
+			t.Errorf("flat extract get = %#v, want [1 2]", vals)
+		}
+	})
+
+	t.Run("extractThenSliceSetAndDelete", func(t *testing.T) {
+		got, err := p.Set(`{"items":[{"t":[1,2,3,4]}]}`, "items[*]{t}[1:3]", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"items":[{"t":[1,9,9,4]}]}` {
+			t.Errorf("extract-then-slice set = %s", got)
+		}
+		got, err = p.Delete(`{"items":[{"t":[1,2,3,4]}]}`, "items[*]{t}[1:3]")
+		if err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if got != `{"items":[{"t":[1,4]}]}` {
+			t.Errorf("extract-then-slice delete = %s", got)
+		}
+	})
+
+	t.Run("mapLevelExtractSlice", func(t *testing.T) {
+		got, err := p.Set(`{"d":{"t":[1,2,3]}}`, "d{t}[0:2]", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"d":{"t":[9,9,3]}}` {
+			t.Errorf("map-level extract slice set = %s", got)
+		}
+		got, err = p.Delete(`{"d":{"t":[1,2,3]}}`, "d{t}[0:2]")
+		if err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if got != `{"d":{"t":[3]}}` {
+			t.Errorf("map-level extract slice delete = %s", got)
+		}
+	})
+
+	t.Run("extractNonArrayValueSkipsSlice", func(t *testing.T) {
+		// Disclosed tolerance: an extracted value that is not an array is
+		// skipped by extract-then-slice (same leniency as wildcard deletes).
+		got, err := p.Set(`{"d":{"t":"str"}}`, "d{t}[0:2]", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"d":{"t":"str"}}` {
+			t.Errorf("non-array extract must be skipped unchanged, got %s", got)
+		}
+	})
+
+	t.Run("scalarExtractSliceErrors", func(t *testing.T) {
+		// A scalar at the sliced path is a type error, not a skip.
+		if _, err := p.Set(`{"n":5}`, "n[0:2]", 9); err == nil {
+			t.Error("slice-set on a scalar must error")
+		}
+	})
+
+	t.Run("extractSetCreatesMissingKey", func(t *testing.T) {
+		got, err := p.Set(`{"items":[{"a":1}]}`, "items[*]{missing}", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"items":[{"a":1,"missing":9}]}` {
+			t.Errorf("extract-set on missing key must create it, got %s", got)
+		}
+	})
+
+	t.Run("extractDeleteToleratesMissingAndMultiField", func(t *testing.T) {
+		got, err := p.Delete(`{"items":[{"a":1}]}`, "items[*]{missing}")
+		if err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if got != `{"items":[{"a":1}]}` {
+			t.Errorf("missing-key extract delete must be a no-op, got %s", got)
+		}
+		got, err = p.Delete(`{"items":[{"a":1,"b":2}]}`, "items[*]{a,b}")
+		if err != nil {
+			t.Fatalf("Delete multi-field: %v", err)
+		}
+		if got != `{"items":[{}]}` {
+			t.Errorf("multi-field extract delete = %s, want all fields removed", got)
+		}
+	})
+
+	t.Run("midChainArrayExtensionRejected", func(t *testing.T) {
+		for _, tc := range []struct{ doc, path string }{
+			{`{}`, "a.b[2].c"},
+			{`{"arr":[]}`, "arr[2].x"},
+		} {
+			_, err := p.SetCreate(tc.doc, tc.path, 1)
+			if err == nil {
+				t.Errorf("SetCreate(%q, %q) must reject mid-chain array extension", tc.doc, tc.path)
+			} else if !strings.Contains(err.Error(), "mid-path extension is not supported") {
+				t.Errorf("SetCreate(%q, %q) err = %v, want the mid-path-extension rejection", tc.doc, tc.path, err)
+			}
+		}
+	})
+
+	t.Run("wrongTypeIntermediateRejected", func(t *testing.T) {
+		if _, err := p.SetCreate(`{"a":5}`, "a.b", 1); err == nil {
+			t.Error("SetCreate over a scalar intermediate must error")
+		}
+		if _, err := p.Set(`{"a":"str"}`, "a.b", 1); err == nil {
+			t.Error("Set over a scalar mid-path must error")
+		}
+	})
+
+	t.Run("sliceAndStepSemantics", func(t *testing.T) {
+		got, err := p.Set(`{"a":[1,2,3,4,5]}`, "a[4:0:-1]", 9)
+		if err != nil {
+			t.Fatalf("negative-step set: %v", err)
+		}
+		if got != `{"a":[1,9,9,9,9]}` {
+			t.Errorf("negative-step set = %s", got)
+		}
+		got, err = p.Delete(`{"a":[1,2,3,4,5]}`, "a[4:0:-1]")
+		if err != nil {
+			t.Fatalf("negative-step delete: %v", err)
+		}
+		if got != `{"a":[1]}` {
+			t.Errorf("negative-step delete = %s", got)
+		}
+		got, err = p.Set(`{"a":[1,2,3,4,5,6]}`, "a[0:6:2]", 9)
+		if err != nil {
+			t.Fatalf("stepped set: %v", err)
+		}
+		if got != `{"a":[9,2,9,4,9,6]}` {
+			t.Errorf("stepped set = %s", got)
+		}
+	})
+
+	t.Run("appendAndOOB", func(t *testing.T) {
+		got, err := p.Set(`{"a":[1]}`, "a[+]", 9)
+		if err != nil {
+			t.Fatalf("append: %v", err)
+		}
+		if got != `{"a":[1,9]}` {
+			t.Errorf("append = %s", got)
+		}
+		// Default CreatePaths: an out-of-range terminal index extends with nulls.
+		got, err = p.Set(`{"arr":[1]}`, "arr[5]", 1)
+		if err != nil {
+			t.Fatalf("oob extend: %v", err)
+		}
+		if got != `{"arr":[1,null,null,null,null,1]}` {
+			t.Errorf("oob extend = %s", got)
+		}
+	})
+
+	t.Run("wildcardSpreadOnObject", func(t *testing.T) {
+		got, err := p.Set(`{"o":{"x":1,"y":2}}`, "o[*]", 9)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if got != `{"o":{"x":9,"y":9}}` {
+			t.Errorf("object wildcard set = %s", got)
+		}
+	})
+}
+
+// TestEngine_SegmentCreation_Branches pins the segment-creation engine
+// branches (setValueWithSegments family) reachable via public Set/SetCreate:
+// JSON Pointer creation with escapes, pointer array-extension rejection,
+// sized slice creation, extract-as-intermediate navigation, slice-then-extract
+// distributed set, and append-parent rules.
+func TestEngine_SegmentCreation_Branches(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("pointerCreateDeepAndEscapes", func(t *testing.T) {
+		got, err := p.Set(`{}`, "/a/b/c", 1)
+		if err != nil || got != `{"a":{"b":{"c":1}}}` {
+			t.Errorf("pointer deep creation = (%s, %v)", got, err)
+		}
+		got, err = p.Set(`{}`, "/a~1b/c~0d", 1)
+		if err != nil {
+			t.Fatalf("pointer escape creation: %v", err)
+		}
+		m := mustParseMap(t, got)
+		if _, ok := m["a/b"]; !ok {
+			t.Errorf("escaped ~1 key not created: %s", got)
+		}
+		inner := m["a/b"].(map[string]any)
+		if _, ok := inner["c~d"]; !ok {
+			t.Errorf("escaped ~0 key not created: %s", got)
+		}
+	})
+
+	t.Run("pointerArrayExtensionRejected", func(t *testing.T) {
+		_, err := p.Set(`{}`, "/arr/0", 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot extend array via JSON Pointer") {
+			t.Errorf("pointer array extension err = %v, want explicit rejection", err)
+		}
+	})
+
+	t.Run("sizedSliceCreation", func(t *testing.T) {
+		got, err := p.SetCreate(`{}`, "a[0:3]", 9)
+		if err != nil || got != `{"a":[9,9,9]}` {
+			t.Errorf("sized slice creation = (%s, %v), want [9,9,9]", got, err)
+		}
+	})
+
+	t.Run("extractAsIntermediateCreates", func(t *testing.T) {
+		got, err := p.SetCreate(`{"a":{"k":{}}}`, "a{k}.new", 9)
+		if err != nil || got != `{"a":{"k":{"new":9}}}` {
+			t.Errorf("extract-intermediate create = (%s, %v)", got, err)
+		}
+		// Without CreatePaths the same shape still lands (field exists upstream).
+		got, err = p.Set(`{"a":{"k":{}}}`, "a{k}.new", 9)
+		if err != nil || got != `{"a":{"k":{"new":9}}}` {
+			t.Errorf("extract-intermediate set = (%s, %v)", got, err)
+		}
+	})
+
+	t.Run("sliceThenExtractDistributedSet", func(t *testing.T) {
+		got, err := p.Set(`{"a":[{"k":1},{"k":2},{"k":3}]}`, "a[0:2]{k}", 9)
+		if err != nil {
+			t.Fatalf("slice-then-extract set: %v", err)
+		}
+		if got != `{"a":[{"k":9},{"k":9},{"k":3}]}` {
+			t.Errorf("distributed slice-extract set = %s, want first two updated", got)
+		}
+	})
+
+	t.Run("sliceAsIntermediatePropertyFails", func(t *testing.T) {
+		if _, err := p.Set(`{"a":[1,2,3]}`, "a[0:2].b", 9); err == nil {
+			t.Error("property access under a sliced scalar must error")
+		}
+	})
+
+	t.Run("flatExtractSemantics", func(t *testing.T) {
+		// Disclosed: a scalar flat-extract value REPLACES an existing array field.
+		got, err := p.Set(`{"items":[{"t":[1]}]}`, "items[*]{flat:t}", 7)
+		if err != nil || got != `{"items":[{"t":7}]}` {
+			t.Errorf("flat scalar set = (%s, %v), want replacement", got, err)
+		}
+		// Non-map elements reject the extract (strict, unlike the skip path).
+		if _, err := p.Set(`{"items":[{"t":[1,2]},5]}`, "items[*]{flat:t}", []any{8}); err == nil {
+			t.Error("flat extract over a non-map element must error")
+		}
+	})
+
+	t.Run("appendParentRules", func(t *testing.T) {
+		if _, err := p.Set(`[1,2]`, "[+]", 9); err == nil {
+			t.Error("root append must be rejected (no parent path)")
+		}
+		got, err := p.Set(`{"a":{"b":[1]}}`, "a.b[+]", 9)
+		if err != nil || got != `{"a":{"b":[1,9]}}` {
+			t.Errorf("nested append = (%s, %v)", got, err)
+		}
+	})
+}
+
+// TestEngine_DistributedAndSlice_Branches pins the recursive engine's
+// distributed wildcard-index ops, flat-extract+post-op phases, and slice
+// handler arms, via the public API.
+func TestEngine_DistributedAndSlice_Branches(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("distributedWildcardIndex", func(t *testing.T) {
+		got, err := p.Get(`{"items":[[1,2],[3,4]]}`, "items[*][0]")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		assertJSONEqual(t, `[1,3]`, mustMarshalForTest(t, got))
+
+		got, err = p.Set(`{"items":[[1,2],[3,4]]}`, "items[*][0]", 9)
+		if err != nil || got != `{"items":[[9,2],[9,4]]}` {
+			t.Errorf("distributed set = (%s, %v)", got, err)
+		}
+		got, err = p.Delete(`{"items":[[1,2],[3,4]]}`, "items[*][0]")
+		if err != nil || got != `{"items":[[2],[4]]}` {
+			t.Errorf("distributed delete = (%s, %v)", got, err)
+		}
+	})
+
+	t.Run("distributedGetOOBSkipsSetOOBErrors", func(t *testing.T) {
+		got, err := p.Get(`{"items":[[1,2],[3,4]]}`, "items[*][5]")
+		if err != nil {
+			t.Fatalf("distributed OOB get: %v", err)
+		}
+		assertJSONEqual(t, `[]`, mustMarshalForTest(t, got))
+
+		_, err = p.Set(`{"items":[[1],[2]]}`, "items[*][3]", 9)
+		if err == nil || !strings.Contains(err.Error(), "array extension required") {
+			t.Errorf("distributed OOB set err = %v, want the extension-required error", err)
+		}
+	})
+
+	t.Run("flatExtractThenPostOps", func(t *testing.T) {
+		got, err := p.Get(`{"items":[{"t":[1,2]},{"t":[3]}]}`, "items[*]{flat:t}[0]")
+		if err != nil {
+			t.Fatalf("flat+index get: %v", err)
+		}
+		if got != float64(1) {
+			t.Errorf("flattened [1,2,3][0] = %#v, want 1", got)
+		}
+		got, err = p.Set(`{"items":[{"t":[1,2,3]}]}`, "items[*]{flat:t}[0:2]", 9)
+		if err != nil || got != `{"items":[{"t":[9,9,3]}]}` {
+			t.Errorf("flat+slice set = (%s, %v)", got, err)
+		}
+		got, err = p.Delete(`{"items":[{"t":[1,2]}]}`, "items[*]{flat:t}[1]")
+		if err != nil || got != `{"items":[{"t":[1]}]}` {
+			t.Errorf("flat+index delete = (%s, %v)", got, err)
+		}
+	})
+
+	t.Run("sliceHandlerArms", func(t *testing.T) {
+		got, err := p.Get(`{"a":[1,2,3,4,5]}`, "a[::2]")
+		if err != nil {
+			t.Fatalf("full-range step get: %v", err)
+		}
+		assertJSONEqual(t, `[1,3,5]`, mustMarshalForTest(t, got))
+
+		got, err = p.Get(`{"a":[1,2,3]}`, "a[::-1]")
+		if err != nil {
+			t.Fatalf("reverse get: %v", err)
+		}
+		assertJSONEqual(t, `[3,2,1]`, mustMarshalForTest(t, got))
+
+		// Disclosed: slice bounds clamp to the array length on Get.
+		got, err = p.Get(`{"a":[1,2,3]}`, "a[0:100]")
+		if err != nil {
+			t.Fatalf("OOB slice get: %v", err)
+		}
+		assertJSONEqual(t, `[1,2,3]`, mustMarshalForTest(t, got))
+
+		// Disclosed current behavior (not a permanent guarantee): slicing an
+		// object yields [null] instead of a type error.
+		got, err = p.Get(`{"o":{"x":1}}`, "o[0:2]")
+		if err != nil {
+			t.Fatalf("slice on object: %v", err)
+		}
+		assertJSONEqual(t, `[null]`, mustMarshalForTest(t, got))
+	})
+}
+
+// mustMarshalForTest re-marshals a Get result for JSON-level comparison.
+func mustMarshalForTest(t *testing.T, v any) string {
+	t.Helper()
+	b, err := Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(b)
 }

@@ -241,18 +241,36 @@ func (enc *Encoder) Encode(v any) error {
 	if enc.indent == "" && enc.prefix == "" &&
 		encodingFastPathEligible(&processor.config) &&
 		(enc.cfg == nil || encodingFastPathEligible(enc.cfg)) { // GEN-001 P1: constructor cfg's encoding options must disqualify the fast path too
+		// AD-002 (M15): with no constructor cfg the limit baseline follows the
+		// CURRENT global processor's baked config (resolved per call —
+		// SetGlobalProcessor can swap processors between Encode calls), not the
+		// package defaults: after SetGlobalProcessor(New(tighter cfg)) the fast
+		// path previously kept enforcing 100MB/depth-100 while the processor's
+		// own encode funnel rejected the same value. A constructor cfg still
+		// wins — its clamped enc.maxJSONSize/enc.maxDepth are used as-is.
+		fastMaxSize, fastMaxDepth := enc.maxJSONSize, enc.maxDepth
+		if enc.cfg == nil {
+			fastMaxSize = processor.config.MaxJSONSize
+			if fastMaxSize <= 0 {
+				fastMaxSize = int64(DefaultMaxJSONSize)
+			}
+			fastMaxDepth = processor.config.MaxDepth
+		}
 		// Try fast encoder directly
 		encoder := internal.GetEncoder()
-		if enc.maxDepth > 0 {
-			encoder.SetMaxEncodeDepth(enc.maxDepth)
+		if fastMaxDepth > 0 {
+			encoder.SetMaxEncodeDepth(fastMaxDepth)
 		}
 		err := encoder.EncodeValue(v)
 		if err == nil {
 			data := encoder.Bytes()
 			// SECURITY: Check output size against configured limit
-			if int64(len(data)) > enc.maxJSONSize {
+			if int64(len(data)) > fastMaxSize {
 				internal.PutEncoder(encoder)
-				return newSizeLimitError("encode", int64(len(data)), processor.config.MaxJSONSize)
+				// Report the limit ACTUALLY enforced (the resolved baseline —
+				// constructor cfg or the current processor's baked config), not
+				// a shared default — they diverge when a tighter limit is live.
+				return newSizeLimitError("encode", int64(len(data)), fastMaxSize)
 			}
 			// Apply HTML escaping if needed
 			if enc.escapeHTML && internal.NeedsHTMLEscapeBytes(data) {
@@ -327,7 +345,11 @@ func (enc *Encoder) SetIndent(prefix, indent string) {
 }
 
 // Decoder reads and decodes JSON values from an input stream.
-// This type is fully compatible with encoding/json.Decoder.
+// This type mirrors encoding/json.Decoder's constructor/Decode/More/Token
+// surface. AD-002 (m17, disclosure): Token() performs no container/nesting
+// validation — a closing delimiter is reported at any position where stdlib
+// would return a SyntaxError; the other behaviors (EOF semantics, offsets,
+// Decode error forms) match.
 type Decoder struct {
 	r                     io.Reader
 	buf                   *bufio.Reader
@@ -418,7 +440,7 @@ func (dec *Decoder) Decode(v any) error {
 			// For interface{}, map[string]any, and []any targets,
 			// use NumberPreservingDecoder to convert json.Number → Number.
 			decoder := newNumberPreservingDecoder(true)
-			result, err := decoder.DecodeToAny(string(data))
+			result, err := decoder.decodeToAny(string(data))
 			if err != nil {
 				return err
 			}
@@ -1160,10 +1182,28 @@ func needsCustomEncodingOpts(cfg Config) bool {
 		cfg.FloatPrecision >= 0 ||
 		!cfg.IncludeNulls ||
 		// PreserveNumbers yields the library's Number type (a string-kind named
-		// type). Both fast paths serialize it with plain json.Marshal, which
-		// emits a QUOTED string and corrupts the round-trip (1.10 → "1.10").
-		// The custom encoder's encodeJSONNumber branch preserves the literal.
+		// type). AD-002 (m15): the historical rationale — both fast paths
+		// corrupting it to a quoted string via json.Marshal — no longer holds
+		// (Number.MarshalJSON emits the raw literal; regression_test.go pins
+		// it). The routing term itself still matters: the fast path and the
+		// custom encoder's encodeJSONNumber branch disagree on the documented
+		// json.Number("1e3") normalization split, so PreserveNumbers keeps
+		// this routing explicit.
 		cfg.PreserveNumbers
+}
+
+// isNilForIncludeNulls reports whether a value is a nil that the
+// IncludeNulls=false filter must drop. AD-002 (M13): the filter used to check
+// only nil interfaces and nil pointers, so a nil slice, nil map, or an
+// any-typed field holding a nil pointer still encoded as "null" — "no nulls"
+// output depended on which Go type held the nil. Interface/Pointer/Slice/Map
+// IsNil covers every JSON-null carrier.
+func isNilForIncludeNulls(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Slice, reflect.Map:
+		return v.IsNil()
+	}
+	return false
 }
 
 // Marshal converts any Go value to JSON bytes (similar to json.Marshal)
@@ -1187,7 +1227,12 @@ func (p *Processor) Marshal(value any, cfg ...Config) ([]byte, error) {
 	// PERFORMANCE: Fast path for simple types - avoid config processing overhead
 	// Uses HTML escaping to match encoding/json behavior
 	// Encodes directly to []byte to avoid string round-trip
-	if len(cfg) == 0 {
+	// AD-002 (C4): gate on the processor's baked encoding options exactly like
+	// encodeConfiguredToBytes does — the fast encoder emits compact,
+	// default-escaped JSON only, so running it unconditionally silently ignored
+	// baked Pretty/FloatPrecision/SortKeys/IncludeNulls/CustomEscapes on no-cfg
+	// calls (D-006: a processor's own options apply when no cfg is supplied).
+	if len(cfg) == 0 && !p.config.Pretty && !needsCustomEncodingOpts(p.config) {
 		if result, ok := p.fastEncodeSimpleToBytes(value, p.config.MaxDepth); ok {
 			// Same MaxJSONSize enforcement as encodeWithConfigToBytes' fast
 			// path — previously this early return skipped it, so Marshal
@@ -1367,11 +1412,19 @@ func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (str
 		return "", err
 	}
 
-	// Parse to any and convert to map
-	var anyData any
-	err = p.Parse(tempJSON, &anyData)
-	if err != nil {
-		return "", err
+	// Parse to any and convert to map. AD-002 (M14): the parse used to run
+	// through p.Parse's float64 path, corrupting integer literals beyond 2^53
+	// (9223372036854775807 → 9223372036854776000) — the same corruption class
+	// Prettify/Compact were rewritten to avoid. The number-preserving decode
+	// keeps the original literals; the final Encode below emits them verbatim.
+	decoder := newNumberPreservingDecoder(true)
+	anyData, parseErr := decoder.decodeToAny(tempJSON)
+	if parseErr != nil {
+		return "", &JsonsError{
+			Op:      "encode_fields",
+			Message: fmt.Sprintf("failed to parse intermediate JSON: %v", parseErr),
+			Err:     ErrInvalidJSON,
+		}
 	}
 
 	// Check if the result is actually a map
@@ -1393,8 +1446,9 @@ func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (str
 	}
 
 	// Variadic passthrough — the final encode honors cfg when supplied,
-	// otherwise the processor's baked encoding options (D-006; the two
-	// DefaultConfig() round-trip steps above are deliberate normalization).
+	// otherwise the processor's baked encoding options (D-006). Only the
+	// intermediate encode above still uses DefaultConfig: it serializes the
+	// user value to text without touching the caller's cfg.
 	return p.Encode(filtered, cfg...)
 }
 
@@ -1559,8 +1613,8 @@ func (p *Processor) encodeConfiguredToBytes(value any, config Config) ([]byte, e
 
 	if customOpts {
 		encoder := newCustomEncoder(config)
-		defer encoder.Close()
-		result, err = encoder.EncodeToBytes(value)
+		defer encoder.close()
+		result, err = encoder.encodeToBytes(value)
 	} else {
 		result, err = internal.MarshalJSONToBytes(value, config.Pretty, config.Prefix, config.Indent)
 	}
@@ -1746,8 +1800,8 @@ func (p *Processor) encodeConfiguredToBuffer(value any, config Config, dst *byte
 
 	if customOpts {
 		encoder := newCustomEncoder(config)
-		defer encoder.Close()
-		result, err = encoder.EncodeToBytes(value)
+		defer encoder.close()
+		result, err = encoder.encodeToBytes(value)
 	} else {
 		result, err = internal.MarshalJSONToBytes(value, config.Pretty, config.Prefix, config.Indent)
 	}
@@ -1806,7 +1860,10 @@ func (p *Processor) EncodePretty(value any, cfg ...Config) (string, error) {
 type customEncoder struct {
 	config *Config
 	buffer *bytes.Buffer
-	depth  int
+	// scratch holds MarshalJSON compaction (writeMarshalerJSON); a value field
+	// so the marshaler path allocates once per encoder instead of per value.
+	scratch bytes.Buffer
+	depth   int
 }
 
 // newCustomEncoder creates a new custom encoder with the given configuration
@@ -1818,16 +1875,19 @@ func newCustomEncoder(config Config) *customEncoder {
 	}
 }
 
-// Close releases the encoder's buffers back to the pool
-func (e *customEncoder) Close() {
+// close releases the encoder's buffers back to the pool
+func (e *customEncoder) close() {
 	if e.buffer != nil {
 		putEncoderBuffer(e.buffer)
 		e.buffer = nil
 	}
+	e.scratch.Reset()
 }
 
-// Encode encodes the given value to JSON string using custom options
-func (e *customEncoder) Encode(value any) (string, error) {
+// encode encodes the given value to JSON string using custom options.
+// Called live by Processor.Parse's PreserveNumbers re-encode step (path.go);
+// encodeToBytes is the []byte form used by the encode funnel.
+func (e *customEncoder) encode(value any) (string, error) {
 	e.buffer.Reset()
 	e.depth = 0
 
@@ -1838,9 +1898,9 @@ func (e *customEncoder) Encode(value any) (string, error) {
 	return e.buffer.String(), nil
 }
 
-// EncodeToBytes encodes the given value to JSON bytes using custom options.
+// encodeToBytes encodes the given value to JSON bytes using custom options.
 // PERFORMANCE: Returns []byte directly to avoid string round-trip when caller needs bytes.
-func (e *customEncoder) EncodeToBytes(value any) ([]byte, error) {
+func (e *customEncoder) encodeToBytes(value any) ([]byte, error) {
 	e.buffer.Reset()
 	e.depth = 0
 
@@ -1873,6 +1933,32 @@ func addressablePointer(v reflect.Value) reflect.Value {
 	ptr := reflect.New(v.Type())
 	ptr.Elem().Set(v)
 	return ptr
+}
+
+// writeMarshalerJSON embeds a MarshalJSON payload the way encoding/json does
+// (AD-002 M12): stdlib pipes marshaler output through compact(), so
+// pre-formatted/indented marshaler output is flattened, <>& and U+2028/29 are
+// escaped when EscapeHTML is on, and invalid JSON fails with a MarshalerError
+// instead of silently corrupting the surrounding document. The previous
+// verbatim buffer.Write did none of the three.
+func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, sourceFunc string) error {
+	e.scratch.Reset()
+	if err := json.Compact(&e.scratch, data); err != nil {
+		return &MarshalerError{
+			Type:       typ,
+			Err:        err,
+			sourceFunc: sourceFunc,
+		}
+	}
+	out := e.scratch.Bytes()
+	if e.config.EscapeHTML && internal.NeedsHTMLEscapeBytes(out) {
+		// Consumed immediately and never returned to the pool (see the P-002
+		// aliasing note on fastEncodeSimpleToBytes).
+		e.buffer.Write(internal.HTMLEscapeBytes(out))
+		return nil
+	}
+	e.buffer.Write(out)
+	return nil
 }
 
 // encodeValue encodes any value recursively
@@ -1923,8 +2009,7 @@ func (e *customEncoder) encodeValue(value any) error {
 				sourceFunc: "MarshalJSON",
 			}
 		}
-		e.buffer.Write(data)
-		return nil
+		return e.writeMarshalerJSON(data, reflect.TypeOf(value), "MarshalJSON")
 	}
 	// Pointer-receiver MarshalJSON on an addressable value (encoding/json calls
 	// it on the addressable form). v is non-addressable here, so detect the
@@ -1949,8 +2034,7 @@ func (e *customEncoder) encodeValue(value any) error {
 					sourceFunc: "MarshalJSON",
 				}
 			}
-			e.buffer.Write(data)
-			return nil
+			return e.writeMarshalerJSON(data, reflect.TypeOf(value), "MarshalJSON")
 		}
 	}
 
@@ -2156,6 +2240,16 @@ func (e *customEncoder) encodeString(s string) error {
 					e.buffer.WriteByte(b)
 				} else {
 					r, size := utf8.DecodeRuneInString(s[i:])
+					if r == utf8.RuneError && size == 1 {
+						// AD-002 (m16): invalid UTF-8 emits the same 6-character
+						// escape text as the escaping branch and stdlib. The
+						// decoded VALUE is identical either way; the previous
+						// raw U+FFFD bytes were an undocumented byte-form split
+						// between the two branches.
+						e.buffer.WriteString("\\ufffd")
+						i += size - 1
+						continue
+					}
 					e.buffer.WriteRune(r)
 					i += size - 1
 				}
@@ -2214,7 +2308,11 @@ func (e *customEncoder) writeUnicodeEscape(r rune) {
 }
 
 func (e *customEncoder) escapeRune(r rune) error {
-	if e.config.CustomEscapes != nil {
+	// AD-002 M19: well-formedness floor — a custom mapping for '"', '\' or a
+	// control rune would emit a string that is not valid JSON (Config.Validate
+	// drops such entries; this guard also covers raw Config values that never
+	// passed Validate, e.g. configs built programmatically).
+	if r >= 0x20 && r != '"' && r != '\\' && e.config.CustomEscapes != nil {
 		if escape, exists := e.config.CustomEscapes[r]; exists {
 			e.buffer.WriteString(escape)
 			return nil
@@ -2374,7 +2472,7 @@ func (e *customEncoder) encodeMap(v reflect.Value) error {
 	for _, pair := range pairs {
 		value := v.MapIndex(pair.key)
 
-		if !e.config.IncludeNulls && (value.Interface() == nil || (value.Kind() == reflect.Pointer && value.IsNil())) {
+		if !e.config.IncludeNulls && isNilForIncludeNulls(value) {
 			continue
 		}
 
@@ -2465,9 +2563,19 @@ type cField struct {
 func (e *customEncoder) flattenStructFields(v reflect.Value) []cField {
 	var out []cField
 	seen := make(map[string]bool)
+	// SECURITY: anonymous (embedded) promotion recurses through types — a
+	// self-referential embedded pointer (type T struct{ *T }; n.T = n) would
+	// loop forever and exhaust the goroutine stack before the encoder's depth
+	// gate is ever reached (AD-002 C5). stdlib typeFields terminates on the
+	// same input via type-queue dedup; seenTypes mirrors that.
+	seenTypes := make(map[reflect.Type]bool)
 	var visit func(sv reflect.Value)
 	visit = func(sv reflect.Value) {
 		t := sv.Type()
+		if seenTypes[t] {
+			return
+		}
+		seenTypes[t] = true
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
 			if !field.IsExported() {
@@ -2533,10 +2641,8 @@ func (e *customEncoder) encodeStructCustom(v reflect.Value) error {
 		if f.omitempty && e.isEmpty(f.value) {
 			continue
 		}
-		if !e.config.IncludeNulls {
-			if f.value.Interface() == nil || (f.value.Kind() == reflect.Pointer && f.value.IsNil()) {
-				continue
-			}
+		if !e.config.IncludeNulls && isNilForIncludeNulls(f.value) {
+			continue
 		}
 		fields = append(fields, f)
 	}

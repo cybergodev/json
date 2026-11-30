@@ -1,6 +1,7 @@
 package json
 
 import (
+	stdjson "encoding/json"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -16,13 +17,6 @@ type testHelper struct {
 
 // testProcessorResourcePools tests processor resource pool functionality
 func testProcessorResourcePools(processor *Processor) bool {
-	// Test string builder pool
-	sb := processor.getStringBuilder()
-	if sb == nil {
-		return false
-	}
-	processor.putStringBuilder(sb)
-
 	// Test path segments pool
 	segments := processor.getPathSegments()
 	if segments == nil {
@@ -384,4 +378,60 @@ func genItemFragments(count int) string {
 		items[i] = fmt.Sprintf(`{"id": %d}`, i)
 	}
 	return strings.Join(items, ",")
+}
+
+// mustParseMap parses a JSON string into a map, failing the test on invalid
+// input. (Moved here from hook_test.go in the FIX-001 retrospective.)
+func mustParseMap(t *testing.T, jsonStr string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := stdjson.Unmarshal([]byte(jsonStr), &m); err != nil {
+		t.Fatalf("invalid JSON %q: %v", jsonStr, err)
+	}
+	return m
+}
+
+// assertContains fails the test when the JSON string lacks the substring.
+func assertContains(t *testing.T, jsonStr, substr string) {
+	t.Helper()
+	if !strings.Contains(jsonStr, substr) {
+		t.Errorf("expected JSON to contain %q, got %q", substr, jsonStr)
+	}
+}
+
+// assertJSONEqual compares two JSON strings by normalizing both.
+func assertJSONEqual(t *testing.T, expected, actual string) {
+	t.Helper()
+	var expData, actData any
+	if err := stdjson.Unmarshal([]byte(expected), &expData); err != nil {
+		t.Fatalf("failed to parse expected JSON %q: %v", expected, err)
+	}
+	if err := stdjson.Unmarshal([]byte(actual), &actData); err != nil {
+		t.Fatalf("failed to parse actual JSON %q: %v", actual, err)
+	}
+	expBytes, _ := stdjson.Marshal(expData)
+	actBytes, _ := stdjson.Marshal(actData)
+	if string(expBytes) != string(actBytes) {
+		t.Fatalf("JSON mismatch:\nexpected: %s\nactual:   %s", string(expBytes), string(actBytes))
+	}
+}
+
+// containsConsecutiveDots reports whether path contains at least minCount
+// consecutive dots. AD-002 (m3): moved here from file.go — it has no
+// production caller (traversal detection is covered by
+// containsBasicTraversalPattern and the encoded-pattern list), so it lives
+// only where its tests are.
+func containsConsecutiveDots(path string, minCount int) bool {
+	dotCount := 0
+	for _, r := range path {
+		if r == '.' {
+			dotCount++
+			if dotCount >= minCount {
+				return true
+			}
+		} else {
+			dotCount = 0
+		}
+	}
+	return false
 }

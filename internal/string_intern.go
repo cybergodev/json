@@ -64,7 +64,8 @@ func NewStringIntern(maxSize int64) *StringIntern {
 // If the string is already interned, returns the existing copy
 // Otherwise, stores and returns a copy of the string
 // SECURITY: Fixed race condition and memory exhaustion with proactive eviction at 80%
-// PERFORMANCE: Uses pooled buffers for string copying
+// PERFORMANCE: copyString allocates directly (no pool — interned strings are
+// long-lived, so pooling would only add a churn round-trip).
 func (si *StringIntern) Intern(s string) string {
 	if len(s) == 0 {
 		return ""
@@ -106,7 +107,7 @@ func (si *StringIntern) Intern(s string) string {
 		atomic.AddInt64(&si.evictions, 1)
 	}
 
-	// PERFORMANCE: Use pooled buffer for string copying
+	// PERFORMANCE: direct allocation (see Intern comment — no pool by design)
 	copied := copyString(s)
 	si.strings[copied] = copied
 	si.size += int64(len(s))
@@ -229,10 +230,11 @@ type KeyIntern struct {
 }
 
 type keyInternShard struct {
-	mu        sync.RWMutex
-	strings   map[string]string
-	size      int64 // Track memory usage for eviction
-	evictions int64 // SECURITY: Track eviction count for monitoring
+	mu      sync.RWMutex
+	strings map[string]string
+	size    int64 // Track memory usage for eviction
+	// AD-002 (m6): the former evictions counter was written but never read
+	// (unlike StringIntern.evictions, which GetStats exposes) — removed.
 }
 
 // GlobalKeyIntern is the global key interner
@@ -396,7 +398,6 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 		delete(shard.strings, k)
 	}
 
-	shard.evictions += int64(count)
 	return count > 0
 }
 

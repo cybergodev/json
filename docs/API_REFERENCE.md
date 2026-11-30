@@ -934,13 +934,17 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 
 Iterates with early termination support using the exported `IteratorControl` type.
 
-**Note:** For user-facing iteration with control, prefer `ForeachWithPath` with `IterableValue`:
+**Note:** `ForeachWithPath`'s callback cannot terminate the iteration early
+(its callback returns nothing). For early termination use
+`ForeachWithPathAndControl` (or `ForeachWithPathAndIterator`), or the
+`ForeachFile*` family where returning `item.Break()` stops cleanly:
 
 ```go
 json.ForeachWithPath(data, "users", func(key any, item *json.IterableValue) {
     name := item.GetString("name")
     if name == "target" {
-        // Use item.Break() for early termination in file operations
+        // A plain `return` only skips THIS element — iteration continues.
+        // To stop the iteration entirely, use ForeachWithPathAndControl.
         return
     }
 })
@@ -1622,6 +1626,14 @@ Returns the default configuration with balanced settings.
 | FloatPrecision | -1 (auto) |
 | FullSecurityScan | false |
 
+> **Legacy no-op fields:** `MaxPathDepth`, `MaxSecurityValidationSize`,
+> `EnableValidation`, `StrictMode`, and `ValidateInput` are retained for v1
+> compatibility — the listed values are the real field defaults, but the
+> fields are no longer consulted. Validation always runs unless
+> `SkipValidation: true`; path depth/length use fixed internal limits
+> (5,000 characters / 100 segments). See
+> [MIGRATION.md §6.3](./MIGRATION.md).
+
 ---
 
 ### SecurityConfig
@@ -1636,7 +1648,6 @@ Returns a configuration with enhanced security settings for untrusted input.
 | Setting | Value |
 |---------|-------|
 | MaxJSONSize | 10MB |
-| MaxPathDepth | 30 |
 | MaxNestingDepthSecurity | 30 |
 | MaxSecurityValidationSize | 10MB |
 | MaxObjectKeys | 5,000 |
@@ -1647,6 +1658,12 @@ Returns a configuration with enhanced security settings for untrusted input.
 | EnableValidation | true |
 | FullSecurityScan | true |
 | StrictMode | true |
+
+> `MaxPathDepth` is deliberately **not** set by this preset: it is a legacy
+> no-op field (path length/depth are enforced by fixed internal limits —
+> 5,000 characters / 100 segments), so a preset value would only mislead
+> readers into thinking it tightens anything. See the Security Guide
+> ([Path Depth Limits](./SECURITY.md#path-depth-limits)).
 
 ---
 

@@ -50,6 +50,11 @@
 //	}
 //	defer processor.Close()
 //
+// Partially filled Configs are safe for the acceptance-limit fields: 0
+// (unset) resolves to the default for MaxJSONSize, MaxObjectKeys,
+// MaxArrayElements, MaxBatchSize and MaxNestingDepthSecurity (D-005 Phase 3);
+// buffer knobs clamp unset values to safe minimums.
+//
 // # Package-level API and Processor Mirror
 //
 // Every operation exists in two equivalent forms: a package-level function and

@@ -13,6 +13,8 @@ import (
 	"sync"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // goosWindows is the runtime.GOOS value this file's path validation special-cases
@@ -40,19 +42,6 @@ func (p *Processor) LoadFromFile(filePath string, cfg ...Config) (string, error)
 		return "", err
 	}
 	return string(data), nil
-}
-
-// loadFromFileAsData loads JSON data from a file and returns the parsed data structure.
-// This is a convenience method that combines LoadFromFile and Parse.
-// The file path is validated for security before reading.
-func (p *Processor) loadFromFileAsData(filePath string, cfg ...Config) (any, error) {
-	data, err := p.readValidatedFile(filePath, cfg...)
-	if err != nil {
-		return nil, err
-	}
-	var jsonData any
-	err = p.Parse(string(data), &jsonData, cfg...)
-	return jsonData, err
 }
 
 // effectiveReadMaxSize returns the byte cap to apply when reading input for an
@@ -190,7 +179,24 @@ func pathWithinDir(path, dir string) bool {
 func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) error {
 	dirs := p.config.AllowedFileDirs
 	if len(cfg) > 0 && len(cfg[0].AllowedFileDirs) > 0 {
-		dirs = cfg[0].AllowedFileDirs
+		// AD-002 M18: per-call entries bypass Config.Validate, so a relative
+		// or uncleaned entry never matched the absolute, symlink-resolved
+		// physical path — every operation failed closed with no hint why
+		// (processor-level entries are normalized to absolute by Validate).
+		// Apply the same Abs(Clean()) normalization here; empty and
+		// unresolvable entries are dropped, never widened.
+		perCall := make([]string, 0, len(cfg[0].AllowedFileDirs))
+		for _, dir := range cfg[0].AllowedFileDirs {
+			if dir == "" {
+				continue
+			}
+			abs, err := filepath.Abs(filepath.Clean(dir))
+			if err != nil {
+				continue
+			}
+			perCall = append(perCall, abs)
+		}
+		dirs = perCall
 	}
 	if len(dirs) == 0 {
 		return nil
@@ -224,23 +230,6 @@ func (p *Processor) LoadFromReader(reader io.Reader, cfg ...Config) (string, err
 		return "", err
 	}
 	return string(data), nil
-}
-
-// loadFromReaderAsData loads JSON data from an io.Reader and returns the parsed data structure.
-// This is a convenience method that combines LoadFromReader and Parse.
-// Example:
-//
-//	resp, _ := http.Get(url)
-//	defer resp.Body.Close()
-//	data, err := processor.LoadFromReaderAsData(resp.Body)
-func (p *Processor) loadFromReaderAsData(reader io.Reader, cfg ...Config) (any, error) {
-	data, err := p.readValidatedReader(reader, cfg...)
-	if err != nil {
-		return nil, err
-	}
-	var jsonData any
-	err = p.Parse(string(data), &jsonData, cfg...)
-	return jsonData, err
 }
 
 // readValidatedReader reads from a reader with size limiting and validation.
@@ -380,6 +369,28 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
+// atomicWriteFileValidated re-applies the write-path security checks on the
+// symlink-resolved location immediately before writing (AD-002 C3, TOCTOU).
+// writeFileJSON validates the path at T0, but atomicWriteFile resolves the
+// leaf again at T1 so the rename lands on a swapped-in symlink's TARGET —
+// a location that may fail validateUnixPath/validateFileDirAllowlist and was
+// never re-checked. The read path already closes this window by opening the
+// resolved location (openValidatedFile); this gives writes the same
+// "validation inspected the file written to" guarantee. When the path has no
+// resolvable symlink (common case: new file, no links), the resolution equals
+// the lexical path and no re-validation runs. A path whose TEXTUAL form
+// changes under resolution (Windows 8.3 short names, unclean separators)
+// also re-validates — the verdict is identical, only one extra pass.
+func (p *Processor) atomicWriteFileValidated(filePath string, data []byte, mode os.FileMode, cfg ...Config) error {
+	resolved := resolvePhysicalPath(filePath)
+	if resolved != filePath {
+		if err := p.validateFilePathForWrite(resolved, cfg...); err != nil {
+			return err
+		}
+	}
+	return atomicWriteFile(resolved, data, mode)
+}
+
 // SaveToFile saves data to a JSON file using Config.
 // This is the unified API that accepts variadic Config.
 // Creates parent directories if they don't exist.
@@ -455,8 +466,9 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 	}
 
 	// Write to file atomically (temp + rename) so a crash mid-write cannot
-	// truncate the existing file.
-	if err := atomicWriteFile(filePath, []byte(jsonStr), mode); err != nil {
+	// truncate the existing file. The validated wrapper re-checks the
+	// symlink-resolved location first (AD-002 C3).
+	if err := p.atomicWriteFileValidated(filePath, []byte(jsonStr), mode, cfg...); err != nil {
 		return &JsonsError{
 			Op:      op,
 			Message: fmt.Sprintf("failed to write file: %v", err),
@@ -962,24 +974,6 @@ func hasPrefixIgnoreCase(s, prefix string) bool {
 
 // containsConsecutiveDots checks for consecutive dots in any form
 //
-// NOTE (D-002/R8 M5): no production caller — traversal detection is covered by
-// containsBasicTraversalPattern and the encoded-pattern list; retained for
-// tests/future use.
-func containsConsecutiveDots(path string, minCount int) bool {
-	dotCount := 0
-	for _, r := range path {
-		if r == '.' {
-			dotCount++
-			if dotCount >= minCount {
-				return true
-			}
-		} else {
-			dotCount = 0
-		}
-	}
-	return false
-}
-
 // criticalUnixDirs lists critical system directories blocked by validateUnixPath.
 // Package-level and immutable after init (P-001): the per-call literal slice
 // allocated on every validation for no benefit.
@@ -1212,11 +1206,12 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 // same JSONL config knobs, *IterableValue callback).
 //
 // The JSONL config knobs apply as they do for the StreamJSONL family:
-// JSONLMaxLineSize caps a single line (falling back to MaxJSONSize, then the
-// 100MB default, for backward compatibility), JSONLMaxMemory (or MaxMemory)
-// caps total processed bytes, and JSONLSkipComments/JSONLSkipEmpty skip
-// comment and blank lines. Historically this method ignored all four knobs,
-// so the two JSONL entry points silently enforced different rules.
+// JSONLMaxLineSize caps a single line (zero clamps to the 1MB default via
+// jsonlScanLimits), JSONLMaxMemory (or MaxMemory) caps total processed bytes,
+// and JSONLSkipComments/JSONLSkipEmpty skip comment and blank lines.
+// Historically this method ignored all four knobs and used different
+// fallbacks (MaxJSONSize → 100MB for line size), so the two JSONL entry
+// points silently enforced different rules.
 //
 // Errors:
 //   - a per-line error, wrapped with the line number, when a line exceeds the
@@ -1237,20 +1232,16 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 	// (D-002: this engine previously fell back to MaxJSONSize → 100MB).
 	scanBufCap, maxToken := jsonlScanLimits(&np.config)
 
-	// Total-bytes cap, mirroring StreamJSONL: JSONLMaxMemory falls back to
-	// MaxMemory; zero (the default) disables accounting entirely.
-	memLimit := np.config.JSONLMaxMemory
-	if memLimit <= 0 && np.config.MaxMemory > 0 {
-		memLimit = np.config.MaxMemory
-	}
+	// Total-bytes cap and depth cap via the shared JSONL helpers (AD-002 M9).
+	// The memory limit is always active here: NewNDJSONProcessor validates its
+	// config, which clamps zero to the 10MB minimum — the zero branch is
+	// defensive only.
+	memLimit := jsonlMemLimit(&np.config)
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, scanBufCap), maxToken)
 
-	maxDepth := np.config.MaxNestingDepthSecurity
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxNestingDepth
-	}
+	maxDepth := jsonlMaxDepth(&np.config)
 
 	lineNum := 0
 	var totalBytes int64
@@ -1258,30 +1249,15 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 		lineNum++
 		line := scanner.Bytes()
 
-		// Shared skip policy with the other JSONL engines: whitespace-only
-		// lines are always skipped (they can never be valid JSONL records;
-		// previously only zero-length lines were), comments when configured.
-		if skipJSONLLine(line, &np.config) {
+		// Shared pre-decode pipeline with the other JSONL engines: skip filter
+		// → memory charge → depth gate (AD-002 M9; JSONLContinueOnErr downgrades
+		// depth failures to skips).
+		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "ndjson_process", &np.config)
+		if perr != nil {
+			return perr
+		}
+		if status == jsonlLineSkip {
 			continue
-		}
-
-		if memLimit > 0 {
-			totalBytes += int64(len(line))
-			if totalBytes > memLimit {
-				return &JsonsError{
-					Op:      "ndjson_process",
-					Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", totalBytes, memLimit, lineNum),
-					Err:     ErrSizeLimit,
-				}
-			}
-		}
-
-		// SECURITY: Check per-line nesting depth before unmarshaling
-		if err := checkNestingDepth(line, maxDepth); err != nil {
-			if np.config.JSONLContinueOnErr {
-				continue
-			}
-			return fmt.Errorf("line %d: %w", lineNum, err)
 		}
 
 		obj, err := decodeJSONLObject(line, np.config.PreserveNumbers)
@@ -1302,33 +1278,14 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 
 // checkNestingDepth validates that a JSON line's nesting depth does not exceed maxDepth.
 // This prevents stack overflow from deeply nested JSON structures.
+// AD-002 (M11): the string/escape/depth state machine is shared with
+// validateStructureLimits (internal.JSONScanState) — this used to carry a
+// private copy that could silently diverge from the document-level scanner.
 func checkNestingDepth(data []byte, maxDepth int) error {
-	depth := 0
-	inString := false
-	escaped := false
+	var sc internal.JSONScanState
 	for _, b := range data {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inString {
-			if b == '\\' {
-				escaped = true
-			} else if b == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch b {
-		case '"':
-			inString = true
-		case '{', '[':
-			depth++
-			if depth > maxDepth {
-				return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d", depth, maxDepth)
-			}
-		case '}', ']':
-			depth--
+		if sc.Step(b) == internal.JSONScanContainerOpen && sc.Depth() > maxDepth {
+			return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d", sc.Depth(), maxDepth)
 		}
 	}
 	return nil

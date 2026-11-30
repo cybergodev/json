@@ -171,11 +171,13 @@ func ShutdownGlobalProcessor() {
 	// Without this, processors in the config cache retain their caches, goroutines,
 	// and other resources until process exit.
 	//
-	// D-002: closes run in PARALLEL, bounded by asyncCloseSem (the same budget
-	// eviction uses). Sequential Close() could stall for up to ~64 × 5s when
-	// every cached processor has an in-flight op draining; each Close is still
-	// internally bounded by closeOperationTimeout, so the whole batch finishes
-	// within roughly one timeout.
+	// D-002: closes run in PARALLEL with the asyncCloseSem budget (the same
+	// budget eviction uses) — but the bound is SOFT: when the semaphore is
+	// full the close proceeds without a slot rather than blocking shutdown.
+	// Sequential Close() could stall for up to ~64 × 5s when every cached
+	// processor has an in-flight op draining; each Close is still internally
+	// bounded by closeOperationTimeout, so the whole batch finishes within
+	// roughly one timeout.
 	var closeWG sync.WaitGroup
 	configProcessorCache.Range(func(key, value any) bool {
 		configProcessorCache.Delete(key)
@@ -198,10 +200,13 @@ func ShutdownGlobalProcessor() {
 
 // Package-level API functions are organized in the following files:
 //
-//   - api.go       : All exported functions (Get*, Set*, Delete, Marshal, etc.)
+//   - api.go       : Most exported functions (Get*, Set*, Delete, Marshal, etc.)
 //   - encoding.go  : Encoding/decoding implementation details
 //   - file.go      : File I/O operations
-//   - helpers.go   : Type conversion and utility functions
+//   - helpers.go   : Type conversion utilities PLUS the Compare/Merge family
+//     (CompareJSON/MergeJSON/MergeMany package-level wrappers and their
+//     Processor mirrors — AD-002 M23: declared here so they are findable; a
+//     future cleanup may move them to api.go)
 //   - processor.go : Core Processor implementation
 //
 // All functions remain in package json and maintain 100% API compatibility.
@@ -232,7 +237,10 @@ func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 
 // StreamLinesInto processes JSONL data into a slice of typed values.
 // Uses generics for type-safe processing.
-// The optional cfg parameter allows customization using the unified Config pattern.
+// This is the package-level form of StreamLinesIntoWithProcessor (D-005
+// Phase 3.1): with no cfg it uses the default/global processor (so
+// SetGlobalProcessor applies), with a cfg it selects a config-cached
+// processor.
 //
 // Example:
 //
@@ -248,49 +256,73 @@ func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 //	cfg.JSONLSkipComments = true
 //	results, err := json.StreamLinesInto[MyType](reader, processFunc, cfg)
 //
+// Errors: see StreamLinesIntoWithProcessor.
+func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error, cfg ...Config) (results []T, err error) {
+	p, err := processorForCfg(cfg...)
+	if err != nil {
+		return nil, err
+	}
+	return StreamLinesIntoWithProcessor(p, reader, fn, cfg...)
+}
+
+// StreamLinesIntoWithProcessor processes JSONL data into a slice of typed
+// values using the given processor — the Processor-layer form of
+// json.StreamLinesInto (D-005 Phase 3.1). Go methods cannot declare type
+// parameters, so the receiver is an explicit first parameter. The optional
+// trailing cfg overrides the processor's baked JSONL settings for this call;
+// omitted, the baked configuration applies (resolveJSONLOptions, like the
+// StreamJSONL family). fn may be nil to collect only; returning an error from
+// fn aborts the stream.
+//
 // Errors:
-//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrProcessorClosed: the processor has been closed
+//   - cfg fails Config.Validate
 //   - ErrInvalidJSON / UnmarshalTypeError: a line cannot be unmarshaled into T
 //     (wrapped with the line number, unless JSONLContinueOnErr is set)
+//   - ErrSizeLimit: cumulative lines exceed JSONLMaxMemory (falling back to
+//     MaxMemory)
 //   - any error returned by fn, or while reading reader
 //     (including bufio.ErrTooLong when a line exceeds JSONLMaxLineSize)
-func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error, cfg ...Config) (results []T, err error) {
+func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func(lineNum int, data T) error, cfg ...Config) (results []T, err error) {
+	if p == nil {
+		return nil, errInternalError
+	}
+	if err := p.checkClosed(); err != nil {
+		return nil, err
+	}
 	// SAFETY (SEC-003): a panicking user callback must not crash the program.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("stream callback panicked: %v", r)
 		}
 	}()
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
-	} else {
-		config = DefaultConfig()
-	}
-	configPtr := &config
-
-	// Shared JSONL scanner limits — same fallbacks and off-by-one-free token
-	// cap as the StreamJSONL family and NDJSONProcessor (D-002 unification).
-	bufSize, maxToken := jsonlScanLimits(configPtr)
-
-	// Use processor for security-validated unmarshaling. With no cfg this is
-	// the default/global processor — matching the doc comment — rather than a
-	// separate config-cached processor that SetGlobalProcessor cannot reach.
-	p, err := processorForCfg(cfg...)
+	// AD-006 F1 (D-006): resolve the effective Config like every other JSONL
+	// engine (resolveJSONLOptions) — no cfg keeps the processor's baked JSONL
+	// settings; a supplied cfg is validated and applies to this call only.
+	// Previously the no-cfg path used DefaultConfig(), silently overriding
+	// baked JSONLSkipComments/JSONLContinueOnErr/PreserveNumbers and the
+	// scanner/memory limits on a custom processor. opts is held for the whole
+	// stream, so it is not drawn from configPool (see resolveJSONLOptions).
+	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
 		return nil, err
 	}
 
+	// Shared JSONL scanner limits — same fallbacks and off-by-one-free token
+	// cap as the StreamJSONL family and NDJSONProcessor (D-002 unification).
+	bufSize, maxToken := jsonlScanLimits(opts)
+
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, bufSize), maxToken)
 
-	// Total-bytes cap mirroring StreamJSONL: JSONLMaxMemory falls back to
-	// MaxMemory; zero (the default) disables accounting (D-002: this was the
-	// only JSONL reader without the cap).
-	memLimit := configPtr.JSONLMaxMemory
-	if memLimit <= 0 && configPtr.MaxMemory > 0 {
-		memLimit = configPtr.MaxMemory
-	}
+	// Shared pre-decode pipeline helpers (AD-002 M9): memory cap and depth
+	// gate resolve exactly like the StreamJSONL family. The depth gate is NEW
+	// here — this was the one JSONL reader without it, so a pathologically
+	// nested line only failed at decode with a stdlib error instead of the
+	// family's depth error; JSONLContinueOnErr now downgrades it like the
+	// other engines.
+	memLimit := jsonlMemLimit(opts)
+	maxDepth := jsonlMaxDepth(opts)
 
 	lineNum := 0
 	var totalBytes int64
@@ -299,23 +331,13 @@ func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error
 		lineNum++
 		line := scanner.Bytes()
 
-		// Skip blank lines unconditionally and comments when configured
-		// (shared policy with the other JSONL engines).
-		if skipJSONLLine(line, configPtr) {
-			continue
+		// Shared pipeline: skip filter → memory charge → depth gate.
+		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_lines_into", opts)
+		if perr != nil {
+			return nil, perr
 		}
-
-		if memLimit > 0 {
-			totalBytes += int64(len(line))
-			if totalBytes > memLimit {
-				// D-002/R8 (m2): ErrSizeLimit sentinel, matching NDJSONProcessor
-				// and the StreamJSONL family.
-				return nil, &JsonsError{
-					Op:      "stream_lines_into",
-					Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", totalBytes, memLimit, lineNum),
-					Err:     ErrSizeLimit,
-				}
-			}
+		if status == jsonlLineSkip {
+			continue
 		}
 
 		var data T
@@ -325,13 +347,13 @@ func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error
 		// validates against the same config the processor was built from, so
 		// validation behavior is unchanged.
 		var err error
-		if configPtr.PreserveNumbers {
-			err = p.Unmarshal(line, &data, *configPtr)
+		if opts.PreserveNumbers {
+			err = p.Unmarshal(line, &data, *opts)
 		} else {
 			err = p.Unmarshal(line, &data)
 		}
 		if err != nil {
-			if configPtr.JSONLContinueOnErr {
+			if opts.JSONLContinueOnErr {
 				continue
 			}
 			return nil, fmt.Errorf("line %d: %w", lineNum, err)

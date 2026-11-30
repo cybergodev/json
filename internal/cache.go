@@ -84,7 +84,12 @@ type CacheManager struct {
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 	wg         sync.WaitGroup
-	closed     atomic.Bool // prevents wg.Add after Close
+	// lifecycleMu serializes the cleanup-spawn (closed check + wg.Add) against
+	// Close's (closed store + wg.Wait). A bare atomic check between Load and
+	// Add left a window where Close's Wait registered a waiter at counter 0
+	// and the racing Add panicked with "WaitGroup misuse" (AD-002 M1).
+	lifecycleMu sync.Mutex
+	closed      atomic.Bool // prevents wg.Add after Close
 }
 
 // CacheKey is the composite key for result-cache entries: which operation
@@ -245,8 +250,11 @@ func NewCacheManager(enableCache bool, maxCacheSize int, cacheTTL time.Duration)
 
 // Close gracefully shuts down the cache manager, waiting for cleanup goroutines to complete
 func (cm *CacheManager) Close() {
-	// Set closed flag first to prevent new wg.Add(1) calls
+	// Set closed flag under lifecycleMu so no spawn can be between its own
+	// closed check and wg.Add when Wait starts (AD-002 M1).
+	cm.lifecycleMu.Lock()
 	cm.closed.Store(true)
+	cm.lifecycleMu.Unlock()
 	if cm.cancelFunc != nil {
 		cm.cancelFunc()
 	}
@@ -336,8 +344,9 @@ func (cm *CacheManager) Get(key CacheKey) (any, bool) {
 		shard.mu.RUnlock()
 		// Entry is expired, need write lock to delete
 		shard.mu.Lock()
-		// FIX: Double-check after acquiring write lock (entry might have been updated)
-		// This handles the TOCTOU race condition properly
+		// FIX: Double-check after acquiring write lock (entry might have been updated).
+		// The TTL re-check still uses the pre-lock `now` — a slightly stale clock
+		// read only makes the verdict conservative, never unsafe (AD-002 minor).
 		entry, exists = shard.items[key]
 		if exists {
 			// FIX: Re-check TTL with fresh timestamp after acquiring write lock
@@ -501,14 +510,18 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 				sem := getCleanupSem()
 				select {
 				case sem <- struct{}{}:
-					// Check closed flag before wg.Add to prevent WaitGroup reuse panic.
-					// Close() sets closed=true before wg.Wait(), so if we see
-					// closed=true here, Close() will not wait for us.
+					// Claim the slot under lifecycleMu: if Close() has begun, it
+					// cannot pass its own lifecycleMu section until we are done,
+					// so Wait can never observe a counter-0 waiter while this
+					// Add is in flight (AD-002 M1).
+					cm.lifecycleMu.Lock()
 					if cm.closed.Load() {
+						cm.lifecycleMu.Unlock()
 						<-sem
 						return
 					}
 					cm.wg.Add(1)
+					cm.lifecycleMu.Unlock()
 					go func(s *cacheShard) {
 						// SAFETY (SEC-003): cleanup runs as a side effect of cache writes;
 						// a panic must not crash the caller. Registered first so wg.Done()
@@ -618,6 +631,11 @@ func (cm *CacheManager) DeleteByJSONHash(jsonHash uint64) {
 
 // Clear removes all entries from the cache.
 // Returns all lruEntry objects to the pool to prevent memory leaks.
+// AD-002 (m8, disclosure): this ALSO resets the hit/miss/eviction statistics —
+// callers that only want entries gone lose their hit-ratio history as a side
+// effect. Kept as one operation because every current caller (Processor
+// ClearCache, Close, tests) expects the full reset; split into
+// ClearEntries/ResetStats if a caller ever needs them apart.
 func (cm *CacheManager) Clear() {
 	for _, shard := range cm.shards {
 		shard.mu.Lock()
@@ -640,7 +658,9 @@ func (cm *CacheManager) Clear() {
 	atomic.StoreInt64(&cm.evictions, 0)
 }
 
-// CleanExpiredCache removes expired entries from all shards (with goroutine limit)
+// CleanExpiredCache removes expired entries from all shards (with goroutine
+// limit). Test-only: the TTL cleanup is lazily driven by Get/Set; no
+// production path calls this (AD-002 m10).
 func (cm *CacheManager) CleanExpiredCache() {
 	if cm.cacheConfig.cacheTTL <= 0 {
 		return
@@ -660,12 +680,15 @@ func (cm *CacheManager) CleanExpiredCache() {
 		case <-cm.ctx.Done():
 			return // Stop spawning new goroutines if context is cancelled
 		case sem <- struct{}{}:
-			// Check closed flag before wg.Add to prevent WaitGroup reuse panic
+			// Claim the slot under lifecycleMu — see the Set-path spawn above (AD-002 M1).
+			cm.lifecycleMu.Lock()
 			if cm.closed.Load() {
+				cm.lifecycleMu.Unlock()
 				<-sem
 				return
 			}
 			cm.wg.Add(1)
+			cm.lifecycleMu.Unlock()
 			go func() {
 				// SAFETY (SEC-003): see the periodic-cleanup goroutine above.
 				defer func() {
@@ -797,9 +820,24 @@ func (cm *CacheManager) evictLRU(shard *cacheShard) {
 // cleanupBatchSize is the number of entries to process before yielding the lock
 const cleanupBatchSize = 50
 
+// cleanupScanBound bounds the per-pass window cleanupShard walks from the
+// LRU tail. The tail is the least-recently USED entry, not the oldest-WRITTEN
+// one, so the pass cannot assume "unexpired tail ⇒ everything older is
+// unexpired" — it must look past hot entries to expire cold ones. The bound
+// keeps each pass O(window) under the shard lock.
+const cleanupScanBound = 64
+
 // cleanupShard removes expired entries from a shard
 // OPTIMIZED: Uses batched cleanup with lock release intervals to allow concurrent reads
 // FIX: Previously held write lock during entire traversal, blocking concurrent reads
+// AD-002 M2: the LRU order is a recency-of-USE order, so an unexpired tail
+// entry does NOT imply the rest of the list is unexpired (a hot entry read
+// recently sorts before a colder, older-written, long-expired one). The old
+// early-return on the first unexpired tail therefore let expired entries sit
+// indefinitely. Each pass now scans a bounded window from the tail and
+// removes everything expired in it; correctness is unchanged (entries are
+// only ever removed when strictly past TTL) — Get's lazy TTL check remains
+// the backstop between passes.
 func (cm *CacheManager) cleanupShard(shard *cacheShard) {
 	if cm.cacheConfig.cacheTTL <= 0 {
 		return
@@ -812,34 +850,39 @@ func (cm *CacheManager) cleanupShard(shard *cacheShard) {
 
 	for {
 		shard.mu.Lock()
+		expiredAny := false
 		entry := shard.lruTail
-		if entry == nil {
-			shard.mu.Unlock()
-			return // All remaining entries are valid
+		for i := 0; entry != nil && i < cleanupScanBound; i++ {
+			// Capture the next-older entry before unlinking mutates the list.
+			prev := entry.prev
+			if now-entry.timestamp > ttlNanos {
+				// Remove expired entry
+				delete(shard.items, entry.key)
+				shard.unlink(entry)
+				shard.size--
+				atomic.AddInt64(&cm.entryCount, -1)
+				cm.decMemoryUsage(int64(entry.size))
+
+				// Reset and return entry to pool
+				entry.reset()
+				cm.entryPool.Put(entry)
+
+				expiredAny = true
+				processed++
+			}
+			entry = prev
+		}
+		shard.mu.Unlock()
+
+		// Yield lock every batchSize to allow concurrent reads
+		if processed%cleanupBatchSize == 0 {
+			runtime.Gosched()
 		}
 
-		if now-entry.timestamp > ttlNanos {
-			// Remove expired entry
-			delete(shard.items, entry.key)
-			shard.unlink(entry)
-			shard.size--
-			atomic.AddInt64(&cm.entryCount, -1)
-			cm.decMemoryUsage(int64(entry.size))
-
-			// Reset and return entry to pool
-			entry.reset()
-			cm.entryPool.Put(entry)
-
-			processed++
-			shard.mu.Unlock()
-
-			// Yield lock every batchSize to allow concurrent reads
-			if processed%cleanupBatchSize == 0 {
-				runtime.Gosched()
-			}
-		} else {
-			shard.mu.Unlock()
-			return // All remaining entries are valid (oldest is not expired)
+		// Keep scanning while the window was full of expired entries (a large
+		// backlog needs more than one window); stop at the first unexpired one.
+		if !expiredAny {
+			return
 		}
 	}
 }

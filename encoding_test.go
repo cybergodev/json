@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // TestFloatEncoding_MatchesStdlib is a golden test for [D-002] C1: this package's
@@ -1523,6 +1524,415 @@ func TestEncodeStructFields_Coverage(t *testing.T) {
 		// With IncludeNulls=true the nil pointer is kept and renders as null.
 		if !strings.Contains(got, `"maybe":null`) {
 			t.Errorf("nil pointer should render as null with IncludeNulls=true: %q", got)
+		}
+	})
+}
+
+// ============================================================================
+// EncodeStruct fallback paths (folded from production_readiness_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestEncodeStruct_StdlibFallback covers encodeStruct's stdlib paths (15.4% coverage).
+func TestEncodeStruct_StdlibFallback(t *testing.T) {
+	type simple struct {
+		Name  string `json:"name"`
+		Value int    `json:"value"`
+	}
+
+	t.Run("default encoding", func(t *testing.T) {
+		result, err := Encode(simple{Name: "test", Value: 42})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":"test","value":42}`, result)
+	})
+
+	t.Run("pretty encoding", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Pretty = true
+		result, err := EncodeWithConfig(simple{Name: "test", Value: 42}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig() failed: %v", err)
+		}
+		if !strings.Contains(result, "\n") {
+			t.Fatal("expected newlines in pretty output")
+		}
+		assertJSONEqual(t, `{"name":"test","value":42}`, result)
+	})
+}
+
+// TestEncodeStruct_NilPointers covers encoding structs with nil pointer fields.
+func TestEncodeStruct_NilPointers(t *testing.T) {
+	type ptr struct {
+		Name  *string `json:"name"`
+		Value *int    `json:"value"`
+	}
+
+	t.Run("nil pointers", func(t *testing.T) {
+		result, err := Encode(ptr{Name: nil, Value: nil})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":null,"value":null}`, result)
+	})
+
+	t.Run("non-nil pointers", func(t *testing.T) {
+		name := "hello"
+		val := 99
+		result, err := Encode(ptr{Name: &name, Value: &val})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":"hello","value":99}`, result)
+	})
+}
+
+// TestEncodeStruct_Nested covers encoding nested structs.
+func TestEncodeStruct_Nested(t *testing.T) {
+	type inner struct {
+		Val int `json:"val"`
+	}
+	type outer struct {
+		Inner inner `json:"inner"`
+	}
+
+	result, err := Encode(outer{Inner: inner{Val: 42}})
+	if err != nil {
+		t.Fatalf("Encode() failed: %v", err)
+	}
+	assertJSONEqual(t, `{"inner":{"val":42}}`, result)
+}
+
+// ============================================================================
+// Decoder/encoder/schema gaps (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+func TestUnicodeEscapeDecoding(t *testing.T) {
+	bs := string(rune(92)) // backslash
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"plain passthrough", "aAb", "aAb"},
+		{"bmp escape", bs + "u0041", "A"},
+		{"escape inside text", "z" + bs + "u0041", "zA"},
+		{"surrogate pair", bs + "ud83d" + bs + "ude00", string(rune(0x1F600))},
+		{"lone high surrogate", bs + "ud800x", string(utf8.RuneError) + "x"},
+		{"invalid hex kept verbatim", bs + "uzzzz", bs + "uzzzz"},
+		{"truncated escape kept verbatim", "a" + bs + "u12", "a" + bs + "u12"},
+		{"backslash without u", bs + "n", bs + "n"},
+		// P-003 block-copy path: greedy left-to-right discipline must survive
+		// segment-wise copying. AD-002 M12: an escaped backslash is ONE
+		// literal backslash — the pair is consumed together, so the following
+		// "u0041" is literal TEXT and stays verbatim (the old greedy walk
+		// decoded it, rejecting legal JSON like {"h":"\\u003cscript\\u003e"}).
+		{"escaped backslash then u-hex stays literal", bs + bs + "u0041", bs + bs + "u0041"},
+		// Odd runs: '\\' + real escape — the third backslash starts a genuine
+		// escape, so u0041 IS decoded. The pair itself stays as two raw
+		// backslashes (consistent with how every non-\u escape is preserved
+		// verbatim); the decoded character is what pattern scanning needs.
+		{"three backslashes then u-hex decodes", bs + bs + bs + "u0041", bs + bs + "A"},
+		// Even runs: two literal backslashes, then literal text.
+		{"four backslashes then u-hex stays literal", bs + bs + bs + bs + "u0041", bs + bs + bs + bs + "u0041"},
+		// Escaped backslash followed by a non-u escape: pair consumed, rest copied.
+		{"escaped backslash then n", bs + bs + "n", bs + bs + "n"},
+		{"segments between escapes", "aaa" + bs + "u0041" + "bbb" + bs + "u0042" + "ccc", "aaaAbbbBccc"},
+		{"long escape-free tail", strings.Repeat("x", 1000) + bs + "u0041" + strings.Repeat("y", 1000),
+			strings.Repeat("x", 1000) + "A" + strings.Repeat("y", 1000)},
+		{"trailing backslash", "abc" + bs, "abc" + bs},
+		{"only a backslash", bs, bs},
+		{"escaped-backslash pair at end", "ab" + bs + bs, "ab" + bs + bs},
+	}
+	for _, tc := range cases {
+		if got := normalizeJSONEscapes(tc.input); got != tc.want {
+			t.Errorf("%s: normalizeJSONEscapes(%q) = %q, want %q", tc.name, tc.input, got, tc.want)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// encodeStruct stdlib branches + formatMapKey (encoding.go)
+// -----------------------------------------------------------------------------
+
+type gapStdlibStruct struct {
+	Name string  `json:"name"`
+	N    int     `json:"n"`
+	F    float64 `json:"f"`
+	Ptr  *int    `json:"ptr"`
+}
+
+// TestEncodeStructStdlibBranches reaches customEncoder.encodeStruct's stdlib
+// delegation: PreserveNumbers forces the custom encoder (needsCustomEncodingOpts)
+// but is NOT one of encodeStruct's own routing conditions, so the struct falls
+// through to json.Marshal / MarshalIndent — pinned to byte parity with stdlib.
+func TestEncodeStructStdlibBranches(t *testing.T) {
+	v := gapStdlibStruct{Name: "x", N: 1, F: 2.5}
+	seven := 7
+	v.Ptr = &seven
+
+	compactCfg := DefaultConfig()
+	compactCfg.PreserveNumbers = true // custom encoder, stdlib struct branch
+	pc, err := New(compactCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	wantC, stdErr := json.Marshal(v)
+	gotC, err := pc.Encode(v)
+	if err != nil || stdErr != nil {
+		t.Fatalf("compact encode: %v (stdlib: %v)", err, stdErr)
+	}
+	if gotC != string(wantC) {
+		t.Errorf("compact: got %s want %s", gotC, wantC)
+	}
+
+	prettyCfg := PrettyConfig()
+	prettyCfg.PreserveNumbers = true // custom encoder, stdlib MarshalIndent branch
+	pp, err := New(prettyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pp.Close()
+
+	wantP, _ := json.MarshalIndent(v, prettyCfg.Prefix, prettyCfg.Indent)
+	gotP, err := pp.Encode(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotP != string(wantP) {
+		t.Errorf("pretty:\ngot  %s\nwant %s", gotP, wantP)
+	}
+
+	// Marshal-error branch: a channel field is unmarshalable by encoding/json.
+	type badStruct struct {
+		C chan int `json:"c"`
+	}
+	_, err = pc.Encode(badStruct{C: make(chan int)})
+	if err == nil {
+		t.Error("channel field: expected marshal error to propagate")
+	}
+}
+
+// gapTextKey implements encoding.TextMarshaler for map-key formatting.
+type gapTextKey struct{ V string }
+
+func (k gapTextKey) MarshalText() ([]byte, error) { return []byte(k.V), nil }
+
+// TestFormatMapKey covers the map-key formatter: string, signed, unsigned,
+// bool, interface-wrapped, and TextMarshaler keys. Non-string keys are a
+// library extension over encoding/json (which rejects them); they are only
+// reachable through the custom encoder, so SortKeys pins that route.
+func TestFormatMapKey(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"int keys", map[int]string{1: "a"}, `{"1":"a"}`},
+		{"negative int keys", map[int8]string{-2: "b"}, `{"-2":"b"}`},
+		{"uint keys", map[uint]string{3: "c"}, `{"3":"c"}`},
+		{"bool keys", map[bool]string{true: "t", false: "f"}, `{"false":"f","true":"t"}`},
+		{"text marshaler keys", map[gapTextKey]string{{V: "k1"}: "v"}, `{"k1":"v"}`},
+		{"interface-wrapped int key", map[any]string{1: "x"}, `{"1":"x"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := p.Encode(tc.value)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Encode = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Schema validation: integer semantics + numeric enum matching (encoding_schema.go)
+// -----------------------------------------------------------------------------
+
+// TestSchemaIntegerSemantics pins JSON-Schema integer semantics: 1.0 and 1e2
+// are integers, 1.5 is not, and Number literals are judged by value.
+func TestSchemaIntegerSemantics(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	schema := NewSchema(SchemaConfig{Type: "integer"})
+
+	cases := []struct {
+		json    string
+		wantErr bool
+	}{
+		{`1`, false},
+		{`1.0`, false},
+		{`1e2`, false},
+		{`-3`, false},
+		{`1.5`, true},
+		{`"1"`, true},
+		{`true`, true},
+		{`null`, true},
+		{`[]`, true},
+	}
+	for _, tc := range cases {
+		errs, err := p.ValidateSchema(tc.json, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", tc.json, err)
+		}
+		if got := len(errs) > 0; got != tc.wantErr {
+			t.Errorf("ValidateSchema(%s) errors=%v, wantErr=%v (%v)", tc.json, errs, tc.wantErr, errs)
+		}
+	}
+
+	// PreserveNumbers: the same literals arrive as Number and must be judged
+	// by numeric value, not by literal shape.
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	pn, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pn.Close()
+
+	for _, tc := range []struct {
+		json    string
+		wantErr bool
+	}{
+		{`2.0`, false},
+		{`2e1`, false},
+		{`2.5`, true},
+	} {
+		errs, err := pn.ValidateSchema(tc.json, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", tc.json, err)
+		}
+		if got := len(errs) > 0; got != tc.wantErr {
+			t.Errorf("PreserveNumbers ValidateSchema(%s) errors=%v, wantErr=%v", tc.json, errs, tc.wantErr)
+		}
+	}
+}
+
+// TestSchemaEnumNumericMatching covers valuesEqual/numericAsFloat with
+// Go-native enum members (int/uint/float32) matched against JSON numbers.
+func TestSchemaEnumNumericMatching(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	schema := NewSchema(SchemaConfig{Enum: []any{
+		7, uint(9), float32(2.5), "text", nil, true,
+		// Wider Go-native numeric kinds exercise numericAsFloat's full switch.
+		int8(1), int16(2), int32(3), int64(4),
+		uint8(5), uint16(6), uint32(7), uint64(8),
+	}})
+
+	valid := []string{`7`, `9`, `2.5`, `"text"`, `null`, `true`,
+		`1`, `2`, `3`, `4`, `5`, `6`, `8`}
+	for _, in := range valid {
+		errs, err := p.ValidateSchema(in, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", in, err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("ValidateSchema(%s) = %v, want match", in, errs)
+		}
+	}
+
+	invalid := []string{`2.6`, `"other"`, `false`, `[]`, `{}`}
+	for _, in := range invalid {
+		errs, err := p.ValidateSchema(in, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", in, err)
+		}
+		if len(errs) == 0 {
+			t.Errorf("ValidateSchema(%s) matched, want mismatch", in)
+		}
+	}
+}
+
+// TestFormatOps_Branches pins Prettify/Compact/Indent/HTMLEscape error and
+// cache branches that the round-trip tests skip.
+func TestFormatOps_Branches(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("prettifyInvalidAndCache", func(t *testing.T) {
+		if _, err := p.Prettify(`{invalid}`); err == nil {
+			t.Error("Prettify on invalid JSON must error")
+		}
+		pretty1, err := p.Prettify(`{"a":1}`)
+		if err != nil {
+			t.Fatalf("Prettify: %v", err)
+		}
+		pretty2, err := p.Prettify(`{"a":1}`) // second call: result-cache hit
+		if err != nil {
+			t.Fatalf("Prettify (cached): %v", err)
+		}
+		if pretty1 != pretty2 {
+			t.Errorf("cached Prettify drifted:\n%s\n%s", pretty1, pretty2)
+		}
+	})
+
+	t.Run("compactVariants", func(t *testing.T) {
+		if _, err := p.CompactString("{\n  \"a\": 1\n}"); err != nil {
+			t.Errorf("CompactString on pretty input: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := p.CompactBuffer(&buf, []byte("{\n  \"a\": 1\n}")); err != nil {
+			t.Errorf("CompactBuffer on valid input: %v", err)
+		}
+		if buf.String() != `{"a":1}` {
+			t.Errorf("CompactBuffer = %q, want compact", buf.String())
+		}
+		buf.Reset()
+		if err := p.CompactBuffer(&buf, []byte(`{invalid}`)); err == nil {
+			t.Error("CompactBuffer on invalid JSON must error")
+		}
+	})
+
+	t.Run("indentBranches", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := p.Indent(&buf, []byte(`{"a":1}`), ">>", "  "); err != nil {
+			t.Fatalf("Indent: %v", err)
+		}
+		// Observed contract: the prefix is emitted on continuation lines, not
+		// before the first line.
+		if !strings.Contains(buf.String(), "\n>>") {
+			t.Errorf("Indent prefix missing from output: %q", buf.String())
+		}
+		buf.Reset()
+		if err := p.Indent(&buf, []byte(`{invalid}`), "", "  "); err == nil {
+			t.Error("Indent on invalid JSON must error")
+		}
+	})
+
+	t.Run("htmlEscapeProcessorMethod", func(t *testing.T) {
+		var buf bytes.Buffer
+		p.HTMLEscape(&buf, []byte(`<b>&"'"`))
+		out := buf.String()
+		if strings.Contains(out, "<b>") {
+			t.Errorf("HTMLEscape left raw markup: %q", out)
+		}
+		// Observed contract: the processor method escapes <, >, & via \uXXXX
+		// (quote escaping is left to the encoder's SetEscapeHTML path).
+		if !strings.Contains(out, "\\u003c") || !strings.Contains(out, "\\u0026") {
+			t.Errorf("HTMLEscape output missing \\u escapes: %q", out)
 		}
 	})
 }

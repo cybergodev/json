@@ -79,6 +79,17 @@ func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
+// BytesToString converts a byte slice to a string without allocation — the
+// mirror of StringToBytes. The returned string shares memory with the input.
+//
+// SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards.
+// Mutating the backing array mutates the "immutable" string and reintroduces
+// the same TOCTOU window StringToBytes documents (validate-then-mutate).
+// Only pass buffers the caller will not write to again.
+func BytesToString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
 // ParseIntFast parses a string as an integer without using strconv
 // PERFORMANCE: Avoids strconv.Atoi allocation for common cases
 // SECURITY: Proper overflow detection for both 32-bit and 64-bit systems

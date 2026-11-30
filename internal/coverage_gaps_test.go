@@ -338,30 +338,11 @@ func TestHTMLEscapeBytesTo(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// MergeMode.String (helpers.go)
-// -----------------------------------------------------------------------------
-
-// TestMergeModeString covers all branches of the MergeMode Stringer.
-func TestMergeModeString(t *testing.T) {
-	cases := []struct {
-		mode MergeMode
-		want string
-	}{
-		{MergeUnion, "union"},
-		{MergeIntersection, "intersection"},
-		{MergeDifference, "difference"},
-		{MergeMode(99), "unknown(99)"},
-	}
-	for _, tc := range cases {
-		if got := tc.mode.String(); got != tc.want {
-			t.Errorf("MergeMode(%d).String() = %q, want %q", tc.mode, got, tc.want)
-		}
-	}
-}
-
-// -----------------------------------------------------------------------------
 // CacheManager.Close (cache.go)
 // -----------------------------------------------------------------------------
+// The former TestMergeModeString was removed in the FIX-001 consolidation:
+// MergeMode is a type alias into this package and the root suite's
+// TestMergeMode_String covers the same Stringer (types_test.go).
 
 // TestCacheManagerClose covers the cache shutdown path and its idempotency.
 func TestCacheManagerClose(t *testing.T) {
@@ -444,9 +425,8 @@ func TestKeyInternEvictShardLocked(t *testing.T) {
 	if shard.size >= sizeBefore || shard.size <= 0 {
 		t.Errorf("shard.size = %d after eviction, want in (0, %d)", shard.size, sizeBefore)
 	}
-	if shard.evictions != 5 {
-		t.Errorf("shard.evictions = %d, want 5", shard.evictions)
-	}
+	// AD-002 (m6): the former shard.evictions counter (written, never read)
+	// is gone; eviction is asserted via the retained-entry count above.
 }
 
 // -----------------------------------------------------------------------------

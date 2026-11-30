@@ -132,7 +132,6 @@ defer processor.Close()
 
 // SecurityConfig settings:
 // - MaxJSONSize: 10MB (more restrictive)
-// - MaxPathDepth: 30 (more restrictive than DefaultConfig's 50)
 // - MaxNestingDepthSecurity: 30 (very restrictive)
 // - MaxSecurityValidationSize: 10MB
 // - MaxObjectKeys: 5,000 (fewer keys)
@@ -159,7 +158,7 @@ Create a custom configuration for specific security requirements:
 config := json.Config{
     // Size and depth limits
     MaxJSONSize:               5 * 1024 * 1024,  // 5MB
-    MaxPathDepth:              30,               // Maximum path depth
+    MaxPathDepth:              30,               // legacy no-op field — path depth is fixed internally (100 segments / 5,000 chars); kept for clarity, has no effect
     MaxNestingDepthSecurity:   25,               // Maximum nesting depth
     MaxObjectKeys:             5000,             // Maximum object keys
     MaxArrayElements:          5000,             // Maximum array elements
@@ -507,8 +506,9 @@ Cache keys use secure hashing:
 //   is NEVER trusted on the key alone: isValidationCached compares the exact
 //   stored input before skipping any security check. A collision merely
 //   causes one redundant revalidation, never a false "already validated".
-// - Processor result-cache keys use the same single FNV-1a hash, formatted
-//   as "op:hash16:path[:optshash]".
+// - Processor result-cache keys use the same single FNV-1a hash, held in a
+//   comparable struct key CacheKey{Op, JSONHash, Path, OptHash} — no string
+//   formatting, no key truncation (OptHash 0 denotes the default config).
 // This prevents:
 // 1. False "already validated" cache hits (exact-input comparison)
 // 2. Cache timing attacks
@@ -643,7 +643,7 @@ prodConfig.StrictMode = true
 // High-security environment (financial, healthcare, etc.)
 secureConfig := json.SecurityConfig()
 secureConfig.MaxJSONSize = 1 * 1024 * 1024  // 1MB only
-secureConfig.MaxPathDepth = 10               // Very shallow
+secureConfig.MaxPathDepth = 10               // legacy no-op field (no effect; path depth is fixed internally)
 secureConfig.MaxNestingDepthSecurity = 10    // Very restrictive
 ```
 
@@ -1590,17 +1590,14 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 #### Cache Memory Protection
 ```go
 // Cache configuration:
-maxCacheKeyLength: 1024              // Maximum key length
 securityCacheHighWatermark: 8000     // Fixed threshold for validation cache (independent of MaxCacheSize)
 evictionStrategy: frequency-aware LRU // Evicts the lowest-frequency (hits) entry among the 5 LRU-tail candidates
 
-// Key truncation for long keys:
-func truncateCacheKey(key string) string {
-    // Uses FNV-1a hash suffix for fast truncation (~2ns vs ~100ns for SHA-256)
-    prefix := key[:maxLen-19]
-    h := HashStringFNV1a(key)  // produces 16-hex-char suffix
-    return prefix + "..." + hexEncode(h)
-}
+// Key handling: result-cache keys are the comparable struct
+// CacheKey{Op, JSONHash, Path, OptHash} (internal/cache.go) — built without
+// allocation, no string formatting, no truncation step. The validation cache
+// additionally caps cached INPUTS: validationCacheMaxInputSize (2MB) per
+// entry within a 32MB bytes budget; larger inputs simply revalidate every use.
 ```
 
 #### String Interning Limits
@@ -1648,7 +1645,7 @@ func (r AccessResult) AsInt() (int, error) {
 #### Worker Pool Protection
 ```go
 // Parallel processing coordination:
-workerCount:   config.MaxConcurrency // Worker count driven by Config (default: 50 with DefaultConfig; 4 is only the fallback when MaxConcurrency <= 0); capped at the input length
+workerCount:   config.MaxConcurrency // Worker count driven by Config (default: 50 — DefaultMaxConcurrency is also the fallback when MaxConcurrency <= 0, never a hardcoded 4); capped at the input length
 semaphorePool: chan struct{}         // Limit concurrent goroutines (ParallelIterator's sem channel only)
 hasError:      atomic.Int32          // First-error flag; does not track task counts
 // Note: Processor-level in-flight operations are counted by the atomic int64

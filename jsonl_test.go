@@ -3,8 +3,11 @@ package json
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1164,4 +1167,279 @@ func TestStreamJSONLParallelWithContext_Cancel(t *testing.T) {
 	if processed != 0 {
 		t.Errorf("pre-cancelled context must not process items, processed %d", processed)
 	}
+}
+
+// ============================================================================
+// Decoder streaming (folded from production_readiness_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestDecoderStreamingSizeLimit covers the Decoder byte-size limit (new feature).
+func TestDecoderStreamingSizeLimit(t *testing.T) {
+	t.Run("exceeds MaxJSONSize", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 5
+		dec := NewDecoder(strings.NewReader(`{"key": "value"}`), cfg)
+		var result any
+		if err := dec.Decode(&result); err == nil {
+			t.Fatal("expected size limit error")
+		}
+	})
+
+	t.Run("within MaxJSONSize", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1024
+		dec := NewDecoder(strings.NewReader(`{"a":1}`), cfg)
+		var result map[string]any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result["a"] != float64(1) {
+			t.Fatalf("expected a=1, got %v", result["a"])
+		}
+	})
+
+	t.Run("no limit accepts large", func(t *testing.T) {
+		obj := make(map[string]any)
+		for i := range 100 {
+			obj[fmt.Sprintf("k_%d", i)] = strings.Repeat("x", 50)
+		}
+		data, _ := json.Marshal(obj)
+		dec := NewDecoder(strings.NewReader(string(data)))
+		var result map[string]any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result) != 100 {
+			t.Fatalf("expected 100 keys, got %d", len(result))
+		}
+	})
+}
+
+// ============================================================================
+// Stream size-limit boundaries (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// flakyReader returns (0, nil) up to flakeCount times before delegating,
+// exercising the sizeLimitedReader probe retry loop (io.Reader contract
+// permits (0, nil)).
+type flakyReader struct {
+	r          bytes.Reader
+	flakeCount int32
+}
+
+func (f *flakyReader) Read(p []byte) (int, error) {
+	if atomic.AddInt32(&f.flakeCount, -1) >= 0 {
+		return 0, nil
+	}
+	return f.r.Read(p)
+}
+
+// errReader always fails with a fixed error, exercising the non-EOF probe
+// error branch.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func smallStreamCfg(max int64) Config {
+	cfg := DefaultConfig()
+	cfg.MaxJSONSize = max
+	return cfg
+}
+
+// collectStream drains a StreamIterator, returning the error it terminated
+// with.
+func collectStream(si *StreamIterator) error {
+	for si.Next() {
+	}
+	return si.Err()
+}
+
+func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
+	const doc = `[1,2,3,4,5]` // 15 bytes
+
+	t.Run("exactly at limit with clean EOF is legal", func(t *testing.T) {
+		si := NewStreamIterator(strings.NewReader(doc), smallStreamCfg(int64(len(doc))))
+		if err := collectStream(si); err != nil {
+			t.Fatalf("exactly-at-limit stream failed: %v", err)
+		}
+	})
+
+	t.Run("content beyond the limit is rejected", func(t *testing.T) {
+		longer := `[1,2,3,4,5,6]` // 18 bytes: the decoder must read past byte 15
+		si := NewStreamIterator(strings.NewReader(longer), smallStreamCfg(int64(len(doc))))
+		err := collectStream(si)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("over-limit stream: got %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("probe retries on zero-length reads", func(t *testing.T) {
+		fr := &flakyReader{r: *bytes.NewReader([]byte(doc)), flakeCount: 3}
+		si := NewStreamIterator(fr, smallStreamCfg(int64(len(doc))))
+		if err := collectStream(si); err != nil {
+			t.Fatalf("flaky exactly-at-limit stream failed: %v", err)
+		}
+	})
+
+	t.Run("underlying non-EOF error propagates", func(t *testing.T) {
+		custom := errors.New("boom")
+		si := NewStreamIterator(errReader{custom}, smallStreamCfg(1024))
+		if err := collectStream(si); !errors.Is(err, custom) {
+			t.Fatalf("got %v, want underlying boom", err)
+		}
+	})
+
+	t.Run("streamMaxSize defaults and overrides", func(t *testing.T) {
+		if got := streamMaxSize(); got != int64(DefaultMaxJSONSize) {
+			t.Errorf("streamMaxSize() = %d, want DefaultMaxJSONSize=%d", got, DefaultMaxJSONSize)
+		}
+		if got := streamMaxSize(smallStreamCfg(42)); got != 42 {
+			t.Errorf("streamMaxSize(cfg{42}) = %d, want 42", got)
+		}
+	})
+}
+
+// TestStreamObjectIteratorEmptyInput covers the first-Token error path: an
+// empty document surfaces io.EOF through Err() instead of a silent clean end.
+func TestStreamObjectIteratorEmptyInput(t *testing.T) {
+	soi := NewStreamObjectIterator(strings.NewReader(""))
+	if soi.Next() {
+		t.Fatal("Next on empty input returned true")
+	}
+	if soi.Err() == nil {
+		t.Error("empty input must surface an error (D-002), got nil")
+	}
+}
+
+// TestStreamObjectIterator_NextBranches covers StreamObjectIterator.Next's
+// error branches through the public constructor: non-object documents,
+// non-string keys, truncated and empty-object input, size-limit enforcement,
+// clean drains, and the done-state short circuit.
+func TestStreamObjectIterator_NextBranches(t *testing.T) {
+	t.Run("nonObjectDocument", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`[1,2,3]`))
+		if it.Next() {
+			t.Fatal("Next on an array must return false")
+		}
+		if it.Err() == nil || !strings.Contains(it.Err().Error(), "expects a JSON object") {
+			t.Errorf("Err = %v, want the expects-a-JSON-object error", it.Err())
+		}
+	})
+
+	t.Run("nonStringKey", func(t *testing.T) {
+		// Disclosed: encoding/json's decoder rejects non-string member names at
+		// the Token level ("object member name must be a string"), so the
+		// iterator's own non-string-key branch (iterator_stream.go) is
+		// unreachable through the public constructor — reported as suspected
+		// dead code in the FIX-001 report.
+		it := NewStreamObjectIterator(strings.NewReader(`{{}:1}`))
+		if it.Next() {
+			t.Fatal("Next on a non-string key must return false")
+		}
+		if it.Err() == nil || !strings.Contains(it.Err().Error(), "member name") {
+			t.Errorf("Err = %v, want the decoder's member-name error", it.Err())
+		}
+	})
+
+	t.Run("unclosedObject", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
+		count := 0
+		for it.Next() {
+			count++
+		}
+		if count != 1 {
+			t.Errorf("drained %d pairs, want 1", count)
+		}
+		if it.Err() == nil {
+			t.Error("unclosed object must surface a decode error, got nil")
+		}
+	})
+
+	t.Run("emptyObject", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{}`))
+		if it.Next() {
+			t.Fatal("empty object must not yield pairs")
+		}
+		if it.Err() != nil {
+			t.Errorf("Err = %v, want nil for a clean empty object", it.Err())
+		}
+	})
+
+	t.Run("sizeLimit", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 4
+		it := NewStreamObjectIterator(strings.NewReader(`{"key":"value"}`), cfg)
+		if it.Next() {
+			t.Fatal("Next past the size limit must return false")
+		}
+		if it.Err() == nil {
+			t.Error("size-limit breach must surface an error")
+		}
+	})
+
+	t.Run("cleanDrainThenDone", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{"a":1,"b":2}`))
+		keys := map[string]bool{}
+		for it.Next() {
+			keys[it.Key()] = true
+			if it.Value() == nil {
+				t.Errorf("key %q yielded nil value", it.Key())
+			}
+		}
+		if !keys["a"] || !keys["b"] || len(keys) != 2 {
+			t.Errorf("drained keys = %v, want exactly a and b", keys)
+		}
+		if it.Err() != nil {
+			t.Errorf("Err = %v, want nil after clean drain", it.Err())
+		}
+		if it.Next() {
+			t.Error("Next after done must stay false")
+		}
+	})
+}
+
+// TestForeachFile_WrapperErrors covers the package-level ForeachFile* wrapper
+// error paths: missing files, invalid (security-rejected) paths, and
+// non-positive chunk sizes.
+func TestForeachFile_WrapperErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.json")
+	itemFn := func(key any, item *IterableValue) error { return nil }
+
+	t.Run("missingFile", func(t *testing.T) {
+		if err := ForeachFile(missing, itemFn); err == nil {
+			t.Error("ForeachFile on a missing file must error")
+		}
+		if err := ForeachFileWithPath(missing, ".", itemFn); err == nil {
+			t.Error("ForeachFileWithPath on a missing file must error")
+		}
+		if err := ForeachFileNested(missing, itemFn); err == nil {
+			t.Error("ForeachFileNested on a missing file must error")
+		}
+	})
+
+	t.Run("securityRejectedPath", func(t *testing.T) {
+		if err := ForeachFile("CON.json", itemFn); err == nil {
+			t.Error("ForeachFile must reject reserved device names")
+		}
+	})
+
+	t.Run("nonPositiveChunkSizeClamped", func(t *testing.T) {
+		// Disclosed contract: non-positive chunk sizes are silently clamped to
+		// 100 (file.go ForeachFileChunked), not rejected.
+		f := filepath.Join(t.TempDir(), "ok.json")
+		if err := os.WriteFile(f, []byte(`[1,2,3]`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		total := 0
+		for _, size := range []int{0, -1, 2} {
+			total = 0
+			if err := ForeachFileChunked(f, size, func(chunk []*IterableValue) error {
+				total += len(chunk)
+				return nil
+			}); err != nil {
+				t.Errorf("ForeachFileChunked(chunkSize=%d) must succeed (clamped): %v", size, err)
+			}
+			if total != 3 {
+				t.Errorf("chunkSize=%d visited %d elements, want 3", size, total)
+			}
+		}
+	})
 }

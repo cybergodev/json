@@ -71,7 +71,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 			result.Result, result.Error = p.Set(op.JSONStr, op.Path, op.Value, cfg...)
 		case opNameDelete:
 			result.Result, result.Error = p.Delete(op.JSONStr, op.Path, cfg...)
-		case "validate":
+		case opNameValidate:
 			valid, err := p.Valid(op.JSONStr, cfg...)
 			result.Result = map[string]any{"valid": valid}
 			result.Error = err
@@ -120,14 +120,58 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	}
 	defer releaseConfig(options)
 
-	// Validate JSON input. GEN-001 P1 review: honor SkipValidation like the
-	// other input funnels (essential size/depth checks only).
+	// Track warmup statistics
+	successCount := 0
+	errorCount := 0
+	var lastError error
+	var failedPaths []string
+
+	// GOVERNANCE (AD-002 M2): the validation funnel below — the input security
+	// scan and the per-path validatePath — reads the shared securityValidator,
+	// which Close() releases once registered operations drain. The window is
+	// therefore registered as an in-flight op so the validator cannot be torn
+	// down mid-scan: the same ungoverned-read class fixed for GetMultiple
+	// (D-002/R11 M1). Released before the Get loop — each Get governs itself,
+	// and holding this slot across the loop would nest two acquisitions per
+	// call, so a MaxConcurrency=1 processor would reject every inner Get with
+	// ErrConcurrencyLimit. The release runs via defer inside the closure (回查:
+	// the flat acquire/validate/release sequence left a panic window that
+	// would strand the slot — every other governed op defers its release).
 	var jsonErr error
-	if p.effectiveSkipValidation(options) {
-		jsonErr = p.validateInputEssential(jsonStr)
-	} else {
-		jsonErr = p.validateInputForOptions(jsonStr, options)
-	}
+	validPaths := make([]string, 0, len(paths))
+	func() {
+		defer p.endGovernedOp()
+
+		// Validate JSON input. GEN-001 P1 review: honor SkipValidation like the
+		// other input funnels (essential size/depth checks only).
+		if p.effectiveSkipValidation(options) {
+			jsonErr = p.validateInputEssential(jsonStr)
+		} else {
+			jsonErr = p.validateInputForOptions(jsonStr, options)
+		}
+		if jsonErr != nil {
+			return
+		}
+
+		// Validate every path up front, inside the same governed window.
+		// Invalid paths are accounted exactly as before (failedPaths +
+		// lastError) and never reach the Get loop.
+		for _, path := range paths {
+			if err := p.validatePath(path); err != nil {
+				errorCount++
+				failedPaths = append(failedPaths, path)
+				lastError = &JsonsError{
+					Op:      "warmup_cache",
+					Path:    path,
+					Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, err),
+					Err:     err,
+				}
+				continue
+			}
+			validPaths = append(validPaths, path)
+		}
+	}()
+
 	if jsonErr != nil {
 		return nil, &JsonsError{
 			Op:      "warmup_cache",
@@ -136,27 +180,8 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 
-	// Track warmup statistics
-	successCount := 0
-	errorCount := 0
-	var lastError error
-	var failedPaths []string
-
 	// Preload each path into cache
-	for _, path := range paths {
-		// Validate path
-		if err := p.validatePath(path); err != nil {
-			errorCount++
-			failedPaths = append(failedPaths, path)
-			lastError = &JsonsError{
-				Op:      "warmup_cache",
-				Path:    path,
-				Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, err),
-				Err:     err,
-			}
-			continue
-		}
-
+	for _, path := range validPaths {
 		// Try to get the value (this will cache it if successful).
 		// D-002/R8 (C1): forward the caller's cfg ONLY when one was supplied.
 		// Dereferencing the no-cfg singleton into Get parses under DefaultConfig
@@ -406,22 +431,9 @@ func (p *Processor) putPathSegments(segments *[]internal.PathSegment) {
 	internal.PutPathSegmentSlice(segments)
 }
 
-// getStringBuilder gets a string builder from the pool
-//
-// NOTE (P-001): no production caller — the composed-string cache keys that
-// used it are gone (CacheKey structs); retained for tests.
-func (p *Processor) getStringBuilder() *strings.Builder {
-	return internal.GetStringBuilder()
-}
-
-// putStringBuilder returns a string builder to the pool
-func (p *Processor) putStringBuilder(sb *strings.Builder) {
-	internal.PutStringBuilder(sb)
-}
-
 // validateInput validates JSON input string with optimized security checks
 func (p *Processor) validateInput(jsonString string) error {
-	return p.securityValidator.ValidateJSONInput(jsonString)
+	return p.securityValidator.validateJSONInput(jsonString)
 }
 
 // validateInputForOptions validates jsonStr against the effective security
@@ -456,8 +468,9 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	sv.cacheDisabled = true // transient one-shot validator: skip cache machinery
-	return sv.ValidateJSONInput(jsonStr)
+	// Transient one-shot validator: validationCache.store is a no-op on the
+	// nil cache (AD-002 M10), so nothing is ever allocated or cached here.
+	return sv.validateJSONInput(jsonStr)
 }
 
 // validateInputForOptionsHashed is validateInputForOptions for callers that
@@ -468,7 +481,7 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 // jsonHash MUST equal hashStringToUint64(jsonStr).
 func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
 	if options == &defaultConfigSingleton {
-		return p.securityValidator.ValidateJSONInputPrehashed(jsonStr, jsonHash)
+		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
 	sv := newSecurityValidator(
 		options.MaxJSONSize,
@@ -481,21 +494,22 @@ func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Confi
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	sv.cacheDisabled = true // transient one-shot validator: skip cache machinery
-	return sv.ValidateJSONInputPrehashed(jsonStr, jsonHash)
+	// Transient one-shot validator: validationCache.store is a no-op on the
+	// nil cache (AD-002 M10), so nothing is ever allocated or cached here.
+	return sv.validateJSONInputPrehashed(jsonStr, jsonHash)
 }
 
 // validateInputEssential performs only essential safety checks (size + depth).
 // SECURITY: These checks protect the process from DoS and must always be enforced,
 // even when SkipValidation is true for trusted input.
 func (p *Processor) validateInputEssential(jsonString string) error {
-	return p.securityValidator.ValidateJSONInputEssential(jsonString)
+	return p.securityValidator.validateJSONInputEssential(jsonString)
 }
 
 // validatePath validates a JSON path string with enhanced security and efficiency
 func (p *Processor) validatePath(path string) error {
 	// Use the cached security validator instead of creating a new one each time
-	return p.securityValidator.ValidatePathInput(path)
+	return p.securityValidator.validatePathInput(path)
 }
 
 // sanitizePath removes potentially sensitive information from paths

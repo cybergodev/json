@@ -190,15 +190,15 @@ func TestHashConfig(t *testing.T) {
 // PROCESS RECURSIVELY WITH OPTIONS TESTS
 // ============================================================================
 
-// TestProcessRecursivelyWithOptions_Comprehensive tests more edge cases
-func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
+// Test_processRecursivelyWithOptions_Comprehensive tests more edge cases
+func Test_processRecursivelyWithOptions_Comprehensive(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
 	rp := newRecursiveProcessor(processor)
 
 	t.Run("Get with createPaths false", func(t *testing.T) {
 		data := map[string]any{"existing": "value"}
-		result, err := rp.ProcessRecursivelyWithOptions(data, "existing", opGet, nil, false)
+		result, err := rp.processRecursivelyWithOptions(data, "existing", opGet, nil, false)
 		if err != nil {
 			t.Errorf("Get existing path failed: %v", err)
 		}
@@ -209,7 +209,7 @@ func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
 
 	t.Run("Get non-existing without createPaths", func(t *testing.T) {
 		data := map[string]any{}
-		_, err := rp.ProcessRecursivelyWithOptions(data, "nonexistent", opGet, nil, false)
+		_, err := rp.processRecursivelyWithOptions(data, "nonexistent", opGet, nil, false)
 		if err == nil {
 			t.Error("Expected error for non-existing path")
 		}
@@ -217,7 +217,7 @@ func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
 
 	t.Run("Set without createPaths on new path", func(t *testing.T) {
 		data := map[string]any{}
-		_, err := rp.ProcessRecursivelyWithOptions(data, "new.path", opSet, "value", false)
+		_, err := rp.processRecursivelyWithOptions(data, "new.path", opSet, "value", false)
 		if err == nil {
 			t.Error("Expected error for setting non-existing path without createPaths")
 		}
@@ -225,7 +225,7 @@ func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
 
 	t.Run("Delete root should fail", func(t *testing.T) {
 		data := map[string]any{"key": "value"}
-		_, err := rp.ProcessRecursivelyWithOptions(data, "", opDelete, nil, false)
+		_, err := rp.processRecursivelyWithOptions(data, "", opDelete, nil, false)
 		if err == nil {
 			t.Error("Expected error for deleting root")
 		}
@@ -234,7 +234,7 @@ func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
 	t.Run("Set root replaces document", func(t *testing.T) {
 		// GEN-001: root Set returns the new value as the result.
 		data := map[string]any{"key": "value"}
-		result, err := rp.ProcessRecursivelyWithOptions(data, "", opSet, "newroot", false)
+		result, err := rp.processRecursivelyWithOptions(data, "", opSet, "newroot", false)
 		if err != nil {
 			t.Fatalf("Expected root replacement, got error: %v", err)
 		}
@@ -251,7 +251,7 @@ func TestProcessRecursivelyWithOptions_Comprehensive(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursivelyWithOptions(data, "items[0].id", opGet, nil, false)
+		result, err := rp.processRecursivelyWithOptions(data, "items[0].id", opGet, nil, false)
 		if err != nil {
 			t.Errorf("Get nested array failed: %v", err)
 		}
@@ -487,27 +487,9 @@ func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 }
 
 // --- Typed getter default-value branches ---
-
-// TestTypedGetters_Defaults pins the type-mismatch default; the
-// missing-key default rows for GetString/GetFloat/GetBool live in
+// The former TestTypedGetters_Defaults was removed in the FIX-001
+// consolidation: its GetInt type-mismatch row is a row of
 // TestTypedGetters_DefaultContract (coverage_test.go).
-func TestTypedGetters_Defaults(t *testing.T) {
-	tests := []struct {
-		name string
-		fn   func() any
-		want any
-	}{
-		{name: "GetInt type mismatch returns default", fn: func() any { return GetInt(`{"a":"not_int"}`, "a", 42) }, want: 42},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.fn()
-			if got != tt.want {
-				t.Errorf("got %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
 
 // --- getProcessorWithConfig cache paths ---
 // The former TestGetProcessorWithConfig_CacheBehavior was removed in the

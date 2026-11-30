@@ -37,7 +37,7 @@ func TestNewRecursiveProcessor(t *testing.T) {
 }
 
 // ============================================================================
-// ProcessRecursively — Get operation (table-driven)
+// processRecursively — Get operation (table-driven)
 // ============================================================================
 
 func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
@@ -170,9 +170,9 @@ func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rp.ProcessRecursively(tt.data, tt.path, opGet, nil)
+			result, err := rp.processRecursively(tt.data, tt.path, opGet, nil)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ProcessRecursively() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("processRecursively() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if tt.wantErr {
@@ -184,7 +184,7 @@ func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
 }
 
 // ============================================================================
-// ProcessRecursively — Set operation (table-driven)
+// processRecursively — Set operation (table-driven)
 // ============================================================================
 
 func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
@@ -290,9 +290,9 @@ func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rp.ProcessRecursively(tt.data, tt.path, opSet, tt.value)
+			result, err := rp.processRecursively(tt.data, tt.path, opSet, tt.value)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ProcessRecursively() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("processRecursively() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if tt.validate != nil && err == nil {
@@ -306,7 +306,7 @@ func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
 }
 
 // ============================================================================
-// ProcessRecursively — Delete operation (table-driven)
+// processRecursively — Delete operation (table-driven)
 // ============================================================================
 
 func TestRecursiveProcessor_DeleteOperation_Table(t *testing.T) {
@@ -401,9 +401,9 @@ func TestRecursiveProcessor_DeleteOperation_Table(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := rp.ProcessRecursively(tt.data, tt.path, opDelete, nil)
+			_, err := rp.processRecursively(tt.data, tt.path, opDelete, nil)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ProcessRecursively() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("processRecursively() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if tt.validate != nil && err == nil {
@@ -414,7 +414,7 @@ func TestRecursiveProcessor_DeleteOperation_Table(t *testing.T) {
 }
 
 // ============================================================================
-// ProcessRecursivelyWithOptions — CreatePaths (table-driven)
+// processRecursivelyWithOptions — CreatePaths (table-driven)
 // ============================================================================
 
 func TestRecursiveProcessor_CreatePaths_Table(t *testing.T) {
@@ -488,9 +488,9 @@ func TestRecursiveProcessor_CreatePaths_Table(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := rp.ProcessRecursivelyWithOptions(tt.data, tt.path, opSet, tt.value, true)
+			_, err := rp.processRecursivelyWithOptions(tt.data, tt.path, opSet, tt.value, true)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ProcessRecursivelyWithOptions() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("processRecursivelyWithOptions() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if tt.validate != nil && err == nil {
@@ -509,8 +509,8 @@ func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 	defer processor.Close()
 
 	data := map[string]any{"arr": []any{1, 2, 3, 4, 5}}
-	if _, err := rp.ProcessRecursivelyWithOptions(data, "arr[0:5:2]", opSet, 0, false); err != nil {
-		t.Fatalf("ProcessRecursivelyWithOptions() unexpected error: %v", err)
+	if _, err := rp.processRecursivelyWithOptions(data, "arr[0:5:2]", opSet, 0, false); err != nil {
+		t.Fatalf("processRecursivelyWithOptions() unexpected error: %v", err)
 	}
 
 	arr := data["arr"].([]any)
@@ -537,7 +537,7 @@ func TestRecursiveProcessor_Wildcard_Table(t *testing.T) {
 		data := map[string]any{
 			"items": []any{10, 20, 30},
 		}
-		result, err := rp.ProcessRecursively(data, "items[*]", opGet, nil)
+		result, err := rp.processRecursively(data, "items[*]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -554,7 +554,7 @@ func TestRecursiveProcessor_Wildcard_Table(t *testing.T) {
 		data := map[string]any{
 			"items": []any{1, 2, 3},
 		}
-		_, err := rp.ProcessRecursively(data, "items[*]", opSet, 99)
+		_, err := rp.processRecursively(data, "items[*]", opSet, 99)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -583,7 +583,7 @@ func TestRecursiveProcessor_MultiFieldExtract(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "users{id,name}", opGet, nil)
+		result, err := rp.processRecursively(data, "users{id,name}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -608,7 +608,7 @@ func TestRecursiveProcessor_MultiFieldExtract(t *testing.T) {
 			"config": map[string]any{"host": "localhost", "port": 8080, "debug": true},
 		}
 
-		result, err := rp.ProcessRecursively(data, "config{host,port}", opGet, nil)
+		result, err := rp.processRecursively(data, "config{host,port}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -633,7 +633,7 @@ func TestRecursiveProcessor_MultiFieldExtract(t *testing.T) {
 				map[string]any{"id": 1},
 			},
 		}
-		result, err := rp.ProcessRecursively(data, "items{nonexistent}", opGet, nil)
+		result, err := rp.processRecursively(data, "items{nonexistent}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -663,7 +663,7 @@ func TestRecursiveProcessor_FlatExtract(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "groups{flat:tags}", opGet, nil)
+		result, err := rp.processRecursively(data, "groups{flat:tags}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -681,7 +681,7 @@ func TestRecursiveProcessor_FlatExtract(t *testing.T) {
 			"config": map[string]any{"items": []any{1, 2, 3}},
 		}
 
-		result, err := rp.ProcessRecursively(data, "config{flat:items}", opGet, nil)
+		result, err := rp.processRecursively(data, "config{flat:items}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -704,7 +704,7 @@ func TestRecursiveProcessor_NilInput(t *testing.T) {
 	defer processor.Close()
 
 	t.Run("nil data with get", func(t *testing.T) {
-		result, err := rp.ProcessRecursively(nil, "path", opGet, nil)
+		result, err := rp.processRecursively(nil, "path", opGet, nil)
 		if err != nil {
 			t.Errorf("get on nil data: unexpected error %v", err)
 		}
@@ -714,14 +714,14 @@ func TestRecursiveProcessor_NilInput(t *testing.T) {
 	})
 
 	t.Run("nil data with set", func(t *testing.T) {
-		_, err := rp.ProcessRecursively(nil, "path", opSet, "value")
+		_, err := rp.processRecursively(nil, "path", opSet, "value")
 		if err == nil {
 			t.Error("expected error for set on nil data")
 		}
 	})
 
 	t.Run("nil data with delete", func(t *testing.T) {
-		_, err := rp.ProcessRecursively(nil, "path", opDelete, nil)
+		_, err := rp.processRecursively(nil, "path", opDelete, nil)
 		if err == nil {
 			t.Error("expected error for delete on nil data")
 		}
@@ -756,7 +756,7 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 		}
 
 		// Get nested value through array -> object -> array -> object
-		result, err := rp.ProcessRecursively(data, "users[0].addresses[1].city", opGet, nil)
+		result, err := rp.processRecursively(data, "users[0].addresses[1].city", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -777,7 +777,7 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 			},
 		}
 
-		_, err := rp.ProcessRecursively(data, "teams[0].members[1].role", opSet, "director")
+		_, err := rp.processRecursively(data, "teams[0].members[1].role", opSet, "director")
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -797,7 +797,7 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 			},
 		}
 
-		_, err := rp.ProcessRecursively(data, "data[0].items[1]", opDelete, nil)
+		_, err := rp.processRecursively(data, "data[0].items[1]", opDelete, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -820,7 +820,7 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "departments.teams{name}", opGet, nil)
+		result, err := rp.processRecursively(data, "departments.teams{name}", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -920,7 +920,7 @@ func TestRecursiveProcessor_EmptyContainers(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rp.ProcessRecursively(tt.data, tt.path, tt.op, tt.value)
+			result, err := rp.processRecursively(tt.data, tt.path, tt.op, tt.value)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -955,7 +955,7 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "l1.l2.l3.l4.l5.l6", opGet, nil)
+		result, err := rp.processRecursively(data, "l1.l2.l3.l4.l5.l6", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -977,7 +977,7 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "level1[0].level2[0].level3", opGet, nil)
+		result, err := rp.processRecursively(data, "level1[0].level2[0].level3", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -997,12 +997,12 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 			},
 		}
 
-		_, err := rp.ProcessRecursively(data, "a.b.c.d", opSet, "new")
+		_, err := rp.processRecursively(data, "a.b.c.d", opSet, "new")
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
 
-		result, err := rp.ProcessRecursively(data, "a.b.c.d", opGet, nil)
+		result, err := rp.processRecursively(data, "a.b.c.d", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1020,7 +1020,7 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 			},
 		}
 
-		_, err := rp.ProcessRecursively(data, "x.y.z", opDelete, nil)
+		_, err := rp.processRecursively(data, "x.y.z", opDelete, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1042,7 +1042,7 @@ func TestRecursiveProcessor_SliceWithStep(t *testing.T) {
 
 	t.Run("slice with step", func(t *testing.T) {
 		data := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-		result, err := rp.ProcessRecursively(data, "[0:10:3]", opGet, nil)
+		result, err := rp.processRecursively(data, "[0:10:3]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1136,7 +1136,7 @@ func TestRecursiveProcessor_ErrorPaths(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := rp.ProcessRecursively(tt.data, tt.path, tt.op, tt.value)
+			_, err := rp.processRecursively(tt.data, tt.path, tt.op, tt.value)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -1161,7 +1161,7 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 		}
 
 		// {name} extracts names from the array, [0] takes the first element.
-		result, err := rp.ProcessRecursively(data, "users{name}[0]", opGet, nil)
+		result, err := rp.processRecursively(data, "users{name}[0]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1178,7 +1178,7 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "items{vals}[0:2]", opGet, nil)
+		result, err := rp.processRecursively(data, "items{vals}[0:2]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1205,7 +1205,7 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 			},
 		}
 
-		_, err := rp.ProcessRecursively(data, "items{tags}[1:3]", opDelete, nil)
+		_, err := rp.processRecursively(data, "items{tags}[1:3]", opDelete, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1239,7 +1239,7 @@ func TestRecursiveProcessor_MapTraversal(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "users.alice[1]", opGet, nil)
+		result, err := rp.processRecursively(data, "users.alice[1]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1257,7 +1257,7 @@ func TestRecursiveProcessor_MapTraversal(t *testing.T) {
 		}
 
 		// Access "name" through "users" then each value
-		result, err := rp.ProcessRecursively(data, "users.u1.name", opGet, nil)
+		result, err := rp.processRecursively(data, "users.u1.name", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -1622,7 +1622,7 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rp.ProcessRecursively(42, tt.path, tt.op, tt.value)
+			result, err := rp.processRecursively(42, tt.path, tt.op, tt.value)
 			if tt.wantErr && err == nil {
 				t.Error("expected error for segment access on int")
 			}
@@ -1652,7 +1652,7 @@ func TestRecursiveProcessor_ArraySliceOnMap(t *testing.T) {
 			},
 		}
 
-		result, err := rp.ProcessRecursively(data, "outer.a[1:3]", opGet, nil)
+		result, err := rp.processRecursively(data, "outer.a[1:3]", opGet, nil)
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
@@ -2049,7 +2049,7 @@ func TestRecursive_Extract_Boundary(t *testing.T) {
 	})
 }
 
-// TestRecursive_EmptyPath_Boundary exercises ProcessRecursivelyWithOptions
+// TestRecursive_EmptyPath_Boundary exercises processRecursivelyWithOptions
 // empty-path handling (recursive.go): Set with an empty path replaces the
 // whole document (GEN-001); Delete with an empty path must still error.
 func TestRecursive_EmptyPath_Boundary(t *testing.T) {

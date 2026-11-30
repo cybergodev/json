@@ -3,11 +3,12 @@
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)](#)
+[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
-> A high-performance, thread-safe Go JSON processing library — drop-in `encoding/json` signatures, with security hardening on by default (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences-d-002)).
-> Powerful path syntax, type safety, streaming processing, production-grade performance.
+> A thread-safe Go JSON library with `encoding/json`-compatible signatures, path-based
+> access, streaming processing, and input validation on by default
+> (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences-d-002)).
 
 **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -46,7 +47,7 @@
 | Type-safe defaults | - | `GetString(data, "path", "default")` |
 | Streaming large files | - | Built-in streaming processors |
 | Memory pooling | - | `sync.Pool` for hot paths |
-| Path caching | - | Smart cache with TTL |
+| Path/result caching | - | LRU cache with TTL (on by default) |
 | Batch operations | - | `ProcessBatch()` for bulk work |
 | Drop-in compatibility | Native | Same signatures (optional config extension); [security hardening on by default](docs/COMPATIBILITY.md) |
 
@@ -54,12 +55,12 @@
 
 ## Features
 
-- **Drop-in Compatible** - All `encoding/json` function signatures supported with optional config extension; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences-d-002) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
-- **Powerful Paths** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
-- **High Performance** - Smart caching, memory pooling, optimized hot paths
-- **Type Safe** - Generics support with `GetTyped[T]`, built-in defaults, `AccessResult` type conversion
-- **Feature Rich** - Batch operations, streaming, file I/O, schema validation, deep merge, JSONL
-- **Production Ready** - Thread-safe, comprehensive error handling, security hardened, health monitoring
+- **Drop-in compatible** - All `encoding/json` function signatures supported with an optional trailing config parameter; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences-d-002) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
+- **Path operations** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
+- **Type safe** - `GetTyped[T]` generics, typed getters with defaults, `AccessResult` conversions
+- **Streaming** - File iteration, stream iterators, JSONL/NDJSON processing, parallel workers
+- **Configurable** - 70-field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
+- **Observable** - Thread-safe processors with stats, health checks, and cache warmup
 
 ---
 
@@ -140,6 +141,11 @@ func main() {
 
 ## Core API
 
+Operations exist in two equivalent forms: a package-level function and a `Processor`
+method. Most package-level forms accept an optional trailing `Config` for per-call
+configuration (typed getters take a default value instead; a few utilities such as
+`RegisterDangerousPattern` take none).
+
 ### Data Retrieval
 
 ```go
@@ -174,9 +180,14 @@ if result.Ok() {
 
 // Batch retrieval
 results, err := json.GetMultiple(data, []string{"user.name", "user.age"})
+if err != nil {
+    // handle error
+}
+fmt.Println(results["user.name"])
 
 // Context-aware retrieval (supports timeout/cancellation)
 value, err := json.GetWithContext(ctx, data, "user.name")
+fmt.Println(value, err)
 ```
 
 ### Parsing
@@ -184,13 +195,19 @@ value, err := json.GetWithContext(ctx, data, "user.name")
 ```go
 // Parse JSON to any (uses default processor)
 data, err := json.ParseAny(jsonStr)
+if err != nil {
+    // handle error
+}
 
 // Parse JSON into typed target
 var user User
-err = json.Parse(jsonStr, &user)
+if err := json.Parse(jsonStr, &user); err != nil {
+    // handle error
+}
+fmt.Println(user, data)
 
 // With configuration
-data, err = json.ParseAny(jsonStr, json.SecurityConfig())
+data, _ = json.ParseAny(jsonStr, json.SecurityConfig())
 ```
 
 ### Data Modification
@@ -199,91 +216,104 @@ data, err = json.ParseAny(jsonStr, json.SecurityConfig())
 // Basic set - returns modified JSON on success, original data on failure
 result, err := json.Set(data, "user.name", "Bob")
 
-// Auto-create paths with config
-cfg := json.DefaultConfig()
-cfg.CreatePaths = true
-result, err := json.Set(data, "user.profile.level", "gold", cfg)
+// The default config auto-creates missing intermediate paths
+// (DefaultConfig sets CreatePaths: true):
+result, err = json.Set(data, "user.profile.level", "gold")
+
+// To require existing paths, disable creation for that call:
+_, err = json.Set(data, "user.profile.level", "gold", json.Config{CreatePaths: false})
+// -> error: property 'profile' not found
+
+// SetCreate forces path creation on, regardless of config:
+result, err = json.SetCreate(data, "user.profile.level", "gold")
 
 // Append to array
-result, _ := json.Set(data, "user.tags[+]", "new-tag")
+result, err = json.Set(data, "user.tags[+]", "new-tag")
 
 // Batch set
-result, _ := json.SetMultiple(data, map[string]any{
+result, err = json.SetMultiple(data, map[string]any{
     "user.name": "Bob",
     "user.age":  30,
 })
-
-// Delete
-result, err := json.Delete(data, "user.temp")
-
-// Delete with null cleanup
-result, err = json.DeleteClean(data, "user.temp")
-
-// Set with auto-create (creates intermediate paths)
-result, err = json.SetCreate(data, "user.profile.level", "gold")
 
 // Batch set with auto-create
 result, err = json.SetMultipleCreate(data, map[string]any{
     "user.profile.level": "gold",
     "user.profile.badge": "star",
 })
+
+// Delete
+result, err = json.Delete(data, "user.temp")
+
+// Delete with cleanup of leftover nulls and empty arrays
+result, err = json.DeleteClean(data, "user.temp")
+
+fmt.Println(result, err)
 ```
 
 ### Encoding and Formatting
 
 ```go
 // Standard encoding (byte-compatible output for typical values)
-bytes, _ := json.Marshal(data)
-json.Unmarshal(bytes, &target)
-bytes, _ := json.MarshalIndent(data, "", "  ")
+b, _ := json.Marshal(data)
+err := json.Unmarshal(b, &target) // drop-in signature
+if err != nil {
+    // handle error
+}
+prettyBytes, _ := json.MarshalIndent(data, "", "  ")
 
-// Quick formatting
-pretty, _ := json.Prettify(jsonStr)       // pretty print
+// Quick formatting of a JSON string
+pretty, _ := json.Prettify(jsonStr)
 
-// Compact/minify using encoding/json compatible buffer API
+// Compact via the encoding/json-compatible buffer API
 var buf bytes.Buffer
-json.Compact(&buf, []byte(jsonStr))
-compact := buf.String()
+if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
+    // handle error
+}
 
 // Or the string-in/string-out form (compact a JSON string directly)
-compact, _ = json.CompactString(jsonStr)
+compact, _ := json.CompactString(jsonStr)
 
-// Encoding with config — Encode is the canonical string-returning encoder
+// Encode is the canonical string-returning encoder
 // (EncodeWithConfig is a deprecated alias kept for compatibility)
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
-result, _ := json.Encode(data, cfg)
+encoded, _ := json.Encode(data, cfg)
 
-// Preset configs
-result, _ = json.Encode(data, json.PrettyConfig())
-
-// Quick pretty encoding
-result, _ = json.EncodePretty(data)
+// Preset config / quick pretty encoding
+encoded, _ = json.Encode(data, json.PrettyConfig())
+encoded, _ = json.EncodePretty(data)
 
 // Validate with configuration
 valid, err := json.ValidWithConfig(jsonStr, json.SecurityConfig())
+fmt.Println(string(prettyBytes), pretty, compact, encoded, valid, err)
 ```
 
 ### File Operations
 
 ```go
 // Load and save (package-level functions)
-jsonStr, _ := json.LoadFromFile("data.json")
-json.SaveToFile("output.json", data, json.PrettyConfig())
+jsonStr, err := json.LoadFromFile("data.json")
+if err != nil {
+    // handle error
+}
+if err := json.SaveToFile("output.json", data, json.PrettyConfig()); err != nil {
+    // handle error
+}
 
 // Load from reader (with size limiting)
-jsonStr, _ = json.LoadFromReader(reader)
+jsonStr, err = json.LoadFromReader(reader)
 
 // Struct/Map serialization
-json.MarshalToFile("user.json", user)
-json.UnmarshalFromFile("user.json", &user)
+err = json.MarshalToFile("user.json", user)
+err = json.UnmarshalFromFile("user.json", &user)
 
 // Write to any io.Writer
-json.SaveToWriter(writer, data, cfg)
+err = json.SaveToWriter(writer, data, json.DefaultConfig())
 
 // File iteration (process without loading entire file)
-err := json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
+err = json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
     fmt.Println(item.GetString("name"))
     return nil
 })
@@ -296,15 +326,16 @@ err = json.ForeachFileChunked("large.json", 100, func(chunk []*json.IterableValu
 // Processor-based file operations with full config support
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
-jsonStr, _ = processor.LoadFromFile("data.json")
-_ = processor.SaveToFile("output.json", data, json.PrettyConfig())
+jsonStr, err = processor.LoadFromFile("data.json")
+err = processor.SaveToFile("output.json", data, json.PrettyConfig())
+fmt.Println(jsonStr, err)
 ```
 
 ### JSON Utilities
 
 ```go
 // Compare two JSON strings
-equal, _  := json.CompareJSON(json1, json2)
+equal, _ := json.CompareJSON(json1, json2)
 
 // Union merge (default) - combines all keys
 merged, _ := json.MergeJSON(json1, json2)
@@ -320,6 +351,7 @@ merged, _ = json.MergeJSON(json1, json2, cfg)
 
 // Merge multiple JSON objects
 merged, _ = json.MergeMany([]string{json1, json2, json3})
+fmt.Println(equal, merged)
 ```
 
 ---
@@ -329,13 +361,18 @@ merged, _ = json.MergeMany([]string{json1, json2, json3})
 ### Custom Configuration
 
 ```go
-cfg := json.DefaultConfig()     // start from safe defaults
-cfg.EnableCache = true
+cfg := json.DefaultConfig() // start from the defaults (a fresh copy each call)
+
+// Cache (enabled by default: 128 entries, 5-minute TTL)
 cfg.MaxCacheSize = 256
 cfg.CacheTTL = 5 * time.Minute
+
+// Concurrency
 cfg.MaxConcurrency = 50
-cfg.CreatePaths = true          // auto-create paths on Set
-cfg.CleanupNulls = true         // cleanup nulls after Delete
+
+// Processing toggles
+cfg.CreatePaths = true  // Set creates missing intermediate paths (default)
+cfg.CleanupNulls = true // Delete removes leftover nulls (default false)
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -344,19 +381,26 @@ if err != nil {
 defer processor.Close()
 
 // Use processor methods
-result, _ := processor.Get(jsonStr, "user.name")
+result, err := processor.Get(jsonStr, "user.name")
 stats := processor.GetStats()
 health := processor.GetHealthStatus()
 processor.ClearCache()
+fmt.Println(result, stats.OperationCount, health.Healthy)
 ```
 
 ### Preset Configurations
 
 ```go
 // Choose a preset based on your use case:
-cfg := json.DefaultConfig()   // balanced defaults
+cfg := json.DefaultConfig()      // balanced defaults
 // cfg := json.SecurityConfig()  // for untrusted input
 // cfg := json.PrettyConfig()    // for pretty output
+
+processor, err := json.New(cfg)
+if err != nil {
+    // handle configuration error
+}
+defer processor.Close()
 ```
 
 ---
@@ -382,7 +426,7 @@ data := `{
 
 // Extract only "city" and "zip" into a new object (country and street are dropped)
 subset, _ := json.Get(data, "address{city,zip}")
-// subset -> map[string]any{"city": "Metro City", "zip": "12345"}
+fmt.Println(subset) // map[city:Metro City zip:12345]
 
 // GetObject / GetTyped are the typed getters for the resulting map:
 addr := json.GetObject(data, "address{city,zip}")
@@ -397,7 +441,8 @@ arr := `{"users":[
     {"id":2,"name":"Bob","email":"b@x.com"}
 ]}`
 names, _ := json.Get(arr, "users{id,name}")
-// names -> [{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
+fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
+// as JSON: [{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
 ```
 
 > **Note** — multi-field extraction returns an *object* (`map[string]any`), so prefer
@@ -441,17 +486,19 @@ err = json.ForeachWithError(data, "users", func(key any, item *json.IterableValu
 })
 
 // Iterator control (break / continue)
-_ = json.ForeachWithPathAndControl(data, "users", func(key any, value any) json.IteratorControl {
+err = json.ForeachWithPathAndControl(data, "users", func(key any, value any) json.IteratorControl {
     if key.(int) > 5 {
         return json.IteratorBreak
     }
     return json.IteratorNormal
 })
 
-// Iterate and return original JSON string
+// Iterate and return the resulting JSON. Mutations made through
+// item.GetData() (a reference into a working copy) are reflected in the result.
 result, err := json.ForeachReturn(data, func(key any, item *json.IterableValue) {
-    // iterate over all elements; original JSON string is returned unchanged
+    // inspect or mutate items
 })
+fmt.Println(result, err)
 ```
 
 ### Batch Operations
@@ -465,22 +512,37 @@ operations := []json.BatchOperation{
     {Type: "delete", JSONStr: data, Path: "user.temp"},
 }
 results, err := json.ProcessBatch(operations)
+if err != nil {
+    // handle batch-level error
+}
+for _, r := range results {
+    fmt.Println(r.ID, r.Result, r.Error)
+}
 ```
 
 ### Schema Validation
 
+> **Note**: build schemas with `json.NewSchema(json.SchemaConfig{...})`. The six
+> range constraints (`MinLength`, `MaxLength`, `Minimum`, `Maximum`, `MinItems`,
+> `MaxItems`) are gated by internal flags that only `NewSchema` sets — a
+> hand-written `&json.Schema{...}` literal silently ignores them (see
+> docs/QUICK_REFERENCE.md).
+
 ```go
-schema := &json.Schema{
+minLen, maxLen := 1, 100
+zero, maxAge := 0.0, 150.0
+schema := json.NewSchema(json.SchemaConfig{
     Type:     "object",
     Required: []string{"name", "email"},
     Properties: map[string]*json.Schema{
-        "name":  {Type: "string", MinLength: 1, MaxLength: 100},
-        "email": {Type: "string", Format: "email"},
-        "age":   {Type: "integer", Minimum: 0, Maximum: 150},
+        "name":  json.NewSchema(json.SchemaConfig{Type: "string", MinLength: &minLen, MaxLength: &maxLen}),
+        "email": json.NewSchema(json.SchemaConfig{Type: "string"}),
+        "age":   json.NewSchema(json.SchemaConfig{Type: "integer", Minimum: &zero, Maximum: &maxAge}),
     },
-}
+})
 
 validationErrors, err := json.ValidateSchema(jsonStr, schema)
+fmt.Printf("%d violations: %v\n", len(validationErrors), err)
 ```
 
 ### PreParse and CompiledPath
@@ -491,13 +553,15 @@ defer processor.Close()
 
 // Pre-parse once, query many times (avoids re-parsing)
 parsed, _ := processor.PreParse(jsonStr)
-name, _    := processor.GetFromParsed(parsed, "user.name")
-age, _     := processor.GetFromParsed(parsed, "user.age")
+name, _ := processor.GetFromParsed(parsed, "user.name")
+age, _ := processor.GetFromParsed(parsed, "user.age")
 updated, _ := processor.SetFromParsed(parsed, "user.age", 30)
+_ = updated // new *ParsedJSON; the original is left unchanged
 
 // Compile a path for fast repeated access
 compiled, _ := processor.CompilePath("user.profile.settings.theme")
-value, _    := processor.GetCompiled(jsonStr, compiled)
+value, _ := processor.GetCompiled(jsonStr, compiled)
+fmt.Println(name, age, value)
 ```
 
 ### Encode Utilities
@@ -507,19 +571,22 @@ value, _    := processor.GetCompiled(jsonStr, compiled)
 streamJSON, _ := json.EncodeStream(users, json.PrettyConfig())
 
 // EncodeBatch - encode key-value pairs as JSON object
-batchJSON, _ := json.EncodeBatch(pairs, cfg)
+batchJSON, _ := json.EncodeBatch(pairs, json.DefaultConfig())
 
 // EncodeFields - encode only specific fields (filter sensitive data)
-fieldsJSON, _ := json.EncodeFields(user, []string{"id", "name", "email"}, cfg)
+fieldsJSON, _ := json.EncodeFields(user, []string{"id", "name", "email"}, json.DefaultConfig())
+fmt.Println(streamJSON, batchJSON, fieldsJSON)
 ```
 
 ### JSONL Processing
 
 ```go
 // Convert between JSON array and JSONL
-jsonlData, _    := json.ToJSONL(records)          // []any -> JSONL bytes
-jsonlString, _  := json.ToJSONLString(records)    // []any -> JSONL string
-records, _      := json.ParseJSONL(jsonlData)     // JSONL bytes -> []any
+jsonlData, _ := json.ToJSONL(records)      // []any -> JSONL bytes
+records2, _ := json.ParseJSONL(jsonlData)  // JSONL bytes -> []any
+
+// []any -> JSONL string
+jsonlString, _ := json.ToJSONLString(records)
 
 // Stream JSONL from reader
 processor, _ := json.New(json.DefaultConfig())
@@ -531,9 +598,9 @@ err := processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue)
 
 // JSONL writer
 writer := json.NewJSONLWriter(bufWriter)
-writer.Write(record1)
-writer.Write(record2)
-writer.WriteAll(records)
+_ = writer.Write(record1)
+_ = writer.Write(record2)
+_ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
 // NDJSON file processing (StreamJSONLFile — NDJSONProcessor is deprecated)
@@ -544,27 +611,28 @@ err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableV
     return nil
 })
 
-// JSONL filter, map, reduce (available as package-level functions too)
+// JSONL filter, map, reduce (Processor methods exist for each).
+// Each helper reads the reader to EOF — use a fresh reader per call.
 filtered, _ := json.FilterJSONL(reader, func(item *json.IterableValue) bool {
     return item.GetBool("active")
 })
-mapped, _   := json.MapJSONL(reader, func(lineNum int, item *json.IterableValue) (any, error) {
+mapped, _ := json.MapJSONL(reader, func(lineNum int, item *json.IterableValue) (any, error) {
     return map[string]any{"id": item.GetString("id")}, nil
 })
-result, _   := json.ReduceJSONL(reader, 0, func(acc any, item *json.IterableValue) any {
-    count := item.GetInt("count")
-    return acc.(int) + count
+total, _ := json.ReduceJSONL(reader, 0, func(acc any, item *json.IterableValue) any {
+    return acc.(int) + item.GetInt("count")
 })
 
 // Additional JSONL utilities
-items, _    := json.CollectJSONL(reader)       // collect all items
-first, _, _ := json.FirstJSONL(reader, func(item *json.IterableValue) bool {
-    return item.GetBool("target")              // find first matching item
+items, _ := json.CollectJSONL(reader) // collect all items
+first, found, _ := json.FirstJSONL(reader, func(item *json.IterableValue) bool {
+    return item.GetBool("target") // find first matching item
 })
 err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) error {
     fmt.Printf("Line %d: %s\n", lineNum, item.GetString("id"))
     return nil
 })
+fmt.Println(records2, jsonlString, stats, filtered, mapped, total, items, first, found, err)
 ```
 
 ### Streaming Iterators
@@ -574,20 +642,23 @@ err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) erro
 reader := strings.NewReader(largeJSONArray)
 iter := json.NewStreamIterator(reader)
 for iter.Next() {
-    item := iter.Value()
-    // process item
+    _ = iter.Value() // replace with your processing
+}
+if err := iter.Err(); err != nil {
+    // handle iteration error
 }
 
 // Stream JSON objects (key-value pairs)
 objIter := json.NewStreamObjectIterator(reader)
 for objIter.Next() {
-    key, value := objIter.Key(), objIter.Value()
+    fmt.Printf("%s -> %v\n", objIter.Key(), objIter.Value())
 }
 
 // Batch processing with in-memory data
 batchIter := json.NewBatchIterator(items, json.DefaultConfig())
 for batchIter.HasNext() {
     batch := batchIter.NextBatch()
+    fmt.Printf("processing %d items\n", len(batch))
 }
 ```
 
@@ -597,6 +668,7 @@ for batchIter.HasNext() {
 // ParallelIterator - parallel processing with worker pool
 items := []any{"a", "b", "c", "d"}
 iter := json.NewParallelIterator(items)
+defer iter.Close()
 
 // Process items in parallel
 err := iter.ForEach(func(idx int, item any) error {
@@ -617,6 +689,7 @@ err = processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.Iter
     // Process item with 4 parallel workers
     return nil
 })
+fmt.Println(err)
 ```
 
 ### Hooks
@@ -650,8 +723,8 @@ processor.AddHook(json.ErrorHook(func(ctx json.HookContext, err error) error {
     return err // return original or transformed error
 }))
 
-// Custom hook using HookFunc
-processor.AddHook(json.HookFunc{
+// Custom hook using HookFunc (methods are on the pointer, so take the address)
+processor.AddHook(&json.HookFunc{
     BeforeFn: func(ctx json.HookContext) error {
         fmt.Printf("before: %s %s\n", ctx.Operation, ctx.Path)
         return nil
@@ -661,6 +734,12 @@ processor.AddHook(json.HookFunc{
         return result, err
     },
 })
+
+// Hooks can also be baked into a Config before creating the processor:
+cfg := json.DefaultConfig()
+cfg.AddHook(json.LoggingHook(slog.Default()))
+hookProcessor, _ := json.New(cfg)
+defer hookProcessor.Close()
 ```
 
 ---
@@ -680,7 +759,7 @@ apiResponse := `{
 
 // Quick extraction
 status := json.GetString(apiResponse, "status")
-total  := json.GetInt(apiResponse, "data.pagination.total")
+total := json.GetInt(apiResponse, "data.pagination.total")
 
 // Extract all user names
 names, _ := json.Get(apiResponse, "data.users{name}")
@@ -693,6 +772,8 @@ permissions, _ := json.Get(apiResponse, "data.users{flat:permissions}")
 // JSON Pointer access
 name, _ := json.Get(apiResponse, "/data/users/0/name")
 // Result: "Alice"
+
+fmt.Println(status, total, names, permissions, name)
 ```
 
 ### Configuration Management
@@ -704,15 +785,17 @@ config := `{
 }`
 
 // Type-safe with defaults
-dbHost        := json.GetString(config, "database.host", "localhost")
-dbPort        := json.GetInt(config, "database.port", 5432)
-cacheEnabled  := json.GetBool(config, "cache.enabled", false)
+dbHost := json.GetString(config, "database.host", "localhost")
+dbPort := json.GetInt(config, "database.port", 5432)
+cacheEnabled := json.GetBool(config, "cache.enabled", false)
 
 // Dynamic update
 updated, _ := json.SetMultiple(config, map[string]any{
     "database.host": "prod-db.example.com",
     "cache.ttl":     3600,
 })
+fmt.Println(dbHost, dbPort, cacheEnabled)
+fmt.Println(updated) // {"cache":{"enabled":true,"ttl":3600},"database":{"host":"prod-db.example.com","port":5432}}
 ```
 
 ### Multi-Source Data Merge
@@ -720,12 +803,12 @@ updated, _ := json.SetMultiple(config, map[string]any{
 ```go
 // Merge configs from multiple sources
 defaults := `{"timeout": 30, "retries": 3, "debug": false}`
-file     := `{"timeout": 60, "debug": true}`
-env      := `{"retries": 5}`
+file := `{"timeout": 60, "debug": true}`
+env := `{"retries": 5}`
 
 // Union merge (default behavior)
 merged, _ := json.MergeMany([]string{defaults, file, env})
-// Result: {"timeout": 60, "retries": 5, "debug": true}
+fmt.Println(merged) // {"debug":true,"retries":5,"timeout":60}
 ```
 
 ---
@@ -746,13 +829,17 @@ json.ClearCache()
 
 // Cache warmup - preload paths for faster access
 paths := []string{"user.name", "user.age", "user.profile"}
-result, _ := json.WarmupCache(jsonStr, paths)
+warmup, err := json.WarmupCache(jsonStr, paths)
+if err != nil {
+    // handle error
+}
+fmt.Printf("warmed %d/%d paths\n", warmup.Successful, warmup.TotalPaths)
 
 // Processor-level monitoring
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
-stats := processor.GetStats()
-health := processor.GetHealthStatus()
+stats = processor.GetStats()
+health = processor.GetHealthStatus()
 processor.ClearCache()
 ```
 
@@ -803,12 +890,12 @@ See [Compatibility Guide](docs/COMPATIBILITY.md) for full details.
 ```go
 // For handling untrusted JSON input
 secureConfig := json.SecurityConfig()
-// Features:
-// - Full security scanning enabled
-// - Conservative size limits (max 10MB)
-// - Strict mode validation
-// - Prototype pollution protection
-// - Path traversal protection
+// Compared to DefaultConfig:
+// - MaxJSONSize capped at 10 MB (default: 100 MB)
+// - Nesting depth capped at 30 (default: 200)
+// - MaxObjectKeys / MaxArrayElements capped at 5,000 (default: 100,000)
+// - FullSecurityScan: full-payload pattern scan instead of sampled sections
+// - Cache tuned for repeated validation: 256 entries / 3-minute TTL
 
 processor, _ := json.New(secureConfig)
 defer processor.Close()
@@ -817,10 +904,12 @@ defer processor.Close()
 ### Security Utilities
 
 ```go
-// Register custom dangerous patterns
+// Register a custom dangerous pattern.
+// Patterns are matched as case-insensitive substrings (not regexes) and
+// take effect globally, including for already-created processors.
 json.RegisterDangerousPattern(json.DangerousPattern{
-    Pattern: "eval\\(",
-    Name:    "eval-injection",
+    Pattern: "DROP TABLE",
+    Name:    "sql-drop-table",
     Level:   json.PatternLevelCritical,
 })
 
@@ -828,15 +917,19 @@ json.RegisterDangerousPattern(json.DangerousPattern{
 patterns := json.ListDangerousPatterns()
 
 // Safe error reporting (no internal details leaked)
+_, err := json.Get(`{"ok":true}`, "missing.path")
 safeMsg := json.SafeError(err)
 
 // Redact sensitive paths in logs
 redacted := json.RedactedPath("user.password")
+fmt.Println(len(patterns), safeMsg, redacted)
 ```
 
 ### Error Handling
 
 ```go
+_, err := json.Get(`not json`, ".") // any error returned by this package
+
 // Sentinel errors for programmatic checks
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
@@ -894,6 +987,7 @@ go vet -tags example ./examples/...
 - **[Security Guide](docs/SECURITY.md)** - Security best practices
 - **[Quick Reference](docs/QUICK_REFERENCE.md)** - Common patterns at a glance
 - **[Compatibility](docs/COMPATIBILITY.md)** - encoding/json compatibility details
+- **[Migration Guide](docs/MIGRATION.md)** - pre-refactor → current API mapping, deprecated symbols, phased plan
 - **[pkg.go.dev](https://pkg.go.dev/github.com/cybergodev/json)** - GoDoc
 
 ---

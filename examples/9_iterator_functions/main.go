@@ -14,9 +14,9 @@ import (
 // Learn about different iteration patterns and the IterableValue API.
 //
 // Topics covered:
-// - Foreach for simple iteration
+// - ForeachWithError for simple iteration (the void Foreach is avoided)
 // - ForeachWithPath for targeted iteration
-// - ForeachNested for recursive iteration
+// - ForeachNestedWithError for recursive iteration
 // - IterableValue API methods
 // - IteratorControl for flow control
 // - Mutation with ForeachReturn

@@ -166,15 +166,16 @@ func mergeObjectsIntersection(baseMap, overrideMap map[string]any, mode MergeMod
 	minLen := min(len(baseMap), len(overrideMap))
 	result := make(map[string]any, minLen)
 
-	// Only include keys that exist in both
+	// Only include keys that exist in both. AD-002 (M7): the old `merged != nil`
+	// filter dropped legitimate JSON nulls — in intersection mode
+	// deepMergeWithMode returns the override verbatim for leaf pairs, so
+	// {"a":null} ∩ {"a":null} produced {} instead of {"a":null}. The nil
+	// exclusion sentinel belongs to MergeDifference (which signals exclusion by
+	// returning nil); intersection includes by key existence, so whatever
+	// deepMergeWithMode returns is stored as-is.
 	for key, baseValue := range baseMap {
 		if overrideValue, exists := overrideMap[key]; exists {
-			// Key exists in both - recursively merge
-			merged := deepMergeWithMode(baseValue, overrideValue, mode, depth+1, visited)
-			// Only include non-nil results (nil means excluded by difference at deeper level)
-			if merged != nil {
-				result[key] = merged
-			}
+			result[key] = deepMergeWithMode(baseValue, overrideValue, mode, depth+1, visited)
 		}
 	}
 
@@ -196,8 +197,13 @@ func mergeObjectsDifference(baseMap, overrideMap map[string]any, mode MergeMode,
 			overrideNested, overrideIsNested := overrideValue.(map[string]any)
 
 			if baseIsNested && overrideIsNested {
-				// Both are objects - recursively compute difference
-				diff := mergeObjectsDifference(baseNested, overrideNested, mode, depth+1, visited)
+				// AD-002 M5: dispatch through mergeObjects — the previous
+				// direct self-recursion skipped the visited-set cycle guard,
+				// so a self-referential map under MergeDifference overflowed
+				// the stack (union/intersection nested merges all route
+				// through mergeObjects and were protected). Same computation,
+				// plus the cycle guard every other mode has.
+				diff := mergeObjects(baseNested, overrideNested, mode, depth+1, visited)
 				// Only include if difference is not empty
 				if len(diff) > 0 {
 					result[key] = diff
@@ -407,25 +413,6 @@ func IsSlicePath(path string) bool {
 	return strings.Contains(path, "[") && strings.Contains(path, ":") && strings.Contains(path, "]")
 }
 
-// IsJSONArray checks if data is a JSON array ([]any)
-func IsJSONArray(data any) bool {
-	_, ok := data.([]any)
-	return ok
-}
-
-// IsJSONPrimitive checks if data is a JSON primitive type
-func IsJSONPrimitive(data any) bool {
-	switch data.(type) {
-	case string, bool, nil,
-		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
-		float32, float64:
-		return true
-	default:
-		return false
-	}
-}
-
 // IndexIgnoreCase finds a pattern in s case-insensitively without allocation
 // This is a shared utility function used by multiple packages for security pattern matching
 // PERFORMANCE: Optimized with reduced branching and batch processing
@@ -540,6 +527,9 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 
 // CleanupNullValues recursively removes null values and empty containers from JSON data.
 // When compactArrays is true, null elements are also removed from arrays.
+// AD-002 (m11, disclosure): empty STRING values are removed too — the
+// IsNilOrEmpty filter treats "" as empty. User-visible via
+// Processor.Delete's CleanupNulls option.
 // PERFORMANCE: Pre-allocates result containers with capacity hints
 func CleanupNullValues(data any, compactArrays bool) any {
 	switch v := data.(type) {

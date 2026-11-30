@@ -141,30 +141,6 @@ func FuzzParsePath(f *testing.F) {
 		_ = segments
 	})
 }
-
-// FuzzNeedsPathPreprocessing tests NeedsPathPreprocessing
-func FuzzNeedsPathPreprocessing(f *testing.F) {
-	seeds := []string{
-		"name",
-		"user[0]",
-		"data{key}",
-		"",
-		"a.b.c",
-		"[[[",
-		"{{{",
-	}
-
-	for _, seed := range seeds {
-		f.Add(seed)
-	}
-
-	f.Fuzz(func(t *testing.T, input string) {
-		result := NeedsPathPreprocessing(input)
-		_ = result
-	})
-}
-
-// FuzzIsComplexPath tests IsComplexPath
 func FuzzIsComplexPath(f *testing.F) {
 	seeds := []string{
 		"name",

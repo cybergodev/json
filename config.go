@@ -5,6 +5,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/cybergodev/json/internal"
@@ -25,9 +26,11 @@ const (
 	// Adjust via Config.MaxNestingDepthSecurity if needed.
 	DefaultMaxNestingDepth = 200
 
-	// DefaultMaxPathDepth is the maximum allowed path depth (50).
-	// Limits the number of segments in a path like "a.b.c.d...".
-	// Adjust via Config.MaxPathDepth if needed.
+	// DefaultMaxPathDepth is the seed value for Config.MaxPathDepth (50).
+	//
+	// Deprecated: the config field it seeds is dead (AD-002 M15) — path
+	// length/depth are enforced by fixed internal limits (MaxPathLength,
+	// MaxPathParseDepth), so adjusting Config.MaxPathDepth has no effect.
 	DefaultMaxPathDepth = 50
 
 	// DefaultMaxDepth is the default JSON encoding/decoding nesting depth (100).
@@ -47,8 +50,12 @@ const (
 	// Adjust via Config.MaxConcurrency for high-throughput scenarios.
 	DefaultMaxConcurrency = 50
 
-	// DefaultMaxSecuritySize is the maximum size for security validation (10MB).
-	// JSON documents larger than this use sampling-based security checks.
+	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize
+	// (10MB).
+	//
+	// Deprecated: the config field it seeds is dead (AD-002 M15) — the rolling
+	// window scan covers 100% of documents at any size, so the historical
+	// "sampling above this size" behavior no longer exists.
 	DefaultMaxSecuritySize = 10 * 1024 * 1024
 
 	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000).
@@ -265,6 +272,11 @@ type ConfigWarning struct {
 // modifications made. This is useful for debugging configuration issues or
 // informing users about automatic adjustments.
 //
+// D-005 Phase 3: the acceptance-limit fields (MaxJSONSize, MaxObjectKeys,
+// MaxArrayElements, MaxBatchSize, MaxNestingDepthSecurity) treat 0 as
+// "unset → default"; other size/buffer knobs keep the clamp-to-minimum
+// semantics. See docs/MIGRATION.md §5.
+//
 // Example:
 //
 //	cfg := json.DefaultConfig()
@@ -329,10 +341,63 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		}
 	}
 
-	// Size and depth limits
-	checkInt64Clamp(&c.MaxJSONSize, 1024*1024, 100*1024*1024, "MaxJSONSize")
+	// D-005 Phase 3 (option A): helpers for the live ACCEPTANCE LIMIT fields.
+	// Zero (unset) resolves to the default — mirroring the M4 MaxConcurrency
+	// precedent — so a partially-filled Config no longer imposes surprising
+	// minimums (e.g. a 1MB input cap). Explicit positive values are kept
+	// as-is, including tight limits well below the default; only
+	// above-maximum values still down-clamp (unchanged).
+	checkInt64Default := func(ptr *int64, defaultVal, maxVal int64, fieldName string) {
+		original := *ptr
+		switch {
+		case original <= 0:
+			*ptr = defaultVal
+			warnings = append(warnings, ConfigWarning{
+				Field:    fieldName,
+				OldValue: original,
+				NewValue: defaultVal,
+				Reason:   "value was unset or invalid, set to default",
+			})
+		case original > maxVal:
+			*ptr = maxVal
+			warnings = append(warnings, ConfigWarning{
+				Field:    fieldName,
+				OldValue: original,
+				NewValue: maxVal,
+				Reason:   "value exceeded maximum",
+			})
+		}
+	}
+
+	checkIntDefault := func(ptr *int, defaultVal, maxVal int, fieldName string) {
+		original := *ptr
+		switch {
+		case original <= 0:
+			*ptr = defaultVal
+			warnings = append(warnings, ConfigWarning{
+				Field:    fieldName,
+				OldValue: original,
+				NewValue: defaultVal,
+				Reason:   "value was unset or invalid, set to default",
+			})
+		case original > maxVal:
+			*ptr = maxVal
+			warnings = append(warnings, ConfigWarning{
+				Field:    fieldName,
+				OldValue: original,
+				NewValue: maxVal,
+				Reason:   "value exceeded maximum",
+			})
+		}
+	}
+
+	// Size and depth limits. D-005 Phase 3 (option A): the five LIVE acceptance
+	// limits treat 0 (unset) as "use the default"; buffer knobs below keep the
+	// minimum-clamp (smaller is safer for resources). MaxPathDepth is a dead
+	// field (AD-002 M15) — its clamp is retained only for v1 field stability.
+	checkInt64Default(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize")
 	checkIntClamp(&c.MaxPathDepth, 10, 200, "MaxPathDepth")
-	checkIntClamp(&c.MaxNestingDepthSecurity, 10, 200, "MaxNestingDepthSecurity")
+	checkIntDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity")
 
 	// D-002/R8 (M4): MaxConcurrency <= 0 means "use the default (50)", not the
 	// minimum (1). The old <=0→1 clamp made any partially-filled Config
@@ -379,8 +444,8 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	// Security limits
-	checkIntClamp(&c.MaxObjectKeys, 100, 100000, "MaxObjectKeys")
-	checkIntClamp(&c.MaxArrayElements, 100, 100000, "MaxArrayElements")
+	checkIntDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, 100000, "MaxObjectKeys")
+	checkIntDefault(&c.MaxArrayElements, DefaultMaxArrayElements, 100000, "MaxArrayElements")
 	checkInt64Clamp(&c.MaxSecurityValidationSize, 1024*1024, 100*1024*1024, "MaxSecurityValidationSize")
 
 	// Cache settings
@@ -441,7 +506,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	// Batch size limits
-	checkIntClamp(&c.MaxBatchSize, 10, 10000, "MaxBatchSize")
+	checkIntDefault(&c.MaxBatchSize, DefaultMaxBatchSize, 10000, "MaxBatchSize")
 
 	// Large file processing limits
 	checkInt64Clamp(&c.ChunkSize, 64*1024, 100*1024*1024, "ChunkSize")
@@ -504,6 +569,36 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.SaveFileMode &= 0777
 	}
 
+	// CustomEscapes (AD-002 M19): the escape text is written verbatim into a
+	// quoted JSON string, so a mapping whose KEY is '"' or '\' (or a control
+	// rune), or whose VALUE contains '"', can silently produce invalid JSON —
+	// the encoder's own well-formedness floor forbids exactly these. Drop
+	// such entries with a warning (clamp-and-warn, like SaveFileMode above)
+	// rather than erroring; escapeRune keeps a second hard guard.
+	if len(c.CustomEscapes) > 0 {
+		cleaned := make(map[rune]string, len(c.CustomEscapes))
+		for r, replacement := range c.CustomEscapes {
+			if r < 0x20 || r == '"' || r == '\\' {
+				warnings = append(warnings, ConfigWarning{
+					Field:    "CustomEscapes",
+					OldValue: string(r),
+					Reason:   "escaping the quote, backslash or a control rune would break JSON string structure; entry dropped",
+				})
+				continue
+			}
+			if strings.ContainsRune(replacement, '"') {
+				warnings = append(warnings, ConfigWarning{
+					Field:    "CustomEscapes",
+					OldValue: string(r) + " => " + replacement,
+					Reason:   `escape text containing '"' would terminate the JSON string; entry dropped`,
+				})
+				continue
+			}
+			cleaned[r] = replacement
+		}
+		c.CustomEscapes = cleaned
+	}
+
 	return warnings
 }
 
@@ -536,7 +631,9 @@ func SecurityConfig() Config {
 	config.MaxObjectKeys = 5000
 	config.MaxArrayElements = 5000
 	config.MaxJSONSize = 10 * 1024 * 1024 // 10MB max payload
-	config.MaxPathDepth = 30
+	// MaxPathDepth is deliberately NOT set here: the field is dead (AD-002 M15
+	// — path length/depth are fixed internal limits), so a preset value would
+	// only mislead readers into thinking it tightens anything.
 	// Security features enabled
 	config.FullSecurityScan = true
 	config.StrictMode = true

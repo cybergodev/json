@@ -350,6 +350,41 @@ func generateLargeJSON(size int) string {
 	return genLargeJSONBytes(size)
 }
 
+// TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the
+// path-traversal checks (file.go). Moved here from coverage_test.go in the
+// FIX-001 consolidation.
+func TestHasPrefixIgnoreCase(t *testing.T) {
+	tests := []struct {
+		s, prefix string
+		expected  bool
+	}{
+		{"Hello", "He", true},
+		{"Hello", "he", true},
+		{"HELLO", "he", true},
+		{"hello", "HE", true},
+		{"Hello", "World", false},
+		{"Hi", "Hello", false},
+		{"", "", true},
+		{"a", "", true},
+		{"", "a", false},
+		{"ABC", "abc", true},
+		{"abc", "ABC", true},
+		{"AbCdEf", "aBc", true},
+		{"Test123", "TEST", true},
+		{"Test123", "test", true},
+		{"123Test", "123", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.s+"_"+tt.prefix, func(t *testing.T) {
+			result := hasPrefixIgnoreCase(tt.s, tt.prefix)
+			if result != tt.expected {
+				t.Errorf("hasPrefixIgnoreCase(%q, %q) = %v, want %v", tt.s, tt.prefix, result, tt.expected)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // File Security Tests (from file_security_test.go)
 // ============================================================================
@@ -863,6 +898,11 @@ func TestPanicProtectionNilProcessor(t *testing.T) {
 		{name: "SetLogger", call: func(t *testing.T) {
 			p.SetLogger(nil) // no-op on nil receiver; must not panic
 		}},
+		// SEC-003 regression: ClearCache bypasses the checkClosed funnel and
+		// previously dereferenced p.cache directly — nil receiver panicked.
+		{name: "ClearCache", call: func(t *testing.T) {
+			p.ClearCache() // no-op on nil receiver; must not panic
+		}},
 	}
 
 	for _, tt := range tests {
@@ -1012,14 +1052,6 @@ func (panickingPathParser) ParsePath(path string) ([]PathSegment, error) {
 	panic("boom from CustomPathParser")
 }
 
-// panickingValidator implements Validator by panicking, pinning the
-// validationChain recover in interfaces.go.
-type panickingValidator struct{}
-
-func (panickingValidator) Validate(jsonStr string) error {
-	panic("boom from Validator")
-}
-
 // panickingHook implements Hook with a panicking Before, pinning the
 // hookChain.executeBefore recover in interfaces.go.
 type panickingHook struct{}
@@ -1059,11 +1091,6 @@ func TestPanicProtectionExtensionPoints(t *testing.T) {
 
 		_, err = p.Set(`{"a":1}`, "a", 2)
 		sec003AssertPanicked(t, err)
-	})
-
-	t.Run("validationChain", func(t *testing.T) {
-		chain := validationChain{panickingValidator{}}
-		sec003AssertPanicked(t, chain.Validate(`{}`))
 	})
 
 	t.Run("Hook Before via Get", func(t *testing.T) {
@@ -1284,7 +1311,7 @@ func TestSecurity_CustomDangerousPattern(t *testing.T) {
 	}
 }
 
-// TestSecurity_EssentialSizeLimit exercises ValidateJSONInputEssential via
+// TestSecurity_EssentialSizeLimit exercises validateJSONInputEssential via
 // SkipValidation + size limit (security.go).
 func TestSecurity_EssentialSizeLimit(t *testing.T) {
 	cfg := DefaultConfig()
@@ -1685,7 +1712,7 @@ func TestP003StructureLimits(t *testing.T) {
 // clearDangerousPatterns removes all custom patterns from the global registry.
 // Use with caution - this does not affect built-in patterns.
 func clearDangerousPatterns() {
-	globalPatternRegistry.Clear()
+	globalPatternRegistry.clear()
 }
 
 // validateNestingDepth and validateContainerCounts below are the pre-P-003
@@ -2454,4 +2481,217 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ============================================================================
+// Scan-helper bypass tables + pattern registry (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// Security escape helpers (security.go)
+// -----------------------------------------------------------------------------
+
+// TestContainsPercentEncodingBypassTable covers every pattern arm of the
+// percent-encoding traversal detector, including double-encoded forms and
+// benign percent uses.
+func TestContainsPercentEncodingBypassTable(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"", false},
+		{"plain/path", false},
+		{"50%", false},      // trailing percent, no hex
+		{"%20", false},      // space encoding is legal
+		{"%2g", false},      // invalid hex
+		{"%252g", false},    // double-encoded invalid hex
+		{"a%2", false},      // truncated
+		{"%2e", true},       // encoded dot
+		{"x%2E/File", true}, // uppercase encoded slash
+		{"%2fetc%2fpasswd", true},
+		{"%5Cwindows", true}, // encoded backslash (both cases)
+		{"%5cwin", true},
+		{"%00", true},        // null byte
+		{"%252e%252e", true}, // double-encoded dot
+		{"%252F", true},      // double-encoded slash, uppercase
+		{"prefix%252finject", true},
+	}
+	for _, tc := range cases {
+		if got := containsPercentEncodingBypass(tc.input); got != tc.want {
+			t.Errorf("containsPercentEncodingBypass(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+// TestContainsZeroWidthAndOverlong covers the invisible-character and
+// overlong-encoding detectors used by path security. Inputs are built from
+// runes because zero-width characters cannot appear literally in Go source.
+func TestContainsZeroWidthAndOverlong(t *testing.T) {
+	zw := func(r rune) string { return "a" + string(r) + "b" }
+	zeroWidth := []string{
+		zw(0x200B), // zero-width space
+		zw(0x200D), // zero-width joiner
+		zw(0xFEFF), // byte order mark
+		zw(0x00AD), // soft hyphen
+		string(rune(0x2060)) + "join",
+	}
+	for _, s := range zeroWidth {
+		if !containsZeroWidthChars(s) {
+			t.Errorf("containsZeroWidthChars(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "plain", "abc"} {
+		if containsZeroWidthChars(s) {
+			t.Errorf("containsZeroWidthChars(%q) = true, want false", s)
+		}
+	}
+
+	// The detector targets the canonical overlong sequences %c0%af and %c1%9c
+	// (both hex cases); other sequences — even structurally similar ones — pass.
+	overlong := []string{"%c0%af", "%C0%AF", "%c1%9c", "%C1%9C", "x%c0%afy"}
+	for _, s := range overlong {
+		if !containsOverlongEncoding(s) {
+			t.Errorf("containsOverlongEncoding(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "%C1%BF", "%c0%ag", "%e0%80%80", "%c2%80"} {
+		if containsOverlongEncoding(s) {
+			t.Errorf("containsOverlongEncoding(%q) = true, want false", s)
+		}
+	}
+}
+
+// TestUnicodeEscapeDecoding covers decodeJSONUnicodeEscape (BMP, surrogate
+// pairs, lone surrogates, invalid hex) via its safe caller. The backslash is
+// built from a rune so the test source cannot be mangled by editors.
+
+// ============================================================================
+// Pattern registry len/restore (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// Pattern registry Len + restore contract (security.go)
+// -----------------------------------------------------------------------------
+
+// TestPatternRegistryLenAndRestore covers registry.size() and verifies the
+// save/clear/restore cycle used by registry tests leaves defaults intact.
+func TestPatternRegistryLenAndRestore(t *testing.T) {
+	clearDangerousPatterns()
+	if got := globalPatternRegistry.size(); got != 0 {
+		t.Fatalf("after Clear: Len = %d, want 0", got)
+	}
+
+	// The registry starts empty by default (built-ins live in the packaged
+	// dangerousPatterns slice, not the runtime registry), so registering the
+	// defaults is the documented way to repopulate it.
+	for _, p := range getDefaultPatterns() {
+		RegisterDangerousPattern(p)
+	}
+	if got, want := globalPatternRegistry.size(), len(getDefaultPatterns()); got != want || want == 0 {
+		t.Errorf("after restore: Len = %d, want %d (and defaults must be non-empty)", got, want)
+	}
+}
+
+// ============================================================================
+// CONFIG-SCOPED SECURITY REGISTRATION (FIX-001 gap fill)
+// ============================================================================
+
+// TestConfigAddDangerousPattern_Method pins the Config.AddDangerousPattern
+// method form: a processor-scoped pattern rejects documents carrying it on
+// read and encode paths, the same document passes under the default config,
+// and the pattern survives Config.Clone. Nil receivers are safe.
+//
+// Note (disclosed behavior): DangerousPattern.Level is currently metadata
+// only — toInternalPatterns drops it, so every detected pattern rejects
+// identically regardless of level.
+func TestConfigAddDangerousPattern_Method(t *testing.T) {
+	doc := `{"payload":"secret_marker_value"}`
+
+	t.Run("nilReceiverNoPanic", func(t *testing.T) {
+		var c *Config
+		c.AddDangerousPattern(DangerousPattern{Pattern: "x", Name: "n", Level: PatternLevelCritical})
+	})
+
+	t.Run("rejectsGet", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.AddDangerousPattern(DangerousPattern{
+			Pattern: "secret_marker_value",
+			Name:    "FIX-001 method-form probe",
+			Level:   PatternLevelCritical,
+		})
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		if _, err := p.Get(doc, "payload"); err == nil {
+			t.Error("Get must reject a document carrying the scoped pattern")
+		}
+	})
+
+	t.Run("marshalSkipsInputSideScan", func(t *testing.T) {
+		// Disclosed current behavior (not a permanent guarantee): the
+		// dangerous-pattern scanner guards untrusted JSON INPUT. Marshal
+		// receives an in-memory Go value — trusted by construction — so its
+		// encoder output is not pattern-scanned; only size/depth limits apply.
+		cfg := DefaultConfig()
+		cfg.AddDangerousPattern(DangerousPattern{Pattern: "secret_marker_value", Name: "encode-side probe"})
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.Marshal(map[string]any{"v": "has secret_marker_value inside"}); err != nil {
+			t.Errorf("Marshal of a Go value is not pattern-scanned, got: %v", err)
+		}
+	})
+
+	t.Run("survivesConfigClone", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.AddDangerousPattern(DangerousPattern{Pattern: "secret_marker_value", Name: "clone probe"})
+		p, err := New(*cfg.Clone())
+		if err != nil {
+			t.Fatalf("New(clone): %v", err)
+		}
+		defer p.Close()
+		if _, err := p.Get(doc, "payload"); err == nil {
+			t.Error("cloned config must still carry the scoped pattern")
+		}
+	})
+
+	t.Run("defaultConfigPassesSameDoc", func(t *testing.T) {
+		if _, err := Get(doc, "payload"); err != nil {
+			t.Errorf("default config must accept the document: %v", err)
+		}
+	})
+}
+
+// TestConfigAddValidator_InertByContract pins the documented deprecation
+// contract (types.go AddValidator): registered validators are never executed
+// by any public operation — a validator that rejects everything must not
+// change Get/Marshal results. CustomValidators participates only in config
+// hashing/identity (api.go), not in validation. If a validator engine is ever
+// added, update the deprecation note and this pin together.
+func TestConfigAddValidator_InertByContract(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AddValidator(rejectAllValidator{})
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	if got, err := p.Get(`{"a":1}`, "a"); err != nil || got != float64(1) {
+		t.Errorf("Get = (%v, %v), want (1, nil) — validator must be inert", got, err)
+	}
+	b, err := p.Marshal(map[string]any{"k": 1})
+	if err != nil || string(b) != `{"k":1}` {
+		t.Errorf("Marshal = (%s, %v), want ({\"k\":1}, nil) — validator must be inert", b, err)
+	}
+}
+
+// rejectAllValidator always fails, proving AddValidator has no runtime effect.
+type rejectAllValidator struct{}
+
+func (rejectAllValidator) Validate(string) error {
+	return errors.New("reject-all validator must never run")
 }

@@ -58,8 +58,14 @@ func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 // CompiledPath represents a pre-parsed JSON path ready for fast operations
 type CompiledPath struct {
 	segments []PathSegment
-	hash     uint64
 	path     string // Original path for debugging
+	// released guards the pool: Release is idempotent, and a second call must
+	// never Put the same pointer again — two Gets would then hand out ONE
+	// object to two owners (AD-002 C2). Reset to false by the pool consumers
+	// (compilePathUnchecked / cloneCompiledPathLocked) on checkout.
+	released bool
+	// AD-002 (m6): the former hash field was write-only (set at compile,
+	// zeroed in Release, copied on clone — never read anywhere); removed.
 }
 
 // compiledPathPool pools CompiledPath objects to reduce allocations
@@ -81,7 +87,8 @@ func CompilePath(path string) (*CompiledPath, error) {
 	return compilePathUnchecked(path)
 }
 
-// compilePathUnchecked is the shared implementation for CompilePath and CompilePathUnsafe.
+// compilePathUnchecked is CompilePath's shared implementation (the historical
+// CompilePathUnsafe entry point no longer exists).
 func compilePathUnchecked(path string) (*CompiledPath, error) {
 	segments, err := ParsePath(path)
 	if err != nil {
@@ -91,6 +98,7 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 	cp := compiledPathPool.Get().(*CompiledPath)
 	cp.segments = cp.segments[:0]
 	cp.path = path
+	cp.released = false // pooled objects come back with released=true (see Release)
 
 	// Copy segments to avoid external modification
 	if cap(cp.segments) < len(segments) {
@@ -100,19 +108,22 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 	}
 	copy(cp.segments, segments)
 
-	// Compute hash for caching
-	cp.hash = HashStringFNV1a(path)
-
 	return cp, nil
 }
 
 // Release returns the CompiledPath to the pool
-// Do not use the CompiledPath after calling Release
+// Do not use the CompiledPath after calling Release. Release is idempotent:
+// repeat calls are no-ops (AD-002 C2 — the documented "defer cp.Release()"
+// pattern double-releases when Release was also called manually, and the
+// double Put made two pool Gets return the SAME object).
 func (cp *CompiledPath) Release() {
+	if cp.released {
+		return
+	}
 	if cap(cp.segments) <= 32 { // Don't pool very large segment slices
+		cp.released = true
 		cp.segments = cp.segments[:0]
 		cp.path = ""
-		cp.hash = 0
 		compiledPathPool.Put(cp)
 	}
 }
@@ -373,7 +384,14 @@ func (e *CompiledPathError) Is(target error) bool {
 // CompiledPathCache caches compiled paths for reuse
 type CompiledPathCache struct {
 	paths map[string]*CompiledPath
-	order []string // insertion order for FIFO eviction
+	// order is a ring buffer of insertion order for FIFO eviction: head is
+	// the oldest entry's slot, entries occupy [head, head+count) mod max.
+	// SP-001: the previous slice FIFO copied the whole order slice on every
+	// insert-at-capacity (copy(order, order[1:]), ~16KB memmove at max=1000)
+	// — ~13% of cache-churn insertion cost. Ring slots are O(1).
+	order []string
+	head  int
+	count int
 	mu    sync.RWMutex
 	max   int
 }
@@ -385,9 +403,15 @@ var globalCompiledPathCache = NewCompiledPathCache(1000)
 func NewCompiledPathCache(maxSize int) *CompiledPathCache {
 	return &CompiledPathCache{
 		paths: make(map[string]*CompiledPath, maxSize),
-		order: make([]string, 0, maxSize),
+		order: make([]string, max(maxSize, 0)),
 		max:   maxSize,
 	}
+}
+
+// orderTail returns the ring slot where the next insertion goes.
+// Caller must hold c.mu (write).
+func (c *CompiledPathCache) orderTail() int {
+	return (c.head + c.count) % c.max
 }
 
 // Get retrieves a compiled path from the cache, compiling it if not found.
@@ -430,19 +454,20 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 		return cp, nil
 	}
 
-	// Evict if at capacity using FIFO. The len(order) guard keeps a
-	// zero-capacity cache (NewCompiledPathCache(0)) from panicking on an
-	// empty slice index.
-	if len(c.paths) >= c.max && len(c.order) > 0 {
-		evictKey := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order = c.order[:len(c.order)-1]
+	// Evict if at capacity using FIFO. The max>0 guard above keeps the ring
+	// math safe for zero-capacity caches (no inserts ever land there).
+	// SP-001: ring slot advance replaces the O(n) slice shift per eviction.
+	if c.count >= c.max {
+		evictKey := c.order[c.head]
+		c.head = (c.head + 1) % c.max
+		c.count--
 		// Let GC handle evicted entry to prevent TOCTOU race
 		delete(c.paths, evictKey)
 	}
 
 	c.paths[path] = cp
-	c.order = append(c.order, path)
+	c.order[c.orderTail()] = path
+	c.count++
 
 	// Return an independent copy so the caller's Release() doesn't affect the cache
 	result := cloneCompiledPathLocked(cp)
@@ -461,7 +486,7 @@ func cloneCompiledPathLocked(src *CompiledPath) *CompiledPath {
 	dst := compiledPathPool.Get().(*CompiledPath)
 	dst.segments = dst.segments[:0]
 	dst.path = src.path
-	dst.hash = src.hash
+	dst.released = false // pooled objects come back with released=true (see Release)
 
 	if cap(dst.segments) < len(src.segments) {
 		dst.segments = make([]PathSegment, len(src.segments))
@@ -484,7 +509,7 @@ func (c *CompiledPathCache) Clear() {
 		cp.Release()
 	}
 	c.paths = make(map[string]*CompiledPath, c.max)
-	c.order = c.order[:0]
+	c.head, c.count = 0, 0 // ring reset; slots are overwritten on re-insert
 	c.mu.Unlock()
 }
 

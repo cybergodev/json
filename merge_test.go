@@ -38,7 +38,7 @@ func numericEqual(got any, expected float64) bool {
 func parseResult(t *testing.T, result string) map[string]any {
 	t.Helper()
 	decoder := newNumberPreservingDecoder(true)
-	data, err := decoder.DecodeToAny(result)
+	data, err := decoder.decodeToAny(result)
 	if err != nil {
 		t.Fatalf("failed to parse result: %v", err)
 	}
@@ -439,6 +439,51 @@ func TestMergeJSONWithArrays(t *testing.T) {
 			arr := resultMap["arr"].([]any)
 			if len(arr) != tt.checkLen {
 				t.Errorf("expected array length %d, got %d: %v", tt.checkLen, len(arr), arr)
+			}
+		})
+	}
+}
+
+// TestCompareJSON_Matrix covers CompareJSON's discrimination branches:
+// deep object diffs, array shape/order, type mismatches, numeric equivalence
+// across int/float, null handling, and invalid-input errors.
+func TestCompareJSON_Matrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		a, b    string
+		wantEq  bool
+		wantErr bool
+	}{
+		{"identical nested", `{"a":{"b":[1,{"c":2}]}}`, `{"a":{"b":[1,{"c":2}]}}`, true, false},
+		{"deep value diff", `{"a":{"b":1}}`, `{"a":{"b":2}}`, false, false},
+		{"key present only in a", `{"a":1,"b":2}`, `{"a":1}`, false, false},
+		{"key present only in b", `{"a":1}`, `{"a":1,"b":2}`, false, false},
+		{"array length diff", `[1,2]`, `[1,2,3]`, false, false},
+		{"array order matters", `[1,2]`, `[2,1]`, false, false},
+		{"type mismatch", `{"v":1}`, `{"v":"1"}`, false, false},
+		{"int vs float equal", `{"v":1}`, `{"v":1.0}`, true, false},
+		{"null vs missing key", `{"v":null}`, `{}`, false, false},
+		{"null vs object", `{"v":null}`, `{"v":{}}`, false, false},
+		{"empty containers differ by type", `[]`, `{}`, false, false},
+		{"scalars equal", `42`, `42`, true, false},
+		{"scalars differ", `"x"`, `"y"`, false, false},
+		{"invalid left", `{invalid}`, `{}`, false, true},
+		{"invalid right", `{}`, `{invalid}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eq, err := CompareJSON(tc.a, tc.b)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("CompareJSON(%s, %s) must error, got eq=%v", tc.a, tc.b, eq)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CompareJSON(%s, %s): %v", tc.a, tc.b, err)
+			}
+			if eq != tc.wantEq {
+				t.Errorf("CompareJSON(%s, %s) = %v, want %v", tc.a, tc.b, eq, tc.wantEq)
 			}
 		})
 	}

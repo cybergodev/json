@@ -462,7 +462,7 @@ func (p *Processor) parseJSON(jsonStr, op, path string, options *Config) (any, e
 		}
 		return data, nil
 	}
-	data, err := newNumberPreservingDecoder(true).DecodeToAny(jsonStr)
+	data, err := newNumberPreservingDecoder(true).decodeToAny(jsonStr)
 	if err != nil {
 		return nil, &JsonsError{
 			Op:      op,

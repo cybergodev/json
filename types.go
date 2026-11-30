@@ -54,15 +54,41 @@ type Config struct {
 	CacheSharedResults bool `json:"cache_shared_results"`
 
 	// ===== Size Limits =====
-	MaxJSONSize  int64 `json:"max_json_size"`
-	MaxPathDepth int   `json:"max_path_depth"`
-	MaxBatchSize int   `json:"max_batch_size"`
+	// MaxJSONSize caps the input document size (bytes). Zero (unset) resolves
+	// to DefaultMaxJSONSize during validation (D-005 Phase 3).
+	MaxJSONSize int64 `json:"max_json_size"`
+	// MaxBatchSize caps batch operation count. Zero (unset) resolves to
+	// DefaultMaxBatchSize during validation (D-005 Phase 3).
+	MaxBatchSize int `json:"max_batch_size"`
+
+	// MaxPathDepth has NO effect on any operation (AD-002 M15): path length
+	// and depth are enforced by fixed internal limits (MaxPathLength,
+	// MaxPathParseDepth), not by this field. The field survives only to keep
+	// the serialized Config shape stable; setting it changes nothing.
+	//
+	// Deprecated: dead setting — no code path consumes it. Will be removed
+	// in v2; do not set it in new code.
+	MaxPathDepth int `json:"max_path_depth"`
 
 	// ===== Security Limits =====
-	MaxNestingDepthSecurity   int   `json:"max_nesting_depth"`
+	// MaxNestingDepthSecurity caps parse-time nesting depth. Zero (unset)
+	// resolves to DefaultMaxNestingDepth during validation (D-005 Phase 3).
+	MaxNestingDepthSecurity int `json:"max_nesting_depth"`
+
+	// MaxSecurityValidationSize has NO effect on any operation (AD-002 M15):
+	// the rolling-window scan covers 100% of documents of any size, so the
+	// historical "sampling above this size" behavior no longer exists. The
+	// field survives only to keep the serialized Config shape stable.
+	//
+	// Deprecated: dead setting — no code path consumes it. Will be removed
+	// in v2; do not set it in new code.
 	MaxSecurityValidationSize int64 `json:"max_security_validation_size"`
-	MaxObjectKeys             int   `json:"max_object_keys"`
-	MaxArrayElements          int   `json:"max_array_elements"`
+
+	// MaxObjectKeys / MaxArrayElements cap object and array sizes. Zero
+	// (unset) resolves to the DefaultMaxObjectKeys / DefaultMaxArrayElements
+	// defaults during validation (D-005 Phase 3).
+	MaxObjectKeys    int `json:"max_object_keys"`
+	MaxArrayElements int `json:"max_array_elements"`
 	// FullSecurityScan enables full (non-sampling) security validation for all JSON input.
 	//
 	// When false (default): Large JSON (>4KB) uses optimized scanning with:
@@ -121,7 +147,16 @@ type Config struct {
 	// Deprecated: AllowComments is not consulted by any parser — setting it has
 	// no effect (it only participates in config cache keying). Retained for v1
 	// compatibility. (D-002/R8 M2)
-	AllowComments   bool `json:"allow_comments"`
+	AllowComments bool `json:"allow_comments"`
+	// PreserveNumbers keeps numeric literals instead of collapsing them to
+	// float64. AD-002 (M4, disclosure): the two parse funnels realize this
+	// differently — the Get/Set/Delete funnel (parseJSON) keeps the literal
+	// EXACTLY as the library's Number string type ("1.0", "1.50" round-trip
+	// verbatim), while Parse/ParseAny/Unmarshal and the JSONL readers convert
+	// to native Go numbers (1.0 → int 1, 1.50 → 1.5 via float64; only values
+	// outside int64/uint64/float64 range keep the Number string). Numeric
+	// VALUES are identical across both funnels; only the Go type — and the
+	// literal text under re-encode — differs by entry point.
 	PreserveNumbers bool `json:"preserve_numbers"`
 	// ValidateInput was intended to toggle input validation.
 	//
@@ -168,7 +203,11 @@ type Config struct {
 	// EscapeTabs, when false, keeps literal tab bytes inside string values —
 	// same RFC 8259 §7 caution as EscapeNewlines: the output is non-standard
 	// and will not re-parse under strict parsers. Deliberate, test-pinned.
-	EscapeTabs    bool            `json:"escape_tabs"`
+	EscapeTabs bool `json:"escape_tabs"`
+	// IncludeNulls, when true (default), encodes nil slices/maps/pointers and
+	// nil interfaces as JSON null. When false, every JSON-null carrier is
+	// dropped uniformly (AD-002 M13): "no nulls" output no longer depends on
+	// which Go type held the nil.
 	IncludeNulls  bool            `json:"include_nulls"`
 	CustomEscapes map[rune]string `json:"custom_escapes,omitempty"`
 
@@ -633,17 +672,21 @@ func (e *rootDataTypeConversionError) Error() string {
 // Schema represents a JSON schema for validation.
 // Supports a subset of JSON Schema Draft 7 for validating JSON structures.
 //
-// Example:
+// Build schemas with NewSchema(SchemaConfig{...}): the six range constraints
+// (MinLength, MaxLength, Minimum, Maximum, MinItems, MaxItems) are gated by
+// internal has* flags that ONLY NewSchema sets — a hand-written struct literal
+// silently ignores those six fields (its other fields DO apply, which makes
+// the gap easy to miss). The example below teaches the working form:
 //
-//	schema := &json.Schema{
+//	schema := json.NewSchema(json.SchemaConfig{
 //	    Type:     "object",
 //	    Required: []string{"name", "email"},
 //	    Properties: map[string]*json.Schema{
-//	        "name":  {Type: "string", MinLength: 1},
-//	        "email": {Type: "string", Format: "email"},
-//	        "age":   {Type: "integer", Minimum: 0},
+//	        "name":  json.NewSchema(json.SchemaConfig{Type: "string", MinLength: &one}),
+//	        "email": json.NewSchema(json.SchemaConfig{Type: "string"}),
+//	        "age":   json.NewSchema(json.SchemaConfig{Type: "integer", Minimum: &zero}),
 //	    },
-//	}
+//	})
 //	err := processor.ValidateSchema(jsonStr, schema)
 type Schema struct {
 	// Type specifies the JSON type: "object", "array", "string", "number", "integer", "boolean", "null".
@@ -659,15 +702,25 @@ type Schema struct {
 	Required []string `json:"required,omitempty"`
 
 	// MinLength is the minimum string length (for strings).
+	//
+	// CAUTION (AD-002 M14): NOT enforced when the Schema is built as a struct
+	// literal — the enforcement is gated by an internal has* flag that only
+	// NewSchema sets. Use NewSchema(SchemaConfig{... MinLength: &n ...}).
 	MinLength int `json:"minLength,omitempty"`
 
 	// MaxLength is the maximum string length (for strings).
+	//
+	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
 	MaxLength int `json:"maxLength,omitempty"`
 
 	// Minimum is the minimum numeric value (for numbers/integers).
+	//
+	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
 	Minimum float64 `json:"minimum,omitempty"`
 
 	// Maximum is the maximum numeric value (for numbers/integers).
+	//
+	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
 	Maximum float64 `json:"maximum,omitempty"`
 
 	// Pattern is a regex pattern that the string must match (for strings).
@@ -688,9 +741,13 @@ type Schema struct {
 	AdditionalProperties bool `json:"additionalProperties,omitempty"`
 
 	// MinItems is the minimum number of items (for arrays).
+	//
+	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
 	MinItems int `json:"minItems,omitempty"`
 
 	// MaxItems is the maximum number of items (for arrays).
+	//
+	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
 	MaxItems int `json:"maxItems,omitempty"`
 
 	// UniqueItems requires all array elements to be unique (for arrays).
@@ -926,8 +983,10 @@ func (r AccessResult) AsFloat64() (float64, error) {
 }
 
 // AsBool safely converts the result to bool.
-// Unlike ConvertToBool, this method is stricter and only accepts bool and string types.
-// Use ConvertToBool directly if you need more permissive conversion (e.g., int to bool).
+// Unlike the package-level conversion helpers, this method is stricter and
+// only accepts bool and string values; numeric "truthiness" is not coerced
+// here. Use AccessResult.Value with Convert/ToBool-style helpers if you need
+// more permissive conversion (e.g., int to bool).
 func (r AccessResult) AsBool() (bool, error) {
 	if !r.Exists {
 		return false, ErrPathNotFound

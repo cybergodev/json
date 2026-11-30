@@ -16,9 +16,10 @@ const (
 
 // HookContext.Operation / log operation-name strings (single source of truth).
 const (
-	opNameGet    = "get"
-	opNameSet    = "set"
-	opNameDelete = "delete"
+	opNameGet      = "get"
+	opNameSet      = "set"
+	opNameDelete   = "delete"
+	opNameValidate = "validate"
 )
 
 // String returns the string representation of the operation

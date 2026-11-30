@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/rand"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1952,6 +1954,74 @@ func TestD002Round8_MaxConcurrencyZeroUsesDefault(t *testing.T) {
 	}
 }
 
+// TestD005Phase3_LimitFieldsZeroUsesDefault locks Phase 3.3 (option A): the
+// five live acceptance limits treat 0 (unset) as "use the default", extending
+// the M4 MaxConcurrency precedent. A partially-filled Config no longer
+// imposes surprising minimums (e.g. the old 1MB input cap). Explicit
+// below-minimum values still up-clamp and over-maximum values still
+// down-clamp — only the zero-value semantics changed.
+func TestD005Phase3_LimitFieldsZeroUsesDefault(t *testing.T) {
+	cfg := Config{}
+	warnings := cfg.ValidateWithWarnings()
+
+	if cfg.MaxJSONSize != DefaultMaxJSONSize {
+		t.Errorf("MaxJSONSize = %d, want default %d", cfg.MaxJSONSize, DefaultMaxJSONSize)
+	}
+	if cfg.MaxNestingDepthSecurity != DefaultMaxNestingDepth {
+		t.Errorf("MaxNestingDepthSecurity = %d, want default %d", cfg.MaxNestingDepthSecurity, DefaultMaxNestingDepth)
+	}
+	if cfg.MaxObjectKeys != DefaultMaxObjectKeys {
+		t.Errorf("MaxObjectKeys = %d, want default %d", cfg.MaxObjectKeys, DefaultMaxObjectKeys)
+	}
+	if cfg.MaxArrayElements != DefaultMaxArrayElements {
+		t.Errorf("MaxArrayElements = %d, want default %d", cfg.MaxArrayElements, DefaultMaxArrayElements)
+	}
+	if cfg.MaxBatchSize != DefaultMaxBatchSize {
+		t.Errorf("MaxBatchSize = %d, want default %d", cfg.MaxBatchSize, DefaultMaxBatchSize)
+	}
+
+	fields := map[string]bool{}
+	for _, w := range warnings {
+		if w.Reason == "value was unset or invalid, set to default" {
+			fields[w.Field] = true
+		}
+	}
+	for _, f := range []string{"MaxJSONSize", "MaxNestingDepthSecurity", "MaxObjectKeys", "MaxArrayElements", "MaxBatchSize"} {
+		if !fields[f] {
+			t.Errorf("ValidateWithWarnings missing set-to-default correction for %s", f)
+		}
+	}
+
+	// Explicit positive values are kept as-is, even tight limits (the
+	// D-002 Round-11 output-size tests rely on MaxJSONSize=64 being honored).
+	tight := DefaultConfig()
+	tight.MaxJSONSize = 64
+	tight.ValidateWithWarnings()
+	if tight.MaxJSONSize != 64 {
+		t.Errorf("MaxJSONSize=64 was rewritten to %d, want kept", tight.MaxJSONSize)
+	}
+
+	down := DefaultConfig()
+	down.MaxJSONSize = 200 * 1024 * 1024
+	down.ValidateWithWarnings()
+	if down.MaxJSONSize != DefaultMaxJSONSize {
+		t.Errorf("MaxJSONSize=200MB down-clamp = %d, want %d", down.MaxJSONSize, DefaultMaxJSONSize)
+	}
+
+	// End-to-end: New(Config{Pretty: true}) accepts a >1MB document — the old
+	// clamp-to-minimum behavior rejected it with ErrSizeLimit.
+	p, err := New(Config{Pretty: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	big := `{"k":"` + strings.Repeat("a", 1024*1024+128) + `"}`
+	if _, err := p.Get(big, "k"); err != nil {
+		t.Fatalf("Get on >1MB doc under partially-filled config: %v", err)
+	}
+}
+
 // ===========================================================================
 // Round 9 — [D-002 第九轮] 回归测试:锁定 m3/m4/m10/m12 修复。m9 为竞态窗口
 // 修复(读侧 CAS 的写侧镜像),无法确定性复现,由 internal 包测试与注释锚定;
@@ -2717,5 +2787,675 @@ func TestD002Round11_FastEncoderFloatRejectsNonFinite(t *testing.T) {
 	}
 	if err := e.EncodeFloat(1.5, 64); err != nil {
 		t.Errorf("EncodeFloat(1.5) errored: %v", err)
+	}
+}
+
+// ============================================================================
+// AD-002 audit pins (folded from audit_fixes_test.go in the FIX-001 consolidation)
+// ============================================================================
+// ============================================================================
+// AD-002 AUDIT REGRESSION TESTS
+// Regression tests for issues found in the 2026-11 full code-quality audit.
+// Each test names the finding it pins.
+// ============================================================================
+
+// C4: a near-MaxInt slice step overflows the `i += step` loops into negative
+// indices. Governed entry points reject such paths in ValidatePath (pinned by
+// GovernedEntryPoints below); the clamps added at parse time and in the index
+// helper are defense in depth for routes that bypass validation (e.g. a
+// CustomPathParser producing segments directly). A step >= segment width must
+// behave exactly like "visit the first element only".
+func TestSliceStepOverflowDoesNotPanic_C4(t *testing.T) {
+	maxStep := "9223372036854775807"
+
+	// Layer 1 — governed entry points reject the path cleanly (no panic).
+	t.Run("GovernedEntryPoints", func(t *testing.T) {
+		data := `{"arr":[10,20,30,40,50]}`
+		if _, err := Get(data, "arr[1:2:"+maxStep+"]"); err == nil {
+			t.Error("Get should reject an out-of-range step, got nil error")
+		}
+		if _, err := Set(data, "arr[1:2:"+maxStep+"]", 99); err == nil {
+			t.Error("Set should reject an out-of-range step, got nil error")
+		}
+	})
+
+	// Layer 2 — parse-time clamp bounds the segment for all consumers.
+	t.Run("ParseClamp", func(t *testing.T) {
+		segs, err := internal.ParsePath("arr[1:2:" + maxStep + "]")
+		if err != nil {
+			t.Fatalf("ParsePath errored: %v", err)
+		}
+		if len(segs) == 0 {
+			t.Fatal("no segments returned")
+		}
+		last := segs[len(segs)-1]
+		if last.Step != 1000000 {
+			t.Errorf("step not clamped to maxArrayIndex: got %d", last.Step)
+		}
+	})
+}
+
+// C6: a typed-nil map injected as a SetMultiple value used to panic the
+// navigation of a later update in the same batch ("assignment to entry in nil
+// map") — on all three route shapes below, across both navigation engines.
+// Values now behave exactly like JSON null: navigation into them produces the
+// same clean error as a single Set over a null mid-path (which errors even
+// with CreatePaths — the pre-existing null-navigation contract).
+func TestSetMultipleNilMapValues_C6(t *testing.T) {
+	// Control: a single Set over a JSON null mid-path errors (pre-existing).
+	t.Run("SingleSetNullControl", func(t *testing.T) {
+		if _, err := Set(`{"a":null}`, "a.b", 1); err == nil {
+			t.Error("single Set over null mid-path should error (control), got nil")
+		}
+	})
+
+	// Dot path — operation_set engine, containerSetProperty.
+	t.Run("DotPath", func(t *testing.T) {
+		_, err := SetMultiple(`{}`, map[string]any{
+			"a":   map[string]any(nil),
+			"a.b": 1,
+		})
+		if err == nil {
+			t.Error("expected clean error matching null-navigation contract, got nil")
+		}
+	})
+
+	// Wildcard path — recursive engine (handleWildcardSegmentUnified).
+	t.Run("WildcardPath", func(t *testing.T) {
+		_, err := SetMultiple(`{"a":[{}]}`, map[string]any{
+			"a":     map[string]any(nil),
+			"a.x.b": 1,
+		})
+		if err == nil {
+			t.Error("expected clean error matching null-navigation contract, got nil")
+		}
+	})
+
+	// Array-index navigation into a stored nil map (items[0].k).
+	t.Run("ArrayIndexNavigation", func(t *testing.T) {
+		_, err := SetMultiple(`{"items":[{},{}]}`, map[string]any{
+			"items[0]":   map[string]any(nil),
+			"items[0].k": 1,
+		})
+		if err == nil {
+			t.Error("expected clean error matching null-navigation contract, got nil")
+		}
+	})
+
+	// Nil slice values behave as JSON null, not as a writable container.
+	t.Run("NilSlice", func(t *testing.T) {
+		_, err := SetMultiple(`{}`, map[string]any{
+			"a":    []any(nil),
+			"a[0]": 1,
+		})
+		if err == nil {
+			t.Error("expected clean error for null-array navigation, got nil")
+		}
+	})
+
+	// Standalone nil values still serialize as JSON null as before.
+	t.Run("NullValueSerialized", func(t *testing.T) {
+		result, err := SetMultiple(`{}`, map[string]any{"a": map[string]any(nil)})
+		if err != nil {
+			t.Fatalf("SetMultiple errored: %v", err)
+		}
+		if result != `{"a":null}` {
+			t.Errorf("got %s, want {\"a\":null}", result)
+		}
+	})
+
+	// Aliasing contract: a value free of typed-nils must be stored as passed,
+	// not copied (copy-on-write only when a rewrite is required).
+	t.Run("AliasingPreserved", func(t *testing.T) {
+		val := map[string]any{"k": 1}
+		if reflect.ValueOf(normalizeJSONNullContainers(val)).Pointer() != reflect.ValueOf(val).Pointer() {
+			t.Error("nil-free value must be returned as-is (same reference)")
+		}
+		if normalizeJSONNullContainers([]any{"s", 1.0}) == nil {
+			t.Error("nil-free slice must be returned as-is")
+		}
+		if normalizeJSONNullContainers(map[string]any(nil)) != nil {
+			t.Error("typed-nil map must normalize to untyped nil")
+		}
+		deep := map[string]any{"ok": 1, "bad": map[string]any{"x": map[string]any(nil)}}
+		got := normalizeJSONNullContainers(deep)
+		gotMap, ok := got.(map[string]any)
+		if !ok {
+			t.Fatalf("expected copied map, got %T", got)
+		}
+		badMap := gotMap["bad"].(map[string]any)
+		if x, exists := badMap["x"]; !exists || x != nil {
+			t.Errorf("nested typed-nil must be rewritten to untyped nil, got %#v (exists=%v)", x, exists)
+		}
+		if gotMap["ok"] != 1 {
+			t.Error("non-nil siblings must survive normalization")
+		}
+	})
+}
+
+// Mutual-cycle types for TestFlattenStructFieldsCycle_C5 (local types cannot
+// reference each other, so these live at package scope).
+type AuditC5A struct {
+	VA int
+	*AuditC5B
+}
+
+type AuditC5B struct {
+	VB int
+	*AuditC5A
+}
+
+// C5: a self-referential anonymous embedded struct used to recurse forever in
+// flattenStructFields (custom-encoder path) and exhaust the goroutine stack —
+// an unrecoverable process crash. With type dedup it must encode like
+// encoding/json, which terminates on the same input.
+func TestFlattenStructFieldsCycle_C5(t *testing.T) {
+	type Node struct {
+		Name string
+		*Node
+	}
+	n := &Node{Name: "root"}
+	n.Node = n // self-referential embedded pointer
+
+	cfg := DefaultConfig()
+	cfg.FloatPrecision = 1 // activates the custom-encoder path (encodeStructCustom)
+	got, err := Marshal(n, cfg)
+	if err != nil {
+		t.Fatalf("Marshal errored: %v", err)
+	}
+	want, serr := stdjson.Marshal(n)
+	if serr != nil {
+		t.Fatalf("encoding/json errored: %v", serr)
+	}
+	if string(got) != string(want) {
+		t.Errorf("cyclic struct output diverges from encoding/json:\n got: %s\nwant: %s", got, want)
+	}
+
+	// Mutual embedding cycle must terminate too.
+	a := &AuditC5A{VA: 1}
+	b := &AuditC5B{VB: 2, AuditC5A: a}
+	a.AuditC5B = b
+	gotA, err := Marshal(a, cfg)
+	if err != nil {
+		t.Fatalf("Marshal(A) errored: %v", err)
+	}
+	wantA, serr := stdjson.Marshal(a)
+	if serr != nil {
+		t.Fatalf("encoding/json errored: %v", serr)
+	}
+	if string(gotA) != string(wantA) {
+		t.Errorf("mutual-cycle output diverges:\n got: %s\nwant: %s", gotA, wantA)
+	}
+}
+
+// C2: with a panicking worker callback, the old engine could deadlock forever
+// — the recover defer exits the worker goroutine WITHOUT consuming another
+// job (unlike the error path), so once every worker died with the jobs buffer
+// full, the feed's send blocked on a channel nobody would drain while
+// ctx==Background. The abort signal must release the feed and the panic must
+// surface as an error; the governed slot must be freed afterwards.
+func TestStreamJSONLParallelWorkerPanicReturns_C2(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New errored: %v", err)
+	}
+	defer p.Close()
+
+	input := strings.Repeat(`{"v":1}`+"\n", 64)
+	done := make(chan error, 1)
+	go func() {
+		done <- p.StreamJSONLParallel(strings.NewReader(input), 2, func(_ int, item *IterableValue) error {
+			panic("boom")
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected the recovered panic to surface as an error, got nil")
+		}
+		if !strings.Contains(err.Error(), "panicked") {
+			t.Errorf("expected panic error, got: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("StreamJSONLParallel deadlocked after a worker panic (AD-002 C2)")
+	}
+
+	// The governed op must have been released: a follow-up op succeeds and
+	// Close() below does not take the CloseTimedOut path (which would stall
+	// ~5s and leak resources).
+	if _, err := p.Get(`{"k":1}`, "k"); err != nil {
+		t.Errorf("processor unusable after the panic run: %v", err)
+	}
+}
+
+// C3: the per-allocation maxArrayExtension cap bounded ONE make(), but the
+// wildcard dispatch repeated it per element — `items[*].y[999999]` on an
+// N-element document requested N×1e6 elements. The operation-wide budget must
+// stop the fan-out with a clean ErrSizeLimit while small fan-outs keep working.
+func TestWildcardCreatePathAggregateBudget_C3(t *testing.T) {
+	t.Run("FanOutRejected", func(t *testing.T) {
+		items := make([]string, 64)
+		for i := range items {
+			items[i] = `{"x":{}}`
+		}
+		doc := `{"items":[` + strings.Join(items, ",") + `]}`
+		_, err := Set(doc, "items[*].y[999999]", 1) // CreatePaths on by default
+		if err == nil {
+			t.Fatal("expected aggregated-budget rejection, got success")
+		}
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("expected ErrSizeLimit, got: %v", err)
+		}
+	})
+
+	t.Run("SmallFanOutStillWorks", func(t *testing.T) {
+		doc := `{"items":[{"x":{}},{"x":{}},{"x":{}}]}`
+		result, err := Set(doc, "items[*].y[2]", 7)
+		if err != nil {
+			t.Fatalf("small fan-out must keep working, got: %v", err)
+		}
+		if !strings.Contains(result, `"y":[null,null,7]`) {
+			t.Errorf("fan-out create did not land: %s", result)
+		}
+	})
+}
+
+// M3: the global pattern registry promises live scanning, but a document
+// already sitting in a processor's validation cache skipped every scan —
+// patterns registered after the fact never applied to it. The generation
+// counter must make such cached entries stale.
+func TestRegisterPatternInvalidatesValidationCache_M3(t *testing.T) {
+	p, err := New(SecurityConfig())
+	if err != nil {
+		t.Fatalf("New errored: %v", err)
+	}
+	defer p.Close()
+	doc := `{"payload":"audit_m3_marker"}`
+
+	// First pass validates and caches; second pass proves the cache serves it.
+	if ok, _ := p.Valid(doc); !ok {
+		t.Fatal("clean document should be valid")
+	}
+	if ok, _ := p.Valid(doc); !ok {
+		t.Fatal("second pass (cache hit) should be valid")
+	}
+
+	RegisterDangerousPattern(DangerousPattern{
+		Pattern: "audit_m3_marker",
+		Name:    "AD-002 M3 regression probe",
+		Level:   PatternLevelCritical,
+	})
+	defer UnregisterDangerousPattern("audit_m3_marker")
+
+	if ok, _ := p.Valid(doc); ok {
+		t.Error("pattern registered AFTER validation must apply to the cached document (AD-002 M3)")
+	}
+}
+
+// M8/M9/M13/M10/M17: behavior-contract fixes from the audit, pinned together.
+func TestAuditBehaviorContracts_M8_M9_M13_M10_M17(t *testing.T) {
+	// M13: unterminated / stray brackets must be rejected at validation, not
+	// silently written as literal keys (Set used to write key "[0" for
+	// "a[0" while Get on the same path errored).
+	t.Run("M13_UnbalancedBrackets", func(t *testing.T) {
+		if _, err := Set(`{"a":{"[0":1}}`, "a[0", 9); err == nil {
+			t.Error(`Set with path "a[0" must be rejected (unterminated bracket)`)
+		}
+		if _, err := Set(`{"a":1}`, "a]x", 9); err == nil {
+			t.Error(`Set with path "a]x" must be rejected (stray closing bracket)`)
+		}
+		// Balanced brackets still work.
+		if _, err := Set(`{"a":[1,2]}`, "a[1]", 9); err != nil {
+			t.Errorf("valid bracketed path rejected: %v", err)
+		}
+	})
+
+	// M8: an empty slice range must not grow the array — a[5:3] on []
+	// previously produced [null,null,null] and reported success.
+	t.Run("M8_EmptySliceRange", func(t *testing.T) {
+		if _, err := Set(`{"a":[]}`, "a[5:3]", 1); err == nil {
+			t.Error("empty range a[5:3] must be rejected, not silently expand the array")
+		}
+		// Valid extension keeps working.
+		result, err := Set(`{"a":[]}`, "a[0:2]", 5)
+		if err != nil {
+			t.Fatalf("valid extension rejected: %v", err)
+		}
+		if !strings.Contains(result, "5") {
+			t.Errorf("extension did not apply value: %s", result)
+		}
+	})
+
+	// M10: a JSON null element must not surface as the literal "<nil>".
+	t.Run("M10_NullElementConversion", func(t *testing.T) {
+		got := GetTyped[[]string](`{"a":["x",null]}`, "a")
+		for _, s := range got {
+			if strings.Contains(s, "<nil>") {
+				t.Errorf("null element leaked as literal %q", s)
+			}
+		}
+	})
+
+	// M17: a per-call Config replaces (not OR-merges) CleanupNulls — a
+	// processor baked with CleanupNulls=true must allow disabling per call.
+	// The doc has a STANDALONE null ("b") that survives the deletion itself,
+	// so the cleanup flag's effect is observable on it.
+	t.Run("M17_PerCallCleanupOverride", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.CleanupNulls = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New errored: %v", err)
+		}
+		defer p.Close()
+		doc := `{"a":{"x":1,"y":null},"b":null}`
+		result, err := p.Delete(doc, "a.y", Config{CleanupNulls: false})
+		if err != nil {
+			t.Fatalf("Delete errored: %v", err)
+		}
+		if !strings.Contains(result, `"b":null`) {
+			t.Errorf("per-call CleanupNulls=false must keep the standalone null, got: %s", result)
+		}
+		// And the baked default (no cfg) still cleans it up.
+		result2, err := p.Delete(doc, "a.y")
+		if err != nil {
+			t.Fatalf("Delete errored: %v", err)
+		}
+		if strings.Contains(result2, `"b":null`) {
+			t.Errorf("baked CleanupNulls=true should have cleaned the standalone null: %s", result2)
+		}
+	})
+}
+
+// C4 companion: the helper's doc claims all indices fall within [0, length) —
+// verify directly at the helper level for huge positive and negative steps
+// (layer 3: the in-loop clamp that makes the doc claim true unconditionally).
+func TestPerformArraySliceIndicesBounds_C4(t *testing.T) {
+	length := 5
+	maxInt := math.MaxInt
+	minInt := math.MinInt + 1
+
+	cases := []struct {
+		name    string
+		start   int
+		hasEnd  bool
+		end     int
+		step    int
+		wantLen int
+	}{
+		{"huge positive step", 1, true, 3, maxInt, 1},
+		{"huge negative step", 1, false, 0, -maxInt, 1},
+		{"min-ish negative step", 4, false, 0, minInt, 1},
+		{"normal positive step", 0, true, 4, 2, 2},
+		{"normal negative step", 4, false, 0, -2, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var end, step *int
+			if tc.hasEnd {
+				end = &tc.end
+			}
+			step = &tc.step
+			start := tc.start
+			indices := internal.PerformArraySliceIndices(length, &start, end, step)
+			if len(indices) != tc.wantLen {
+				t.Fatalf("got %d indices (%v), want %d", len(indices), indices, tc.wantLen)
+			}
+			for _, idx := range indices {
+				if idx < 0 || idx >= length {
+					t.Fatalf("index %d outside [0,%d) — contract violation", idx, length)
+				}
+			}
+		})
+	}
+}
+
+// ============================================================================
+// M20 convergence pins (folded from m20_convergence_test.go in the FIX-001 consolidation)
+// ============================================================================
+// M20: splitPath (the Set/Delete mutation engine's parser) now delegates to
+// the single canonical parser internal.ParsePath — the former
+// SplitPathIntoSegments chain was a second, diverging parser. These tests pin
+// the convergence: identical segments for every ValidatePath-accepted shape,
+// and the two DECIDED behavior alignments (step-0 slices and empty extraction
+// keys now error on Set exactly like Get always did).
+
+// m20Corpus covers every path shape the mutation routing can legally deliver
+// to splitPath (see setValueAdvancedPath's gates: dot notation, [index],
+// [+], positive-step slices, and their combinations).
+var m20Corpus = []string{
+	"a", "a.b", "a.b.c", "a..b", ".a", "a.",
+	"0", "12", "-3",
+	"a[0]", "a[12]", "a[-5]", "a[0].b", "a.b[3]", "a[0][1]",
+	"a[+]", "a.b[+]",
+	"a[1:3]", "a[:3]", "a[2:]", "a[1:10:2]", "a.b[0:5:2]",
+	`a\.b`, `a\\.b`, `a\.b[0]`, `key\.[0]`,
+	"用户.名前",
+	"a{b}", "a{b}.c", "{key}", "a{flat:b}",
+	// extended shapes (M20 re-review): multi-bracket chains, index+slice
+	// mixes, append after chains
+	"a[0][1].b", "a[0].b.c[1]", "a[1][0:2]", "x[0].y[+]",
+}
+
+func TestSplitPathMatchesCanonicalParser_M20(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New errored: %v", err)
+	}
+	defer p.Close()
+
+	for _, path := range m20Corpus {
+		if verr := internal.ValidatePath(path); verr != nil {
+			t.Fatalf("corpus path %q must pass ValidatePath: %v", path, verr)
+		}
+
+		scratch := make([]internal.PathSegment, 0, 8)
+		got, serr := p.splitPath(path, scratch)
+		if serr != nil {
+			t.Errorf("splitPath(%q) errored: %v", path, serr)
+			continue
+		}
+		want, perr := internal.ParsePath(path)
+		if perr != nil {
+			t.Errorf("ParsePath(%q) errored: %v", path, perr)
+			continue
+		}
+		if len(got) != len(want) {
+			t.Errorf("splitPath(%q) = %d segments, ParsePath = %d", path, len(got), len(want))
+			continue
+		}
+		for i := range got {
+			g, w := got[i], want[i]
+			// FlagIsNegative is write-only with no consumer — ignore it.
+			g.Flags &^= internal.FlagIsNegative
+			w.Flags &^= internal.FlagIsNegative
+			if g.Type != w.Type || g.Key != w.Key || g.Index != w.Index ||
+				g.End != w.End || g.Step != w.Step || g.Flags != w.Flags ||
+				g.HasStart() != w.HasStart() || g.HasEnd() != w.HasEnd() || g.HasStep() != w.HasStep() {
+				t.Errorf("splitPath(%q)[%d] = %+v, ParsePath = %+v", path, i, g, w)
+			}
+		}
+	}
+}
+
+// The two DECIDED alignments: inputs where the old diverging parser silently
+// accepted what the canonical parser rejects. Set must now behave like Get.
+func TestSplitPathAlignsRejectedShapes_M20(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New errored: %v", err)
+	}
+	defer p.Close()
+
+	// step-0 slice: ParsePath rejects; the old chain silently no-op'd.
+	if _, gerr := p.Get(`{"a":[1,2,3]}`, "a[1:3:0]"); gerr == nil {
+		t.Fatal("Get on step-0 slice should error (control)")
+	}
+	if _, serr := p.Set(`{"a":[1,2,3]}`, "a[1:3:0]", 9); serr == nil {
+		t.Error("Set on step-0 slice must error like Get (M20 alignment)")
+	}
+
+	// empty extraction key: ParsePath rejects; the old chain produced an
+	// extract("") segment that matched nothing.
+	if _, serr := p.Set(`{"a":{"x":1}}`, "{}.x", 9); serr == nil {
+		t.Error("Set with empty extraction key must error like Get (M20 alignment)")
+	}
+}
+
+// Parse-path cache safety: splitPath clones ParsePath's (possibly SHARED
+// cached) segments into the caller's scratch buffer — a pooled-scratch caller
+// must never alias the parse cache, or a later walker would truncate cached
+// entries for every other consumer of the same path.
+func TestSplitPathDoesNotAliasParseCache_M20(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New errored: %v", err)
+	}
+	defer p.Close()
+
+	const path = "shared.cache.key"
+
+	// Warm the parse cache via the canonical parser.
+	if _, err := p.Get(`{"shared":{"cache":{"key":1}}}`, path); err != nil {
+		t.Fatalf("Get errored: %v", err)
+	}
+
+	// splitPath on the same (now cached) path: the returned slice must NOT
+	// share the cache's backing array — an append-happy walker would then
+	// clobber cached entries for every other consumer of the same path.
+	scratch := make([]internal.PathSegment, 0, 8)
+	got, serr := p.splitPath(path, scratch)
+	if serr != nil {
+		t.Fatalf("splitPath errored: %v", serr)
+	}
+
+	want, perr := internal.ParsePath(path)
+	if perr != nil {
+		t.Fatalf("ParsePath errored: %v", perr)
+	}
+	if len(want) != 3 {
+		t.Fatalf("expected 3 cached segments, got %d", len(want))
+	}
+	if len(got) > 0 && reflect.ValueOf(got).Pointer() == reflect.ValueOf(want).Pointer() {
+		t.Fatal("splitPath aliased the parse cache's backing array")
+	}
+}
+
+// End-to-end guard for the aligned shapes: valid mutation paths keep working
+// through the converged parser (dot, index, append, slice).
+func TestSetEngineStillWorksAfterConvergence_M20(t *testing.T) {
+	cases := []struct {
+		doc, path, want string
+	}{
+		{`{"a":1}`, "b", `{"a":1,"b":9}`},
+		{`{"a":[1,2,3]}`, "a[1]", `{"a":[1,9,3]}`},
+		{`{"a":[1]}`, "a[+]", `{"a":[1,9]}`},
+		{`{"a":[1,2,3]}`, "a[0:2]", `{"a":[9,9,3]}`},
+		{`{"a":{"b":{}}}`, "a.b.c", `{"a":{"b":{"c":9}}}`},
+		{`{"用户":1}`, "用户", `{"用户":9}`},
+		{`{"a.b":1}`, `a\.b`, `{"a.b":9}`},
+	}
+	for _, tc := range cases {
+		got, err := Set(tc.doc, tc.path, 9)
+		if err != nil {
+			t.Errorf("Set(%q, %q) errored: %v", tc.doc, tc.path, err)
+			continue
+		}
+		var gotDoc, wantDoc any
+		if stdjson.Unmarshal([]byte(got), &gotDoc) != nil {
+			t.Errorf("Set(%q, %q) produced invalid JSON: %s", tc.doc, tc.path, got)
+			continue
+		}
+		if stdjson.Unmarshal([]byte(tc.want), &wantDoc) != nil {
+			t.Fatalf("test want invalid: %s", tc.want)
+		}
+		if !strings.EqualFold(normalizeForCompare(t, gotDoc), normalizeForCompare(t, wantDoc)) {
+			t.Errorf("Set(%q, %q) = %s, want %s", tc.doc, tc.path, got, tc.want)
+		}
+	}
+}
+
+func normalizeForCompare(t *testing.T, v any) string {
+	t.Helper()
+	b, err := stdjson.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(b)
+}
+
+// ============================================================================
+// Float stdlib-parity pins (folded from float_compat_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestMarshalFloatStdlibParity guards the default encode path against silent
+// numeric corruption: the internal float lookup table once encoded 2.2 as
+// 2.4 on this exact path (AD-002 C1) — visible only when comparing bytes with
+// encoding/json, invisible to roundtrip-only tests.
+func TestMarshalFloatStdlibParity(t *testing.T) {
+	values := []any{
+		2.1, 2.2, 2.25, 2.4, 3.1, 3.25, 3.3,
+		[]float64{1.1, 2.2, 3.3, 2.25, 2.1, 2.5, 4.2},
+		map[string]any{"a": 2.2, "b": 3.25},
+		struct {
+			Rate  float64 `json:"rate"`
+			Limit float32 `json:"limit"`
+		}{Rate: 2.2, Limit: 2.2},
+	}
+	for i, v := range values {
+		got, err := Marshal(v)
+		if err != nil {
+			t.Fatalf("case %d: Marshal(%v) errored: %v", i, v, err)
+		}
+		want, serr := stdjson.Marshal(v)
+		if serr != nil {
+			t.Fatalf("case %d: encoding/json errored: %v", i, serr)
+		}
+		if string(got) != string(want) {
+			t.Errorf("case %d: Marshal output diverges from encoding/json:\n got: %s\nwant: %s", i, got, want)
+		}
+	}
+}
+
+// TestSetPreservesUnrelatedFloats pins the Set round-trip: re-encoding a
+// document must not rewrite float values the operation never touched (the
+// AD-002 C1 symptom: {"x":2.2} came back as {"x":2.4}).
+func TestSetPreservesUnrelatedFloats(t *testing.T) {
+	result, err := Set(`{"x":2.2,"y":1}`, "y", 9)
+	if err != nil {
+		t.Fatalf("Set errored: %v", err)
+	}
+	if result != `{"x":2.2,"y":9}` {
+		t.Errorf("Set rewrote unrelated value: got %s, want {\"x\":2.2,\"y\":9}", result)
+	}
+}
+
+// TestMarshalFloatRandomStdlibParity fuzzes the parity contract with seeded
+// pseudo-random values across magnitudes, including float32 widenings.
+func TestMarshalFloatRandomStdlibParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	for i := range 500 {
+		magnitude := math.Pow(10, float64(rng.Intn(24)-12))
+		v := rng.Float64() * magnitude
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		var val any
+		if i%3 == 0 {
+			val = float32(v)
+		} else {
+			val = v
+		}
+		got, err := Marshal(val)
+		if err != nil {
+			t.Fatalf("Marshal(%v) errored: %v", val, err)
+		}
+		want, serr := stdjson.Marshal(val)
+		if serr != nil {
+			t.Fatalf("encoding/json errored on %v: %v", val, serr)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("Marshal(%v) = %s, encoding/json = %s", val, got, want)
+		}
 	}
 }

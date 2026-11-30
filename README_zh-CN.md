@@ -3,11 +3,11 @@
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)](#)
+[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
-> 一个高性能、线程安全的 Go JSON 处理库——`encoding/json` 签名直接替换，默认开启安全加固（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences-d-002)）。
-> 强大的路径语法、类型安全、流式处理、生产级性能。
+> 一个线程安全的 Go JSON 库：`encoding/json` 兼容签名、基于路径的访问、流式处理，
+> 默认开启输入校验（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences-d-002)）。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -46,7 +46,7 @@
 | 类型安全默认值 | - | `GetString(data, "path", "default")` |
 | 大文件流式处理 | - | 内置流式处理器 |
 | 内存池 | - | 热路径使用 `sync.Pool` |
-| 路径缓存 | - | 智能 TTL 路径缓存 |
+| 路径/结果缓存 | - | 带 TTL 的 LRU 缓存（默认开启） |
 | 批量操作 | - | `ProcessBatch()` 批量处理 |
 | 直接替换兼容 | 原生 | 相同签名（可选配置扩展）；[默认安全加固](docs/COMPATIBILITY.md) |
 
@@ -54,12 +54,12 @@
 
 ## 特性
 
-- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选配置扩展；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences-d-002) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
-- **强大路径** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
-- **高性能** - 智能缓存、内存池、优化的热路径
-- **类型安全** - 泛型支持 `GetTyped[T]`、内置默认值、`AccessResult` 类型转换
-- **功能丰富** - 批量操作、流式处理、文件I/O、Schema验证、深度合并、JSONL
-- **生产就绪** - 线程安全、完善的错误处理、安全加固、健康监控
+- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选的末尾配置参数；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences-d-002) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
+- **路径操作** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
+- **类型安全** - `GetTyped[T]` 泛型、带默认值的类型化获取器、`AccessResult` 类型转换
+- **流式处理** - 文件迭代、流式迭代器、JSONL/NDJSON 处理、并行 worker
+- **可配置** - 70 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
+- **可观测** - 线程安全的处理器，附带统计、健康检查与缓存预热
 
 ---
 
@@ -133,12 +133,16 @@ func main() {
 | `[+]` | 追加到数组 | `items[+]` -> 追加位置 |
 | `{field}` | 提取所有元素的字段 | `users{name}` -> ["Alice", "Bob"] |
 | `{flat:field}` | 扁平化嵌套数组 | `users{flat:tags}` -> 合并所有标签 |
-| `{字段1,字段2}` | 多字段提取（子集对象） | `address{city,zip}` -> `{"city":...,"zip":...}` |
+| `{f1,f2,...}` | 多字段提取（子集对象） | `address{city,zip}` -> `{"city":...,"zip":...}` |
 | `/pointer` | JSON Pointer (RFC 6901) | `/users/0/name` -> "Alice" |
 
 ---
 
 ## 核心 API
+
+操作有两种等价形式：包级别函数和 `Processor` 方法。多数包级别形式接受可选的
+末尾 `Config` 参数用于单次调用配置（类型化获取器改为接受默认值；
+`RegisterDangerousPattern` 等少数工具函数不接受）。
 
 ### 数据获取
 
@@ -174,9 +178,14 @@ if result.Ok() {
 
 // 批量获取
 results, err := json.GetMultiple(data, []string{"user.name", "user.age"})
+if err != nil {
+    // 处理错误
+}
+fmt.Println(results["user.name"])
 
 // 带上下文的获取（支持超时/取消）
 value, err := json.GetWithContext(ctx, data, "user.name")
+fmt.Println(value, err)
 ```
 
 ### 解析
@@ -184,106 +193,125 @@ value, err := json.GetWithContext(ctx, data, "user.name")
 ```go
 // 解析 JSON 为 any（使用默认处理器）
 data, err := json.ParseAny(jsonStr)
+if err != nil {
+    // 处理错误
+}
 
 // 解析 JSON 到类型化目标
 var user User
-err = json.Parse(jsonStr, &user)
+if err := json.Parse(jsonStr, &user); err != nil {
+    // 处理错误
+}
+fmt.Println(user, data)
 
 // 使用配置
-data, err = json.ParseAny(jsonStr, json.SecurityConfig())
+data, _ = json.ParseAny(jsonStr, json.SecurityConfig())
 ```
 
 ### 数据修改
 
 ```go
-// 基础设置 — 成功返回修改后的JSON，失败返回原始数据
+// 基础设置 — 成功返回修改后的JSON，失败返回原始数据和错误
 result, err := json.Set(data, "user.name", "Bob")
 
-// 使用配置自动创建路径
-cfg := json.DefaultConfig()
-cfg.CreatePaths = true
-result, err := json.Set(data, "user.profile.level", "gold", cfg)
+// 默认配置会自动创建缺失的中间路径
+// （DefaultConfig 设置了 CreatePaths: true）：
+result, err = json.Set(data, "user.profile.level", "gold")
+
+// 若要求路径必须已存在，可在该次调用中关闭自动创建：
+_, err = json.Set(data, "user.profile.level", "gold", json.Config{CreatePaths: false})
+// -> 报错: property 'profile' not found
+
+// SetCreate 强制开启路径创建，不受配置影响：
+result, err = json.SetCreate(data, "user.profile.level", "gold")
 
 // 追加到数组
-result, _ := json.Set(data, "user.tags[+]", "new-tag")
+result, err = json.Set(data, "user.tags[+]", "new-tag")
 
 // 批量设置
-result, _ := json.SetMultiple(data, map[string]any{
+result, err = json.SetMultiple(data, map[string]any{
     "user.name": "Bob",
     "user.age":  30,
 })
 
-// 删除
-result, err := json.Delete(data, "user.temp")
-
-// 删除并清理 null
-result, err = json.DeleteClean(data, "user.temp")
-
-// 自动创建路径的 Set（自动创建中间路径）
-result, err = json.SetCreate(data, "user.profile.level", "gold")
-
-// 批量自动创建路径的 Set
+// 批量设置并自动创建路径
 result, err = json.SetMultipleCreate(data, map[string]any{
     "user.profile.level": "gold",
     "user.profile.badge": "star",
 })
+
+// 删除
+result, err = json.Delete(data, "user.temp")
+
+// 删除并清理残留的 null 与空数组
+result, err = json.DeleteClean(data, "user.temp")
+
+fmt.Println(result, err)
 ```
 
 ### 编码与格式化
 
 ```go
 // 标准编码（典型值输出字节兼容）
-bytes, _ := json.Marshal(data)
-json.Unmarshal(bytes, &target)
-bytes, _ := json.MarshalIndent(data, "", "  ")
+b, _ := json.Marshal(data)
+err := json.Unmarshal(b, &target) // 直接替换签名
+if err != nil {
+    // 处理错误
+}
+prettyBytes, _ := json.MarshalIndent(data, "", "  ")
 
-// 快速格式化
-pretty, _ := json.Prettify(jsonStr)       // 美化输出
+// 快速格式化 JSON 字符串
+pretty, _ := json.Prettify(jsonStr)
 
 // 使用 encoding/json 兼容的 Buffer API 压缩
 var buf bytes.Buffer
-json.Compact(&buf, []byte(jsonStr))
-compact := buf.String()
+if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
+    // 处理错误
+}
 
 // 或使用 string-in/string-out 形式（直接压缩 JSON 字符串）
-compact, _ = json.CompactString(jsonStr)
+compact, _ := json.CompactString(jsonStr)
 
-// 带配置编码 —— Encode 是规范的字符串编码函数
+// Encode 是规范的字符串编码函数
 // （EncodeWithConfig 是保留兼容的已废弃别名）
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
-result, _ := json.Encode(data, cfg)
+encoded, _ := json.Encode(data, cfg)
 
-// 预设配置
-result, _ = json.Encode(data, json.PrettyConfig())
-
-// 快速美化编码
-result, _ = json.EncodePretty(data)
+// 预设配置 / 快速美化编码
+encoded, _ = json.Encode(data, json.PrettyConfig())
+encoded, _ = json.EncodePretty(data)
 
 // 带配置验证
 valid, err := json.ValidWithConfig(jsonStr, json.SecurityConfig())
+fmt.Println(string(prettyBytes), pretty, compact, encoded, valid, err)
 ```
 
 ### 文件操作
 
 ```go
 // 加载和保存（包级别函数）
-jsonStr, _ := json.LoadFromFile("data.json")
-json.SaveToFile("output.json", data, json.PrettyConfig())
+jsonStr, err := json.LoadFromFile("data.json")
+if err != nil {
+    // 处理错误
+}
+if err := json.SaveToFile("output.json", data, json.PrettyConfig()); err != nil {
+    // 处理错误
+}
 
 // 从 Reader 加载（带大小限制）
-jsonStr, _ = json.LoadFromReader(reader)
+jsonStr, err = json.LoadFromReader(reader)
 
 // 结构体/Map 序列化
-json.MarshalToFile("user.json", user)
-json.UnmarshalFromFile("user.json", &user)
+err = json.MarshalToFile("user.json", user)
+err = json.UnmarshalFromFile("user.json", &user)
 
 // 写入任意 io.Writer
-json.SaveToWriter(writer, data, cfg)
+err = json.SaveToWriter(writer, data, json.DefaultConfig())
 
 // 文件迭代（无需加载整个文件）
-err := json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
+err = json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
     fmt.Println(item.GetString("name"))
     return nil
 })
@@ -296,15 +324,16 @@ err = json.ForeachFileChunked("large.json", 100, func(chunk []*json.IterableValu
 // 基于 Processor 的文件操作，支持完整配置
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
-jsonStr, _ = processor.LoadFromFile("data.json")
-_ = processor.SaveToFile("output.json", data, json.PrettyConfig())
+jsonStr, err = processor.LoadFromFile("data.json")
+err = processor.SaveToFile("output.json", data, json.PrettyConfig())
+fmt.Println(jsonStr, err)
 ```
 
 ### JSON 工具
 
 ```go
 // 比较两个 JSON 字符串
-equal, _  := json.CompareJSON(json1, json2)
+equal, _ := json.CompareJSON(json1, json2)
 
 // 并集合并（默认）— 合并所有键
 merged, _ := json.MergeJSON(json1, json2)
@@ -320,6 +349,7 @@ merged, _ = json.MergeJSON(json1, json2, cfg)
 
 // 合并多个 JSON 对象
 merged, _ = json.MergeMany([]string{json1, json2, json3})
+fmt.Println(equal, merged)
 ```
 
 ---
@@ -329,13 +359,18 @@ merged, _ = json.MergeMany([]string{json1, json2, json3})
 ### 自定义配置
 
 ```go
-cfg := json.DefaultConfig()     // 从安全默认值开始
-cfg.EnableCache = true
+cfg := json.DefaultConfig() // 从默认值开始（每次调用返回新副本）
+
+// 缓存（默认开启：128 个条目、5 分钟 TTL）
 cfg.MaxCacheSize = 256
 cfg.CacheTTL = 5 * time.Minute
+
+// 并发
 cfg.MaxConcurrency = 50
-cfg.CreatePaths = true          // Set 操作自动创建路径
-cfg.CleanupNulls = true         // Delete 后清理 null
+
+// 处理开关
+cfg.CreatePaths = true  // Set 自动创建缺失中间路径（默认开启）
+cfg.CleanupNulls = true // Delete 后清理残留 null（默认关闭）
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -344,19 +379,26 @@ if err != nil {
 defer processor.Close()
 
 // 使用处理器方法
-result, _ := processor.Get(jsonStr, "user.name")
+result, err := processor.Get(jsonStr, "user.name")
 stats := processor.GetStats()
 health := processor.GetHealthStatus()
 processor.ClearCache()
+fmt.Println(result, stats.OperationCount, health.Healthy)
 ```
 
 ### 预设配置
 
 ```go
 // 根据使用场景选择预设：
-cfg := json.DefaultConfig()   // 平衡的默认配置
+cfg := json.DefaultConfig()      // 平衡的默认配置
 // cfg := json.SecurityConfig()  // 用于不受信任的输入
 // cfg := json.PrettyConfig()    // 用于美化输出
+
+processor, err := json.New(cfg)
+if err != nil {
+    // 处理配置错误
+}
+defer processor.Close()
 ```
 
 ---
@@ -381,7 +423,7 @@ data := `{
 
 // 仅提取 "city" 和 "zip" 生成新对象（country 和 street 被丢弃）
 subset, _ := json.Get(data, "address{city,zip}")
-// subset -> map[string]any{"city": "Metro City", "zip": "12345"}
+fmt.Println(subset) // map[city:Metro City zip:12345]
 
 // GetObject / GetTyped 是结果 map 对应的类型化获取器：
 addr := json.GetObject(data, "address{city,zip}")
@@ -396,7 +438,8 @@ arr := `{"users":[
     {"id":2,"name":"Bob","email":"b@x.com"}
 ]}`
 names, _ := json.Get(arr, "users{id,name}")
-// names -> [{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
+fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
+// 对应 JSON: [{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
 ```
 
 > **注意** —— 多字段提取返回的是*对象*（`map[string]any`），因此请优先使用
@@ -439,17 +482,19 @@ err = json.ForeachWithError(data, "users", func(key any, item *json.IterableValu
 })
 
 // 迭代器控制（break / continue）
-_ = json.ForeachWithPathAndControl(data, "users", func(key any, value any) json.IteratorControl {
+err = json.ForeachWithPathAndControl(data, "users", func(key any, value any) json.IteratorControl {
     if key.(int) > 5 {
         return json.IteratorBreak
     }
     return json.IteratorNormal
 })
 
-// 迭代并返回原始 JSON 字符串
+// 迭代并返回结果 JSON。通过 item.GetData()（工作副本的引用）所做的
+// 修改会反映在返回结果中。
 result, err := json.ForeachReturn(data, func(key any, item *json.IterableValue) {
-    // 遍历所有元素；返回的 result 为原始 JSON 字符串（不变）
+    // 检查或修改元素
 })
+fmt.Println(result, err)
 ```
 
 ### 批量操作
@@ -463,22 +508,36 @@ operations := []json.BatchOperation{
     {Type: "delete", JSONStr: data, Path: "user.temp"},
 }
 results, err := json.ProcessBatch(operations)
+if err != nil {
+    // 处理批次级错误
+}
+for _, r := range results {
+    fmt.Println(r.ID, r.Result, r.Error)
+}
 ```
 
 ### Schema 验证
 
+> **注意**：请使用 `json.NewSchema(json.SchemaConfig{...})` 构建 Schema。
+> 六个范围约束（`MinLength`、`MaxLength`、`Minimum`、`Maximum`、`MinItems`、
+> `MaxItems`）由只有 `NewSchema` 会设置的内部标志控制 —— 手写字面量
+> `&json.Schema{...}` 会静默忽略它们（见 docs/QUICK_REFERENCE.md）。
+
 ```go
-schema := &json.Schema{
+minLen, maxLen := 1, 100
+zero, maxAge := 0.0, 150.0
+schema := json.NewSchema(json.SchemaConfig{
     Type:     "object",
     Required: []string{"name", "email"},
     Properties: map[string]*json.Schema{
-        "name":  {Type: "string", MinLength: 1, MaxLength: 100},
-        "email": {Type: "string", Format: "email"},
-        "age":   {Type: "integer", Minimum: 0, Maximum: 150},
+        "name":  json.NewSchema(json.SchemaConfig{Type: "string", MinLength: &minLen, MaxLength: &maxLen}),
+        "email": json.NewSchema(json.SchemaConfig{Type: "string"}),
+        "age":   json.NewSchema(json.SchemaConfig{Type: "integer", Minimum: &zero, Maximum: &maxAge}),
     },
-}
+})
 
 validationErrors, err := json.ValidateSchema(jsonStr, schema)
+fmt.Printf("%d 处违规: %v\n", len(validationErrors), err)
 ```
 
 ### PreParse 与 CompiledPath
@@ -489,13 +548,15 @@ defer processor.Close()
 
 // 一次解析，多次查询（避免重复解析）
 parsed, _ := processor.PreParse(jsonStr)
-name, _    := processor.GetFromParsed(parsed, "user.name")
-age, _     := processor.GetFromParsed(parsed, "user.age")
+name, _ := processor.GetFromParsed(parsed, "user.name")
+age, _ := processor.GetFromParsed(parsed, "user.age")
 updated, _ := processor.SetFromParsed(parsed, "user.age", 30)
+_ = updated // 新的 *ParsedJSON；原对象保持不变
 
 // 编译路径，用于快速重复访问
 compiled, _ := processor.CompilePath("user.profile.settings.theme")
-value, _    := processor.GetCompiled(jsonStr, compiled)
+value, _ := processor.GetCompiled(jsonStr, compiled)
+fmt.Println(name, age, value)
 ```
 
 ### 编码工具
@@ -505,19 +566,22 @@ value, _    := processor.GetCompiled(jsonStr, compiled)
 streamJSON, _ := json.EncodeStream(users, json.PrettyConfig())
 
 // EncodeBatch - 将键值对编码为 JSON 对象
-batchJSON, _ := json.EncodeBatch(pairs, cfg)
+batchJSON, _ := json.EncodeBatch(pairs, json.DefaultConfig())
 
 // EncodeFields - 只编码指定字段（过滤敏感数据）
-fieldsJSON, _ := json.EncodeFields(user, []string{"id", "name", "email"}, cfg)
+fieldsJSON, _ := json.EncodeFields(user, []string{"id", "name", "email"}, json.DefaultConfig())
+fmt.Println(streamJSON, batchJSON, fieldsJSON)
 ```
 
 ### JSONL 处理
 
 ```go
 // JSON 数组与 JSONL 格式互转
-jsonlData, _    := json.ToJSONL(records)          // []any -> JSONL 字节
-jsonlString, _  := json.ToJSONLString(records)    // []any -> JSONL 字符串
-records, _      := json.ParseJSONL(jsonlData)     // JSONL 字节 -> []any
+jsonlData, _ := json.ToJSONL(records)      // []any -> JSONL 字节
+records2, _ := json.ParseJSONL(jsonlData)  // JSONL 字节 -> []any
+
+// []any -> JSONL 字符串
+jsonlString, _ := json.ToJSONLString(records)
 
 // 从 Reader 流式处理 JSONL
 processor, _ := json.New(json.DefaultConfig())
@@ -529,9 +593,9 @@ err := processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue)
 
 // JSONL 写入器
 writer := json.NewJSONLWriter(bufWriter)
-writer.Write(record1)
-writer.Write(record2)
-writer.WriteAll(records)
+_ = writer.Write(record1)
+_ = writer.Write(record2)
+_ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
 // NDJSON 文件处理（StreamJSONLFile —— NDJSONProcessor 已废弃）
@@ -542,27 +606,28 @@ err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableV
     return nil
 })
 
-// JSONL 过滤、映射、归约（也作为包级别函数提供）
+// JSONL 过滤、映射、归约（也作为包级别函数提供，Processor 方法同样存在）。
+// 每个函数都会把 reader 读到 EOF — 每次调用请使用新的 reader。
 filtered, _ := json.FilterJSONL(reader, func(item *json.IterableValue) bool {
     return item.GetBool("active")
 })
-mapped, _   := json.MapJSONL(reader, func(lineNum int, item *json.IterableValue) (any, error) {
+mapped, _ := json.MapJSONL(reader, func(lineNum int, item *json.IterableValue) (any, error) {
     return map[string]any{"id": item.GetString("id")}, nil
 })
-result, _   := json.ReduceJSONL(reader, 0, func(acc any, item *json.IterableValue) any {
-    count := item.GetInt("count")
-    return acc.(int) + count
+total, _ := json.ReduceJSONL(reader, 0, func(acc any, item *json.IterableValue) any {
+    return acc.(int) + item.GetInt("count")
 })
 
 // 更多 JSONL 工具函数
-items, _    := json.CollectJSONL(reader)       // 收集所有元素
-first, _, _ := json.FirstJSONL(reader, func(item *json.IterableValue) bool {
-    return item.GetBool("target")              // 查找第一个匹配的元素
+items, _ := json.CollectJSONL(reader) // 收集所有元素
+first, found, _ := json.FirstJSONL(reader, func(item *json.IterableValue) bool {
+    return item.GetBool("target") // 查找第一个匹配的元素
 })
 err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) error {
     fmt.Printf("第 %d 行: %s\n", lineNum, item.GetString("id"))
     return nil
 })
+fmt.Println(records2, jsonlString, stats, filtered, mapped, total, items, first, found, err)
 ```
 
 ### 流式迭代器
@@ -572,20 +637,23 @@ err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) erro
 reader := strings.NewReader(largeJSONArray)
 iter := json.NewStreamIterator(reader)
 for iter.Next() {
-    item := iter.Value()
-    // 处理 item
+    _ = iter.Value() // 替换为你的处理逻辑
+}
+if err := iter.Err(); err != nil {
+    // 处理迭代错误
 }
 
 // 流式处理 JSON 对象（键值对）
 objIter := json.NewStreamObjectIterator(reader)
 for objIter.Next() {
-    key, value := objIter.Key(), objIter.Value()
+    fmt.Printf("%s -> %v\n", objIter.Key(), objIter.Value())
 }
 
 // 批量处理（使用内存中的数据）
 batchIter := json.NewBatchIterator(items, json.DefaultConfig())
 for batchIter.HasNext() {
     batch := batchIter.NextBatch()
+    fmt.Printf("处理 %d 个元素\n", len(batch))
 }
 ```
 
@@ -595,6 +663,7 @@ for batchIter.HasNext() {
 // ParallelIterator - 使用 worker 池并行处理
 items := []any{"a", "b", "c", "d"}
 iter := json.NewParallelIterator(items)
+defer iter.Close()
 
 // 并行处理每个元素
 err := iter.ForEach(func(idx int, item any) error {
@@ -615,6 +684,7 @@ err = processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.Iter
     // 使用 4 个并行 worker 处理
     return nil
 })
+fmt.Println(err)
 ```
 
 ### 钩子 (Hooks)
@@ -648,8 +718,8 @@ processor.AddHook(json.ErrorHook(func(ctx json.HookContext, err error) error {
     return err // 返回原始或转换后的错误
 }))
 
-// 使用 HookFunc 自定义钩子
-processor.AddHook(json.HookFunc{
+// 使用 HookFunc 自定义钩子（方法定义在指针上，需取地址）
+processor.AddHook(&json.HookFunc{
     BeforeFn: func(ctx json.HookContext) error {
         fmt.Printf("before: %s %s\n", ctx.Operation, ctx.Path)
         return nil
@@ -659,6 +729,12 @@ processor.AddHook(json.HookFunc{
         return result, err
     },
 })
+
+// 钩子也可以在创建处理器之前写入 Config：
+cfg := json.DefaultConfig()
+cfg.AddHook(json.LoggingHook(slog.Default()))
+hookProcessor, _ := json.New(cfg)
+defer hookProcessor.Close()
 ```
 
 ---
@@ -678,7 +754,7 @@ apiResponse := `{
 
 // 快速提取
 status := json.GetString(apiResponse, "status")
-total  := json.GetInt(apiResponse, "data.pagination.total")
+total := json.GetInt(apiResponse, "data.pagination.total")
 
 // 提取所有用户名
 names, _ := json.Get(apiResponse, "data.users{name}")
@@ -691,6 +767,8 @@ permissions, _ := json.Get(apiResponse, "data.users{flat:permissions}")
 // JSON Pointer 访问
 name, _ := json.Get(apiResponse, "/data/users/0/name")
 // 结果: "Alice"
+
+fmt.Println(status, total, names, permissions, name)
 ```
 
 ### 配置管理
@@ -702,8 +780,8 @@ config := `{
 }`
 
 // 类型安全带默认值
-dbHost       := json.GetString(config, "database.host", "localhost")
-dbPort       := json.GetInt(config, "database.port", 5432)
+dbHost := json.GetString(config, "database.host", "localhost")
+dbPort := json.GetInt(config, "database.port", 5432)
 cacheEnabled := json.GetBool(config, "cache.enabled", false)
 
 // 动态更新
@@ -711,6 +789,8 @@ updated, _ := json.SetMultiple(config, map[string]any{
     "database.host": "prod-db.example.com",
     "cache.ttl":     3600,
 })
+fmt.Println(dbHost, dbPort, cacheEnabled)
+fmt.Println(updated) // {"cache":{"enabled":true,"ttl":3600},"database":{"host":"prod-db.example.com","port":5432}}
 ```
 
 ### 多源数据合并
@@ -718,12 +798,12 @@ updated, _ := json.SetMultiple(config, map[string]any{
 ```go
 // 合并来自多个来源的配置
 defaults := `{"timeout": 30, "retries": 3, "debug": false}`
-file     := `{"timeout": 60, "debug": true}`
-env      := `{"retries": 5}`
+file := `{"timeout": 60, "debug": true}`
+env := `{"retries": 5}`
 
 // 并集合并（默认行为）
 merged, _ := json.MergeMany([]string{defaults, file, env})
-// 结果: {"timeout": 60, "retries": 5, "debug": true}
+fmt.Println(merged) // {"debug":true,"retries":5,"timeout":60}
 ```
 
 ---
@@ -744,13 +824,17 @@ json.ClearCache()
 
 // 缓存预热 — 预加载路径以加速后续访问
 paths := []string{"user.name", "user.age", "user.profile"}
-result, _ := json.WarmupCache(jsonStr, paths)
+warmup, err := json.WarmupCache(jsonStr, paths)
+if err != nil {
+    // 处理错误
+}
+fmt.Printf("已预热 %d/%d 个路径\n", warmup.Successful, warmup.TotalPaths)
 
 // Processor 级别监控
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
-stats := processor.GetStats()
-health := processor.GetHealthStatus()
+stats = processor.GetStats()
+health = processor.GetHealthStatus()
 processor.ClearCache()
 ```
 
@@ -801,12 +885,12 @@ import "github.com/cybergodev/json"
 ```go
 // 用于处理不受信任的 JSON 输入
 secureConfig := json.SecurityConfig()
-// 特性:
-// - 启用完整安全扫描
-// - 保守的大小限制（最大10MB）
-// - 严格模式验证
-// - 原型污染防护
-// - 路径遍历防护
+// 相比 DefaultConfig：
+// - MaxJSONSize 上限 10 MB（默认 100 MB）
+// - 嵌套深度上限 30（默认 200）
+// - MaxObjectKeys / MaxArrayElements 上限 5,000（默认 100,000）
+// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样
+// - 缓存为重复校验调优：256 条目 / 3 分钟 TTL
 
 processor, _ := json.New(secureConfig)
 defer processor.Close()
@@ -815,10 +899,12 @@ defer processor.Close()
 ### 安全工具
 
 ```go
-// 注册自定义危险模式
+// 注册自定义危险模式。
+// 模式按大小写不敏感的子串匹配（不是正则），全局生效，
+// 对已创建的处理器同样有效。
 json.RegisterDangerousPattern(json.DangerousPattern{
-    Pattern: "eval\\(",
-    Name:    "eval-injection",
+    Pattern: "DROP TABLE",
+    Name:    "sql-drop-table",
     Level:   json.PatternLevelCritical,
 })
 
@@ -826,15 +912,19 @@ json.RegisterDangerousPattern(json.DangerousPattern{
 patterns := json.ListDangerousPatterns()
 
 // 安全错误报告（不泄露内部细节）
+_, err := json.Get(`{"ok":true}`, "missing.path")
 safeMsg := json.SafeError(err)
 
 // 日志中脱敏敏感路径
 redacted := json.RedactedPath("user.password")
+fmt.Println(len(patterns), safeMsg, redacted)
 ```
 
 ### 错误处理
 
 ```go
+_, err := json.Get(`not json`, ".") // 本库返回的任意错误
+
 // 哨兵错误，用于程序化判断
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
@@ -892,6 +982,7 @@ go vet -tags example ./examples/...
 - **[安全指南](docs/SECURITY.md)** - 安全最佳实践
 - **[快速参考](docs/QUICK_REFERENCE.md)** - 常用模式速查
 - **[兼容性](docs/COMPATIBILITY.md)** - encoding/json 兼容性详情
+- **[迁移指南](docs/MIGRATION.md)** - 重构前 → 当前 API 映射、废弃符号、分阶段计划
 - **[pkg.go.dev](https://pkg.go.dev/github.com/cybergodev/json)** - GoDoc
 
 ---

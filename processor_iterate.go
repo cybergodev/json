@@ -7,12 +7,14 @@ import (
 )
 
 // iterRoot resolves the iteration root for the Foreach* family: closed-check,
-// Get at path, then a deep copy so mutation callbacks cannot corrupt cached
-// parse data. If the (practically unreachable) copy fails, the error is
-// returned instead of the original data: with CacheSharedResults=true Get
-// returns the cached tree itself, and handing it to mutation callbacks would
-// poison it for concurrent readers (P-002) — mirroring safeCopyResult's
-// "return nil rather than alias" discipline.
+// then Get at path. Get already guarantees an independent tree for mutation
+// callbacks — a defensive deep copy on cache hits, a freshly parsed tree when
+// the cache is off — so an extra copy is needed only when Get may have handed
+// back the SHARED cached tree itself (EnableCache + CacheSharedResults). In
+// that one mode a copy failure returns an error instead of the original data:
+// handing the cached tree to mutation callbacks would poison it for concurrent
+// readers (P-002), mirroring safeCopyResult's "return nil rather than alias"
+// discipline.
 func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
 	if err := p.checkClosed(); err != nil {
 		return nil, err
@@ -21,11 +23,17 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dataCopy, copyErr := deepCopySubtree(data)
-	if copyErr == nil {
+	// AD-002 (M3): the copy used to run unconditionally, doubling the cost of
+	// every Foreach on cache-enabled processors and adding a pointless copy on
+	// cache-disabled ones.
+	if p.config.EnableCache && p.config.CacheSharedResults {
+		dataCopy, copyErr := deepCopySubtree(data)
+		if copyErr != nil {
+			return nil, fmt.Errorf("foreach: failed to isolate iteration root from cached data: %w", copyErr)
+		}
 		return dataCopy, nil
 	}
-	return nil, fmt.Errorf("foreach: failed to isolate iteration root from cached data: %w", copyErr)
+	return data, nil
 }
 
 // Foreach iterates over JSON arrays or objects using this processor
@@ -96,7 +104,9 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	// D-002/R11 (M2, option A): like Set/Delete, the re-encoded output honors
 	// MaxJSONSize (a mutation callback can grow the document past the limit).
 	// cfg arrives raw here (no prepareOptions validation), so only a positive
-	// per-call value overrides the baked limit.
+	// per-call value overrides the baked limit — and unlike the governed ops,
+	// zero does NOT clamp down to 1MB (AD-002 minor disclosure: a per-call 0
+	// inherits the baked limit instead of the validated 1MB minimum).
 	maxSize := p.config.MaxJSONSize
 	if len(cfg) > 0 && cfg[0].MaxJSONSize > 0 {
 		maxSize = cfg[0].MaxJSONSize
@@ -199,10 +209,10 @@ func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
 		}
 	}
 
-	if err := p.validateInput(jsonStr); err != nil {
-		return nil, err
-	}
-
+	// AD-002 (M2): validation happens inside Parse, which is governed via
+	// beginGovernedOp. The previous standalone validateInput ran OUTSIDE
+	// governance — racing Close()'s validator teardown — and scanned the
+	// document a second time, since Parse re-validates on every path.
 	var data any
 	if err := p.Parse(jsonStr, &data); err != nil {
 		return nil, err

@@ -853,110 +853,33 @@ func init() {
 		largeIntsNeg[i] = []byte{'-', largeInts[i][0], largeInts[i][1], largeInts[i][2], largeInts[i][3]}
 	}
 
-	// Initialize common floats table
-	// These are the most frequently used float values in JSON
-	// PERFORMANCE: Extended coverage for 0.0-10.0 range
-	commonFloats = map[uint64][]byte{
-		// Integers 0-10 (handled by zero check and integer path, but included for completeness)
-		0x3ff0000000000000: []byte("1"),  // 1.0
-		0x4000000000000000: []byte("2"),  // 2.0
-		0x4008000000000000: []byte("3"),  // 3.0
-		0x4010000000000000: []byte("4"),  // 4.0
-		0x4014000000000000: []byte("5"),  // 5.0
-		0x4018000000000000: []byte("6"),  // 6.0
-		0x401c000000000000: []byte("7"),  // 7.0
-		0x4020000000000000: []byte("8"),  // 8.0
-		0x4022000000000000: []byte("9"),  // 9.0
-		0x4024000000000000: []byte("10"), // 10.0
-		// Decimals 0.1-0.9
-		0x3fb999999999999a: []byte("0.1"), // 0.1
-		0x3fc999999999999a: []byte("0.2"), // 0.2
-		0x3fd3333333333333: []byte("0.3"), // 0.3
-		0x3fd999999999999a: []byte("0.4"), // 0.4
-		0x3fe0000000000000: []byte("0.5"), // 0.5
-		0x3fe3333333333333: []byte("0.6"), // 0.6
-		0x3fe6666666666666: []byte("0.7"), // 0.7
-		0x3fe999999999999a: []byte("0.8"), // 0.8
-		0x3feccccccccccccd: []byte("0.9"), // 0.9
-		// 1.x range
-		0x3ff199999999999a: []byte("1.1"), // 1.1
-		0x3ff3333333333333: []byte("1.2"), // 1.2
-		0x3ff4cccccccccccd: []byte("1.3"), // 1.3
-		0x3ff6666666666666: []byte("1.4"), // 1.4
-		0x3ff8000000000000: []byte("1.5"), // 1.5
-		0x3ff999999999999a: []byte("1.6"), // 1.6
-		0x3ffb333333333333: []byte("1.7"), // 1.7
-		0x3ffccccccccccccd: []byte("1.8"), // 1.8
-		0x3ffe666666666666: []byte("1.9"), // 1.9
-		// 2.x range
-		0x4000666666666666: []byte("2.1"), // 2.1
-		0x4000cccccccccccd: []byte("2.2"), // 2.2
-		0x4001333333333333: []byte("2.3"), // 2.3
-		0x400199999999999a: []byte("2.4"), // 2.4
-		0x4002000000000000: []byte("2.5"), // 2.5
-		0x4002666666666666: []byte("2.6"), // 2.6
-		0x4002cccccccccccd: []byte("2.7"), // 2.7
-		0x4003333333333333: []byte("2.8"), // 2.8
-		0x400399999999999a: []byte("2.9"), // 2.9
-		// 3.x range
-		0x4008666666666666: []byte("3.1"), // 3.1
-		0x4008cccccccccccd: []byte("3.2"), // 3.2
-		0x4009333333333333: []byte("3.3"), // 3.3
-		0x400999999999999a: []byte("3.4"), // 3.4
-		0x400a000000000000: []byte("3.5"), // 3.5
-		0x400a666666666666: []byte("3.6"), // 3.6
-		0x400acccccccccccd: []byte("3.7"), // 3.7
-		0x400b333333333333: []byte("3.8"), // 3.8
-		0x400b99999999999a: []byte("3.9"), // 3.9
-		// 4.x range
-		0x4010666666666666: []byte("4.1"), // 4.1
-		0x4010cccccccccccd: []byte("4.2"), // 4.2
-		0x4011333333333333: []byte("4.3"), // 4.3
-		0x401199999999999a: []byte("4.4"), // 4.4
-		0x4012000000000000: []byte("4.5"), // 4.5
-		0x4012666666666666: []byte("4.6"), // 4.6
-		0x4012cccccccccccd: []byte("4.7"), // 4.7
-		0x4013333333333333: []byte("4.8"), // 4.8
-		0x401399999999999a: []byte("4.9"), // 4.9
-		// 5.x range
-		0x4014666666666666: []byte("5.1"), // 5.1
-		0x4014cccccccccccd: []byte("5.2"), // 5.2
-		0x4015333333333333: []byte("5.3"), // 5.3
-		0x401599999999999a: []byte("5.4"), // 5.4
-		0x4016000000000000: []byte("5.5"), // 5.5
-		0x4016666666666666: []byte("5.6"), // 5.6
-		0x4016cccccccccccd: []byte("5.7"), // 5.7
-		0x4017333333333333: []byte("5.8"), // 5.8
-		0x401799999999999a: []byte("5.9"), // 5.9
-		// Common fractions
-		0x3fd0000000000000: []byte("0.25"),  // 0.25
-		0x3fe4000000000000: []byte("0.75"),  // 0.75
-		0x3fc0000000000000: []byte("0.125"), // 0.125
-		0x3fd8000000000000: []byte("0.375"), // 0.375
-		// Common percentages
-		0x3f847ae147ae147b: []byte("0.01"), // 0.01
-		0x3fa999999999999a: []byte("0.05"), // 0.05
-		0x3fc3333333333333: []byte("0.15"), // 0.15
-		// Small decimals
-		0x3f50624dd2f1a9fc: []byte("0.001"), // 0.001
-		// Powers of 10
-		0x403e000000000000: []byte("30"),    // 30.0
-		0x4049000000000000: []byte("50"),    // 50.0
-		0x4059000000000000: []byte("100"),   // 100.0
-		0x408f400000000000: []byte("1000"),  // 1000.0
-		0x40c3880000000000: []byte("10000"), // 10000.0
-		// Common negative values
-		0xbff0000000000000: []byte("-1"),    // -1.0
-		0xc000000000000000: []byte("-2"),    // -2.0
-		0xc008000000000000: []byte("-3"),    // -3.0
-		0xc010000000000000: []byte("-4"),    // -4.0
-		0xc014000000000000: []byte("-5"),    // -5.0
-		0xbfe0000000000000: []byte("-0.5"),  // -0.5
-		0xbfb999999999999a: []byte("-0.1"),  // -0.1
-		0xc024000000000000: []byte("-10"),   // -10.0
-		0xc059000000000000: []byte("-100"),  // -100.0
-		0xc08f400000000000: []byte("-1000"), // -1000.0
+	// Initialize common floats table. Keys and byte values are DERIVED from the
+	// value list via AppendJSONFloat — never hand-write IEEE 754 bit patterns
+	// here: a previous hand-written 2.x/3.x block used a wrong exponent and
+	// silently encoded 2.2 as 2.4 (AD-002 C1). A roundtrip test
+	// (TestCommonFloatsTableIntegrity) guards every entry.
+	commonFloats = make(map[uint64][]byte, len(commonFloatValues))
+	for _, v := range commonFloatValues {
+		commonFloats[math.Float64bits(v)] = AppendJSONFloat(nil, v, 64)
 	}
+}
+
+// commonFloatValues lists the float literals pre-encoded in commonFloats:
+// integers 0..10 range, n.x decimals, common fractions/percentages and
+// round power-of-ten magnitudes (see init above).
+var commonFloatValues = []float64{
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+	0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,
+	1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9,
+	2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9,
+	3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9,
+	4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9,
+	5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9,
+	0.25, 0.75, 0.125, 0.375,
+	0.01, 0.05, 0.15,
+	0.001,
+	30, 50, 100, 1000, 10000,
+	-1, -2, -3, -4, -5, -0.5, -0.1, -10, -100, -1000,
 }
 
 // commonFloats contains pre-computed string representations of common float values
@@ -1023,9 +946,11 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 		return nil
 	}
 
-	// PERFORMANCE: Fast path for small integer floats (0-100)
-	// These can be encoded using the smallInts lookup table
-	if n >= 0 && n <= 100 {
+	// PERFORMANCE: Fast path for small integer floats (0-99)
+	// These can be encoded using the smallInts lookup table. Bound must stay
+	// n < len(smallInts): 100.0 is served by the commonFloats table above, so
+	// the previous n <= 100 bound only worked by accident of table contents.
+	if n >= 0 && n < 100 {
 		intVal := int64(n)
 		if n == float64(intVal) {
 			e.buf = append(e.buf, smallInts[intVal]...)
@@ -1033,9 +958,12 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 		}
 	}
 
-	// PERFORMANCE: Fast path for integer-like floats
-	// These can be encoded more efficiently as integers
-	if isIntegerFloat(n) {
+	// PERFORMANCE: Fast path for integer-like floats — 64-bit values only.
+	// A 32-bit value widened to float64 can be an exact integer whose shortest
+	// float32 representation differs (float32(384445856) prints as
+	// "384445860" in stdlib), so 32-bit inputs must fall through to
+	// AppendJSONFloat, which formats with the caller's bit size (AD-002 C1b).
+	if bits == 64 && isIntegerFloat(n) {
 		if n < 0 {
 			e.EncodeInt(int64(n))
 		} else {
@@ -1704,6 +1632,21 @@ func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 	// Handle pointer types
 	if t.Kind() == reflect.Pointer {
 		elemType := t.Elem()
+		// AD-002 M6: a pointer-to-struct element encoder is resolved at ENCODE
+		// time, not here. Resolving eagerly recurses into GetStructEncoder for
+		// self-referential types (type Node struct{ Next *Node }) before their
+		// own cache entry exists — infinite recursion, fatal stack overflow.
+		// By first encode the struct's field list is always in the cache (or
+		// built then, with the recursion broken by this same deferral).
+		if elemType.Kind() == reflect.Struct {
+			return func(e *FastEncoder, v reflect.Value) error {
+				if v.IsNil() {
+					e.buf = append(e.buf, "null"...)
+					return nil
+				}
+				return getEncodeFn(elemType)(e, v.Elem())
+			}
+		}
 		elemEncoder := getEncodeFn(elemType)
 		return func(e *FastEncoder, v reflect.Value) error {
 			if v.IsNil() {
@@ -1797,9 +1740,12 @@ func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 		}
 		// Fall through to generic handling
 	case reflect.Struct:
-		// Cache nested struct encoder
-		nestedFields := GetStructEncoder(t)
+		// AD-002 M6: resolve the field list lazily at first encode, not here —
+		// an eager call recurses for self-referential structs (see the pointer
+		// branch above). GetStructEncoder memoizes, so the per-encode cost is
+		// one sync.Map hit after warm-up.
 		return func(e *FastEncoder, v reflect.Value) error {
+			nestedFields := GetStructEncoder(t)
 			e.buf = append(e.buf, '{')
 			first := true
 			for _, f := range nestedFields {
@@ -1903,6 +1849,11 @@ func GetFastBuffer() *bytes.Buffer {
 
 // PutFastBuffer returns a buffer to the pool
 func PutFastBuffer(buf *bytes.Buffer) {
+	// Nil guard matching every other Put* in this package — a nil buffer
+	// would panic on Cap() instead of being ignored (AD-002 minor).
+	if buf == nil {
+		return
+	}
 	if buf.Cap() <= MaxPoolBufferSize/4 { // Don't pool very large buffers
 		FastBufferPool.Put(buf)
 	}

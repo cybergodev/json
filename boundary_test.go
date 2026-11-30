@@ -2,7 +2,6 @@ package json
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -11,7 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -19,10 +19,10 @@ import (
 // Each test targets functions that coverage showed at <80%.
 // ============================================================================
 
-// TestValidateJSONInputEssential_Boundaries covers every failure branch of
-// ValidateJSONInputEssential via a validator with tiny limits: size limit,
+// Test_validateJSONInputEssential_Boundaries covers every failure branch of
+// validateJSONInputEssential via a validator with tiny limits: size limit,
 // empty input, nesting depth, and per-container counts.
-func TestValidateJSONInputEssential_Boundaries(t *testing.T) {
+func Test_validateJSONInputEssential_Boundaries(t *testing.T) {
 	sv := newSecurityValidator(32, 100, 5, false, false, false, nil, 3, 3)
 	defer sv.Close()
 
@@ -45,9 +45,9 @@ func TestValidateJSONInputEssential_Boundaries(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := sv.ValidateJSONInputEssential(tt.input)
+			err := sv.validateJSONInputEssential(tt.input)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateJSONInputEssential(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				t.Errorf("validateJSONInputEssential(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 		})
 	}
@@ -302,7 +302,7 @@ func TestValidatePathSymlinks_Boundaries(t *testing.T) {
 type fix001Parser struct{}
 
 func (fix001Parser) ParsePath(path string) ([]PathSegment, error) {
-	return []PathSegment{newPropertySegment(path)}, nil
+	return []PathSegment{{Type: internal.PropertySegment, Key: path}}, nil
 }
 
 // TestGetProcessorWithConfig_Branches covers the CustomPathParser bypass (two
@@ -406,8 +406,11 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 		t.Errorf("custom-path encoding diverged:\n got %s\nwant %s", gotCustom, want)
 	}
 
-	// IncludeNulls=false drops nil pointers (but a typed nil map is not
-	// interface-nil, so it survives); omitempty drops empty strings.
+	// IncludeNulls=false drops every JSON-null carrier uniformly — nil
+	// pointers, nil maps, nil slices, nil interfaces (AD-002 M13: a typed nil
+	// map used to survive as "null" while the nil pointer in the same struct
+	// was dropped, so "no nulls" output depended on which Go type held the
+	// nil); omitempty drops empty strings.
 	noNulls := DefaultConfig()
 	noNulls.FloatPrecision = 6
 	noNulls.IncludeNulls = false
@@ -415,7 +418,7 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeWithConfig(noNulls): %v", err)
 	}
-	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7,"nilMap":null}`
+	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7}`
 	if gotNoNulls != wantNoNulls {
 		t.Errorf("IncludeNulls=false:\n got %s\nwant %s", gotNoNulls, wantNoNulls)
 	}
@@ -457,9 +460,13 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 		// any U+2028 rune and were no-ops).
 		{"U+2028 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2028b", `"a\u2028b"`},
 		{"U+2029 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2029b", `"a\u2029b"`},
-		{"custom escape overrides control char", func(c *Config) {
+		// AD-002 M19: the custom-escape map may not override the well-formedness
+		// floor — a control rune must always emit its \uXXXX escape (a raw
+		// <01> inside a quoted string is invalid JSON), exactly like '"' and
+		// '\' can never be remapped. The old row here pinned the override.
+		{"control char ignores custom escape (well-formedness floor)", func(c *Config) {
 			c.CustomEscapes = map[rune]string{'\x01': `<01>`}
-		}, "a\x01b", `"a<01>b"`},
+		}, "a\x01b", `"a\u0001b"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -475,75 +482,6 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 				t.Errorf("EncodeWithConfig(%q) = %s, want %s", tt.in, got, tt.want)
 			}
 		})
-	}
-}
-
-// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the
-// marshal/unmarshal fallback, including its error branch.
-func TestDeepCopyValueWithDepth_Types(t *testing.T) {
-	tests := []struct {
-		name  string
-		value any
-	}{
-		{"nil", nil},
-		{"json.Number", json.Number("1.5")},
-		{"Number alias", Number("2.5")},
-		{"map[string]string", map[string]string{"k": "v"}},
-		{"[]string", []string{"a"}},
-		{"[]int", []int{1}},
-		{"[]float64", []float64{1.5}},
-		{"[]bool", []bool{true}},
-		{"struct via fallback", struct{ X int }{7}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := deepCopyValueWithDepth(tt.value, 0)
-			if err != nil {
-				t.Fatalf("deepCopyValueWithDepth(%v): %v", tt.value, err)
-			}
-			if tt.value == nil && got != nil {
-				t.Errorf("nil should copy to nil, got %v", got)
-			}
-		})
-	}
-
-	// Unmarshalable values must surface the marshal error, not panic.
-	if _, err := deepCopyValueWithDepth(make(chan int), 0); err == nil {
-		t.Error("channel should fail to deep-copy via the marshal fallback")
-	}
-
-	// The depth limit must trigger instead of recursing to stack overflow.
-	deep := any(map[string]any{})
-	for range deepCopyMaxDepth + 5 {
-		deep = map[string]any{"child": deep}
-	}
-	if _, err := deepCopyValueWithDepth(deep, 0); err == nil {
-		t.Error("deeply nested value should exceed the copy depth limit")
-	} else if !strings.Contains(err.Error(), "depth limit") {
-		t.Errorf("unexpected depth error: %v", err)
-	}
-}
-
-// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the
-// JSON-specialized fast path and its fallback for non-JSON types.
-func TestDeepCopy_FastPathAndFallback(t *testing.T) {
-	fast := map[string]any{"list": []any{1, "two", false}, "nested": map[string]any{"x": 1.5}}
-	got, err := deepCopy(fast)
-	if err != nil {
-		t.Fatalf("deepCopy(fast): %v", err)
-	}
-	gotMap := got.(map[string]any)
-	gotMap["mutated"] = true
-	if _, exists := fast["mutated"]; exists {
-		t.Error("deepCopy result shares state with the source map")
-	}
-
-	slow, err := deepCopy(struct{ A []int }{A: []int{1, 2}})
-	if err != nil {
-		t.Fatalf("deepCopy(fallback): %v", err)
-	}
-	if b, err := json.Marshal(slow); err != nil || string(b) != `{"A":[1,2]}` {
-		t.Errorf("fallback copy marshaled to %s (err %v), want {\"A\":[1,2]}", b, err)
 	}
 }
 
@@ -991,7 +929,7 @@ func TestErrorTypes_Branches_Boundary(t *testing.T) {
 			t.Error("base: empty Error()")
 		}
 		withField := &UnmarshalTypeError{Value: "number", Type: reflect.TypeOf(0), Struct: "Foo", Field: "Bar"}
-		if got := withField.Error(); !contains(got, "Foo.Bar") {
+		if got := withField.Error(); !strings.Contains(got, "Foo.Bar") {
 			t.Errorf("withField: Error() = %q, want struct.field path", got)
 		}
 	})
@@ -1003,40 +941,27 @@ func TestErrorTypes_Branches_Boundary(t *testing.T) {
 	})
 
 	t.Run("UnsupportedType/Value with payload", func(t *testing.T) {
-		if got := (&UnsupportedTypeError{Type: reflect.TypeOf(0)}).Error(); !contains(got, "int") {
+		if got := (&UnsupportedTypeError{Type: reflect.TypeOf(0)}).Error(); !strings.Contains(got, "int") {
 			t.Errorf("UnsupportedTypeError = %q", got)
 		}
-		if got := (&UnsupportedValueError{Str: "NaN"}).Error(); !contains(got, "NaN") {
+		if got := (&UnsupportedValueError{Str: "NaN"}).Error(); !strings.Contains(got, "NaN") {
 			t.Errorf("UnsupportedValueError = %q", got)
 		}
 	})
 
 	t.Run("MarshalerError default and explicit sourceFunc", func(t *testing.T) {
 		blank := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom")}
-		if got := blank.Error(); !contains(got, "MarshalJSON") {
+		if got := blank.Error(); !strings.Contains(got, "MarshalJSON") {
 			t.Errorf("blank sourceFunc: Error() = %q, want default MarshalJSON", got)
 		}
 		named := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom"), sourceFunc: "MarshalText"}
-		if got := named.Error(); !contains(got, "MarshalText") {
+		if got := named.Error(); !strings.Contains(got, "MarshalText") {
 			t.Errorf("explicit sourceFunc: Error() = %q, want MarshalText", got)
 		}
 		if u := named.Unwrap(); u == nil || u.Error() != "boom" {
 			t.Errorf("MarshalerError.Unwrap = %v, want boom", u)
 		}
 	})
-}
-
-// contains is a tiny strings.Contains shim to avoid adding a "strings" import.
-func contains(haystack, needle string) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return true
-		}
-	}
-	return false
 }
 
 // ----------------------------------------------------------------------------
@@ -1102,44 +1027,6 @@ func TestProcessor_Semaphore_Boundary(t *testing.T) {
 
 // Boundary condition tests targeting low-coverage functions.
 // Coverage targets: core >= 90%, utils >= 80%, overall >= 70%.
-
-// --- GetWithContext (api.go:541, 0% coverage) ---
-
-func TestGetWithContext_Boundary(t *testing.T) {
-	t.Run("cancelled context returns error", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // cancel immediately
-
-		_, err := GetWithContext(ctx, `{"key":"value"}`, "key")
-		if err == nil {
-			t.Error("expected error with cancelled context")
-		}
-	})
-
-	t.Run("valid context succeeds", func(t *testing.T) {
-		ctx := context.Background()
-		val, err := GetWithContext(ctx, `{"key":"value"}`, "key")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if val != "value" {
-			t.Errorf("val = %v, want value", val)
-		}
-	})
-
-	t.Run("timeout context with valid JSON", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		val, err := GetWithContext(ctx, `{"a":1,"b":"two"}`, "b")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if val != "two" {
-			t.Errorf("val = %v, want two", val)
-		}
-	})
-}
 
 // --- containsOverlongEncoding (security.go:1006) ---
 // Detects URL-encoded overlong UTF-8 sequences used in path-traversal attacks

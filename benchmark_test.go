@@ -1,6 +1,7 @@
 package json
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -1065,6 +1066,84 @@ func BenchmarkValid_Large(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if ok, err := processor.Valid(doc); err != nil || !ok {
 			b.Fatal("expected valid")
+		}
+	}
+}
+
+// BenchmarkIndent_Large measures p.Indent, whose gate historically ran a FULL
+// parse into any purely for syntax checking (the parse result was discarded;
+// the re-indent is a byte-preserving pass that never needs the tree).
+// SP-001 candidate: replacing the parse with an allocation-free syntax scan.
+func BenchmarkIndent_Large(b *testing.B) {
+	doc := genLargeDoc()
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var buf bytes.Buffer
+		if err := processor.Indent(&buf, []byte(doc), "", "  "); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkPrettify_Large_NoCache is Prettify with result caching disabled, so
+// the measurement covers the real work (validation + syntax gate + reformat)
+// rather than a cache hit.
+func BenchmarkPrettify_Large_NoCache(b *testing.B) {
+	doc := genLargeDoc()
+	cfg := DefaultConfig()
+	cfg.CacheResults = false
+	processor, _ := New(cfg)
+	defer processor.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := processor.Prettify(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCompiledPathCache_Churn drives the global-shape compiled-path cache
+// past its capacity with never-repeating paths: every insert at capacity pays
+// the FIFO eviction. SP-001 candidate: the eviction is an O(n) shift per
+// insert (copy(order, order[1:])).
+func BenchmarkCompiledPathCache_Churn(b *testing.B) {
+	cache := internal.NewCompiledPathCache(1000)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		path := "a.b.c.list[" + strconv.Itoa(i) + "].value"
+		cp, err := cache.Get(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		cp.Release()
+	}
+}
+
+// BenchmarkParallelIterator_ForEach_10k measures the dispatch cost of the
+// goroutine-per-item design with a trivial callback (pure scheduling overhead,
+// no user work): 10k items, 8 workers. SP-001 candidate: persistent worker
+// pool would amortize per-item goroutine spawn.
+func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
+	data := make([]any, 10000)
+	for i := range data {
+		data[i] = i
+	}
+	pi := NewParallelIterator(data)
+	defer pi.Close()
+
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = 8
+	small := NewParallelIterator(data, cfg)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := small.ForEach(func(idx int, val any) error { return nil }); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
