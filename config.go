@@ -18,7 +18,9 @@ const (
 
 	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB).
 	// JSON documents larger than this will be rejected with ErrSizeLimit.
-	// Adjust via Config.MaxJSONSize if processing larger documents.
+	// Config.MaxJSONSize can TIGHTEN this limit; values above it are
+	// down-clamped back to this default during Validate (D-005 Phase 3) —
+	// it is a ceiling, not an adjustable knob.
 	DefaultMaxJSONSize = 100 * 1024 * 1024
 
 	// DefaultMaxNestingDepth is the maximum allowed JSON nesting depth (200).
@@ -90,7 +92,7 @@ const (
 	DefaultCacheTTL = 5 * time.Minute
 
 	// Validation constants (internal)
-	validationBOMPrefix = "\uFEFF" // UTF-8 BOM prefix to detect and remove
+	validationBOMPrefix = "\uFEFF" // UTF-8 BOM prefix whose presence is rejected (not stripped)
 )
 
 // DefaultConfig returns the default configuration.
@@ -206,8 +208,9 @@ func getConfigOrDefault(cfg ...Config) Config {
 //
 // NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied
 // as they typically contain stateless or singleton implementations.
-// CustomTypeEncoders, CustomValidators, AdditionalDangerousPatterns, and Hooks are
-// deep-copied as they may be modified independently.
+// CustomTypeEncoders, CustomValidators, AdditionalDangerousPatterns,
+// AllowedFileDirs, and Hooks are deep-copied as they may be modified
+// independently.
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil
@@ -236,6 +239,16 @@ func (c *Config) Clone() *Config {
 	if c.AdditionalDangerousPatterns != nil {
 		clone.AdditionalDangerousPatterns = make([]DangerousPattern, len(c.AdditionalDangerousPatterns))
 		copy(clone.AdditionalDangerousPatterns, c.AdditionalDangerousPatterns)
+	}
+
+	// Deep copy AllowedFileDirs slice (AD-002 P1: previously shared its
+	// backing array with the original — this field gates file access, so a
+	// caller mutating the original's elements mid-stream rewrote the clone's
+	// allowlist in place; the field was also inconsistently treated as a
+	// reference field by releaseConfig but a value field here).
+	if c.AllowedFileDirs != nil {
+		clone.AllowedFileDirs = make([]string, len(c.AllowedFileDirs))
+		copy(clone.AllowedFileDirs, c.AllowedFileDirs)
 	}
 
 	// Deep copy Hooks slice
@@ -483,7 +496,8 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	// Encoding options
-	// MaxDepth=0 means no limit, positive values set a hard cap, negative is invalid
+	// MaxDepth=0 falls back to the package encoding cap (MaxNestingDepth, 200) like
+	// the fast encoder; positive values set a hard cap; negative is invalid
 	if c.MaxDepth < 0 || c.MaxDepth > 1000 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxDepth",

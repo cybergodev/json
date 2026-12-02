@@ -2,6 +2,7 @@ package json
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,8 +93,9 @@ func TestAddHook(t *testing.T) {
 			},
 		})
 
-		// The hook must fire during a REAL Get, not just when driven through
-		// hookChain manually (that path is covered by TestHookChainExecution).
+		// The hook must fire during a REAL Get. Direct chain-level behavior is
+		// covered by TestHookChainOrdering (ordering) and
+		// TestExecuteAfterStringHookResultCoercion (string coercion).
 		if _, err := p.Get(`{"key":"value"}`, "key"); err != nil {
 			t.Fatalf("Get error: %v", err)
 		}
@@ -102,74 +104,6 @@ func TestAddHook(t *testing.T) {
 		}
 		if !afterCalled {
 			t.Error("After hook did not fire during Get")
-		}
-	})
-
-	t.Run("MultipleHooksExecuteInOrder", func(t *testing.T) {
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer p.Close()
-
-		var order []orderRecord
-
-		// Add hooks in order: first, second, third.
-		p.AddHook(&HookFunc{
-			BeforeFn: func(ctx HookContext) error {
-				order = append(order, orderRecord{"first", "before"})
-				return nil
-			},
-			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-				order = append(order, orderRecord{"first", "after"})
-				return result, err
-			},
-		})
-		p.AddHook(&HookFunc{
-			BeforeFn: func(ctx HookContext) error {
-				order = append(order, orderRecord{"second", "before"})
-				return nil
-			},
-			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-				order = append(order, orderRecord{"second", "after"})
-				return result, err
-			},
-		})
-		p.AddHook(&HookFunc{
-			BeforeFn: func(ctx HookContext) error {
-				order = append(order, orderRecord{"third", "before"})
-				return nil
-			},
-			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-				order = append(order, orderRecord{"third", "after"})
-				return result, err
-			},
-		})
-
-		hc := hookChain(p.hooks)
-		ctx := HookContext{Operation: "get", StartTime: time.Now()}
-
-		_ = hc.executeBefore(ctx)
-		_, _ = hc.executeAfter(ctx, nil, nil)
-
-		// Before: first, second, third (in order)
-		// After: third, second, first (reverse order)
-		expected := []orderRecord{
-			{"first", "before"},
-			{"second", "before"},
-			{"third", "before"},
-			{"third", "after"},
-			{"second", "after"},
-			{"first", "after"},
-		}
-
-		if len(order) != len(expected) {
-			t.Fatalf("expected %d hook calls, got %d", len(expected), len(order))
-		}
-		for i, exp := range expected {
-			if order[i] != exp {
-				t.Errorf("hook call %d: expected %v, got %v", i, exp, order[i])
-			}
 		}
 	})
 
@@ -206,6 +140,57 @@ func TestAddHook(t *testing.T) {
 			t.Errorf("expected %d hooks, got %d", goroutines, len(p.hooks))
 		}
 	})
+}
+
+// TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
+// and TestHookChainExecution/ExecuteAfterReverseOrder (FIX-001 consolidation):
+// with three hooks installed on one processor, a single REAL Get must run the
+// Before hooks in installation order and the After hooks in reverse order.
+func TestHookChainOrdering(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	var order []orderRecord
+	names := []string{"first", "second", "third"}
+	for _, name := range names {
+		p.AddHook(&HookFunc{
+			BeforeFn: func(ctx HookContext) error {
+				order = append(order, orderRecord{name, "before"})
+				return nil
+			},
+			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+				order = append(order, orderRecord{name, "after"})
+				return result, err
+			},
+		})
+	}
+
+	if _, err := p.Get(`{"key":"value"}`, "key"); err != nil {
+		t.Fatalf("Get error: %v", err)
+	}
+
+	// Before: first, second, third (in order).
+	// After: third, second, first (reverse order).
+	expected := []orderRecord{
+		{"first", "before"},
+		{"second", "before"},
+		{"third", "before"},
+		{"third", "after"},
+		{"second", "after"},
+		{"first", "after"},
+	}
+
+	if len(order) != len(expected) {
+		t.Fatalf("expected %d hook calls, got %d", len(expected), len(order))
+	}
+	for i, exp := range expected {
+		if order[i] != exp {
+			t.Errorf("hook call %d: expected %v, got %v", i, exp, order[i])
+		}
+	}
 }
 
 // ============================================================================
@@ -608,68 +593,12 @@ func TestErrorHook(t *testing.T) {
 // TestHookChainExecution
 // ============================================================================
 
+// TestHookChainExecution pins the HookFunc nil-field contract. It is the sole
+// surviving owner of that coverage: the duplicate TestHookFunc rows in
+// coverage_test.go were removed in the FIX-001 consolidation. (The former
+// ExecuteBeforeStopsAtFirstError / ExecuteAfterReverseOrder subtests merged
+// into TestValidationHookAbortsBeforeOtherHooks and TestHookChainOrdering.)
 func TestHookChainExecution(t *testing.T) {
-	t.Run("ExecuteBeforeStopsAtFirstError", func(t *testing.T) {
-		blockErr := errors.New("blocked")
-		var secondCalled bool
-
-		hc := hookChain{
-			&HookFunc{
-				BeforeFn: func(ctx HookContext) error { return blockErr },
-			},
-			&HookFunc{
-				BeforeFn: func(ctx HookContext) error {
-					secondCalled = true
-					return nil
-				},
-			},
-		}
-
-		err := hc.executeBefore(HookContext{})
-		if err != blockErr {
-			t.Errorf("expected blockErr, got %v", err)
-		}
-		if secondCalled {
-			t.Error("second hook should not be called after first returns error")
-		}
-	})
-
-	t.Run("ExecuteAfterReverseOrder", func(t *testing.T) {
-		var order []string
-		hc := hookChain{
-			&HookFunc{
-				AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-					order = append(order, "first")
-					return result, err
-				},
-			},
-			&HookFunc{
-				AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-					order = append(order, "second")
-					return result, err
-				},
-			},
-			&HookFunc{
-				AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-					order = append(order, "third")
-					return result, err
-				},
-			},
-		}
-
-		_, _ = hc.executeAfter(HookContext{}, nil, nil)
-
-		expected := []string{"third", "second", "first"}
-		if len(order) != len(expected) {
-			t.Fatalf("expected %d calls, got %d", len(expected), len(order))
-		}
-		for i, exp := range expected {
-			if order[i] != exp {
-				t.Errorf("after call %d: expected %q, got %q", i, exp, order[i])
-			}
-		}
-	})
-
 	t.Run("HookFuncNilBeforeFnReturnsNil", func(t *testing.T) {
 		h := &HookFunc{} // both BeforeFn and AfterFn are nil
 		if err := h.Before(HookContext{}); err != nil {
@@ -708,28 +637,26 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 		p.AddHook(TimingHook(recorder))
 		p.AddHook(ErrorHook(func(ctx HookContext, err error) error { return err }))
 
+		// AddHook accumulation: all three hook types are installed.
 		if len(p.hooks) != 3 {
 			t.Fatalf("expected 3 hooks, got %d", len(p.hooks))
 		}
 
-		hc := hookChain(p.hooks)
-		ctx := HookContext{
-			Operation: "get",
-			Path:      "test",
-			JSONStr:   `{"test":1}`,
-			StartTime: time.Now(),
+		// ONE real operation proves the mixed hook types actually fire on the
+		// before and after paths (the former manual hookChain drive discarded
+		// its results and proved nothing about the processor path).
+		if _, err := p.Get(`{"test":1}`, "test"); err != nil {
+			t.Fatalf("Get error: %v", err)
 		}
 
-		_ = hc.executeBefore(ctx)
-		_, _ = hc.executeAfter(ctx, 1, nil)
-
-		// LoggingHook.Before logs "operation starting"
-		// After runs in reverse: ErrorHook, TimingHook, LoggingHook
-		if logger.count() != 2 {
-			t.Errorf("expected 2 log entries, got %d", logger.count())
+		// LoggingHook fires on both phases: Before ("operation starting") +
+		// After ("operation completed") = 2 entries.
+		if got := logger.count(); got != 2 {
+			t.Errorf("expected 2 log entries (before+after), got %d", got)
 		}
-		if len(recorder.records) != 1 {
-			t.Errorf("expected 1 timing record, got %d", len(recorder.records))
+		// TimingHook is After-only: exactly 1 record.
+		if got := len(recorder.records); got != 1 {
+			t.Errorf("expected 1 timing record, got %d", got)
 		}
 	})
 
@@ -764,8 +691,9 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 	})
 }
 
-// mustParseMap and assertContains moved to test_helpers_test.go in the
-// FIX-001 retrospective (generic helpers; main consumer is operation_test.go).
+// mustParseMap lives in test_helpers_test.go; assertContains was removed in
+// the FIX-001 consolidation (its only caller strengthened to exact-JSON
+// equality in operation_test.go).
 
 // ============================================================================
 // Hook result coercion (folded from coverage_gaps_test.go in the FIX-001 consolidation)
@@ -812,5 +740,204 @@ func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
 	hc = hookChain{&afterStringHook{returnErr: custom}}
 	if got, err := hc.executeAfterString(ctx, "original", nil); err == nil || !errors.Is(err, custom) || got != "original" {
 		t.Errorf("error path: got (%q, %v)", got, err)
+	}
+}
+
+// ============================================================================
+// Boundary additions (FIX-001 round): nil-hook pin, After-panic recovery,
+// op-level result transforms, and the AddHook/Get race for the -race suite.
+// ============================================================================
+
+// TestAddHookNilPin pins the CURRENT contract of p.AddHook(nil) on a live
+// processor: the nil hook is stored unconditionally (processor_lifecycle.go
+// has no nil guard), and the next operation surfaces the chain's recovered
+// "hook panicked" error instead of crashing the process or silently skipping
+// the hook. Pins current contract; a nil-argument guard is a production
+// decision — if one is ever added, this test is where it shows up.
+func TestAddHookNilPin(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	p.AddHook(nil)
+	p.hooksMu.Lock()
+	stored := len(p.hooks)
+	p.hooksMu.Unlock()
+	if stored != 1 {
+		t.Fatalf("AddHook(nil) stored %d hooks, want 1", stored)
+	}
+
+	// Invoking Before on a nil Hook interface panics; executeBefore recovers
+	// it and returns it as the operation error.
+	_, getErr := p.Get(`{"key":"value"}`, "key")
+	if getErr == nil {
+		t.Fatal("Get with a nil hook in the chain returned nil error; want the recovered panic")
+	}
+	if !strings.Contains(getErr.Error(), "hook panicked") {
+		t.Errorf("Get error = %v, want it to carry the recovered hook panic", getErr)
+	}
+}
+
+// TestAfterHookPanicRecovered drives a panicking After hook through a REAL
+// p.Get: the chain's recover (interfaces.go executeAfter) logs the panic and
+// passes the raw result through, so the operation must complete normally —
+// no process crash and no fabricated error for the caller.
+// NOTE: the consolidation brief anticipated the op returning an error; the
+// actual executeAfter contract is recover-and-log with result/err unchanged.
+// Pinned as implemented.
+func TestAfterHookPanicRecovered(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	p.AddHook(&HookFunc{
+		AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+			panic("after-hook explosion")
+		},
+	})
+
+	v, getErr := p.Get(`{"key":"value"}`, "key")
+	if getErr != nil {
+		t.Fatalf("Get must survive an After-hook panic, got error: %v", getErr)
+	}
+	if v != "value" {
+		t.Errorf("Get result = %v, want the raw operation result \"value\"", v)
+	}
+}
+
+// TestHookResultTransformOnOps pins the op-level hook result-transform paths
+// end-to-end through REAL operations (the direct hookChain variant lives in
+// TestExecuteAfterStringHookResultCoercion above):
+//   - Get (any result): the After hook's transformed value is what the caller sees.
+//   - Set (string result): executeAfterString uses a string transform verbatim;
+//     a non-string After result is a no-op on the result (original kept).
+func TestHookResultTransformOnOps(t *testing.T) {
+	t.Run("GetResultTransformed", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer p.Close()
+
+		p.AddHook(&HookFunc{
+			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+				return "coerced:" + result.(string), err
+			},
+		})
+
+		v, getErr := p.Get(`{"key":"value"}`, "key")
+		if getErr != nil {
+			t.Fatalf("Get error: %v", getErr)
+		}
+		if v != "coerced:value" {
+			t.Errorf("Get result = %v, want the hook-transformed \"coerced:value\"", v)
+		}
+	})
+
+	t.Run("SetStringTransformUsedVerbatim", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer p.Close()
+
+		p.AddHook(&HookFunc{
+			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+				return "hook-was-here", err // string: used verbatim
+			},
+		})
+
+		out, setErr := p.Set(`{"key":"value"}`, "key", "other")
+		if setErr != nil {
+			t.Fatalf("Set error: %v", setErr)
+		}
+		if out != "hook-was-here" {
+			t.Errorf("Set result = %q, want the hook-transformed string", out)
+		}
+	})
+
+	t.Run("SetNonStringTransformKeepsOriginal", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer p.Close()
+
+		p.AddHook(&HookFunc{
+			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+				return 12345, err // non-string: no-op on the result
+			},
+		})
+
+		out, setErr := p.Set(`{"key":"value"}`, "key", "other")
+		if setErr != nil {
+			t.Fatalf("Set error: %v", setErr)
+		}
+		// The original Set result — the re-encoded document with the new value —
+		// must be kept, not the hook's non-string return.
+		if out == "hook-was-here" || !strings.Contains(out, `"other"`) {
+			t.Errorf("Set result = %q, want the original re-encoded document (non-string hook result ignored)", out)
+		}
+	})
+}
+
+// TestAddHookRaceWithOps is the -race regression for the hook-snapshot read
+// path: AddHook's write side (hooksMu + hasHooks store) must serialize against
+// the snapshotHooks read inside concurrent Get calls. Correctness assertions
+// (every Get returns the expected value) hold under any interleaving, so the
+// plain run is deterministic; the race detector is the memory-ordering oracle.
+func TestAddHookRaceWithOps(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer p.Close()
+
+	const (
+		opWorkers    = 4
+		opsPerWorker = 300
+		hookAdds     = 300
+	)
+
+	var wg sync.WaitGroup
+	for w := 0; w < opWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				v, err := p.Get(`{"key":"value"}`, "key")
+				if err != nil {
+					t.Errorf("Get under AddHook churn: %v", err)
+					return
+				}
+				if v != "value" {
+					t.Errorf("Get = %v, want value", v)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < hookAdds; i++ {
+			p.AddHook(&HookFunc{
+				BeforeFn: func(ctx HookContext) error { return nil },
+				AfterFn:  func(ctx HookContext, result any, err error) (any, error) { return result, err },
+			})
+		}
+	}()
+	wg.Wait()
+
+	// Deterministic post-condition: the chain holds every added hook.
+	p.hooksMu.Lock()
+	total := len(p.hooks)
+	p.hooksMu.Unlock()
+	if total != hookAdds {
+		t.Errorf("post-churn len(p.hooks) = %d, want %d", total, hookAdds)
 	}
 }

@@ -458,7 +458,7 @@ result, err = json.Set(data, "new.nested.path", "value", cfg)
 
 ### Array Append with [+]
 
-The `[+]` syntax allows appending values to arrays in a single operation:
+The `[+]` syntax allows appending values to arrays in a single operation. It is **supported by Set only** — Get/Delete on an append marker return an error:
 
 ```go
 // Append single value to array
@@ -1356,6 +1356,8 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error)
 
 Merges two JSON objects using deep merge strategy. Uses `Config.MergeMode` to specify the merge strategy (defaults to MergeUnion).
 
+Essential DoS-floor limits (`MaxJSONSize`, nesting depth, per-container caps) apply to every input before decoding; the dangerous-pattern scan is not applied. Errors wrap the argument position and keep the underlying sentinel (`ErrSizeLimit`, `ErrDepthLimit`).
+
 **Merge Modes (Config.MergeMode):**
 | Mode | Description |
 |------|-------------|
@@ -1387,6 +1389,8 @@ func MergeMany(jsons []string, cfg ...Config) (string, error)
 ```
 
 Merges multiple JSON objects using the unified Config pattern. Uses `Config.MergeMode` to determine the merge strategy (default: `MergeUnion`).
+
+Essential DoS-floor limits (`MaxJSONSize`, nesting depth, per-container caps) apply to every input before decoding; failures are wrapped with the failing input index. The dangerous-pattern scan is not applied.
 
 **Example:**
 ```go
@@ -1611,17 +1615,17 @@ Returns the default configuration with balanced settings.
 | MaxBatchSize | 2,000 |
 | MaxCacheSize | 128 |
 | ParallelThreshold | 10 |
-| EnableValidation | true |
+| EnableValidation | true (deprecated — no effect) |
 | EnableCache | true |
 | CacheResults | true |
 | CacheTTL | 5 minutes |
-| StrictMode | false |
-| ValidateInput | true |
-| ValidateFilePath | true |
+| StrictMode | false (deprecated — no effect) |
+| ValidateInput | true (deprecated — no effect) |
+| ValidateFilePath | true (deprecated — no effect) |
 | CreatePaths | true |
 | IncludeNulls | true |
 | EscapeHTML | true |
-| ValidateUTF8 | true |
+| ValidateUTF8 | true (deprecated — no effect) |
 | MaxDepth | 100 |
 | FloatPrecision | -1 (auto) |
 | FullSecurityScan | false |
@@ -2358,6 +2362,8 @@ func (it *StreamIterator) Err() error
 ```
 
 Provides memory-efficient iteration over large JSON arrays. Processes elements one at a time without loading the entire array into memory. The optional `cfg` parameter allows customization (e.g., `BufferSize`).
+
+Security note: `MaxJSONSize` is enforced on the total stream; the dangerous-pattern scan, strict UTF-8 rejection, depth-200, and per-container caps are not (a pre-decode scan would defeat streaming). See the `NewStreamIterator` godoc for the full divergence contract.
 
 **Example:**
 ```go

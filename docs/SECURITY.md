@@ -111,10 +111,10 @@ config := json.DefaultConfig()
 // - MaxConcurrency: 50
 // - ParallelThreshold: 10
 // - MaxBatchSize: 2,000
-// - EnableValidation: true
-// - ValidateInput: true
-// - ValidateFilePath: true
-// - StrictMode: false
+// - EnableValidation: true (deprecated — no effect; validation always runs)
+// - ValidateInput: true (deprecated — no effect)
+// - ValidateFilePath: true (deprecated — no effect; path checks always run)
+// - StrictMode: false (deprecated — no effect)
 // - FullSecurityScan: false (uses optimized sampling for large JSON)
 ```
 

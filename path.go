@@ -72,8 +72,11 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 			}
 			if err := json.Unmarshal(stringToBytes(jsonStr), target); err != nil {
 				return &JsonsError{
-					Op:      "parse",
-					Message: err.Error(),
+					Op: "parse",
+					// R6 (m10): identical wrapper to the options-resolved fast
+					// path below — the same failure class must not produce
+					// different error text depending on cfg presence.
+					Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
 					Err:     ErrInvalidJSON,
 				}
 			}
@@ -108,7 +111,7 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 	if target == nil {
 		return &JsonsError{
 			Op:      "parse",
-			Message: "target cannot be nil, use Parse for any type result",
+			Message: "target cannot be nil, use ParseAny for an any result",
 			Err:     errOperationFailed,
 		}
 	}
@@ -118,10 +121,9 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 	// won every no-cfg call, so Parse/ParseAny silently parsed with stdlib
 	// float64 semantics on a PreserveNumbers processor. A supplied cfg still
 	// REPLACES the setting (D-006). See parseJSON for the sibling fix.
-	preserveNumbers := options.PreserveNumbers
-	if options == &defaultConfigSingleton {
-		preserveNumbers = p.config.PreserveNumbers
-	}
+	// R5回查: resolved via the shared D-006 helper like every other boolean
+	// option read (the hand-rolled singleton comparison bypassed it).
+	preserveNumbers := resolveBoolOption(len(cfg) > 0, options.PreserveNumbers, p.config.PreserveNumbers)
 
 	// PERFORMANCE: Fast path for the most common case — parsing into *any
 	// without number preservation. Avoids the fmt.Sprintf allocation for error wrapping
@@ -376,6 +378,17 @@ func (p *Processor) parsePath(path string) ([]string, error) {
 		return []string{}, nil
 	}
 
+	// AD-002 P1 (C4): same ownership rule as setValueDotNotationWithCreation —
+	// custom-parser results (their own storage) must never be assigned into
+	// the pooled pointer, or putPathSegments pools the parser's slice.
+	if p.config.CustomPathParser != nil {
+		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
+		if err != nil {
+			return nil, err
+		}
+		return renderPathSegments(segments, p.isComplexPath(path), path)
+	}
+
 	segments := p.getPathSegments()
 	defer p.putPathSegments(segments)
 
@@ -385,16 +398,24 @@ func (p *Processor) parsePath(path string) ([]string, error) {
 		return nil, splitErr
 	}
 
-	if p.isComplexPath(path) {
-		result := make([]string, len(*segments))
-		for i, segment := range *segments {
+	return renderPathSegments(*segments, p.isComplexPath(path), path)
+}
+
+// renderPathSegments converts parsed segments to their walker string form —
+// complex paths use the segment String() rendering, dot-notation paths keep
+// numeric indexes as numeric strings. Shared by the pooled and custom-parser
+// branches of parsePath (AD-002 P1 C4).
+func renderPathSegments(segments []internal.PathSegment, complexPath bool, path string) ([]string, error) {
+	if complexPath {
+		result := make([]string, len(segments))
+		for i, segment := range segments {
 			result[i] = segment.String()
 		}
 		return result, nil
 	}
 
-	result := make([]string, 0, len(*segments))
-	for _, segment := range *segments {
+	result := make([]string, 0, len(segments))
+	for _, segment := range segments {
 		switch segment.Type {
 		case internal.PropertySegment:
 			result = append(result, segment.Key)
@@ -481,7 +502,14 @@ func newNumberPreservingDecoder(preserveNumbers bool) *numberPreservingDecoder {
 // CompareJSON reported false-equal on garbage-tailed input through exactly
 // this hole). A remainder of pure whitespace still succeeds — Token skips it
 // and returns io.EOF — matching stdlib whole-document semantics.
-func decodeSingleValue(decoder *json.Decoder, v any) error {
+func decodeSingleValue(decoder *json.Decoder, v any) (err error) {
+	// SEC-003: v may be a user type whose UnmarshalJSON panics — stdlib
+	// re-panics those on json/v2 toolchains; convert to an error.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("json: error decoding into %T: panic: %v", v, r)
+		}
+	}()
 	if err := decoder.Decode(v); err != nil {
 		return err
 	}
@@ -699,7 +727,9 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 			// semantics like the json.Unmarshal branches (see decodeSingleValue).
 			return decodeSingleValue(decoder, v)
 		}
-		return json.Unmarshal(data, v)
+		// SEC-003: v may implement UnmarshalJSON — stdlib re-panics those on
+		// json/v2 toolchains (see unmarshalStdSafe).
+		return unmarshalStdSafe(data, v)
 	}
 
 	// Use json.Number for preservation
@@ -751,10 +781,23 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 		return err
 	}
 	if disallowUnknown {
+		// SEC-003: v may implement UnmarshalJSON — a panic inside it is
+		// re-panicked by stdlib on json/v2 toolchains; convert to an error.
 		decoder := json.NewDecoder(bytes.NewReader(convertedBytes))
 		decoder.DisallowUnknownFields()
-		return decoder.Decode(v)
+		return decodeStdSafe(decoder, v)
 	}
 
-	return json.Unmarshal(convertedBytes, v)
+	return unmarshalStdSafe(convertedBytes, v)
+}
+
+// decodeStdSafe is unmarshalStdSafe for a json.Decoder stream: a panic inside
+// a user UnmarshalJSON/UnmarshalText is converted to an error (SEC-003).
+func decodeStdSafe(decoder *json.Decoder, v any) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("json: error decoding into %T: panic: %v", v, r)
+		}
+	}()
+	return decoder.Decode(v)
 }

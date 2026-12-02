@@ -96,7 +96,10 @@ func (p *Processor) navigateToParent(data any, segments []string) (any, string, 
 			if index, ok := internal.ParseAndValidateArrayIndex(segment, len(v)); ok {
 				current = v[index]
 			} else {
-				return nil, "", fmt.Errorf("invalid array index: %s", segment)
+				// AD-002 P1 (R3): Get distributes property reads across array
+				// elements ("g.a"); this walker only accepts numeric indexes —
+				// say so instead of reporting the property as a bad index.
+				return nil, "", fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", segment)
 			}
 		default:
 			return nil, "", fmt.Errorf("cannot navigate through %T at segment %s", current, segment)
@@ -145,7 +148,9 @@ func (p *Processor) deletePropertyValue(current any, property string) error {
 		if _, err := strconv.Atoi(property); err == nil {
 			return p.deleteArrayElement(current, property)
 		}
-		return fmt.Errorf("invalid array index: %s", property)
+		// AD-002 P1 (R3): Get distributes property reads across array
+		// elements; this walker only accepts numeric indexes — say so.
+		return fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", property)
 	default:
 		return p.deletePropertyFromContainer(current, property)
 	}

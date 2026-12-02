@@ -25,7 +25,12 @@ type HealthCheckerConfig struct {
 	MaxErrorRatePercent float64
 }
 
-// NewHealthChecker creates a new health checker with optional custom thresholds
+// NewHealthChecker creates a new health checker with optional custom thresholds.
+// AD-002 P3 (disclosure): invalid thresholds are silently replaced by the
+// defaults — MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes, and
+// MaxErrorRatePercent outside (0, 100] falls back to
+// defaultMaxErrorRatePercent. The caller cannot distinguish "configured"
+// from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
 	maxMemory := uint64(defaultMaxMemoryBytes)
 	maxErrorRate := defaultMaxErrorRatePercent
@@ -48,10 +53,19 @@ func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *H
 
 // CheckHealth performs health checks and returns overall status
 func (hc *HealthChecker) CheckHealth() HealthStatus {
+	// SP-001r2: one shared snapshot. CheckHealth used to build up to THREE
+	// independent GetMetrics snapshots (each allocating a fresh errorsByType
+	// map + copying a full runtime.MemStats), and the three checks could then
+	// disagree with one another within a single verdict.
+	var snapshot Metrics
+	if hc.metrics != nil {
+		snapshot = hc.metrics.GetMetrics()
+	}
+
 	checks := map[string]CheckResult{
-		"metrics":    hc.checkMetrics(),
-		"memory":     hc.checkMemoryUsage(),
-		"error_rate": hc.checkErrorRates(),
+		"metrics":    hc.checkMetrics(snapshot),
+		"memory":     hc.checkMemoryUsage(snapshot),
+		"error_rate": hc.checkErrorRates(snapshot),
 	}
 
 	// Calculate overall health
@@ -71,7 +85,7 @@ func (hc *HealthChecker) CheckHealth() HealthStatus {
 }
 
 // checkMetrics verifies metrics collection is working
-func (hc *HealthChecker) checkMetrics() CheckResult {
+func (hc *HealthChecker) checkMetrics(snapshot Metrics) CheckResult {
 	if hc.metrics == nil {
 		return CheckResult{
 			Healthy: false,
@@ -79,8 +93,7 @@ func (hc *HealthChecker) checkMetrics() CheckResult {
 		}
 	}
 
-	metrics := hc.metrics.GetMetrics()
-	if metrics.TotalOperations < 0 {
+	if snapshot.TotalOperations < 0 {
 		return CheckResult{
 			Healthy: false,
 			Message: "Invalid metrics data detected",
@@ -89,17 +102,17 @@ func (hc *HealthChecker) checkMetrics() CheckResult {
 
 	return CheckResult{
 		Healthy: true,
-		Message: fmt.Sprintf("Metrics healthy: %d operations processed", metrics.TotalOperations),
+		Message: fmt.Sprintf("Metrics healthy: %d operations processed", snapshot.TotalOperations),
 	}
 }
 
 // checkMemoryUsage checks if memory usage is within acceptable limits
-func (hc *HealthChecker) checkMemoryUsage() CheckResult {
+func (hc *HealthChecker) checkMemoryUsage(snapshot Metrics) CheckResult {
 	// Use cached memory stats from MetricsCollector to avoid STW pause.
 	// Stats are refreshed lazily at most once every 5 seconds.
 	var alloc uint64
 	if hc.metrics != nil {
-		alloc = hc.metrics.GetMetrics().RuntimeMemStats.Alloc
+		alloc = snapshot.RuntimeMemStats.Alloc
 	}
 	if alloc == 0 {
 		// Fallback: direct read when no metrics collector is available, or
@@ -129,7 +142,7 @@ func (hc *HealthChecker) checkMemoryUsage() CheckResult {
 }
 
 // checkErrorRates checks if error rates are within acceptable limits
-func (hc *HealthChecker) checkErrorRates() CheckResult {
+func (hc *HealthChecker) checkErrorRates(snapshot Metrics) CheckResult {
 	if hc.metrics == nil {
 		return CheckResult{
 			Healthy: false,
@@ -137,9 +150,8 @@ func (hc *HealthChecker) checkErrorRates() CheckResult {
 		}
 	}
 
-	metrics := hc.metrics.GetMetrics()
-	total := metrics.TotalOperations
-	failed := metrics.FailedOps
+	total := snapshot.TotalOperations
+	failed := snapshot.FailedOps
 
 	if total == 0 {
 		return CheckResult{

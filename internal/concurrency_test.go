@@ -194,6 +194,61 @@ func TestP002_KeyInternTrimChurn(t *testing.T) {
 	}
 }
 
+// TestP002_CompiledPathCacheChurn races CompiledPathCache.Get (compile +
+// FIFO insert + clone-on-return, driving eviction past the 64-entry cap)
+// against Clear (full map replacement + ring reset). Plain-run-safe: fixed
+// loop counts, no sleeps. The race detector is the oracle; at quiescence the
+// FIFO cap must hold exactly and the cache must still serve.
+func TestP002_CompiledPathCacheChurn(t *testing.T) {
+	cache := NewCompiledPathCache(64)
+
+	paths := make([]string, 0, 96)
+	for i := range 96 {
+		paths = append(paths, fmt.Sprintf("user.profile.items[%d].name", i))
+	}
+
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range 200 {
+				p := paths[(w*7+i)%len(paths)]
+				cp, err := cache.Get(p)
+				if err != nil {
+					t.Errorf("Get(%q): %v", p, err)
+					return
+				}
+				if cp.Len() != 5 { // user / profile / items / [i] / name
+					t.Errorf("Get(%q).Len() = %d, want 5", p, cp.Len())
+					cp.Release()
+					return
+				}
+				cp.Release()
+			}
+		}(w)
+	}
+	for range 2 { // clearers race the getters (map replacement + ring reset)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				cache.Clear()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := cache.Size(); got > 64 {
+		t.Fatalf("Size() = %d after churn, want <= 64 (FIFO cap)", got)
+	}
+	cp, err := cache.Get(paths[0])
+	if err != nil {
+		t.Fatalf("post-churn Get: %v", err)
+	}
+	cp.Release()
+}
+
 // ---------------------------------------------------------------------------
 // Intern Clear() racing (consolidated from concurrent_clear_test.go)
 // ---------------------------------------------------------------------------

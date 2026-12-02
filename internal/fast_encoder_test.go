@@ -3,6 +3,7 @@ package internal
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
@@ -334,45 +335,9 @@ func TestFastEncoder_EncodeString(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// needsEscape TESTS
-// ============================================================================
-
-func TestNeedsEscape(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"", false},
-		{"hello", false},
-		{"hello world", false},
-		{"hello\"world", true},
-		{"hello\\world", true},
-		{"hello\nworld", true},
-		{"hello\tworld", true},
-		{"hello\x00world", true},
-		{"hello\x1fworld", true},
-		{"\x00", true},
-		{"\x1f", true},
-		{"\x20", false}, // space is safe
-		{"unicode 世界", false},
-		{"a longer string without any special characters at all", false},
-		// Test SWAR boundary (8-byte chunks)
-		{"12345678", false},
-		{"12345678" + "12345678", false},
-		{"1234567\"8", true}, // quote at position 8
-		{"123456781234567\"8", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := needsEscape(tt.input)
-			if result != tt.expected {
-				t.Errorf("needsEscape(%q) = %v, expected %v", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
+// TestNeedsEscape was deleted together with the dead needsEscape production
+// function in the FIX-001 cleanup (zero non-test callers; isSafeString is the
+// live combined escape+UTF-8 check).
 
 // ============================================================================
 // EncodeInt TESTS
@@ -661,6 +626,15 @@ func TestFastEncoder_EncodeFloat_SpecialValues(t *testing.T) {
 
 		if err := e.EncodeFloat(float64(float32(math.NaN())), 32); err == nil {
 			t.Error("expected error for float32 NaN, got nil")
+		}
+	})
+
+	t.Run("Float32NegativeInf", func(t *testing.T) {
+		e := GetEncoder()
+		defer PutEncoder(e)
+
+		if err := e.EncodeFloat(float64(float32(math.Inf(-1))), 32); err == nil {
+			t.Error("expected error for float32 -Inf, got nil")
 		}
 	})
 }
@@ -1112,34 +1086,9 @@ func TestFastParseInt_BoundaryValues(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// FastParseFloat TESTS
-// ============================================================================
-
-func TestFastParseFloat(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected float64
-	}{
-		{"integer", "123", 123},
-		{"decimal", "3.14", 3.14},
-		{"negative", "-2.5", -2.5},
-		{"scientific", "1e10", 1e10},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := FastParseFloat([]byte(tt.input))
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-			if result != tt.expected {
-				t.Errorf("expected %v, got %v", tt.expected, result)
-			}
-		})
-	}
-}
+// TestFastParseFloat and TestFastParseFloat_SpecialValues were deleted
+// together with the dead FastParseFloat production function in the FIX-001
+// cleanup (zero non-test callers).
 
 // ============================================================================
 // FastMarshal TESTS
@@ -1291,31 +1240,8 @@ func TestSplitTag(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// IsValidUTF8 TESTS
-// ============================================================================
-
-func TestIsValidUTF8(t *testing.T) {
-	tests := []struct {
-		input    []byte
-		expected bool
-	}{
-		{[]byte("hello"), true},
-		{[]byte("hello 世界"), true},
-		{[]byte{0xff, 0xfe}, false}, // invalid UTF-8
-		{[]byte{}, true},
-		{[]byte{0xc3, 0x28}, false}, // invalid 2-byte sequence
-	}
-
-	for _, tt := range tests {
-		t.Run(string(tt.input), func(t *testing.T) {
-			result := IsValidUTF8(tt.input)
-			if result != tt.expected {
-				t.Errorf("expected %v, got %v", tt.expected, result)
-			}
-		})
-	}
-}
+// TestIsValidUTF8 was deleted together with the dead IsValidUTF8 production
+// function in the FIX-001 cleanup (zero non-test callers).
 
 // ============================================================================
 // FastBufferPool TESTS
@@ -1692,37 +1618,6 @@ func TestIsEmptyValue(t *testing.T) {
 
 func ptrInt(n int) *int { return &n }
 
-// --- FastParseFloat special-value rejection (fast_encoder.go:1298, 69%) ---
-
-func TestFastParseFloat_SpecialValues(t *testing.T) {
-	tests := []struct {
-		in      string
-		wantErr bool
-	}{
-		{"1.5", false},
-		{"42", false},
-		{"-3.14", false},
-		{"nan", true},
-		{"NaN", true},
-		{"inf", true},
-		{"Infinity", true},
-		{"-inf", true},
-		{"+nan", true},
-		{"-Inf", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.in, func(t *testing.T) {
-			_, err := FastParseFloat([]byte(tt.in))
-			if tt.wantErr && err == nil {
-				t.Errorf("FastParseFloat(%q): expected error, got nil", tt.in)
-			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("FastParseFloat(%q): unexpected error: %v", tt.in, err)
-			}
-		})
-	}
-}
-
 // --- getEncodeFn diverse field types (fast_encoder.go:1444, 5% coverage) ---
 
 func TestFastEncoder_DiverseFieldTypes(t *testing.T) {
@@ -2002,5 +1897,128 @@ func TestGetStructEncoderRecursiveType_M6(t *testing.T) {
 	var roundTrip map[string]any
 	if err := json.Unmarshal(e.buf, &roundTrip); err != nil {
 		t.Fatalf("output is not valid JSON: %v (%s)", err, e.buf)
+	}
+}
+
+// --- AD-002 P2 audit regression (consolidated from ad002_p2_test.go) ---
+
+// AD-002 P2: GetEncoder rotates across all three pool tiers, so buffers that
+// PutEncoder routed into medium/large are reachable again — previously those
+// pools had no production exit and grown encoders accumulated there unreusable
+// while every GetEncoder allocated a fresh small object.
+func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
+	big := &FastEncoder{buf: make([]byte, 0, 8192)}
+	PutEncoder(big) // cap 8192 → largeEncoderPool
+
+	var reachedLarge bool
+	for range 9 { // rotation hits the large tier on every 3rd call
+		e := GetEncoder()
+		if cap(e.buf) >= 8192 {
+			reachedLarge = true
+		}
+		// Deliberately do NOT Put back: keep the probe independent of pool churn.
+	}
+	if !reachedLarge {
+		t.Fatal("GetEncoder never surfaced a large-tier encoder; the tier is unreachable")
+	}
+}
+
+// --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
+
+// R6 (m2): the option-only struct tag `json:","` must not panic the struct
+// encoder chain (splitTag drops empty segments — guard the index).
+type r6OptionOnlyTag struct {
+	X int `json:","` //nolint:staticcheck // SA5008: the malformed-looking tag is the point — stdlib accepts it, splitTag used to panic on it
+}
+
+func TestR6_GetStructEncoderOptionOnlyTag(t *testing.T) {
+	fields := GetStructEncoder(reflect.TypeOf(r6OptionOnlyTag{}))
+	if len(fields) != 1 || fields[0].Name != "X" {
+		t.Fatalf("option-only tag fields = %+v, want single field named X", fields)
+	}
+}
+
+// --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go) ---
+
+// ============================================================================
+// SP-001 round 2 in-process A/B benchmarks.
+//
+// Cross-run ns/op comparisons are unreliable on this box (sustained-load
+// thermal throttling, ±10-60% drift between runs — see bench/sp001r2/NOTES);
+// these A/B pairs interleave both variants in ONE process so the comparison
+// shares machine state, mirroring the BenchmarkScanWindow_AB precedent.
+// ============================================================================
+
+// BenchmarkEncodeTime_AB isolates B3: t.Format (one throwaway string per
+// timestamp) vs t.AppendFormat straight into the encoder buffer.
+func BenchmarkEncodeTime_AB(b *testing.B) {
+	t := time.Date(2026, 11, 30, 12, 34, 56, 789000000, time.UTC)
+
+	b.Run("legacy-format", func(b *testing.B) {
+		e := GetEncoder()
+		defer PutEncoder(e)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			e.Reset()
+			e.buf = append(e.buf, '"')
+			e.buf = append(e.buf, t.Format(time.RFC3339Nano)...)
+			e.buf = append(e.buf, '"')
+		}
+	})
+
+	b.Run("append-format", func(b *testing.B) {
+		e := GetEncoder()
+		defer PutEncoder(e)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			e.Reset()
+			e.buf = append(e.buf, '"')
+			e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
+			e.buf = append(e.buf, '"')
+		}
+	})
+}
+
+// TestEncodeTimeAppendFormatParity pins byte-identical output between the
+// retired t.Format shape and the AppendFormat shape across zone/precision
+// variants (the layout constant is shared, but the contract is machine-checked).
+func TestEncodeTimeAppendFormatParity(t *testing.T) {
+	times := []time.Time{
+		time.Date(2026, 11, 30, 12, 34, 56, 0, time.UTC),
+		time.Date(2026, 11, 30, 12, 34, 56, 789000000, time.UTC),
+		time.Date(2026, 11, 30, 12, 34, 56, 123456789, time.UTC),
+		time.Date(2026, 1, 2, 3, 4, 5, 600000000, time.FixedZone("CET", 3600)),
+		time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("EST", -5*3600)),
+	}
+	for _, ts := range times {
+		legacy := `"` + ts.Format(time.RFC3339Nano) + `"`
+		e := GetEncoder()
+		e.Reset()
+		e.buf = append(e.buf, '"')
+		e.buf = ts.AppendFormat(e.buf, time.RFC3339Nano)
+		e.buf = append(e.buf, '"')
+		appended := string(e.buf)
+		PutEncoder(e)
+		if legacy != appended {
+			t.Fatalf("AppendFormat output drift: legacy %s vs appended %s", legacy, appended)
+		}
+	}
+}
+
+// BenchmarkFastEncoder_WideMap100 covers the >8-key SortedEntries branch with
+// a 100-key map: pooled key buffer + sort.Strings on every encode.
+func BenchmarkFastEncoder_WideMap100(b *testing.B) {
+	e := GetEncoder()
+	defer PutEncoder(e)
+
+	m := make(map[string]any, 100)
+	for i := 0; i < 100; i++ {
+		m[fmt.Sprintf("key%03d", i)] = i
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e.Reset()
+		_ = e.EncodeMap(m)
 	}
 }

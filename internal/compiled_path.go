@@ -59,10 +59,10 @@ func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 type CompiledPath struct {
 	segments []PathSegment
 	path     string // Original path for debugging
-	// released guards the pool: Release is idempotent, and a second call must
-	// never Put the same pointer again — two Gets would then hand out ONE
-	// object to two owners (AD-002 C2). Reset to false by the pool consumers
-	// (compilePathUnchecked / cloneCompiledPathLocked) on checkout.
+	// released narrows double-Release to a no-op while the object has NOT been
+	// recycled (AD-002 C2). It is reset on checkout, so it cannot protect a
+	// stale owner across a recycle — see Release's doc for the exact single-
+	// call contract (R6 correction of the former "idempotent" claim).
 	released bool
 	// AD-002 (m6): the former hash field was write-only (set at compile,
 	// zeroed in Release, copied on clone — never read anywhere); removed.
@@ -94,36 +94,56 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newCompiledPathFromSegments(path, segments), nil
+}
 
+// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled
+// CompiledPath WITHOUT consulting or populating the global cache. AD-002 P1:
+// custom-path-parser processors compile locally — the cache is keyed by path
+// string and parses with the built-in parser, so a cache hit would silently
+// hand them standard-syntax segments. Release() still returns the object to
+// the shared pool (checkout resets every field).
+func NewCompiledPathFromSegments(path string, segments []PathSegment) (*CompiledPath, error) {
+	return newCompiledPathFromSegments(path, segments), nil
+}
+
+func newCompiledPathFromSegments(path string, segments []PathSegment) *CompiledPath {
 	cp := compiledPathPool.Get().(*CompiledPath)
 	cp.segments = cp.segments[:0]
-	cp.path = path
-	cp.released = false // pooled objects come back with released=true (see Release)
-
-	// Copy segments to avoid external modification
 	if cap(cp.segments) < len(segments) {
 		cp.segments = make([]PathSegment, len(segments))
 	} else {
 		cp.segments = cp.segments[:len(segments)]
 	}
 	copy(cp.segments, segments)
-
-	return cp, nil
+	cp.path = path
+	cp.released = false
+	return cp
 }
 
-// Release returns the CompiledPath to the pool
-// Do not use the CompiledPath after calling Release. Release is idempotent:
-// repeat calls are no-ops (AD-002 C2 — the documented "defer cp.Release()"
-// pattern double-releases when Release was also called manually, and the
-// double Put made two pool Gets return the SAME object).
+// Release returns the CompiledPath to the pool.
+// Do not use the CompiledPath after calling Release.
+//
+// Call Release exactly once — the documented pattern is `defer cp.Release()`
+// OR a manual call, never both on the same ownership. The released guard
+// makes an immediate repeat call a no-op (AD-002 C2), but R6 corrects the
+// earlier "Release is idempotent" over-claim: after the Put, a subsequent
+// pool checkout can reset the guard, and a STALE reference releasing then
+// double-Puts — the same value ends up handed to two owners. This is the
+// standard sync.Pool rule ("after a call to Put, the caller must not touch
+// the value again") and cannot be fixed from inside the pooled type.
 func (cp *CompiledPath) Release() {
 	if cp.released {
 		return
 	}
+	// AD-002 P0: clear and mark released in BOTH branches — previously the
+	// large-cap branch skipped all three steps, so a contract violation after
+	// Release handed back a fully populated object while the pooled branch
+	// handed back an empty one (asymmetric misuse behavior).
+	cp.released = true
+	cp.segments = cp.segments[:0]
+	cp.path = ""
 	if cap(cp.segments) <= 32 { // Don't pool very large segment slices
-		cp.released = true
-		cp.segments = cp.segments[:0]
-		cp.path = ""
 		compiledPathPool.Put(cp)
 	}
 }

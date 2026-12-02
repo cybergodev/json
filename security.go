@@ -37,9 +37,10 @@ const (
 	// Detects anomaly patterns that could indicate attacks
 	securityMaxConsecutiveOpens = 100
 
-	// securityCacheHighWatermark is the entry-count high watermark for LRU
-	// eviction of the validation cache. Inserting at/above it evicts the oldest
-	// 25% first, which also bounds the cache at ~8000 entries.
+	// securityCacheHighWatermark is the entry-count high watermark for
+	// age-ordered eviction of the validation cache. Inserting at/above it
+	// evicts the oldest 25% first, so the steady-state size oscillates in
+	// [6001, 8000] rather than sitting at the watermark.
 	securityCacheHighWatermark = 8000
 
 	// securityLocalDensityThreshold is the maximum allowed suspicious character density in sample regions (0.5%)
@@ -494,11 +495,22 @@ type securityValidator struct {
 	// cache holds the validation-result cache (security_cache.go), composed
 	// rather than embedded (AD-002 M10). Nil means "never created": the cache
 	// object itself and its map are both allocated lazily on the first
-	// successfully validated input (P-001 — see cacheForStore), so transient
-	// one-shot validators and validators that never cache do not allocate
-	// anything. Close() swaps in the disabled sentinel, so caching can never
+	// successfully validated input (P-001 — see cacheForStore). Transient
+	// one-shot validators opt out via disableValidationCache (AD-002 P1 —
+	// without it the lazy CAS still allocated a cache + entry per call,
+	// contradicting the zero-allocation contract and pinning large inputs
+	// until GC). Close() swaps in the disabled sentinel, so caching can never
 	// be resurrected after Close, and disables any created cache.
 	cache atomic.Pointer[validationCache]
+}
+
+// disableValidationCache permanently disables result caching on this
+// validator (AD-002 P1). Transient per-call validators must call it right
+// after construction: their single-use lifetime makes caching pure waste,
+// and without the opt-out the first successful validation still allocated
+// the lazy cache + entry (and pinned the input string until GC).
+func (sv *securityValidator) disableValidationCache() {
+	sv.cache.Store(disabledValidationCache)
 }
 
 // disabledValidationCache is the Close() sentinel: a cache whose disabled flag
@@ -586,9 +598,19 @@ func (sv *securityValidator) Close() {
 // always be enforced, even when SkipValidation is true.
 // SECURITY: Size limits and nesting depth protect the process itself from DoS.
 func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
+	return validateEssentialLimits(jsonStr, sv.maxJSONSize, sv.maxNestingDepth,
+		sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
+}
+
+// validateEssentialLimits is the validator-free form of the essential
+// DoS-floor checks (size, nesting depth, per-container caps, opt-in duplicate
+// keys) for callers that hold effective limits but no securityValidator
+// instance — the merge entry points previously bypassed this floor entirely.
+// maxJSONSize <= 0 disables the size check.
+func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
 	// Always enforce size limit — prevents memory exhaustion
-	if int64(len(jsonStr)) > sv.maxJSONSize {
-		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), sv.maxJSONSize)
+	if maxJSONSize > 0 && int64(len(jsonStr)) > maxJSONSize {
+		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), maxJSONSize)
 	}
 
 	if len(jsonStr) == 0 {
@@ -599,11 +621,7 @@ func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
 	// prevents stack overflow during parsing, container caps prevent
 	// memory-exhaustion DoS from flat-but-wide structures (e.g. an object with
 	// millions of keys at depth 1) that bypass the depth/total-bracket checks.
-	if err := sv.validateStructureLimits(jsonStr); err != nil {
-		return err
-	}
-
-	return nil
+	return scanStructureLimits(jsonStr, maxNestingDepth, maxObjectKeys, maxArrayElements, detectDuplicateKeys)
 }
 
 // validateJSONInput performs comprehensive JSON input validation with enhanced security.
@@ -643,9 +661,18 @@ func (sv *securityValidator) validateJSONInputWithKey(jsonStr string, cacheKey v
 		return newOperationError("validate_json_input", "JSON contains invalid UTF-8 sequences", ErrInvalidJSON)
 	}
 
-	// Detect BOM (not allowed)
-	cleanJSON := strings.TrimPrefix(jsonStr, validationBOMPrefix)
-	if len(cleanJSON) != len(jsonStr) {
+	// AD-002 P1 (S4): snapshot the pattern generation BEFORE scanning. The
+	// former store-time snapshot let a pattern registered while the scan was
+	// in flight be cached under the POST-registration generation — the entry
+	// then claimed coverage it never performed, permanently exempting the
+	// document from the new pattern until the next registration event. A
+	// mismatch at store time (below) discards the cache result instead.
+	genStart := globalPatternGeneration.Load()
+
+	// Detect BOM (rejected, not stripped — the scan below runs on the
+	// original jsonStr). R6: renamed from cleanJSON, which implied removal.
+	trimmed := strings.TrimPrefix(jsonStr, validationBOMPrefix)
+	if len(trimmed) != len(jsonStr) {
 		return newOperationError("validate_json_input", "JSON contains BOM which is not allowed", ErrInvalidJSON)
 	}
 
@@ -669,8 +696,16 @@ func (sv *securityValidator) validateJSONInputWithKey(jsonStr string, cacheKey v
 		return err
 	}
 
-	// Cache the successful validation - PERFORMANCE: Use pre-computed cache key
-	sv.cacheForStore().store(cacheKey, jsonStr)
+	// Cache the successful validation - PERFORMANCE: Use pre-computed cache key.
+	// AD-002 P1 (S4): a pattern registration that raced this scan invalidates
+	// the snapshot — skip caching so the next lookup re-scans with the new set.
+	if globalPatternGeneration.Load() != genStart {
+		return nil
+	}
+	// R6 (C2): stamp the scan-time snapshot — see validationCache.store. A
+	// registration racing this call then leaves entry.generation != current,
+	// so the next lookup degrades to a miss and rescans with the new set.
+	sv.cacheForStore().store(cacheKey, jsonStr, genStart)
 
 	return nil
 }
@@ -860,8 +895,15 @@ func (sv *securityValidator) validateJSONSecurity(jsonStr string) error {
 // validateJSONSecurityFull performs full security validation for small JSON strings.
 // Uses unified scanWindowForPatterns to ensure consistency with the optimized path.
 // All dangerous patterns are checked from the single source of truth: dangerousPatterns + criticalPatterns.
+// AD-002 P1 (S1): the critical-pattern gate runs here too (case-insensitive,
+// no context exemption) so small/full-scan documents get the same strict
+// critical verdict as the optimized path instead of the window scan's
+// word-boundary exemption.
 func (sv *securityValidator) validateJSONSecurityFull(jsonStr string) error {
-	return sv.scanWindowForPatterns(jsonStr)
+	if err := sv.checkCriticalPatterns(jsonStr); err != nil {
+		return err
+	}
+	return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
 }
 
 // validateJSONSecurityOptimized performs optimized security validation for large JSON strings
@@ -921,10 +963,21 @@ func (sv *securityValidator) validateJSONSecurityOptimized(jsonStr string) error
 	return sv.scanWithRollingWindow(jsonStr)
 }
 
-// checkCriticalPatterns scans for the most dangerous patterns that must never be missed
+// checkCriticalPatterns scans for the most dangerous patterns that must never be missed.
+// AD-002 P1 (S1, strict unification): critical patterns are matched
+// CASE-INSENSITIVELY and accept NO word-boundary exemption — a raw occurrence
+// anywhere in the document rejects. Previously this scan was case-sensitive
+// raw Contains while the window path context-exempted the same patterns, so
+// the verdict for "zz__PROTO__zz" depended on document size and spelling:
+// small docs passed (context-exempt), large lowercase docs rejected (Contains
+// hit), large uppercase docs passed (Contains missed). Both entry points now
+// run this gate first (see validateJSONSecurityFull), making the strict
+// verdict size-independent.
 func (sv *securityValidator) checkCriticalPatterns(jsonStr string) error {
 	for _, cp := range criticalPatterns {
-		if strings.Contains(jsonStr, cp.pattern) {
+		// IndexIgnoreCase (NOT IsMatchPatternIgnoreCase — that is an
+		// equal-length comparator, not a substring search).
+		if internal.IndexIgnoreCase(jsonStr, cp.pattern) >= 0 {
 			return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", cp.name))
 		}
 	}
@@ -972,15 +1025,28 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 
 	// For smaller JSON, just scan it all
 	if jsonLen <= windowSize*2 {
-		return sv.scanWindowForPatterns(jsonStr)
+		return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
 	}
 
-	// Rolling window scan with overlap - guarantees 100% coverage
+	// R6 (M6): snapshot the global registry ONCE per validation pass. The
+	// former per-window live re-read (scanCustomPatterns) paid an RLock plus
+	// two slice allocations on every window iteration of a large document,
+	// and a registration landing mid-scan was only ever picked up by LATER
+	// windows — best-effort pickup the store-time generation check already
+	// accounts for (the pass is not cached; the next validation rescans with
+	// the new set). A per-pass snapshot is contract-equivalent.
+	globalPats := liveGlobalPatterns()
+
+	// Rolling window scan with overlap - guarantees 100% coverage.
+	// usedByteStride tracks whether the byte-advance fallback below ever
+	// fired — the coverage argument for skipping the fragment second pass
+	// relies on the normal stride math (SP-001r2 E1).
+	usedByteStride := false
 	for offset := 0; offset < jsonLen; {
 		end := min(offset+windowSize, jsonLen)
 
 		window := jsonStr[offset:end]
-		if err := sv.scanWindowForPatterns(window); err != nil {
+		if err := sv.scanWindowForPatterns(window, globalPats); err != nil {
 			return err
 		}
 
@@ -996,13 +1062,31 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 			// securityScanWindowSize. The O(n*window) cost only applies to
 			// such pathological patterns (D-002).
 			nextOffset = offset + 1
+			usedByteStride = true
 		}
 		offset = nextOffset
 	}
 
-	// Additional check - scan for pattern fragments that might indicate attacks
-	if sv.hasPatternFragments(jsonStr) {
-		return sv.scanWindowForPatterns(jsonStr)
+	// SP-001r2 gate on the second pass, SP-001r3 cost model. Coverage
+	// invariant: with overlapSize = maxPatternLen+8, every pattern occurrence
+	// is fully contained in at least one window (a window start s satisfies
+	// s > p-windowSize+overlapSize for the largest s <= p, so s+windowSize
+	// covers p+overlapSize >= p+patternLen), and window-boundary context
+	// checks (idx==0 / end-of-window count as dangerous —
+	// isDangerousContextIgnoreCase) are strictly MORE aggressive than the
+	// full-string scan. The pass therefore can only re-find what the window
+	// pass already found; it survives as a masking net for exotic stride math
+	// and is armed exactly there: byte-stride fallback active, or a pattern
+	// at least as long as the default window (the window-growth path).
+	// Measured share of large-doc validation CPU before the gate: ~78%
+	// (bench/sp001r2/cpu-L.prof). SP-001r3 changed only the trigger probe:
+	// per-fragment needle rescans over a benign-word table (which matched
+	// realistic documents almost always) became the single fused enforced-
+	// pattern existence scan — see hasEnforcedPatternOccurrence.
+	if usedByteStride || overlapSize >= securityScanWindowSize {
+		if sv.hasEnforcedPatternOccurrence(jsonStr) {
+			return sv.scanWindowForPatterns(jsonStr, globalPats)
+		}
 	}
 
 	return nil
@@ -1021,11 +1105,25 @@ var patternHitBufPool = sync.Pool{
 	},
 }
 
+// liveGlobalPatterns snapshots the globally-registered dangerous patterns in
+// internal form. Read live so RegisterDangerousPattern takes effect for
+// existing processors; callers that scan many windows snapshot ONCE per
+// validation pass (R6 M6 — see scanWithRollingWindow).
+func liveGlobalPatterns() []dangerousPattern {
+	globals := globalPatternRegistry.list()
+	if len(globals) == 0 {
+		return nil
+	}
+	return toInternalPatterns(globals)
+}
+
 // scanWindowForPatterns scans a single window for dangerous patterns.
 // When disableDefaultPatterns is true, only critical patterns are scanned
 // (the non-critical HTML/event-handler patterns are skipped).
 // Critical patterns (__proto__, constructor, prototype) are always enforced.
-func (sv *securityValidator) scanWindowForPatterns(window string) error {
+// globalPats is the caller's snapshot of globally-registered patterns (see
+// liveGlobalPatterns).
+func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []dangerousPattern) error {
 	if sv.disableDefaultPatterns {
 		// Only scan critical patterns when defaults are disabled.
 		// GEN-001 P0-3: all occurrences context-checked (see the reporting
@@ -1037,7 +1135,7 @@ func (sv *securityValidator) scanWindowForPatterns(window string) error {
 				}
 			}
 		}
-		return sv.scanCustomPatterns(window)
+		return sv.scanCustomPatterns(window, globalPats)
 	}
 
 	// Single-pass scan (P-003): record each pattern's FIRST case-insensitive
@@ -1078,7 +1176,7 @@ func (sv *securityValidator) scanWindowForPatterns(window string) error {
 			return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
 		}
 	}
-	return sv.scanCustomPatterns(window)
+	return sv.scanCustomPatterns(window, globalPats)
 }
 
 // scanCustomPatterns scans a window for config-supplied and globally-registered
@@ -1086,16 +1184,13 @@ func (sv *securityValidator) scanWindowForPatterns(window string) error {
 // and remain in effect even when disableDefaultPatterns is set, because they
 // are explicitly opted in by the caller. Globally registered patterns are read
 // live so RegisterDangerousPattern takes effect for existing processors.
-func (sv *securityValidator) scanCustomPatterns(window string) error {
+func (sv *securityValidator) scanCustomPatterns(window string, globalPats []dangerousPattern) error {
 	if err := sv.scanPatternSlice(window, sv.additionalPatterns); err != nil {
 		return err
 	}
-	// Global registry: read live. Usually empty, so List() is a cheap no-op.
-	globals := globalPatternRegistry.list()
-	if len(globals) == 0 {
-		return nil
-	}
-	return sv.scanPatternSlice(window, toInternalPatterns(globals))
+	// Global patterns arrive as the caller's snapshot (liveGlobalPatterns);
+	// nil means the registry was empty at snapshot time.
+	return sv.scanPatternSlice(window, globalPats)
 }
 
 // scanPatternSlice scans a window for the given patterns using the same
@@ -1180,43 +1275,27 @@ func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool 
 	return overallDensity > securityOverallDensityThreshold
 }
 
-// patternFragments holds partial dangerous patterns that might indicate an
-// attempt to hide malicious code. Package-level to avoid allocating the
-// ~40-element slice on every call (hasPatternFragments runs per validation
-// of every large JSON input).
-var patternFragments = []string{
-	// JavaScript execution
-	"script", "eval", "function", "settimeout", "setinterval",
-	// Prototype manipulation
-	"proto", "constructor", "prototype",
-	// DOM access
-	"document", "window", "innerhtml", "outerhtml",
-	// Event handlers (comprehensive)
-	"onload", "onerror", "onclick", "onmouse", "onkey", "onfocus", "onblur",
-	"onchange", "onsubmit", "onreset", "onscroll", "onwheel", "ondrag",
-	// Code execution
-	"import(", "require(", "new func",
-	// Security-sensitive
-	"cookie", "token", "secret", "password", "credential",
-	// Encoding bypass attempts
-	"fromcharcode", "atob(", "btoa(", "escape(", "unescape(",
-	// CSS expression injection
-	"expression(", "url(", "behavior:",
-	// Data URLs
-	"data:", "javascript:", "vbscript:",
-}
-
-// hasPatternFragments checks for partial dangerous patterns that might indicate
-// an attempt to hide malicious code
-// SECURITY FIX: Expanded fragment list for better detection coverage
-func (sv *securityValidator) hasPatternFragments(jsonStr string) bool {
-	// Check for partial patterns that might be completed elsewhere
-	for _, frag := range patternFragments {
-		if fastIndexIgnoreCase(jsonStr, frag) != -1 {
-			return true
-		}
-	}
-	return false
+// hasEnforcedPatternOccurrence reports whether any enforced dangerous pattern
+// occurs anywhere in jsonStr (case-insensitive).
+//
+// SP-001r3: this check was formerly a ~44-entry fragment table ("script",
+// "eval", "proto", "document", "token", ...) scanned one needle at a time,
+// used to decide whether the armed second pass was worth running. The bare
+// words matched benign English on virtually every realistic document
+// ("description", "protocol", "evaluate", "monkey", "token"), arming the
+// second full-document scan for no detection benefit: the second pass runs
+// exactly the enforced pattern set with the same context checks, so it can
+// only re-find (or boundary-accept) what a pattern occurrence implies. The
+// fragment list is therefore collapsed to the enforced set itself, and the
+// per-needle rescan to scanWindowPatterns' existence mode — one fused,
+// first-byte-prefiltered pass (SP-001r2/P-003 scanner), which on clean
+// documents costs less than the old single fragment probe that hit.
+//
+// Recall certification: TestFragmentGateKeepsRecall (2796 pattern×offset
+// placements) re-certified post-change; TestFragmentGateArmedRecall covers
+// realistic trigger documents that must still be rejected.
+func (sv *securityValidator) hasEnforcedPatternOccurrence(jsonStr string) bool {
+	return scanWindowPatterns(jsonStr, nil)
 }
 
 // fastIndexIgnoreCase is an optimized case-insensitive search
@@ -1343,6 +1422,18 @@ func containsPercentEncodingBypass(s string) bool {
 	if idx == -1 {
 		return false
 	}
+	// AD-002 P3: %25 re-encodes '%', so ANY multi-layer encoding goes through
+	// it. Decode one round and re-scan: this catches the per-character chains
+	// the compact-form check below misses (%25%32%65 decodes to "%2e" →
+	// '.'), not just %252e/%252f. Decoding strictly shortens the string, so
+	// the recursion terminates; deeper stacks stay covered by the file-path
+	// walker's own layered decode (containsPathTraversal). Cost: zero when
+	// no %25 is present.
+	if strings.Contains(s, "%25") {
+		if containsPercentEncodingBypass(decodeOnePercentRound(s)) {
+			return true
+		}
+	}
 	// Now check each pattern using case-insensitive comparison
 	// Use the single-pass approach: scan for '%' and check following bytes
 	remaining := s[idx:]
@@ -1386,6 +1477,38 @@ func containsPercentEncodingBypass(s string) bool {
 		}
 		remaining = after
 	}
+}
+
+// decodeOnePercentRound decodes every %XX escape in s once. Used by
+// containsPercentEncodingBypass's multi-layer re-scan (AD-002 P3).
+func decodeOnePercentRound(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			h1, h2 := hexVal(s[i+1]), hexVal(s[i+2])
+			if h1 >= 0 && h2 >= 0 {
+				b.WriteByte(byte(h1<<4 | h2))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// hexVal returns the 0-15 value of a hex digit byte, or -1.
+func hexVal(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 // containsOverlongEncoding checks for UTF-8 overlong encoding patterns
@@ -1531,13 +1654,19 @@ func (sv *securityValidator) validateJSONStructure(jsonStr string) error {
 // escape discipline and container bookkeeping are byte-for-byte those of the
 // former scans.
 func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
-	maxCheckDepth := sv.maxNestingDepth
+	return scanStructureLimits(jsonStr, sv.maxNestingDepth, sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
+}
+
+// scanStructureLimits is the validator-free body of validateStructureLimits,
+// shared with the merge entry points' essential floor (validateEssentialLimits).
+func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
+	maxCheckDepth := maxNestingDepth
 	if maxCheckDepth <= 0 {
 		maxCheckDepth = 100
 	}
 	large := len(jsonStr) >= securityNestingValidationThreshold
-	checkContainers := sv.maxObjectKeys > 0 || sv.maxArrayElements > 0 || sv.detectDuplicateKeys
-	detectDup := sv.detectDuplicateKeys
+	checkContainers := maxObjectKeys > 0 || maxArrayElements > 0 || detectDuplicateKeys
+	detectDup := detectDuplicateKeys
 
 	var sc internal.JSONScanState
 	totalBrackets := 0
@@ -1571,22 +1700,30 @@ func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
 			// Duplicate-key check (GEN-001): a string just closed in key
 			// position of an object frame. Containers cannot open inside
 			// a string, so the frame seen here is the one that was on top
-			// when the key opened. Keys are compared as raw bytes: two
-			// spellings that differ only by escape encoding are treated
-			// as distinct — the underlying parse is still last-wins for
-			// such pairs.
+			// when the key opened. AD-002 P1 (S2): keys containing escape
+			// sequences are normalized before comparison — raw-byte
+			// comparison let {"a":1,"a":2} sail through detection while
+			// the parse still applied last-wins, bypassing this opt-in
+			// check with the cheapest obfuscation available. Escape-free
+			// keys (the common case) skip the normalizer entirely.
 			if detectDup && len(stack) > 0 {
 				top := &stack[len(stack)-1]
 				if !top.isArray && top.keyStart >= 0 {
 					key := jsonStr[top.keyStart:i]
 					top.keyStart = -1
+					if strings.IndexByte(key, '\\') >= 0 {
+						key = normalizeJSONEscapes(key)
+					}
 					if top.keySet == nil {
 						top.keySet = make(map[string]struct{}, 8)
 					}
 					if _, dup := top.keySet[key]; dup {
 						if containerErr == nil {
+							// Display cap only — detection compared the full
+							// key; a multi-megabyte key previously landed in
+							// the error text verbatim.
 							containerErr = newOperationError("validate_container_counts",
-								fmt.Sprintf("duplicate object key %q", key), ErrDuplicateKey)
+								fmt.Sprintf("duplicate object key %q", truncateString(key, errDisplayMaxLen)), ErrDuplicateKey)
 						}
 					} else {
 						top.keySet[key] = struct{}{}
@@ -1648,14 +1785,14 @@ func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
 				stack = stack[:len(stack)-1]
 				if containerErr == nil {
 					if frame.isArray {
-						if sv.maxArrayElements > 0 && frame.count > sv.maxArrayElements {
+						if maxArrayElements > 0 && frame.count > maxArrayElements {
 							containerErr = newOperationError("validate_container_counts",
-								fmt.Sprintf("array has %d elements, exceeds maximum %d", frame.count, sv.maxArrayElements),
+								fmt.Sprintf("array has %d elements, exceeds maximum %d", frame.count, maxArrayElements),
 								ErrSizeLimit)
 						}
-					} else if sv.maxObjectKeys > 0 && frame.count > sv.maxObjectKeys {
+					} else if maxObjectKeys > 0 && frame.count > maxObjectKeys {
 						containerErr = newOperationError("validate_container_counts",
-							fmt.Sprintf("object has %d keys, exceeds maximum %d", frame.count, sv.maxObjectKeys),
+							fmt.Sprintf("object has %d keys, exceeds maximum %d", frame.count, maxObjectKeys),
 							ErrSizeLimit)
 					}
 				}
@@ -1748,6 +1885,11 @@ func isValidJSONPrimitive(s string) bool {
 // containsSensitiveData checks if the result contains sensitive information
 // SECURITY: Uses recursive detection with depth limit to prevent DoS
 // CONSISTENCY FIX: Uses internal.MaxSensitiveDataDepth constant for unified limits
+// AD-002 P3 (fail-open disclosure): depth beyond MaxSensitiveDataDepth and
+// large-array sampling blind spots both read as "not sensitive" — the
+// consequence is only that a sensitive result may enter the Processor result
+// cache (no information leaves the process), never a false "safe" verdict on
+// input validation.
 func (sv *securityValidator) containsSensitiveData(data any) bool {
 	return sv.containsSensitiveDataRecursive(data, 0, internal.MaxSensitiveDataDepth)
 }

@@ -90,6 +90,14 @@ var (
 	ErrResourceExhausted = errors.New("system resources exhausted")
 )
 
+// errDisplayMaxLen caps caller-supplied data embedded in Error() text. A
+// multi-megabyte duplicate key or a maximal-length path previously flowed
+// into error strings verbatim — log bloat and a log-injection surface
+// (GEN-001 must-fix). Only the rendered text is capped: the structured
+// fields keep the full values, so errors.Is matching and JSON serialization
+// are unaffected.
+const errDisplayMaxLen = 256
+
 // JsonsError represents a JSON processing error with essential context
 type JsonsError struct {
 	Op      string `json:"op"`      // Operation that failed
@@ -100,15 +108,18 @@ type JsonsError struct {
 
 // Error returns a human-readable description of the JSON processing failure,
 // including the operation, path, message, and underlying cause when present.
+// Caller-supplied data in the output (Path, Message) is display-truncated to
+// errDisplayMaxLen; the struct fields keep the full values.
 func (e *JsonsError) Error() string {
 	if e == nil {
 		return "json: nil error"
 	}
 	var baseMsg string
 	if e.Path != "" {
-		baseMsg = fmt.Sprintf("JSON %s failed at path '%s': %s", e.Op, e.Path, e.Message)
+		baseMsg = fmt.Sprintf("JSON %s failed at path '%s': %s",
+			e.Op, truncateString(e.Path, errDisplayMaxLen), truncateString(e.Message, errDisplayMaxLen))
 	} else {
-		baseMsg = fmt.Sprintf("JSON %s failed: %s", e.Op, e.Message)
+		baseMsg = fmt.Sprintf("JSON %s failed: %s", e.Op, truncateString(e.Message, errDisplayMaxLen))
 	}
 
 	// Include underlying error for complete error chain information

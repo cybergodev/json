@@ -21,14 +21,33 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 	return index, nil
 }
 
+// resolveParentArrayIndex normalizes a segment's raw index against the parent
+// array it will be written back into. AD-002 P2: the three container
+// write-back sites in operation_set.go (append / extend-index / extend-slice)
+// previously each judged bounds with the raw segment index while the
+// navigation side normalized negatives — the CR4 defect class. Every
+// write-back now funnels through this single helper, which also carries the
+// RAW index in the error (the normalized value alone read as "传 -5 报 -2").
+func resolveParentArrayIndex(raw, parentLen int) (int, error) {
+	idx, err := normalizeNegativeIndex(raw, parentLen)
+	if err != nil {
+		return 0, fmt.Errorf("array index %d: %w", raw, err)
+	}
+	return idx, nil
+}
+
 // normalizeNegativeIndexAllowExtend converts a negative array index to a positive one.
 // Unlike normalizeNegativeIndex, it allows index >= length (for array extension scenarios).
+// AD-002 P3: the error carries the RAW index alongside the normalized value —
+// the previous message showed only the converted number, so a user passing
+// -5 read an error about "-2".
 func normalizeNegativeIndexAllowExtend(index, length int) (int, error) {
+	raw := index
 	if index < 0 {
 		index = length + index
 	}
 	if index < 0 {
-		return 0, fmt.Errorf("array index %d out of bounds after negative conversion", index)
+		return 0, fmt.Errorf("array index %d (normalized %d) out of range for length %d", raw, index, length)
 	}
 	return index, nil
 }
@@ -100,7 +119,11 @@ func (p *Processor) isArrayIndex(segment string) bool {
 	return err == nil
 }
 
-func (p *Processor) navigateToArrayIndexWithNegative(current any, index int, createPaths bool) (any, error) {
+// navigateToArrayIndexWithNegative resolves one array-index segment during
+// path traversal. R6: the former createPaths parameter was vestigial — every
+// caller reached the M9 branch, which rejects mid-path extension
+// unconditionally (no parent write-back exists in a navigation helper).
+func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (any, error) {
 	switch v := current.(type) {
 	case []any:
 		idx, err := normalizeNegativeIndexAllowExtend(index, len(v))

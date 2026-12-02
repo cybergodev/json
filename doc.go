@@ -1,5 +1,5 @@
-// Package json provides a high-performance, thread-safe JSON processing library
-// with drop-in encoding/json signatures and advanced path operations. Unlike
+// Package json provides a thread-safe JSON processing library with
+// encoding/json-compatible signatures and JSON path operations. Unlike
 // encoding/json, input validation (size/depth/UTF-8/content patterns) is on by
 // default — see Default Security Validation below.
 //
@@ -19,7 +19,7 @@
 //	data, err := json.Marshal(value)
 //	err = json.Unmarshal(data, &target)
 //
-// Advanced path operations:
+// Path operations:
 //
 //	value, err := json.Get(`{"user":{"name":"John"}}`, "user.name")
 //	result, err := json.Set(`{"user":{}}`, "user.age", 30)
@@ -29,18 +29,18 @@
 //	name := json.GetString(jsonStr, "user.name", "")
 //	age := json.GetInt(jsonStr, "user.age", 0)
 //
-// Advanced processor for complex operations:
+// Processor for complex operations:
 //
 //	processor, err := json.New() // Use default config
 //	if err != nil {
 //	    // handle error
 //	}
 //	defer processor.Close()
-//	value, err := processor.Get(jsonStr, "complex.path[0].field")
+//	out, err := processor.Get(jsonStr, "complex.path[0].field")
 //
 // # Configuration
 //
-// Use DefaultConfig and optional parameters for custom configuration:
+// Use DefaultConfig and optional trailing Config arguments for custom configuration:
 //
 //	cfg := json.DefaultConfig()
 //	cfg.EnableCache = true
@@ -62,7 +62,8 @@
 // form — json.Foo(args, cfg) behaves like p.Foo(args, cfg) on a processor with
 // the matching configuration:
 //
-//	// Package-level (uses a cached processor keyed by cfg)
+//	// Package-level (routes through a shared default processor; the JSONL
+//	// family and CompareJSON additionally select a config-cached processor)
 //	v, err := json.Get(data, "user.name", json.SecurityConfig())
 //
 //	// Processor-level (explicit processor you own)
@@ -115,16 +116,6 @@
 // Config.DisableDefaultPatterns to keep the size/depth/UTF-8 limits while
 // dropping the content patterns (prototype-pollution patterns remain).
 // See docs/COMPATIBILITY.md (D-002) for the full difference list.
-//
-// # Key Features
-//
-//   - Drop-in encoding/json compatibility - signatures and typical output (see
-//     Default Security Validation for the deliberate differences)
-//   - High-performance path operations with smart caching
-//   - Thread-safe concurrent operations
-//   - Type-safe generic operations with Go generics
-//   - Memory-efficient resource pooling
-//   - Production-ready error handling and validation
 //
 // # Package Structure
 //

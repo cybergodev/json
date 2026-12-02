@@ -95,12 +95,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	// the processor's baked configuration applies. The former OR merged both,
 	// so a processor built with CleanupNulls=true could not be disabled
 	// per-call (AD-002 M17; Set documents the same rule at processor_set.go).
-	cleanupNulls := p.config.CleanupNulls
-	compactArrays := p.config.CompactArrays
-	if len(cfg) > 0 {
-		cleanupNulls = options.CleanupNulls
-		compactArrays = options.CompactArrays
-	}
+	// Resolution via the shared D-006 helper (AD-002 P2).
+	cleanupNulls := resolveBoolOption(len(cfg) > 0, options.CleanupNulls, p.config.CleanupNulls)
+	compactArrays := resolveBoolOption(len(cfg) > 0, options.CompactArrays, p.config.CompactArrays)
 
 	// PERFORMANCE: Fast path for simple property delete without cache or cleanup.
 	// compactArrays implies cleanupNulls below (empty arrays are compacted during

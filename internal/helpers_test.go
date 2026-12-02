@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -138,24 +139,9 @@ func TestDeepMerge_Arrays(t *testing.T) {
 	}
 }
 
-func TestDeepMix_MixedTypes(t *testing.T) {
-	// Object with array
-	base := map[string]any{
-		"arr": []any{1, 2},
-	}
-	override := map[string]any{
-		"arr": []any{2, 3},
-	}
-
-	result := DeepMerge(base, override)
-	resultMap := result.(map[string]any)
-	arr := resultMap["arr"].([]any)
-
-	// Should have 1,2,3 (deduplicated)
-	if len(arr) != 3 {
-		t.Errorf("expected 3 elements, got %d: %v", len(arr), arr)
-	}
-}
+// TestDeepMix_MixedTypes (len==3-only, typo'd name) was deleted in the
+// FIX-001 cleanup: TestDeepMerge_Arrays and the DeepMergeWithMode union table
+// below pin the exact deduplicated array content.
 
 func TestDeepMerge_DeepNesting(t *testing.T) {
 	base := map[string]any{
@@ -312,34 +298,8 @@ func TestIsArrayPath(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// IsSlicePath TESTS
-// ============================================================================
-
-func TestIsSlicePath(t *testing.T) {
-	tests := []struct {
-		path     string
-		expected bool
-	}{
-		{"", false},
-		{"users", false},
-		{"users[0]", false},
-		{"items[0:10]", true},
-		{"items[:5]", true},
-		{"items[2:]", true},
-		{"items[1:5:2]", true},
-		{"no.slice", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.path, func(t *testing.T) {
-			result := IsSlicePath(tt.path)
-			if result != tt.expected {
-				t.Errorf("IsSlicePath(%q) = %v, expected %v", tt.path, result, tt.expected)
-			}
-		})
-	}
-}
+// TestIsSlicePath was deleted together with the dead IsSlicePath production
+// function in the FIX-001 cleanup (zero non-test callers repo-wide).
 
 // ============================================================================
 // TryConvertToArray TESTS
@@ -366,8 +326,13 @@ func TestIndexIgnoreCase(t *testing.T) {
 		{"substring at end", "abcdef", "def", 3},
 		{"substring in middle", "abcdef", "cde", 2},
 		{"multiple occurrences", "hello hello", "hello", 0},
-		// Note: pattern should be lowercase for matching to work correctly
-		// The function expects lowercase patterns
+		{"digits in subject", "test-123-abc", "123", 5},
+		// Uppercase pattern matches: both sides are folded. The old matcher folded
+		// only the subject, so any caller-supplied pattern containing an uppercase
+		// letter (Config.AdditionalDangerousPatterns, global registry) could never
+		// be detected — a silent false negative in security scanning.
+		// (Folded in from the former TestIndexIgnoreCase_SpecialCases.)
+		{"uppercase pattern", "hello world", "WORLD", 6},
 	}
 
 	for _, tt := range tests {
@@ -380,52 +345,24 @@ func TestIndexIgnoreCase(t *testing.T) {
 	}
 }
 
-func TestIndexIgnoreCase_SpecialCases(t *testing.T) {
-	// Pattern should be lowercase for matching to work
-	result := IndexIgnoreCase("hello world", "world")
-	if result != 6 {
-		t.Errorf("expected 6, got %d", result)
-	}
-
-	// String with special characters
-	result = IndexIgnoreCase("test-123-abc", "123")
-	if result != 5 {
-		t.Errorf("expected 5, got %d", result)
-	}
-
-	// Uppercase pattern matches: both sides are folded. The old matcher folded
-	// only the subject, so any caller-supplied pattern containing an uppercase
-	// letter (Config.AdditionalDangerousPatterns, global registry) could never
-	// be detected — a silent false negative in security scanning.
-	result = IndexIgnoreCase("hello world", "WORLD")
-	if result != 6 {
-		t.Errorf("expected 6 for uppercase pattern, got %d", result)
-	}
-}
-
 // ============================================================================
 // IsMatchPatternIgnoreCase TESTS
 // ============================================================================
 
+// TestIsMatchPatternIgnoreCase: IsMatchPatternIgnoreCase is a one-line
+// delegation to matchPatternIgnoreCaseFast, whose gates and loops are covered
+// by TestMatchPatternIgnoreCaseFast in coverage_gaps_test.go — only the
+// delegation itself (and the both-sides case folding it promises) is pinned
+// here.
 func TestIsMatchPatternIgnoreCase(t *testing.T) {
-	// Both s and pattern are folded before comparison — matching is
-	// case-insensitive in both directions, as the name promises.
 	tests := []struct {
 		s        string
 		pattern  string
 		expected bool
 	}{
-		{"hello", "hello", true},
-		{"Hello", "hello", true},
-		{"HELLO", "hello", true},
-		{"hello", "HELLO", true}, // pattern is folded too
-		{"HeLLo", "hello", true},
-		{"hello", "world", false},
-		{"hello", "hell", false},
-		{"", "", true},
-		{"A", "a", true},
-		{"a", "A", true}, // pattern is folded too
-		{"ABC", "abc", true},
+		{"Hello", "hello", true},  // subject folded
+		{"hello", "HELLO", true},  // pattern folded too
+		{"hello", "world", false}, // negative control
 	}
 
 	for _, tt := range tests {
@@ -541,311 +478,76 @@ func BenchmarkIndexIgnoreCase(b *testing.B) {
 }
 
 // ============================================================================
-// DeepMergeWithMode TESTS - Union Mode
+// DeepMergeWithMode TESTS
 // ============================================================================
 
-func TestDeepMergeWithMode_Union_Objects(t *testing.T) {
+// TestDeepMergeWithMode merges the former six per-mode per-container tests
+// (TestDeepMergeWithMode_{Union,Intersection,Difference}_{Objects,Arrays})
+// into one {mode, base, override, expected} table.
+func TestDeepMergeWithMode(t *testing.T) {
 	tests := []struct {
 		name     string
-		base     map[string]any
-		override map[string]any
-		expected map[string]any
+		mode     MergeMode
+		base     any
+		override any
+		expected any
 	}{
-		{
-			name:     "empty objects",
-			base:     map[string]any{},
-			override: map[string]any{},
-			expected: map[string]any{},
+		// --- Union ---
+		{"union: empty objects", MergeUnion, map[string]any{}, map[string]any{}, map[string]any{}},
+		{"union: add new keys", MergeUnion, map[string]any{"a": 1}, map[string]any{"b": 2}, map[string]any{"a": 1, "b": 2}},
+		{"union: override existing keys", MergeUnion, map[string]any{"a": 1, "b": 2}, map[string]any{"b": 3, "c": 4}, map[string]any{"a": 1, "b": 3, "c": 4}},
+		{"union: nested objects", MergeUnion,
+			map[string]any{"nested": map[string]any{"a": 1}},
+			map[string]any{"nested": map[string]any{"b": 2}},
+			map[string]any{"nested": map[string]any{"a": 1, "b": 2}},
 		},
-		{
-			name:     "add new keys",
-			base:     map[string]any{"a": 1},
-			override: map[string]any{"b": 2},
-			expected: map[string]any{"a": 1, "b": 2},
+		{"union: empty arrays", MergeUnion, []any{}, []any{}, []any{}},
+		{"union: combine different elements", MergeUnion, []any{1, 2}, []any{3, 4}, []any{1, 2, 3, 4}},
+		{"union: deduplicate same elements", MergeUnion, []any{1, 2, 3}, []any{2, 3, 4}, []any{1, 2, 3, 4}},
+		{"union: string deduplication", MergeUnion, []any{"a", "b"}, []any{"b", "c"}, []any{"a", "b", "c"}},
+
+		// --- Intersection ---
+		{"intersection: no common keys", MergeIntersection, map[string]any{"a": 1}, map[string]any{"b": 2}, map[string]any{}},
+		{"intersection: some common keys", MergeIntersection,
+			map[string]any{"a": 1, "b": 2, "c": 3},
+			map[string]any{"b": 20, "c": 30, "d": 40},
+			map[string]any{"b": 20, "c": 30},
 		},
-		{
-			name:     "override existing keys",
-			base:     map[string]any{"a": 1, "b": 2},
-			override: map[string]any{"b": 3, "c": 4},
-			expected: map[string]any{"a": 1, "b": 3, "c": 4},
+		{"intersection: all common keys", MergeIntersection, map[string]any{"a": 1, "b": 2}, map[string]any{"a": 10, "b": 20}, map[string]any{"a": 10, "b": 20}},
+		{"intersection: nested objects", MergeIntersection, // only "a" is common in nested
+			map[string]any{"common": map[string]any{"a": 1, "b": 2}, "onlyA": 1},
+			map[string]any{"common": map[string]any{"a": 10, "c": 3}, "onlyB": 2},
+			map[string]any{"common": map[string]any{"a": 10}},
 		},
-		{
-			name:     "nested objects",
-			base:     map[string]any{"nested": map[string]any{"a": 1}},
-			override: map[string]any{"nested": map[string]any{"b": 2}},
-			expected: map[string]any{"nested": map[string]any{"a": 1, "b": 2}},
+		{"intersection: no common elements", MergeIntersection, []any{1, 2}, []any{3, 4}, []any{}},
+		{"intersection: some common elements", MergeIntersection, []any{1, 2, 3}, []any{2, 3, 4}, []any{2, 3}},
+		{"intersection: all common elements", MergeIntersection, []any{1, 2}, []any{1, 2}, []any{1, 2}},
+		{"intersection: strings", MergeIntersection, []any{"a", "b", "c"}, []any{"b", "c", "d"}, []any{"b", "c"}},
+
+		// --- Difference ---
+		{"difference: no overlap - all from base", MergeDifference, map[string]any{"a": 1, "b": 2}, map[string]any{"c": 3, "d": 4}, map[string]any{"a": 1, "b": 2}},
+		{"difference: some overlap", MergeDifference,
+			map[string]any{"a": 1, "b": 2, "c": 3},
+			map[string]any{"b": 2, "d": 4},
+			map[string]any{"a": 1, "c": 3},
 		},
+		{"difference: full overlap - empty result", MergeDifference, map[string]any{"a": 1, "b": 2}, map[string]any{"a": 1, "b": 2}, map[string]any{}},
+		{"difference: nested objects", MergeDifference, // only "b" is not in override.common
+			map[string]any{"onlyA": 1, "common": map[string]any{"a": 1, "b": 2}},
+			map[string]any{"onlyB": 2, "common": map[string]any{"a": 1, "c": 3}},
+			map[string]any{"onlyA": 1, "common": map[string]any{"b": 2}},
+		},
+		{"difference: arrays no overlap - all from base", MergeDifference, []any{1, 2}, []any{3, 4}, []any{1, 2}},
+		{"difference: arrays some overlap", MergeDifference, []any{1, 2, 3}, []any{2, 3, 4}, []any{1}},
+		{"difference: arrays full overlap - empty result", MergeDifference, []any{1, 2}, []any{1, 2}, []any{}},
+		{"difference: strings difference", MergeDifference, []any{"a", "b", "c"}, []any{"b", "d"}, []any{"a", "c"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeUnion)
-			resultMap, ok := result.(map[string]any)
-			if !ok {
-				t.Fatalf("expected map, got %T", result)
-			}
-			if !reflect.DeepEqual(resultMap, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultMap)
-			}
-		})
-	}
-}
-
-func TestDeepMergeWithMode_Union_Arrays(t *testing.T) {
-	tests := []struct {
-		name     string
-		base     []any
-		override []any
-		expected []any
-	}{
-		{
-			name:     "empty arrays",
-			base:     []any{},
-			override: []any{},
-			expected: []any{},
-		},
-		{
-			name:     "combine different elements",
-			base:     []any{1, 2},
-			override: []any{3, 4},
-			expected: []any{1, 2, 3, 4},
-		},
-		{
-			name:     "deduplicate same elements",
-			base:     []any{1, 2, 3},
-			override: []any{2, 3, 4},
-			expected: []any{1, 2, 3, 4},
-		},
-		{
-			name:     "string deduplication",
-			base:     []any{"a", "b"},
-			override: []any{"b", "c"},
-			expected: []any{"a", "b", "c"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeUnion)
-			resultArr, ok := result.([]any)
-			if !ok {
-				t.Fatalf("expected array, got %T", result)
-			}
-			if !reflect.DeepEqual(resultArr, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultArr)
-			}
-		})
-	}
-}
-
-// ============================================================================
-// DeepMergeWithMode TESTS - Intersection Mode
-// ============================================================================
-
-func TestDeepMergeWithMode_Intersection_Objects(t *testing.T) {
-	tests := []struct {
-		name     string
-		base     map[string]any
-		override map[string]any
-		expected map[string]any
-	}{
-		{
-			name:     "no common keys",
-			base:     map[string]any{"a": 1},
-			override: map[string]any{"b": 2},
-			expected: map[string]any{},
-		},
-		{
-			name:     "some common keys",
-			base:     map[string]any{"a": 1, "b": 2, "c": 3},
-			override: map[string]any{"b": 20, "c": 30, "d": 40},
-			expected: map[string]any{"b": 20, "c": 30},
-		},
-		{
-			name:     "all common keys",
-			base:     map[string]any{"a": 1, "b": 2},
-			override: map[string]any{"a": 10, "b": 20},
-			expected: map[string]any{"a": 10, "b": 20},
-		},
-		{
-			name: "nested objects intersection",
-			base: map[string]any{
-				"common": map[string]any{"a": 1, "b": 2},
-				"onlyA":  1,
-			},
-			override: map[string]any{
-				"common": map[string]any{"a": 10, "c": 3},
-				"onlyB":  2,
-			},
-			expected: map[string]any{
-				"common": map[string]any{"a": 10}, // only "a" is common in nested
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeIntersection)
-			resultMap, ok := result.(map[string]any)
-			if !ok {
-				t.Fatalf("expected map, got %T", result)
-			}
-			if !reflect.DeepEqual(resultMap, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultMap)
-			}
-		})
-	}
-}
-
-func TestDeepMergeWithMode_Intersection_Arrays(t *testing.T) {
-	tests := []struct {
-		name     string
-		base     []any
-		override []any
-		expected []any
-	}{
-		{
-			name:     "no common elements",
-			base:     []any{1, 2},
-			override: []any{3, 4},
-			expected: []any{},
-		},
-		{
-			name:     "some common elements",
-			base:     []any{1, 2, 3},
-			override: []any{2, 3, 4},
-			expected: []any{2, 3},
-		},
-		{
-			name:     "all common elements",
-			base:     []any{1, 2},
-			override: []any{1, 2},
-			expected: []any{1, 2},
-		},
-		{
-			name:     "strings intersection",
-			base:     []any{"a", "b", "c"},
-			override: []any{"b", "c", "d"},
-			expected: []any{"b", "c"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeIntersection)
-			resultArr, ok := result.([]any)
-			if !ok {
-				t.Fatalf("expected array, got %T", result)
-			}
-			if !reflect.DeepEqual(resultArr, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultArr)
-			}
-		})
-	}
-}
-
-// ============================================================================
-// DeepMergeWithMode TESTS - Difference Mode
-// ============================================================================
-
-func TestDeepMergeWithMode_Difference_Objects(t *testing.T) {
-	tests := []struct {
-		name     string
-		base     map[string]any
-		override map[string]any
-		expected map[string]any
-	}{
-		{
-			name:     "no overlap - all from base",
-			base:     map[string]any{"a": 1, "b": 2},
-			override: map[string]any{"c": 3, "d": 4},
-			expected: map[string]any{"a": 1, "b": 2},
-		},
-		{
-			name:     "some overlap",
-			base:     map[string]any{"a": 1, "b": 2, "c": 3},
-			override: map[string]any{"b": 2, "d": 4},
-			expected: map[string]any{"a": 1, "c": 3},
-		},
-		{
-			name:     "full overlap - empty result",
-			base:     map[string]any{"a": 1, "b": 2},
-			override: map[string]any{"a": 1, "b": 2},
-			expected: map[string]any{},
-		},
-		{
-			name: "nested objects difference",
-			base: map[string]any{
-				"onlyA":  1,
-				"common": map[string]any{"a": 1, "b": 2},
-			},
-			override: map[string]any{
-				"onlyB":  2,
-				"common": map[string]any{"a": 1, "c": 3},
-			},
-			expected: map[string]any{
-				"onlyA":  1,
-				"common": map[string]any{"b": 2}, // only "b" is not in override.common
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeDifference)
-			resultMap, ok := result.(map[string]any)
-			if !ok {
-				t.Fatalf("expected map, got %T", result)
-			}
-			if !reflect.DeepEqual(resultMap, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultMap)
-			}
-		})
-	}
-}
-
-func TestDeepMergeWithMode_Difference_Arrays(t *testing.T) {
-	tests := []struct {
-		name     string
-		base     []any
-		override []any
-		expected []any
-	}{
-		{
-			name:     "no overlap - all from base",
-			base:     []any{1, 2},
-			override: []any{3, 4},
-			expected: []any{1, 2},
-		},
-		{
-			name:     "some overlap",
-			base:     []any{1, 2, 3},
-			override: []any{2, 3, 4},
-			expected: []any{1},
-		},
-		{
-			name:     "full overlap - empty result",
-			base:     []any{1, 2},
-			override: []any{1, 2},
-			expected: []any{},
-		},
-		{
-			name:     "strings difference",
-			base:     []any{"a", "b", "c"},
-			override: []any{"b", "d"},
-			expected: []any{"a", "c"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMergeWithMode(tt.base, tt.override, MergeDifference)
-			resultArr, ok := result.([]any)
-			if !ok {
-				t.Fatalf("expected array, got %T", result)
-			}
-			if !reflect.DeepEqual(resultArr, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, resultArr)
+			result := DeepMergeWithMode(tt.base, tt.override, tt.mode)
+			if !reflect.DeepEqual(result, tt.expected) {
+				t.Errorf("DeepMergeWithMode(%v) = %v, want %v", tt.mode, result, tt.expected)
 			}
 		})
 	}
@@ -855,7 +557,12 @@ func TestDeepMergeWithMode_Difference_Arrays(t *testing.T) {
 // DeepMergeWithMode BENCHMARKS
 // ============================================================================
 
-func BenchmarkDeepMergeWithMode_Union(b *testing.B) {
+// BenchmarkDeepMergeWithMode merges the former per-mode benchmarks
+// (BenchmarkDeepMergeWithMode_{Union,Intersection,Difference}) into one
+// function with a b.Run per mode. Note: these cover scalar arrays; the
+// map-element dedup cost (ArrayItemKey JSON-encoding every element) is
+// measured separately by BenchmarkArrayMerge_Union_Objects below.
+func BenchmarkDeepMergeWithMode(b *testing.B) {
 	base := map[string]any{
 		"a": 1,
 		"b": map[string]any{"c": 2},
@@ -866,46 +573,56 @@ func BenchmarkDeepMergeWithMode_Union(b *testing.B) {
 		"b": map[string]any{"e": 3},
 		"d": []any{3, 4, 5},
 	}
+
+	modes := []struct {
+		name string
+		mode MergeMode
+	}{
+		{"Union", MergeUnion},
+		{"Intersection", MergeIntersection},
+		{"Difference", MergeDifference},
+	}
+
+	for _, m := range modes {
+		b.Run(m.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = DeepMergeWithMode(base, override, m.mode)
+			}
+		})
+	}
+}
+
+// --- SP-001-R2 audit benchmark (consolidated from sp001r2_bench_test.go) ---
+// SP-001 round 2 benchmarks: merge paths where ArrayItemKey JSON-encodes
+// every container element to build dedup keys (C1), CleanupNullValues rebuild
+// cost on unchanged vs changed trees (C2), and the wide-map encode steady
+// state of SortedEntries (B1/B2).
+
+// BenchmarkArrayMerge_Union_Objects measures union merging over arrays of
+// map elements — the path where ArrayItemKey checks out an encoder and
+// JSON-encodes each element into a dedup key string. BenchmarkDeepMergeWithMode
+// only covers scalar arrays (cheap primitive keys), so this cost is invisible
+// to that benchmark.
+func BenchmarkArrayMerge_Union_Objects(b *testing.B) {
+	mkArray := func(offset int) []any {
+		arr := make([]any, 50)
+		for i := range arr {
+			arr[i] = map[string]any{
+				"id":    i + offset,
+				"name":  fmt.Sprintf("item%d", i+offset),
+				"score": float64(i) * 1.5,
+				"tags":  []any{"a", "b"},
+			}
+		}
+		return arr
+	}
+	base := map[string]any{"d": mkArray(0)}
+	override := map[string]any{"d": mkArray(25)} // half overlap → dedup work
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = DeepMergeWithMode(base, override, MergeUnion)
-	}
-}
-
-func BenchmarkDeepMergeWithMode_Intersection(b *testing.B) {
-	base := map[string]any{
-		"a": 1,
-		"b": map[string]any{"c": 2},
-		"d": []any{1, 2, 3},
-	}
-	override := map[string]any{
-		"a": 10,
-		"b": map[string]any{"e": 3},
-		"d": []any{3, 4, 5},
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = DeepMergeWithMode(base, override, MergeIntersection)
-	}
-}
-
-func BenchmarkDeepMergeWithMode_Difference(b *testing.B) {
-	base := map[string]any{
-		"a": 1,
-		"b": map[string]any{"c": 2},
-		"d": []any{1, 2, 3},
-	}
-	override := map[string]any{
-		"a": 10,
-		"b": map[string]any{"e": 3},
-		"d": []any{3, 4, 5},
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = DeepMergeWithMode(base, override, MergeDifference)
 	}
 }
 
@@ -972,6 +689,238 @@ func TestCleanupNullValues(t *testing.T) {
 			t.Errorf("array length = %d, want 3 (nulls preserved without compact)", len(arr))
 		}
 	})
+}
+
+// --- SP-001-R2 / AD-002-R6 audit regressions (consolidated from sp001r2_merge_test.go, sp001r2_ab_test.go and sp001r2_bench_test.go) ---
+
+// TestCleanupNullValuesUnchangedTree pins the C2 unchanged fast path: a tree
+// with nothing to clean returns a result that deeply equals the input (it may
+// alias input subtrees — the documented contract; the only production caller,
+// Processor.Delete, freshly parses and immediately re-encodes the tree).
+func TestCleanupNullValuesUnchangedTree(t *testing.T) {
+	tree := map[string]any{
+		"a": 1,
+		"b": "text",
+		"c": []any{1.5, false, nil}, // nil: dirty for compact mode, preserved otherwise
+		"d": map[string]any{
+			"e": []any{map[string]any{"f": []any{7, 8}}},
+			"g": "keep",
+		},
+	}
+	result := CleanupNullValues(tree, false)
+	if !reflect.DeepEqual(result, tree) {
+		t.Fatalf("unchanged tree must round-trip deeply equal\ngot  %#v\nwant %#v", result, tree)
+	}
+
+	// compactArrays=true over a tree with no nulls/empties: same contract.
+	cleanTree := map[string]any{
+		"a": 1,
+		"b": "text",
+		"c": []any{1.5, false},
+		"d": map[string]any{
+			"e": []any{map[string]any{"f": []any{7, 8}}},
+			"g": "keep",
+		},
+	}
+	cleanResult := CleanupNullValues(cleanTree, true)
+	if !reflect.DeepEqual(cleanResult, cleanTree) {
+		t.Fatalf("clean tree (compact) must round-trip deeply equal\ngot  %#v\nwant %#v", cleanResult, cleanTree)
+	}
+}
+
+// TestCleanupNullValuesDirtyTrees guards the C2 dirty path against regressions
+// from the copy-on-write rewrite: every documented cleanup behavior must hold.
+func TestCleanupNullValuesDirtyTrees(t *testing.T) {
+	t.Run("empty nested containers dropped", func(t *testing.T) {
+		input := map[string]any{
+			"keep":     1,
+			"emptyMap": map[string]any{},
+			"emptyArr": []any{},
+			"emptyStr": "",
+			"nested":   map[string]any{"inner": nil, "empty": []any{}},
+		}
+		result := CleanupNullValues(input, false)
+		m := result.(map[string]any)
+		if _, exists := m["emptyMap"]; exists {
+			t.Error("empty map should be dropped")
+		}
+		if _, exists := m["emptyStr"]; exists {
+			t.Error("empty string should be dropped")
+		}
+		if _, exists := m["nested"]; exists {
+			t.Error("map whose children all clean away should be dropped")
+		}
+		if m["keep"] != 1 {
+			t.Error("non-empty values must be preserved")
+		}
+	})
+
+	t.Run("dirty tree changed flag semantics via content", func(t *testing.T) {
+		input := map[string]any{
+			"arr": []any{1, nil, 3, map[string]any{"x": nil, "y": 2}},
+		}
+		result := CleanupNullValues(input, true)
+		m := result.(map[string]any)
+		arr := m["arr"].([]any)
+		if len(arr) != 3 {
+			t.Fatalf("compact should drop the nil element ([1,3,{y:2}]), len = %d", len(arr))
+		}
+		inner := arr[2].(map[string]any)
+		if _, exists := inner["x"]; exists {
+			t.Error("nested null key should be removed")
+		}
+		if inner["y"] != 2 {
+			t.Error("nested non-null values must be preserved")
+		}
+	})
+}
+
+// TestCleanupNullValuesUnchangedZeroAlloc pins the SP-001r2 boxing fix: an
+// unchanged subtree must return the ORIGINAL interface — re-boxing the
+// unboxed []any slice header cost a 24B heap allocation per unchanged array
+// (measured 200 allocs/op on a 200-key clean tree before the fix).
+func TestCleanupNullValuesUnchangedZeroAlloc(t *testing.T) {
+	shapes := []map[string]any{
+		{"a": "x", "b": "y"},
+		{"a": 1, "b": 2},
+		{"a": 1.5, "b": 2.5},
+		{"a": true, "b": false},
+		{"a": []any{1, 2}, "b": []any{3, 4}},
+		{"a": map[string]any{"x": 1}, "b": map[string]any{"y": 2}},
+	}
+	for i, tree := range shapes {
+		allocs := testing.AllocsPerRun(50, func() {
+			_ = CleanupNullValues(tree, false)
+		})
+		if allocs > 0 {
+			t.Fatalf("shape %d (%v): unchanged tree must clean at 0 allocs, got %v", i, tree, allocs)
+		}
+	}
+}
+
+// benchmarkSinkAny prevents dead-code elimination.
+var benchmarkSinkAny any
+
+// cleanupNullValuesLegacy mirrors the pre-SP-001r2 rebuild-always shape.
+func cleanupNullValuesLegacy(data any, compactArrays bool) any {
+	switch v := data.(type) {
+	case map[string]any:
+		result := make(map[string]any, len(v))
+		for key, value := range v {
+			if value != nil {
+				cleanedValue := cleanupNullValuesLegacy(value, compactArrays)
+				if cleanedValue != nil && !IsNilOrEmpty(cleanedValue) {
+					result[key] = cleanedValue
+				}
+			}
+		}
+		return result
+	case []any:
+		if compactArrays {
+			result := make([]any, 0, len(v))
+			for _, item := range v {
+				if item != nil {
+					cleanedItem := cleanupNullValuesLegacy(item, compactArrays)
+					if cleanedItem != nil && !IsNilOrEmpty(cleanedItem) {
+						result = append(result, cleanedItem)
+					}
+				}
+			}
+			return result
+		}
+		result := make([]any, len(v))
+		for i, item := range v {
+			if item != nil {
+				result[i] = cleanupNullValuesLegacy(item, compactArrays)
+			}
+		}
+		return result
+	default:
+		return data
+	}
+}
+
+// genCleanupTree builds a 200-key tree with no nulls (NoChange) or with a
+// null label every 10th key (Dirty).
+func genCleanupTree(dirty bool) map[string]any {
+	root := make(map[string]any, 200)
+	for i := 0; i < 200; i++ {
+		inner := map[string]any{
+			"value": i,
+			"label": fmt.Sprintf("Label %d", i),
+			"tags":  []any{i, i + 1, i + 2},
+		}
+		if dirty && i%10 == 0 {
+			inner["label"] = nil
+		}
+		root[fmt.Sprintf("key%d", i)] = inner
+	}
+	return root
+}
+
+// BenchmarkCleanupNullValues_AB: C2 — copy-on-write vs rebuild-always on
+// clean (nothing to remove) and dirty (~10% nulls) 200-key trees.
+func BenchmarkCleanupNullValues_AB(b *testing.B) {
+	clean := genCleanupTree(false)
+	dirty := genCleanupTree(true)
+
+	b.Run("legacy-clean", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			benchmarkSinkAny = cleanupNullValuesLegacy(clean, false)
+		}
+	})
+	b.Run("cow-clean", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			benchmarkSinkAny = CleanupNullValues(clean, false)
+		}
+	})
+	b.Run("legacy-dirty", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			benchmarkSinkAny = cleanupNullValuesLegacy(dirty, false)
+		}
+	})
+	b.Run("cow-dirty", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			benchmarkSinkAny = CleanupNullValues(dirty, false)
+		}
+	})
+}
+
+// BenchmarkCleanupNullValues_{NoChange,Dirty} were deleted in the FIX-001
+// cleanup: BenchmarkCleanupNullValues_AB above covers both clean and dirty
+// trees with the legacy comparison.
+
+// R6 (M5): a kept null array slot is NOT divergence — the array (and every
+// ancestor) must alias the input when compactArrays=false.
+func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
+	arr := []any{float64(1), nil, float64(2)}
+	got, changed := cleanupNullValuesCOW(arr, false)
+	if changed {
+		t.Fatal("array with a kept null slot reported divergence")
+	}
+	if gotArr, ok := got.([]any); !ok || &gotArr[0] != &arr[0] {
+		t.Fatal("unchanged array must alias the input slice")
+	}
+
+	// A map holding such an array stays aliased too (no ancestor copies).
+	m := map[string]any{"k": arr}
+	gotM, changedM := cleanupNullValuesCOW(m, false)
+	if changedM {
+		t.Fatal("map holding a null-containing array reported divergence")
+	}
+	if _, ok := gotM.(map[string]any); !ok {
+		t.Fatal("expected map result")
+	}
+
+	// Control: a real cleanup still diverges.
+	dirty := []any{float64(1), map[string]any{"drop": nil}}
+	if _, changed := cleanupNullValuesCOW(dirty, false); !changed {
+		t.Fatal("array with cleanable content must diverge")
+	}
 }
 
 // TestConvertNumbersToFloat tests ConvertNumbersToFloat function

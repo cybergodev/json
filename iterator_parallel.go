@@ -39,7 +39,7 @@ type ParallelIterator struct {
 //	// With custom worker count
 //	cfg := json.DefaultConfig()
 //	cfg.MaxConcurrency = 8
-//	iter := json.NewParallelIterator(data, cfg)
+//	iter = json.NewParallelIterator(data, cfg)
 func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 	var config Config
 	if len(cfg) > 0 {
@@ -94,7 +94,15 @@ func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 // throughput is bounded by callback cost, not dispatch latency. Worker count
 // stays exactly the configured maximum (the semaphore's capacity), and every
 // semantic above is preserved item-for-item.
-func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) error {
+func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) (retErr error) {
+	// SSP-002: a nil ctx panics at every ctx.Done() evaluation below (worker
+	// select, feed select, post-join selection). Normalize once at entry so a
+	// public ForEachWithContext(nil, …) call degrades to untracked ForEach
+	// behavior instead of crashing the caller and stranding the worker pool.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	errCh := make(chan error, 1)
 	var hasError int32
 
@@ -161,10 +169,61 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}()
 	}
 
+	// P-002 parity with StreamJSONLParallelWithContext (processor_streamjsonl.go):
+	// close(jobs) and wg.Wait() run on EVERY exit path — including a panic in
+	// the feed loop below. The previous straight-line close+wait stranded every
+	// worker on the never-closed jobs channel when the feed panicked: workers
+	// block in `for idx := range jobs` and cannot reach their own recover. The
+	// join must also precede the error selection (workers publish errCh
+	// entries before wg.Done), so that selection lives in this defer.
+	defer func() {
+		close(jobs)
+		wg.Wait()
+		if retErr != nil {
+			return
+		}
+		// Post-join error selection. Priority mirrors the per-goroutine design,
+		// whose dispatcher re-checked ctx and Close on EVERY item before the
+		// recorded-error path (blocking on the semaphore made mid-run
+		// cancellation observable there). The pool's dispatcher cannot observe
+		// it — a fully-buffered feed completes instantly — so the same priority
+		// is applied after the join: ctx cancellation > Close > recorded
+		// error. This preserves the documented contracts (ctx.Err() when
+		// cancelled before completion; the first fn error otherwise) and the
+		// TestSemaphoreAcquireRespectsContext family.
+		select {
+		case <-ctx.Done():
+			retErr = ctx.Err()
+			return
+		default:
+		}
+		select {
+		case <-it.done:
+			return // Close wins over a recorded error: retErr stays nil
+		default:
+		}
+		select {
+		case err := <-errCh:
+			retErr = err
+		default:
+		}
+	}()
+
+	// SEC-003 parity with the JSONL engines: the feed loop runs on this
+	// goroutine and an unexpected panic must not crash the caller — nor leak
+	// the workers (the join defer above still runs during unwind). Registered
+	// AFTER the join defer, so on unwind this recover runs FIRST and sets
+	// retErr; the join defer then skips its own selection.
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("%s feed panicked: %v", panicLabel, r)
+		}
+	}()
+
 	// Feed indices until completion, cancellation, close, or first error.
 	// The buffered channel means this loop can finish long before the workers
 	// drain it — mid-run cancellation is therefore adjudicated AFTER the join,
-	// not here (see the post-join selection below).
+	// in the join defer above.
 feed:
 	for i := range items {
 		select {
@@ -185,35 +244,7 @@ feed:
 			break feed
 		}
 	}
-	close(jobs)
-	wg.Wait()
-
-	// Post-join error selection. Priority mirrors the per-goroutine design,
-	// whose dispatcher re-checked ctx and Close on EVERY item before the
-	// recorded-error path (blocking on the semaphore made mid-run
-	// cancellation observable there). The pool's dispatcher cannot observe it
-	// — a fully-buffered feed completes instantly — so the same priority is
-	// applied after the join: ctx cancellation > Close > recorded error. This
-	// preserves the documented contracts (ctx.Err() when cancelled before
-	// completion; the first fn error otherwise) and the
-	// TestSemaphoreAcquireRespectsContext family.
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	select {
-	case <-it.done:
-		return nil
-	default:
-	}
-
-	select {
-	case err := <-errCh:
-		return err
-	default:
-		return nil
-	}
+	return
 }
 
 // ForEachWithContext processes each element in parallel with context support for cancellation

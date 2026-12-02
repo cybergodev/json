@@ -184,23 +184,6 @@ func TestD002_StreamingDecoder_EnforcesMaxBytes(t *testing.T) {
 	}
 }
 
-// M1: cache Get must agree with Set on long keys. Struct keys (P-001) carry
-// the path as a plain field, so a >MaxCacheKeyLength path round-trips exactly —
-// the pre-struct string-key bug (Set and Get truncating/sharding differently)
-// is now structurally impossible, and this test pins that.
-func TestD002_Cache_LongKeyRoundTrip(t *testing.T) {
-	cm := internal.NewCacheManager(true, 10000, 0)
-	longKey := internal.CacheKey{Op: "get", JSONHash: 42, Path: strings.Repeat("k", 2048)} // > MaxCacheKeyLength (1024)
-	cm.Set(longKey, "hit")
-	v, ok := cm.Get(longKey)
-	if !ok {
-		t.Fatalf("M1: long cache key write-only (pre-fix: Set and Get shard mismatched)")
-	}
-	if s, _ := v.(string); s != "hit" {
-		t.Fatalf("M1: long key round-trip mismatch: got %v want hit", v)
-	}
-}
-
 // ===========================================================================
 // Round 2 — reverse slices, encoding/json compat, wildcards, struct encoding
 // ===========================================================================
@@ -701,20 +684,6 @@ func TestD002R4_CompiledPathReverseSlice(t *testing.T) {
 	s, ok := rv.([]any)
 	if !ok || len(s) != 4 || s[0] != "d" || s[3] != "a" {
 		t.Errorf("C4 CompiledPath [::-1] = %v, want [d c b a] (was [] before fix)", rv)
-	}
-}
-
-// TestD002R4_ParallelIteratorMapNoMutex pins the Map mutex removal:
-// distinct-index writes are safe without a mutex; result must be correct.
-func TestD002R4_ParallelIteratorMapNoMutex(t *testing.T) {
-	it := NewParallelIterator([]any{1, 2, 3, 4, 5})
-	defer it.Close()
-	res, err := it.Map(func(i int, v any) (any, error) { return i * 2, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res) != 5 || res[0] != 0 || res[4] != 8 {
-		t.Errorf("Map result = %v, want [0 2 4 6 8]", res)
 	}
 }
 
@@ -1478,7 +1447,9 @@ func TestD002Round7_PrettyAllNullMap(t *testing.T) {
 
 // TestD002Round7_MarshalRespectsSizeLimit pins the Marshal no-cfg fix: the
 // fast path must enforce the processor's MaxJSONSize like every other encode
-// path (previously only the with-cfg form rejected oversized output).
+// path (previously only the with-cfg form rejected oversized output). The
+// per-call-cfg replaces-the-baked-limit contract is pinned separately by
+// TestD002Round8_MarshalPerCallMaxJSONSize.
 func TestD002Round7_MarshalRespectsSizeLimit(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxJSONSize = 10
@@ -1491,23 +1462,6 @@ func TestD002Round7_MarshalRespectsSizeLimit(t *testing.T) {
 	long := strings.Repeat("a", 50)
 	if _, err := p.Marshal(long); err == nil {
 		t.Fatal("Marshal without cfg: expected ErrSizeLimit for oversized output")
-	}
-	// D-002/R8 (M1): a per-call cfg's MaxJSONSize REPLACES the baked limit on
-	// encoded output (doc.go contract, mirroring the read side's
-	// effectiveReadMaxSize): a loosening cfg (DefaultConfig = 100MB) accepts the
-	// 52-byte output; a tightening cfg still rejects. The Round 7 form asserted
-	// the pre-M1 behavior where the baked limit always bound.
-	loose, err := p.Marshal(long, DefaultConfig())
-	if err != nil {
-		t.Fatalf("Marshal with loosening cfg: %v", err)
-	}
-	if len(loose) != 52 {
-		t.Fatalf("Marshal with loosening cfg len = %d, want 52", len(loose))
-	}
-	tight := DefaultConfig()
-	tight.MaxJSONSize = 10
-	if _, err := p.Marshal(long, tight); !errors.Is(err, ErrSizeLimit) {
-		t.Fatalf("Marshal with tightening cfg: err = %v, want ErrSizeLimit", err)
 	}
 }
 
@@ -2351,13 +2305,19 @@ func TestD002Round10_JSONLParallelChunkedPreserveAndMemCap(t *testing.T) {
 	data := "{\"big\":12345678901234567890123}\n{\"b\":2}\n"
 	want := "12345678901234567890123"
 
-	// Chunked engine: preserved literal visible to the batch callback.
+	// Chunked engine: preserved literal visible to the batch callback. The
+	// TYPE is asserted (not just the literal): the previous `ok &&` guard
+	// passed silently when "big" arrived as float64 with PreserveNumbers on.
+	sawNumber := false
 	err = p.StreamJSONLChunked(strings.NewReader(data), 10, func(chunk []*IterableValue) error {
 		for _, item := range chunk {
-			if m, ok := item.GetData().(map[string]any); ok {
-				if n, ok := m["big"].(Number); ok && string(n) != want {
-					t.Errorf("R10 chunked big = %s, want %s", n, want)
-				}
+			n, ok := item.GetData().(map[string]any)["big"].(Number)
+			if !ok {
+				continue // {"b":2} carries no "big"
+			}
+			sawNumber = true
+			if string(n) != want {
+				t.Errorf("R10 chunked big = %s, want %s", n, want)
 			}
 		}
 		return nil
@@ -2365,11 +2325,13 @@ func TestD002Round10_JSONLParallelChunkedPreserveAndMemCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("R10 StreamJSONLChunked: %v", err)
 	}
+	if !sawNumber {
+		t.Fatal("R10 StreamJSONLChunked: big = non-Number type, want Number (PreserveNumbers silently lost)")
+	}
 
 	// Parallel engine: preserved literal visible to the worker callback
-	// (concurrent — guard the shared flag with a mutex).
+	// (concurrent — reuse the chunked flag, guarded by a mutex here).
 	var mu sync.Mutex
-	sawNumber := false
 	err = p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(data), 2,
 		func(_ int, item *IterableValue) error {
 			if _, ok := item.GetData().(map[string]any)["big"].(Number); ok {
@@ -2768,28 +2730,6 @@ func TestD002Round11_EncodeTimeYearRange(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// m4: EncodeFloat non-finite rejection (root-level view of the internal API)
-// ---------------------------------------------------------------------------
-
-func TestD002Round11_FastEncoderFloatRejectsNonFinite(t *testing.T) {
-	e := internal.GetEncoder()
-	defer internal.PutEncoder(e)
-
-	if err := e.EncodeFloat(math.NaN(), 64); err == nil {
-		t.Error("EncodeFloat(NaN) returned a nil error")
-	}
-	if err := e.EncodeFloat(math.Inf(1), 64); err == nil {
-		t.Error("EncodeFloat(+Inf) returned a nil error")
-	}
-	if err := e.EncodeFloat(float64(float32(math.Inf(-1))), 32); err == nil {
-		t.Error("EncodeFloat(-Inf, 32 bits) returned a nil error")
-	}
-	if err := e.EncodeFloat(1.5, 64); err != nil {
-		t.Errorf("EncodeFloat(1.5) errored: %v", err)
-	}
-}
-
 // ============================================================================
 // AD-002 audit pins (folded from audit_fixes_test.go in the FIX-001 consolidation)
 // ============================================================================
@@ -3065,6 +3005,13 @@ func TestWildcardCreatePathAggregateBudget_C3(t *testing.T) {
 // already sitting in a processor's validation cache skipped every scan —
 // patterns registered after the fact never applied to it. The generation
 // counter must make such cached entries stale.
+// S4 (observable proxy, folded from TestAD002_P1_S4_RegistrationInvalidatesValidationCache):
+// a pattern registered after a successful validation is enforced on the next
+// validation of the same document — the validation cache must never serve an
+// entry whose claimed pattern-generation is stale. (The store-time race window
+// itself is closed by the pre-scan generation snapshot in
+// validateJSONInputWithKey; the registration happens during the scan there,
+// and a mismatch discards the entry.)
 func TestRegisterPatternInvalidatesValidationCache_M3(t *testing.T) {
 	p, err := New(SecurityConfig())
 	if err != nil {

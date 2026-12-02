@@ -529,3 +529,26 @@ func TestSanitizeErrorRedaction(t *testing.T) {
 		}
 	})
 }
+
+// TestDuplicateKeyErrorMessageTruncated (GEN-001 must-fix): a long duplicate
+// key reaches the error text display-capped — detection and the sentinel are
+// unchanged; only the rendered message is bounded.
+func TestDuplicateKeyErrorMessageTruncated(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DetectDuplicateKeys = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	key := strings.Repeat("k", 400)
+	doc := `{"` + key + `":1,"` + key + `":2}`
+	_, err = p.Set(doc, key, 3)
+	if !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("err = %v, want ErrDuplicateKey", err)
+	}
+	if len(err.Error()) > 2*errDisplayMaxLen+len(`JSON validate_container_counts failed: duplicate object key "" (caused by: duplicate key)`) {
+		t.Errorf("error text = %d bytes, want display-capped", len(err.Error()))
+	}
+}

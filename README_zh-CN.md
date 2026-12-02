@@ -130,7 +130,7 @@ func main() {
 | `[-n]` | 负索引（从末尾） | `items[-1]` -> 最后一个元素 |
 | `[start:end]` | 数组切片 | `items[1:3]` -> 第1-2个元素 |
 | `[start:end:step]` | 带步长的切片 | `items[::2]` -> 每隔一个元素 |
-| `[+]` | 追加到数组 | `items[+]` -> 追加位置 |
+| `[+]` | 追加到数组（**仅 Set**） | `items[+]` -> 追加位置 |
 | `{field}` | 提取所有元素的字段 | `users{name}` -> ["Alice", "Bob"] |
 | `{flat:field}` | 扁平化嵌套数组 | `users{flat:tags}` -> 合并所有标签 |
 | `{f1,f2,...}` | 多字段提取（子集对象） | `address{city,zip}` -> `{"city":...,"zip":...}` |

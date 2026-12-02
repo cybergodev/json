@@ -66,75 +66,67 @@ func TestIsNilOrEmpty(t *testing.T) {
 // PATH SEGMENT TESTS
 // ============================================================================
 
-// TestPathSegment_HasStart tests the HasStart method
-func TestPathSegment_HasStart(t *testing.T) {
-	// Array slice segment with start
-	seg := NewArraySliceSegment(1, 5, 1, true, true, false)
-	if !seg.HasStart() {
-		t.Error("ArraySliceSegment should have start")
+// TestPathSegment_Constructors merges the former TestPathSegment constructor
+// subtests (path_test.go) and the per-method TestPathSegment_HasStart/HasEnd/
+// HasStep/GetMethods/IsFlatExtract into one constructor×flags table. String()
+// rendering is covered separately by TestPathSegment_String (path_test.go).
+func TestPathSegment_Constructors(t *testing.T) {
+	tests := []struct {
+		name        string
+		seg         PathSegment
+		wantType    PathSegmentType
+		wantKey     string
+		wantIdx     int
+		wantFlags   PathSegmentFlags // exact flag set
+		wantTypeStr string
+	}{
+		{"property", NewPropertySegment("name"), PropertySegment, "name", 0, 0, "property"},
+		{"array index", NewArrayIndexSegment(5), ArrayIndexSegment, "", 5, 0, "array"},
+		{"negative array index", NewArrayIndexSegment(-1), ArrayIndexSegment, "", -1, FlagIsNegative, "array"},
+		{"slice all set", NewArraySliceSegment(1, 10, 2, true, true, true), ArraySliceSegment, "", 1, FlagHasStart | FlagHasEnd | FlagHasStep, "slice"},
+		{"slice no start", NewArraySliceSegment(0, 5, 1, false, true, false), ArraySliceSegment, "", 0, FlagHasEnd, "slice"},
+		{"slice no end", NewArraySliceSegment(1, 0, 1, true, false, false), ArraySliceSegment, "", 1, FlagHasStart, "slice"},
+		{"slice no step", NewArraySliceSegment(1, 5, 0, true, true, false), ArraySliceSegment, "", 1, FlagHasStart | FlagHasEnd, "slice"},
+		{"slice all unset", NewArraySliceSegment(0, 0, 0, false, false, false), ArraySliceSegment, "", 0, 0, "slice"},
+		{"extract", NewExtractSegment("email"), ExtractSegment, "email", 0, 0, "extract"},
+		{"flat extract", NewExtractSegment("flat:email"), ExtractSegment, "email", 0, FlagIsFlat, "extract"},
+		{"extract with flat ctor", NewExtractSegmentWithFlat("field", true), ExtractSegment, "field", 0, FlagIsFlat, "extract"},
+		{"extract with non-flat ctor", NewExtractSegmentWithFlat("field", false), ExtractSegment, "field", 0, 0, "extract"},
 	}
 
-	// Array slice segment without start
-	seg2 := NewArraySliceSegment(0, 5, 1, false, true, false)
-	if seg2.HasStart() {
-		t.Error("ArraySliceSegment should not have start")
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.seg.Type != tt.wantType {
+				t.Errorf("Type = %v, want %v", tt.seg.Type, tt.wantType)
+			}
+			if tt.seg.Key != tt.wantKey {
+				t.Errorf("Key = %q, want %q", tt.seg.Key, tt.wantKey)
+			}
+			if tt.seg.Index != tt.wantIdx {
+				t.Errorf("Index = %d, want %d", tt.seg.Index, tt.wantIdx)
+			}
+			if tt.seg.Flags != tt.wantFlags {
+				t.Errorf("Flags = %d, want %d", tt.seg.Flags, tt.wantFlags)
+			}
+			if got := tt.seg.TypeString(); got != tt.wantTypeStr {
+				t.Errorf("TypeString() = %q, want %q", got, tt.wantTypeStr)
+			}
 
-	// Property segment (not applicable)
-	propSeg := NewPropertySegment("test")
-	if propSeg.HasStart() {
-		t.Error("PropertySegment should not have start")
-	}
-}
-
-// TestPathSegment_HasEnd tests the HasEnd method
-func TestPathSegment_HasEnd(t *testing.T) {
-	// Array slice segment with end
-	seg := NewArraySliceSegment(1, 5, 1, true, true, false)
-	if !seg.HasEnd() {
-		t.Error("ArraySliceSegment should have end")
-	}
-
-	// Array slice segment without end
-	seg2 := NewArraySliceSegment(1, 0, 1, true, false, false)
-	if seg2.HasEnd() {
-		t.Error("ArraySliceSegment should not have end")
-	}
-}
-
-// TestPathSegment_HasStep tests the HasStep method
-func TestPathSegment_HasStep(t *testing.T) {
-	// Array slice segment with step
-	seg := NewArraySliceSegment(1, 5, 2, true, true, true)
-	if !seg.HasStep() {
-		t.Error("ArraySliceSegment should have step")
-	}
-
-	// Array slice segment without step
-	seg2 := NewArraySliceSegment(1, 5, 0, true, true, false)
-	if seg2.HasStep() {
-		t.Error("ArraySliceSegment should not have step")
-	}
-}
-
-// TestPathSegment_IsFlatExtract tests the IsFlatExtract method
-func TestPathSegment_IsFlatExtract(t *testing.T) {
-	// Regular extract
-	seg := NewExtractSegment("email")
-	if seg.IsFlatExtract() {
-		t.Error("Regular extract should not be flat")
-	}
-
-	// Flat extract
-	flatSeg := NewExtractSegment("flat:email")
-	if !flatSeg.IsFlatExtract() {
-		t.Error("Flat extract should be flat")
-	}
-
-	// Property segment
-	propSeg := NewPropertySegment("test")
-	if propSeg.IsFlatExtract() {
-		t.Error("PropertySegment should not be flat extract")
+			// The Get* accessors must mirror (value, Has*) exactly — this
+			// preserves the former TestPathSegment_GetMethods coverage.
+			if start, ok := tt.seg.GetStart(); ok != tt.seg.HasStart() || (ok && start != tt.seg.Index) {
+				t.Errorf("GetStart() = (%d, %v) disagrees with Index/HasStart", start, ok)
+			}
+			if end, ok := tt.seg.GetEnd(); ok != tt.seg.HasEnd() || (ok && end != tt.seg.End) {
+				t.Errorf("GetEnd() = (%d, %v) disagrees with End/HasEnd", end, ok)
+			}
+			if step, ok := tt.seg.GetStep(); ok != tt.seg.HasStep() || (ok && step != tt.seg.Step) {
+				t.Errorf("GetStep() = (%d, %v) disagrees with Step/HasStep", step, ok)
+			}
+			if got := tt.seg.IsFlatExtract(); got != (tt.seg.Flags&FlagIsFlat != 0) {
+				t.Errorf("IsFlatExtract() = %v disagrees with FlagIsFlat", got)
+			}
+		})
 	}
 }
 
@@ -160,44 +152,6 @@ func TestPathSegmentType_String(t *testing.T) {
 				t.Errorf("String() = %q, want %q", got, tt.expected)
 			}
 		})
-	}
-}
-
-// TestPathSegment_GetMethods tests the GetStart, GetEnd, GetStep methods
-func TestPathSegment_GetMethods(t *testing.T) {
-	seg := NewArraySliceSegment(1, 10, 2, true, true, true)
-
-	start, hasStart := seg.GetStart()
-	if !hasStart || start != 1 {
-		t.Errorf("GetStart() = (%d, %v), want (1, true)", start, hasStart)
-	}
-
-	end, hasEnd := seg.GetEnd()
-	if !hasEnd || end != 10 {
-		t.Errorf("GetEnd() = (%d, %v), want (10, true)", end, hasEnd)
-	}
-
-	step, hasStep := seg.GetStep()
-	if !hasStep || step != 2 {
-		t.Errorf("GetStep() = (%d, %v), want (2, true)", step, hasStep)
-	}
-
-	// Test without values
-	seg2 := NewArraySliceSegment(0, 0, 0, false, false, false)
-
-	_, hasStart2 := seg2.GetStart()
-	if hasStart2 {
-		t.Error("GetStart should return false when not set")
-	}
-
-	_, hasEnd2 := seg2.GetEnd()
-	if hasEnd2 {
-		t.Error("GetEnd should return false when not set")
-	}
-
-	_, hasStep2 := seg2.GetStep()
-	if hasStep2 {
-		t.Error("GetStep should return false when not set")
 	}
 }
 
@@ -251,39 +205,47 @@ func TestUnescapeJSONPointer(t *testing.T) {
 // PARSE PATH TESTS
 // ============================================================================
 
-// TestParsePath tests the ParsePath function
-func TestParsePath(t *testing.T) {
+// TestParseAndCompilePath merges the former TestParsePath (array_utils_test.go)
+// and TestCompilePath (path_test.go) into one agreement table: for each path,
+// ParsePath must yield the expected segment count AND CompilePath must report
+// the same Len() with the original path preserved. (The former TestCompilePath
+// expectError column was dead — every row was all-false; error paths are
+// covered by TestCompilePath_InvalidPath in path_test.go.)
+func TestParseAndCompilePath(t *testing.T) {
 	tests := []struct {
 		name        string
 		path        string
 		expectCount int
-		expectError bool
 	}{
-		{"empty path", "", 0, false},
-		{"simple property", "name", 1, false},
-		{"nested path", "user.name", 2, false},
-		{"array index", "users[0]", 2, false},
-		{"json pointer", "/users/0/name", 3, false},
+		{"empty path", "", 0},
+		{"simple property", "name", 1},
+		{"nested path", "user.name", 2},
+		{"array access", "users[0]", 2},
+		{"json pointer", "/users/0/name", 3},
+		{"dot notation", "data.field", 2},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			segments, err := ParsePath(tt.path)
-
-			if tt.expectError {
-				if err == nil {
-					t.Error("Expected error, got nil")
-				}
-				return
-			}
-
 			if err != nil {
-				t.Errorf("Unexpected error: %v", err)
-				return
+				t.Fatalf("ParsePath(%q) unexpected error: %v", tt.path, err)
+			}
+			if len(segments) != tt.expectCount {
+				t.Errorf("ParsePath(%q): got %d segments, want %d", tt.path, len(segments), tt.expectCount)
 			}
 
-			if len(segments) != tt.expectCount {
-				t.Errorf("Got %d segments, want %d", len(segments), tt.expectCount)
+			cp, err := CompilePath(tt.path)
+			if err != nil {
+				t.Fatalf("CompilePath(%q) unexpected error: %v", tt.path, err)
+			}
+			defer cp.Release()
+
+			if cp.Len() != tt.expectCount {
+				t.Errorf("CompilePath(%q).Len() = %d, want %d", tt.path, cp.Len(), tt.expectCount)
+			}
+			if cp.Path() != tt.path {
+				t.Errorf("CompilePath(%q).Path() = %q", tt.path, cp.Path())
 			}
 		})
 	}

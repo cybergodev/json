@@ -131,7 +131,7 @@ func main() {
 | `[-n]` | Negative index (from end) | `items[-1]` -> last element |
 | `[start:end]` | Array slice | `items[1:3]` -> elements 1-2 |
 | `[start:end:step]` | Slice with step | `items[::2]` -> every other element |
-| `[+]` | Append to array | `items[+]` -> append position |
+| `[+]` | Append to array (**Set only**) | `items[+]` -> append position |
 | `{field}` | Extract field from all elements | `users{name}` -> ["Alice", "Bob"] |
 | `{flat:field}` | Flatten nested arrays | `users{flat:tags}` -> merge all tags |
 | `{f1,f2,...}` | Multi-field extraction (subset object) | `address{city,zip}` -> `{"city":...,"zip":...}` |

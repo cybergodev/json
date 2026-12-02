@@ -71,8 +71,13 @@ func HashString(h uint64, s string) uint64 {
 	return h
 }
 
-// HashStringFNV1a computes FNV-1a hash for a string (full scan).
-// This is a fast, non-cryptographic hash function suitable for cache keys.
+// HashStringFNV1a computes a hash for a string (full scan).
+// AD-002 P3 (naming correction): strings <16 bytes get true FNV-1a; longer
+// strings get an 8-byte-word XOR/prime variant — NOT byte-wise FNV-1a. The
+// two branches are individually deterministic but mutually INCOMPATIBLE
+// (different values for the same input across the length boundary); any
+// persisted hash must pin one path. Shard selection and in-process keys are
+// unaffected (see the CORRECTNESS note on HashBytesFNV1a).
 // PERFORMANCE: Optimized with small-string fast path and improved loop structure.
 func HashStringFNV1a(s string) uint64 {
 	h := FNVOffsetBasis

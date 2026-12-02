@@ -2,6 +2,9 @@ package internal
 
 import (
 	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,81 +147,69 @@ func TestCacheManager(t *testing.T) {
 		}
 	})
 
-	t.Run("MultipleValues", func(t *testing.T) {
-		cm := NewCacheManager(true, 100, 0)
-
-		testData := map[CacheKey]any{
-			testKey("string"): "test",
-			testKey("int"):    42,
-			testKey("float"):  3.14,
-			testKey("bool"):   true,
-			testKey("nil"):    nil,
-		}
-
-		for k, v := range testData {
-			cm.Set(k, v)
-		}
-
-		for k, expected := range testData {
-			retrieved, found := cm.Get(k)
-			if !found {
-				t.Errorf("Key %s should be found", k.Path)
-			}
-			if retrieved != expected {
-				t.Errorf("Key %s: expected %v, got %v", k.Path, expected, retrieved)
-			}
-		}
-	})
-
-	t.Run("Sharding", func(t *testing.T) {
-		cm := NewCacheManager(true, 10000, 0)
-
-		if cm.shardCount < 2 {
-			t.Error("Large cache should use multiple shards")
-		}
-
-		// Verify different keys CAN go to different shards
-		shard1 := cm.getShard(testKey("key1"))
-		shard2 := cm.getShard(testKey("key2"))
-
-		// Not guaranteed to be different, but with enough shards likely
-		if shard1 == shard2 {
-			t.Log("Keys happened to map to same shard (acceptable)")
-		}
-	})
-
-	t.Run("NilConfig", func(t *testing.T) {
-		cm := NewCacheManager(false, 0, 0)
-		if cm == nil {
-			t.Fatal("Should handle nil config")
-		}
-
-		cm.Set(testKey("key"), "value")
-		_, found := cm.Get(testKey("key"))
-		if found {
-			t.Error("Nil config should disable caching")
-		}
-	})
+	// "MultipleValues" (dup of TestCacheManager_VariousTypes), "Sharding"
+	// (real spread assertion lives in TestR6_CacheShardSpreadAcrossPaths) and
+	// "NilConfig" (re-run of DisabledCache under a misleading name) were
+	// deleted in the FIX-001 cleanup. The former TestCacheEntry
+	// "AccessTracking" was covered by the "CacheHit" subtest above and
+	// TestCacheManager_GetStats.
 }
 
-func TestCacheEntry(t *testing.T) {
-	t.Run("AccessTracking", func(t *testing.T) {
-		cm := NewCacheManager(true, 100, 0)
-
-		key := testKey("key")
-		cm.Set(key, "value")
-
-		// Access multiple times
-		for i := 0; i < 5; i++ {
-			cm.Get(key)
+// TestCacheManager_ZeroMaxSize pins the shardSize clamp (cache.go:283-284):
+// an ENABLED cache with maxSize 0 must still construct with valid shards
+// (per-shard size clamped to >= 1) and Set/Get must work.
+func TestCacheManager_ZeroMaxSize(t *testing.T) {
+	cm := NewCacheManager(true, 0, 0)
+	if cm == nil {
+		t.Fatal("NewCacheManager(true, 0, 0) returned nil")
+	}
+	if cm.shardCount == 0 {
+		t.Fatal("enabled cache must have shards")
+	}
+	for i, shard := range cm.shards {
+		if shard.maxSize < 1 {
+			t.Errorf("shard %d maxSize = %d, want >= 1 (clamp at cache.go:284)", i, shard.maxSize)
 		}
+	}
 
-		// Verify hit count increased
-		hitCount := atomic.LoadInt64(&cm.hitCount)
-		if hitCount != 5 {
-			t.Errorf("Expected 5 hits, got %d", hitCount)
-		}
-	})
+	key := testKey("zero-max-key")
+	cm.Set(key, "v")
+	if v, found := cm.Get(key); !found || v != "v" {
+		t.Errorf("Get after Set = (%v, %v), want (v, true)", v, found)
+	}
+}
+
+// TestCacheManager_PostClose pins the post-Close contract (cache.go:308-319):
+// Close only stops background cleanup — the cache config stays enabled, so
+// entries survive and Set/Get keep working; Set's periodic-cleanup spawn must
+// take the closed-flag suppression path instead of wg.Add-ing after Wait (the
+// AD-002 M1 fix — a missed suppression would panic the second Close with
+// WaitGroup misuse).
+func TestCacheManager_PostClose(t *testing.T) {
+	cm := NewCacheManager(true, 10, time.Minute) // TTL > 0 arms the spawn path
+
+	preKey := testKey("pre-close")
+	cm.Set(preKey, "pre") // first Set: spawns one cleanup goroutine
+	cm.Close()
+
+	// Reset lastCleanup on every shard so the next Set's CAS on ANY shard
+	// reaches the spawn decision point deterministically.
+	for _, shard := range cm.shards {
+		atomic.StoreInt64(&shard.lastCleanup, 0)
+	}
+
+	postKey := testKey("post-close")
+	cm.Set(postKey, "post") // must store AND suppress the cleanup spawn
+	if v, found := cm.Get(postKey); !found || v != "post" {
+		t.Errorf("post-Close Get = (%v, %v), want (post, true)", v, found)
+	}
+	if v, found := cm.Get(preKey); !found || v != "pre" {
+		t.Errorf("pre-Close entry lost: Get = (%v, %v), want (pre, true)", v, found)
+	}
+
+	// A suppressed spawn would have left a wg waiter registered after Wait
+	// returned — this second Close panics ("WaitGroup misuse") in that case.
+	cm.Close()
 }
 
 // TestCacheEntryCountAccuracy verifies the atomic entryCount maintained in
@@ -601,5 +592,247 @@ func TestNextPowerOf2(t *testing.T) {
 				t.Errorf("nextPowerOf2(%d) = %d, want %d", tt.input, result, tt.expected)
 			}
 		})
+	}
+}
+
+// --- SP-001-R2 JSON-hash secondary-index invariant (consolidated from sp001r2_cache_test.go) ---
+
+// checkJSONHashIndexInvariant asserts, under each shard's read lock, that
+// items and byJSONHash describe the exact same live entry set in both
+// directions. It is the machine guard for the SP-001r2 secondary-index
+// invariant documented on cacheShard.byJSONHash: a missed index update
+// surfaces here either as a dangling pooled entry (reverse check) or a stale
+// live entry the mutation invalidation would miss (forward check).
+//
+// checkTotals additionally asserts the global entryCount against the summed
+// shard sizes — meaningful only at quiescence: under concurrent mutation the
+// per-shard reads form a skewed snapshot while entryCount is a single atomic
+// read, so strict equality is a test artifact, not an invariant.
+func checkJSONHashIndexInvariant(cm *CacheManager, checkTotals bool) error {
+	live := 0
+	for si, shard := range cm.shards {
+		shard.mu.RLock()
+		for key, entry := range shard.items {
+			found := 0
+			for _, cand := range shard.byJSONHash[key.JSONHash] {
+				if cand == entry {
+					found++
+				}
+			}
+			if found != 1 {
+				shard.mu.RUnlock()
+				return fmt.Errorf("shard %d: items entry (hash=%d path=%q) found %d times in index bucket", si, key.JSONHash, key.Path, found)
+			}
+		}
+		for h, bucket := range shard.byJSONHash {
+			for _, cand := range bucket {
+				liveEntry, ok := shard.items[cand.key]
+				if !ok || liveEntry != cand || cand.key.JSONHash != h {
+					shard.mu.RUnlock()
+					return fmt.Errorf("shard %d: index holds dangling/foreign entry (hash=%d key=%v liveInItems=%v)", si, h, cand.key, ok)
+				}
+			}
+		}
+		live += len(shard.items)
+		shard.mu.RUnlock()
+	}
+	if checkTotals {
+		if total := cm.EntryCount(); total != int64(live) {
+			return fmt.Errorf("entryCount=%d, live entries across shards=%d", total, live)
+		}
+	}
+	return nil
+}
+
+func assertJSONHashIndexInvariant(t *testing.T, cm *CacheManager) {
+	t.Helper()
+	if err := checkJSONHashIndexInvariant(cm, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestJSONHashIndexInvariant walks every entry-lifecycle path — insert,
+// in-place update, capacity eviction, Delete, DeleteByJSONHash, Get-driven
+// TTL expiry, cleanupShard expiry, and Clear (index nil + lazy re-init) —
+// asserting the bidirectional index invariant after each phase.
+func TestJSONHashIndexInvariant(t *testing.T) {
+	cm := NewCacheManager(true, 8, time.Millisecond)
+	defer cm.Close()
+
+	key := func(i int) CacheKey {
+		return CacheKey{Op: "get", JSONHash: uint64(i), Path: fmt.Sprintf("p%d", i)}
+	}
+
+	// Populate past per-shard capacity → evictLRU maintenance
+	for i := 0; i < 40; i++ {
+		cm.Set(key(i), map[string]any{"v": i})
+	}
+	assertJSONHashIndexInvariant(t, cm)
+
+	// In-place updates: index membership must be unchanged
+	for i := 0; i < 10; i++ {
+		cm.Set(key(i), map[string]any{"v": i + 100})
+	}
+	assertJSONHashIndexInvariant(t, cm)
+
+	// Delete scattered keys
+	for i := 0; i < 40; i += 7 {
+		cm.Delete(key(i))
+	}
+	assertJSONHashIndexInvariant(t, cm)
+
+	// DeleteByJSONHash across several hashes (multi-shard sweep)
+	for i := 0; i < 40; i += 3 {
+		cm.DeleteByJSONHash(uint64(i))
+	}
+	assertJSONHashIndexInvariant(t, cm)
+
+	// TTL expiry via Get (the RLock→write-lock expiry path) and via
+	// CleanExpiredCache (cleanupShard path)
+	time.Sleep(5 * time.Millisecond)
+	for i := 0; i < 40; i++ {
+		_, _ = cm.Get(key(i))
+	}
+	cm.CleanExpiredCache()
+	assertJSONHashIndexInvariant(t, cm)
+
+	// Clear nils the index for lazy re-allocation
+	cm.Clear()
+	for _, shard := range cm.shards {
+		shard.mu.RLock()
+		if shard.byJSONHash != nil {
+			shard.mu.RUnlock()
+			t.Fatal("Clear must nil byJSONHash")
+		}
+		shard.mu.RUnlock()
+	}
+
+	// Re-populate after Clear (lazy re-init path)
+	cm.Set(key(1), "v")
+	assertJSONHashIndexInvariant(t, cm)
+}
+
+// TestJSONHashIndexInvariantConcurrent runs a checker goroutine against the
+// live index while workers interleave Set/Get/Delete/DeleteByJSONHash — the
+// -race build plus the interleaved checker catch missed index updates as
+// transient dangling or stale entries, not just post-hoc state.
+func TestJSONHashIndexInvariantConcurrent(t *testing.T) {
+	cm := NewCacheManager(true, 16, 0)
+	defer cm.Close()
+
+	errCh := make(chan error, 1)
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := checkJSONHashIndexInvariant(cm, false); err != nil {
+				errCh <- err
+				return
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(seed int) {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				h := uint64(seed*1000 + i%50)
+				k := CacheKey{Op: "get", JSONHash: h, Path: fmt.Sprintf("p%d", i%20)}
+				switch i % 5 {
+				case 0, 1:
+					cm.Set(k, map[string]any{"w": seed, "i": i})
+				case 2:
+					_, _ = cm.Get(k)
+				case 3:
+					cm.Delete(k)
+				case 4:
+					cm.DeleteByJSONHash(h)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
+	}
+	assertJSONHashIndexInvariant(t, cm)
+}
+
+// --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
+
+// R6 (M2): same-document entries with different paths must spread across
+// shards (the canonical Get(sameDoc, manyPaths) workload).
+func TestR6_CacheShardSpreadAcrossPaths(t *testing.T) {
+	cm := NewCacheManager(true, 1024, 0)
+	base := CacheKey{JSONHash: 42, Op: "get"}
+	used := make(map[*cacheShard]bool)
+	for i := 0; i < 256; i++ {
+		k := base
+		k.Path = strings.Repeat("p", i%7) + string(rune('a'+i%26)) + "-" + strconv.Itoa(i)
+		used[cm.getShard(k)] = true
+	}
+	if len(used) < 2 {
+		t.Fatalf("256 same-document paths mapped to %d shard(s); path must enter the shard hash", len(used))
+	}
+}
+
+// --- SSP-002 concurrency-safety regression (consolidated from ssp002_test.go) ---
+
+// TestSSP002_ClearVsSetCounterInvariant pins the Clear lost-update fix: Clear
+// previously Store(0)'d entryCount/memoryUsage AFTER releasing every shard
+// lock, erasing a concurrent Set's Add — entryCount could read 0 while entries
+// existed, silently disabling the mutation-invalidation fast path (the
+// EntryCount()==0 gate in the root package). Clear now decrements under each
+// shard's lock, so at quiesce the counter must equal the sum of live shard
+// entries exactly. The churn races Set against Clear the way the original
+// interleaving requires.
+func TestSSP002_ClearVsSetCounterInvariant(t *testing.T) {
+	cm := NewCacheManager(true, 1000, 0)
+	defer cm.Close()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				cm.Set(CacheKey{Op: "get", JSONHash: uint64(w<<20 | i), Path: "a"}, map[string]any{"v": i})
+			}
+		}(w)
+	}
+	for c := 0; c < 2; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				cm.Clear()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Quiescent invariant: entryCount == Σ len(shard.items).
+	total := int64(0)
+	for _, shard := range cm.shards {
+		shard.mu.Lock()
+		total += int64(len(shard.items))
+		shard.mu.Unlock()
+	}
+	if got := atomic.LoadInt64(&cm.entryCount); got != total {
+		t.Fatalf("entryCount = %d, want %d (Σ len(shard.items)) — Clear lost-update regression", got, total)
+	}
+	if got := atomic.LoadInt64(&cm.memoryUsage); got < 0 {
+		t.Fatalf("memoryUsage = %d, want >= 0", got)
 	}
 }

@@ -74,7 +74,10 @@ func (p *Processor) finishDeferredTeardown() {
 // releaseProcessorResources tears down the processor's own resources. It may
 // only run once every in-flight operation has completed (see Close).
 func (p *Processor) releaseProcessorResources() {
-	// Safely close cache: cancels cleanup goroutines and clears data
+	// Safely close cache: cancels cleanup goroutines. AD-002 P3 (comment
+	// correction): Close does NOT eagerly clear entries — cached data is
+	// released with the processor object itself, and the CloseTimedOut path
+	// must stay able to read a cache that in-flight ops may still touch.
 	if p.cache != nil {
 		p.cache.Close()
 	}
@@ -82,13 +85,6 @@ func (p *Processor) releaseProcessorResources() {
 	// Close security validator to release its cache
 	if p.securityValidator != nil {
 		p.securityValidator.Close()
-	}
-
-	// Reset resource tracking
-	if p.resources != nil {
-		atomic.StoreInt32(&p.resources.memoryPressure, 0)
-		atomic.StoreInt64(&p.resources.lastMemoryCheck, 0)
-		atomic.StoreInt64(&p.resources.lastPoolReset, 0)
 	}
 
 	// Release hook references to allow GC of captured closures
@@ -216,7 +212,26 @@ func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error
 	if options == nil || options.CustomPathParser == nil || p.config.CustomPathParser != nil {
 		return nil, nil
 	}
-	return New(*options.Clone())
+	q, err := New(*options.Clone())
+	if err != nil {
+		return nil, err
+	}
+	// R6 (M1): the delegated operation runs entirely on q, whose hook chain
+	// held only the cfg's Hooks — the processor's own AddHook-registered
+	// hooks silently never fired on this path (D-002 had fixed the same
+	// coverage hole for the batch ops). Merge p's hooks ahead of the cfg's,
+	// mirroring hooksForOptions' order; q is a private one-shot, so writing
+	// its fields directly under the lock is safe.
+	if ph := p.snapshotHooks(); len(ph) > 0 {
+		q.hooksMu.Lock()
+		merged := make(hookChain, 0, len(ph)+len(q.hooks))
+		merged = append(merged, ph...)
+		merged = append(merged, q.hooks...)
+		q.hooks = merged
+		q.hasHooks.Store(len(merged) > 0)
+		q.hooksMu.Unlock()
+	}
+	return q, nil
 }
 
 // hooksForOptions returns the hook chain for an operation: the processor's

@@ -711,7 +711,7 @@ type BatchIterator struct {
 //	// With custom batch size
 //	cfg := json.DefaultConfig()
 //	cfg.MaxBatchSize = 50
-//	iter := json.NewBatchIterator(data, cfg)
+//	iter = json.NewBatchIterator(data, cfg)
 func NewBatchIterator(data []any, cfg ...Config) *BatchIterator {
 	var config Config
 	if len(cfg) > 0 {

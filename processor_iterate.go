@@ -59,6 +59,11 @@ func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue
 
 // ForeachWithPath iterates over JSON arrays or objects at a specific path using this processor
 // This allows using custom processor configurations (security limits, nesting depth, etc.)
+//
+// AD-002 R6 (m6 disclosure): a target that is neither array nor object is a
+// silent zero-invocation success here (0 callbacks, nil error) — the same
+// split ForeachWithError's godoc pins. ForeachWithPathAndControl is the
+// variant that reports it (ErrTypeMismatch, "value is not iterable").
 func (p *Processor) ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue), cfg ...Config) error {
 	data, err := p.iterRoot(jsonStr, path, cfg...)
 	if err != nil {
@@ -99,7 +104,13 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	foreachWithIterableValue(data, fn)
 	result, err := internal.FastMarshalToString(data)
 	if err != nil {
-		return jsonStr, err
+		// R5: wrapped like every other mutation path's encode failure
+		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
+		return jsonStr, &JsonsError{
+			Op:      "foreach_return",
+			Message: "failed to marshal modified data",
+			Err:     err,
+		}
 	}
 	// D-002/R11 (M2, option A): like Set/Delete, the re-encoded output honors
 	// MaxJSONSize (a mutation callback can grow the document past the limit).
@@ -138,6 +149,12 @@ func (p *Processor) ForeachNested(jsonStr string, fn func(key any, item *Iterabl
 //   - nil: continue iteration
 //   - errBreak (via item.Break()): stop iteration without error
 //   - other error: stop iteration and return the error
+//
+// AD-002 P3 回查 (scalar-root disclosure): a SCALAR root document silently
+// no-ops here (nil, zero callback invocations), while ForeachWithPathAndIterator
+// / ForeachWithPathAndControl return ErrTypeMismatch for the same input —
+// the split is pinned by tests; pick the Path variants when a scalar root
+// must be an error.
 //
 // Example:
 //
@@ -180,9 +197,24 @@ func (p *Processor) ForeachNestedWithError(jsonStr string, fn func(key any, item
 // The returned CompiledPath can be reused for multiple GetCompiled operations
 // (Set/Delete variants do not exist yet).
 // Call Release() on the returned CompiledPath when done to return it to the pool.
+// AD-002 P1 (C3): a processor with Config.CustomPathParser compiles LOCALLY
+// with its configured parser — the global cache is keyed by path string and
+// parses with the built-in parser, so a hit would silently hand back
+// standard-syntax segments and GetCompiled would navigate differently from
+// every Get/Set on the same processor. Custom-compiled paths bypass the
+// compile cache (parser identity is not a cache key); Release() still returns
+// them to the shared object pool.
 func (p *Processor) CompilePath(path string) (*CompiledPath, error) {
 	if err := p.checkClosed(); err != nil {
 		return nil, err
+	}
+
+	if p.config.CustomPathParser != nil {
+		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
+		if err != nil {
+			return nil, err
+		}
+		return internal.NewCompiledPathFromSegments(path, segments)
 	}
 
 	// Use the global compiled path cache for frequently used paths

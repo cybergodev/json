@@ -529,43 +529,10 @@ func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 // Wildcard segment operations
 // ============================================================================
 
-func TestRecursiveProcessor_Wildcard_Table(t *testing.T) {
-	processor, rp := helperRP(t)
-	defer processor.Close()
-
-	t.Run("get all array elements via wildcard", func(t *testing.T) {
-		data := map[string]any{
-			"items": []any{10, 20, 30},
-		}
-		result, err := rp.processRecursively(data, "items[*]", opGet, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("expected []any, got %T", result)
-		}
-		if len(arr) != 3 {
-			t.Errorf("len = %d, want 3", len(arr))
-		}
-	})
-
-	t.Run("set all array elements via wildcard", func(t *testing.T) {
-		data := map[string]any{
-			"items": []any{1, 2, 3},
-		}
-		_, err := rp.processRecursively(data, "items[*]", opSet, 99)
-		if err != nil {
-			t.Fatalf("error: %v", err)
-		}
-		arr := data["items"].([]any)
-		for i, v := range arr {
-			if v != 99 {
-				t.Errorf("items[%d] = %v, want 99", i, v)
-			}
-		}
-	})
-}
+// TestRecursiveProcessor_Wildcard_Table was removed in the FIX-001 test
+// consolidation: the public-API TestRecursive_WildcardArray below pins the
+// same wildcard Get/Set behavior at the JSON level (plus Delete and nested
+// paths).
 
 // ============================================================================
 // Extract segment — multi-field extraction
@@ -824,9 +791,9 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
-		if result == nil {
-			t.Error("expected non-nil result")
-		}
+		// departments (array of one object) -> teams (array of two objects)
+		// -> {name} collects one name per team: ["Alpha", "Beta"].
+		compareResults(t, []any{"Alpha", "Beta"}, result)
 	})
 }
 
@@ -1183,7 +1150,9 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 			t.Fatalf("error: %v", err)
 		}
 		// Extraction collects the vals arrays; the slice applies to the
-		// COLLECTED array (selecting 2 of 2 here), not to each element.
+		// COLLECTED array (selecting 2 of 2 here), not to each element. The
+		// DELETE counterpart (slice applied to each element's array) is pinned
+		// by TestRecursive_ExtractThenSlice.
 		arr, ok := result.([]any)
 		if !ok {
 			t.Fatalf("result is %T, want []any", result)
@@ -1197,30 +1166,9 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 		}
 	})
 
-	t.Run("delete via extract then slice", func(t *testing.T) {
-		data := map[string]any{
-			"items": []any{
-				map[string]any{"tags": []any{"a", "b", "c", "d"}},
-				map[string]any{"tags": []any{"e", "f", "g", "h"}},
-			},
-		}
-
-		_, err := rp.processRecursively(data, "items{tags}[1:3]", opDelete, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
-		}
-
-		// Verify tags arrays have elements marked as deleted
-		items := data["items"].([]any)
-		for i, item := range items {
-			tags := item.(map[string]any)["tags"].([]any)
-			for j := 1; j < 3; j++ {
-				if !isDeletedMarker(tags[j]) {
-					t.Errorf("items[%d].tags[%d] should be deleted", i, j)
-				}
-			}
-		}
-	})
+	// "delete via extract then slice" moved to TestRecursive_ExtractThenSlice
+	// (FIX-001 consolidation: one home for the extract-then-slice DELETE
+	// semantics, now pinned instead of accept-anything).
 }
 
 // ============================================================================
@@ -1691,47 +1639,16 @@ func TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases(t *testing.T)
 }
 
 // ============================================================================
-// compareResults is a helper for comparing results
+// compareResults reports want/got mismatches via the shared equalValues
+// comparator (iterator_test.go): composites compare with reflect.DeepEqual —
+// the former hand-rolled map branch compared values with == on interface
+// values, which panicked on nested composites.
 // ============================================================================
 
 func compareResults(t *testing.T, want, got any) {
 	t.Helper()
-
-	switch w := want.(type) {
-	case []any:
-		g, ok := got.([]any)
-		if !ok {
-			t.Errorf("expected []any, got %T", got)
-			return
-		}
-		if len(w) != len(g) {
-			t.Errorf("slice lengths differ: want %d, got %d", len(w), len(g))
-			return
-		}
-		for i := range w {
-			if w[i] != g[i] {
-				t.Errorf("element[%d]: want %v, got %v", i, w[i], g[i])
-			}
-		}
-	case map[string]any:
-		g, ok := got.(map[string]any)
-		if !ok {
-			t.Errorf("expected map[string]any, got %T", got)
-			return
-		}
-		if len(w) != len(g) {
-			t.Errorf("map lengths differ: want %d, got %d", len(w), len(g))
-			return
-		}
-		for k, v := range w {
-			if g[k] != v {
-				t.Errorf("map[%s]: want %v, got %v", k, v, g[k])
-			}
-		}
-	default:
-		if want != got {
-			t.Errorf("want %v (%T), got %v (%T)", want, want, got, got)
-		}
+	if !equalValues(want, got) {
+		t.Errorf("want %#v (%T), got %#v (%T)", want, want, got, got)
 	}
 }
 
@@ -1782,28 +1699,40 @@ func TestRecursive_DistributedArrayIndex(t *testing.T) {
 	})
 
 	t.Run("out of bounds in distributed", func(t *testing.T) {
-		json := `{"matrix":[[1],[2,3]]}`
-		// First sub-array has length 1, so index 1 is out of bounds
+		// Every sub-array contains an object, so an index op on this shape is
+		// DISTRIBUTED for Get (shouldUseDistributedArrayOp): Get skips the
+		// sub-array whose index is out of bounds and keeps the in-bounds
+		// element. Set resolves the same simple "matrix[1]" path through the
+		// plain fast path instead — in-bounds outer index — and replaces the
+		// whole sub-array (Get distributes, Set plain-sets; pinned split).
+		json := `{"matrix":[[{"v":1}],[{"v":2},{"v":3}]]}`
+
 		result, err := Get(json, "matrix[1]")
-		// Implementation may reject an out-of-bounds distributed index; if it
-		// does, that is an acceptable outcome.
 		if err != nil {
-			return
+			t.Fatalf("Get error: %v", err)
 		}
 		arr, ok := result.([]any)
 		if !ok {
 			t.Fatalf("result is %T, want []any", result)
 		}
-		// The valid sub-array ([2,3][1]) must survive; the OOB one is skipped.
-		var hasThree bool
-		for _, v := range arr {
-			if n, ok := v.(float64); ok && n == 3 {
-				hasThree = true
-			}
+		// Sub-array 0 has length 1, so index 1 is skipped there; sub-array 1
+		// contributes its element 1 ({"v":3}).
+		if len(arr) != 1 {
+			t.Fatalf("distributed matrix[1] length = %d, want 1 (%#v)", len(arr), result)
 		}
-		if !hasThree {
-			t.Errorf("distributed matrix[1] = %v, want 3 present", result)
+		first, ok := arr[0].(map[string]any)
+		if !ok {
+			t.Fatalf("arr[0] is %T, want map", arr[0])
 		}
+		if !equalValues(first["v"], float64(3)) {
+			t.Errorf("arr[0][\"v\"] = %v, want 3", first["v"])
+		}
+
+		set, err := Set(json, "matrix[1]", 99)
+		if err != nil {
+			t.Fatalf("Set error: %v", err)
+		}
+		assertJSONEqual(t, `{"matrix":[[{"v":1}],99]}`, set)
 	})
 }
 
@@ -1908,40 +1837,34 @@ func TestRecursive_WildcardMap(t *testing.T) {
 	})
 }
 
-// TestRecursive_ExtractThenSlice tests handleExtractThenSlice paths
+// TestRecursive_ExtractThenSlice pins the DELETE semantics of the
+// {extract}[slice] pattern (handleExtractThenSliceDelete): the slice applies
+// to EACH element's extracted array — not to the collected array, which is the
+// Get semantics pinned in TestRecursiveProcessor_DistributedArrayOps. (The
+// former "extract and slice from array" Get row here was a len==2-only
+// duplicate of that collected-array pin.) A scalar extracted field is skipped
+// silently: the per-element delete only applies when the extracted value is an
+// array.
 func TestRecursive_ExtractThenSlice(t *testing.T) {
-	t.Run("extract and slice from array", func(t *testing.T) {
-		json := `{"items":[{"name":"a","v":1},{"name":"b","v":2},{"name":"c","v":3}]}`
-		result, err := Get(json, "items.{name}[0:2]")
+	t.Run("delete slice removes the range from each extracted array", func(t *testing.T) {
+		json := `{"items":[{"tags":["a","b","c"]},{"tags":["d","e"]}]}`
+		result, err := Delete(json, "items{tags}[0:1]")
 		if err != nil {
-			t.Fatalf("Get error: %v", err)
+			t.Fatalf("Delete error: %v", err)
 		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 {
-			t.Errorf("length = %d, want 2", len(arr))
-		}
+		want := `{"items":[{"tags":["b","c"]},{"tags":["e"]}]}`
+		assertJSONEqual(t, want, result)
 	})
 
-	t.Run("extract and delete slice", func(t *testing.T) {
+	t.Run("delete slice on scalar extracted field is a no-op", func(t *testing.T) {
 		json := `{"items":[{"name":"a","v":1},{"name":"b","v":2}]}`
 		result, err := Delete(json, "items.{name}[0:1]")
-		// The operation may be rejected; if so, that is acceptable. If it
-		// succeeds, the result must still be valid JSON with both items intact
-		// (the slice delete must not corrupt the surrounding array).
 		if err != nil {
-			return
+			t.Fatalf("Delete error: %v", err)
 		}
-		var got map[string]any
-		if err := Unmarshal([]byte(result), &got); err != nil {
-			t.Fatalf("result is not valid JSON: %v\n%s", err, result)
-		}
-		items, ok := got["items"].([]any)
-		if !ok || len(items) != 2 {
-			t.Errorf("after delete, items has %d elements, want 2; result=%s", len(items), result)
-		}
+		// "name" is a scalar, not an array: handleExtractThenSliceDelete skips
+		// it, so the document must come back unchanged.
+		assertJSONEqual(t, json, result)
 	})
 }
 
@@ -1993,6 +1916,70 @@ func TestRecursive_ArrayIndex_Boundary(t *testing.T) {
 		want := `{"items":[[1,2],[3,4],null,null,null,99]}`
 		if result != want {
 			t.Errorf("OOB distributed set = %s, want %s", result, want)
+		}
+	})
+}
+
+// TestRecursive_SliceEdges pins PerformArraySlice-backed slice semantics on
+// the recursive engine: a negative start counts from the end, an inverted
+// (start>end) range yields an empty — but non-nil — array ("matched nothing",
+// distinct from a nil "path not found"), a step larger than the array visits
+// only the first index in range, and a wildcard on an empty array returns
+// that empty array without error.
+func TestRecursive_SliceEdges(t *testing.T) {
+	t.Run("negative start slice counts from the end", func(t *testing.T) {
+		result, err := Get(`{"a":[1,2,3,4,5]}`, "a[-2:]")
+		if err != nil {
+			t.Fatalf("Get err: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("result is %T, want []any", result)
+		}
+		if len(arr) != 2 || !equalValues(arr, []any{float64(4), float64(5)}) {
+			t.Errorf("a[-2:] = %#v, want [4 5]", result)
+		}
+	})
+
+	t.Run("inverted range yields empty non-nil array", func(t *testing.T) {
+		result, err := Get(`{"a":[1,2,3,4,5]}`, "a[3:1]")
+		if err != nil {
+			t.Fatalf("Get err: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("result is %T, want []any (not nil)", result)
+		}
+		if len(arr) != 0 {
+			t.Errorf("a[3:1] = %#v, want an empty array", result)
+		}
+	})
+
+	t.Run("step larger than array visits first index in range", func(t *testing.T) {
+		result, err := Get(`{"a":[1,2,3,4,5]}`, "a[0:10:100]")
+		if err != nil {
+			t.Fatalf("Get err: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("result is %T, want []any", result)
+		}
+		if len(arr) != 1 || !equalValues(arr, []any{float64(1)}) {
+			t.Errorf("a[0:10:100] = %#v, want [1]", result)
+		}
+	})
+
+	t.Run("wildcard on empty array returns empty array", func(t *testing.T) {
+		result, err := Get(`{"a":[]}`, "a[*]")
+		if err != nil {
+			t.Fatalf("Get err: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("result is %T, want []any (not nil)", result)
+		}
+		if len(arr) != 0 {
+			t.Errorf("a[*] on empty array = %#v, want an empty array", result)
 		}
 	})
 }

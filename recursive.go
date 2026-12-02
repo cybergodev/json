@@ -65,81 +65,62 @@ func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path stri
 	// recursion; the recursiveProcessor stays stateless so concurrent
 	// operations each carry their own.
 	budget := int64(maxArrayExtension)
+
+	// SP-001r3: detect the flat-extract-with-post-ops shape BEFORE the main
+	// traversal. In that shape the full traversal's result is discarded and
+	// the two-phase flow re-runs phase 1 from the root, so the first pass was
+	// pure waste — it also burned shared create-path budget on work that was
+	// thrown away (skipping it strictly restores the intended total cap).
+	// The merged scan replaces the old post-traversal hasExtract + last-flat
+	// loop pair and costs one O(segments) pass, Get only.
+	if op == opGet {
+		flatSegmentIndex := -1
+		for i, segment := range segments {
+			if segment.Type == internal.ExtractSegment && segment.IsFlatExtract() {
+				flatSegmentIndex = i // keep scanning: the LAST flat segment wins
+			}
+		}
+		if flatSegmentIndex >= 0 && flatSegmentIndex+1 < len(segments) {
+			return urp.runFlatExtractTwoPhase(data, segments, flatSegmentIndex, value, createPaths, &budget)
+		}
+		// All other shapes keep the single traversal: flat without post ops
+		// is handled during normal processing (its result is the traversal's
+		// own), and non-flat extracts need no special handling at this level.
+	}
+
 	result, err := urp.processRecursivelyAtSegmentsWithOptions(data, segments, 0, op, value, createPaths, &budget)
 	if err != nil {
 		return nil, err
 	}
+	return result, nil
+}
 
-	// Check if any segment in the path was a flat extraction
-	// PERFORMANCE: Quick check — if no segment is an ExtractSegment at all,
-	// skip the entire flat-handling block. This avoids iterating all segments
-	// for the common case of simple property/array paths.
-	if op == opGet {
-		hasExtract := false
-		for _, segment := range segments {
-			if segment.Type == internal.ExtractSegment {
-				hasExtract = true
-				break
-			}
-		}
-		if !hasExtract {
-			return result, nil
-		}
-
-		// Find the LAST flat segment, not the first one
-		// This is important for paths like orders{flat:items}{flat:tags}[0:3]
-		flatSegmentIndex := -1
-		for i, segment := range segments {
-			if segment.Type == internal.ExtractSegment && segment.IsFlatExtract() {
-				flatSegmentIndex = i // Keep updating to find the last one
-			}
-		}
-
-		if flatSegmentIndex >= 0 {
-			// Check if there are any ops after the flat extraction
-			hasPostFlatOps := flatSegmentIndex+1 < len(segments)
-
-			if hasPostFlatOps {
-				// There are ops after flat extraction - need special handling
-				// Process the path in two phases:
-				// Phase 1: Process up to and including the flat segment
-				// Phase 2: Apply flattening and then process remaining segments
-
-				// Step 1: Process up to and including the flat segment
-				preFlatSegments := segments[:flatSegmentIndex+1]
-				preFlatResult, err := urp.processRecursivelyAtSegmentsWithOptions(data, preFlatSegments, 0, op, value, createPaths, &budget)
-				if err != nil {
-					return nil, err
-				}
-
-				// Step 2: Apply flattening to the pre-flat result
-				var flattened []any
-				if resultArray, ok := preFlatResult.([]any); ok {
-					urp.deepFlattenResults(resultArray, &flattened)
-				} else {
-					flattened = []any{preFlatResult}
-				}
-
-				// Step 3: Process remaining segments on the flattened result
-				postFlatSegments := segments[flatSegmentIndex+1:]
-				if len(postFlatSegments) > 0 {
-					finalResult, err := urp.processRecursivelyAtSegmentsWithOptions(flattened, postFlatSegments, 0, op, value, createPaths, &budget)
-					if err != nil {
-						return nil, err
-					}
-					return finalResult, nil
-				}
-
-				return flattened, nil
-			}
-
-			// No ops after flat extraction - the flat extraction should have been handled
-			// during normal processing, so just return the result as-is
-			return result, nil
-		}
+// runFlatExtractTwoPhase executes the two-phase flow for Get paths whose last
+// flat extract is followed by more segments: phase 1 processes up to and
+// including the flat segment, the collected results are flattened, and
+// phase 2 applies the remaining segments to the flattened input.
+func (urp *recursiveProcessor) runFlatExtractTwoPhase(data any, segments []internal.PathSegment, flatSegmentIndex int, value any, createPaths bool, budget *int64) (any, error) {
+	// Phase 1: process up to and including the flat segment.
+	preFlatSegments := segments[:flatSegmentIndex+1]
+	preFlatResult, err := urp.processRecursivelyAtSegmentsWithOptions(data, preFlatSegments, 0, opGet, value, createPaths, budget)
+	if err != nil {
+		return nil, err
 	}
 
-	return result, nil
+	// Phase 2 prep: flatten the pre-flat results.
+	var flattened []any
+	if resultArray, ok := preFlatResult.([]any); ok {
+		urp.deepFlattenResults(resultArray, &flattened)
+	} else {
+		flattened = []any{preFlatResult}
+	}
+
+	// Phase 2: process remaining segments on the flattened result.
+	postFlatSegments := segments[flatSegmentIndex+1:]
+	if len(postFlatSegments) > 0 {
+		return urp.processRecursivelyAtSegmentsWithOptions(flattened, postFlatSegments, 0, opGet, value, createPaths, budget)
+	}
+	return flattened, nil
 }
 
 // processRecursivelyAtSegmentsWithOptions recursively processes path segments with path creation options
@@ -189,6 +170,12 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any,
 		return urp.handleWildcardSegmentUnified(data, currentSegment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
 
 	default:
+		// AD-002 P3: the raw %v leaked the internal enum name ("unsupported
+		// segment type: append") for the one reachable case — [+], which only
+		// Set supports (README lists it under general path syntax).
+		if currentSegment.Type == internal.AppendSegment && op != opSet {
+			return nil, fmt.Errorf("append segment ([+]) is only supported by Set; Get/Delete cannot address an append marker")
+		}
 		return nil, fmt.Errorf("unsupported segment type: %v", currentSegment.Type)
 	}
 }
@@ -587,6 +574,17 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 						return nil, fmt.Errorf("distributed delete ops on slices not yet supported")
 					}
 				} else {
+					// AD-002 R6 (C1): Set/Delete tails after a distributed slice
+					// run against the PerformArraySlice copy below, so any tail
+					// write that replaces a slot of that copy (index set, slice
+					// set, create-path insert) is silently dropped — Set(doc,
+					// "matrix[0:2][0]", v) returned the document unchanged with
+					// a nil error. Reject explicitly, mirroring the last-segment
+					// rejection above and the {extract}[slice] P0 precedent;
+					// Get keeps its full tail recursion.
+					if op == opSet || op == opDelete {
+						return nil, fmt.Errorf("path segments after a distributed slice are not supported for set/delete")
+					}
 					// Recursively process next segment on sliced result
 					var startPtr, endPtr, stepPtr *int
 					if segment.HasStart() {
@@ -1155,6 +1153,24 @@ func (urp *recursiveProcessor) extractMultipleFieldsFromMap(source map[string]an
 
 // handleExtractThenSlice handles the special case of {extract}[slice] pattern
 func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, sliceSegment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, op operation, value any, budget *int64) (any, error) {
+	// AD-002 P1 (R1): multi-field extraction ({id,name}) followed by a slice
+	// bypassed the multi-field handling entirely — the comma key was looked up
+	// literally ("id,name" matches no real key), so Get returned nothing and
+	// Set silently no-op'd. Reject the combination explicitly: the
+	// per-element-array slice semantics of single-field extract do not
+	// transfer to the subset-object list multi-field produces.
+	if strings.Contains(extractSegment.Key, ",") {
+		return nil, fmt.Errorf("multi-field extraction cannot be combined with a slice segment")
+	}
+	// AD-002 P0: Set/Delete have no tail-segment support below (the Set handler
+	// signature carries no segments/segmentIndex at all), so a trailing segment
+	// after {extract}[slice] was silently DROPPED and the write/deletion landed
+	// on the slice target itself — e.g. "items{tags}[0:2].x" overwrote
+	// tags[0:2] and reported success while .x stayed untouched. Reject the
+	// combination explicitly instead; Get keeps its full tail recursion below.
+	if (op == opSet || op == opDelete) && segmentIndex+2 < len(segments) {
+		return nil, fmt.Errorf("path segments after {extract}[slice] are not supported for set/delete")
+	}
 	// For Delete ops on {extract}[slice] patterns, we need to apply the slice op
 	// to each extracted array individually, not to the collection of extracted results
 	if op == opDelete {
@@ -1271,37 +1287,30 @@ func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, 
 // handleExtractThenSliceDelete). The value is written to every index the slice
 // resolves to, honoring step direction including reverse ([::-1]).
 func (urp *recursiveProcessor) handleExtractThenSliceSet(data any, extractSegment, sliceSegment internal.PathSegment, value any) (any, error) {
-	applyTo := func(arr []any) error {
+	applyTo := func(arr []any) {
 		startVal := sliceSegment.Index // valid only when HasStart
 		endVal := sliceSegment.End     // valid only when HasEnd
 		for _, i := range sliceSegmentIndices(arr, sliceSegment, startVal, endVal) {
 			arr[i] = value
 		}
-		return nil
 	}
 	switch container := data.(type) {
 	case []any:
-		var errs []error
 		for _, item := range container {
 			if itemMap, ok := item.(map[string]any); ok {
 				if extractedValue, exists := itemMap[extractSegment.Key]; exists {
 					if extractedArray, isArray := extractedValue.([]any); isArray {
-						if err := applyTo(extractedArray); err != nil {
-							errs = append(errs, err)
-							continue
-						}
+						applyTo(extractedArray)
 						itemMap[extractSegment.Key] = extractedArray
 					}
 				}
 			}
 		}
-		return nil, urp.combineErrors(errs)
+		return nil, nil
 	case map[string]any:
 		if extractedValue, exists := container[extractSegment.Key]; exists {
 			if extractedArray, isArray := extractedValue.([]any); isArray {
-				if err := applyTo(extractedArray); err != nil {
-					return nil, err
-				}
+				applyTo(extractedArray)
 				container[extractSegment.Key] = extractedArray
 			}
 		}
@@ -1317,32 +1326,24 @@ func (urp *recursiveProcessor) handleExtractThenSliceDelete(data any, extractSeg
 	switch container := data.(type) {
 	case []any:
 		// Apply slice deletion to each extracted array
-		var errs []error
 		for _, item := range container {
 			if itemMap, ok := item.(map[string]any); ok {
 				if extractedValue, exists := itemMap[extractSegment.Key]; exists {
 					if extractedArray, isArray := extractedValue.([]any); isArray {
 						// Apply slice deletion to this array
-						err := urp.applySliceDeletion(extractedArray, sliceSegment)
-						if err != nil {
-							errs = append(errs, err)
-							continue
-						}
+						urp.applySliceDeletion(extractedArray, sliceSegment)
 						// Update the array in the map
 						itemMap[extractSegment.Key] = extractedArray
 					}
 				}
 			}
 		}
-		return nil, urp.combineErrors(errs)
+		return nil, nil
 	case map[string]any:
 		// Apply slice deletion to single extracted array
 		if extractedValue, exists := container[extractSegment.Key]; exists {
 			if extractedArray, isArray := extractedValue.([]any); isArray {
-				err := urp.applySliceDeletion(extractedArray, sliceSegment)
-				if err != nil {
-					return nil, err
-				}
+				urp.applySliceDeletion(extractedArray, sliceSegment)
 				container[extractSegment.Key] = extractedArray
 			}
 		}
@@ -1353,7 +1354,7 @@ func (urp *recursiveProcessor) handleExtractThenSliceDelete(data any, extractSeg
 }
 
 // applySliceDeletion applies slice deletion to an array
-func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment internal.PathSegment) error {
+func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment internal.PathSegment) {
 	// Mark elements in slice for deletion, honoring the step (e.g. [0:5:2]
 	// deletes indices 0,2,4) including negative step / reverse ([::-1]).
 	// Routes through sliceSegmentIndices (and thus PerformArraySliceIndices)
@@ -1366,7 +1367,6 @@ func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment intern
 	for _, i := range sliceSegmentIndices(arr, sliceSegment, startVal, endVal) {
 		arr[i] = deletedMarker
 	}
-	return nil
 }
 
 // handleWildcardSegmentUnified handles wildcard segments for all ops.
@@ -1484,7 +1484,8 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 	}
 }
 
-// combineErrors combines multiple errors into a single error using modern Go 1.24+ patterns
+// combineErrors combines multiple errors into a single error via errors.Join
+// (wrapped errors remain individually matchable with errors.Is/As).
 func (urp *recursiveProcessor) combineErrors(errs []error) error {
 	if len(errs) == 0 {
 		return nil
@@ -1541,20 +1542,23 @@ func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any) []any {
 	return nil
 }
 
-// deepFlattenDistributedResults performs deep flattening of distributed op results
-// This handles nested array structures like [["Alice", "David"], ["Frank"]] -> ["Alice", "David", "Frank"]
+// deepFlattenDistributedResults flattens distributed op results. R6 (m6
+// wording fix): this flattens EXACTLY TWO levels — an element of `results`
+// that is an array contributes its elements, and an element-of-element that
+// is itself an array contributes ITS elements spliced in; deeper nesting is
+// preserved ("[[[[x]]]]" yields "[[x]]"). Contrast deepFlattenResults below,
+// which recurses fully. The distinction matters for the
+// extractionCount >= 3 heuristic, whose output shape depends on which
+// flattener runs.
 func (urp *recursiveProcessor) deepFlattenDistributedResults(results []any) []any {
 	var flattened []any
 
 	for _, item := range results {
 		if itemArray, ok := item.([]any); ok {
-			// Recursively flatten nested arrays
 			for _, nestedItem := range itemArray {
 				if nestedArray, ok := nestedItem.([]any); ok {
-					// Another level of nesting, flatten it
 					flattened = append(flattened, nestedArray...)
 				} else {
-					// This is a leaf value, add it directly
 					flattened = append(flattened, nestedItem)
 				}
 			}
@@ -1614,7 +1618,14 @@ func (urp *recursiveProcessor) shouldUseDistributedArrayOp(container []any) bool
 	}
 
 	// Optimization: Only check up to maxCheckElements to avoid O(n) traversal for large arrays
-	// Statistical sampling is sufficient for pattern detection
+	// Statistical sampling is sufficient for pattern detection.
+	// AD-002 P3 (disclosure): the 20-element window means the distributed-vs-
+	// error verdict for arrays >20 elements depends on the FIRST 20 elements'
+	// shape — a scalar appearing only after position 19 flips Set's outcome
+	// from per-element skip to whole-path error, deterministically per
+	// document but position-sensitive. Full O(n) scanning would remove the
+	// position sensitivity at trivial cost per element; left as-is to keep
+	// the long-standing verdict unchanged, now disclosed.
 	maxCheckElements := n
 	if n > 20 {
 		maxCheckElements = 20 // Check at most 20 elements

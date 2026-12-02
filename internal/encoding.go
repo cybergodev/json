@@ -3,6 +3,7 @@ package internal
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -20,13 +21,38 @@ func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 	return string(resultBytes), nil
 }
 
+// marshalStdSafe wraps a stdlib Marshal call whose value graph can contain
+// user-implemented MarshalJSON/MarshalText methods. On json/v2-backed
+// toolchains stdlib RE-PANICS a panic raised inside such a method, so without
+// this guard a misbehaving implementation crashes the caller through the
+// public API (SEC-003).
+func marshalStdSafe(v any) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+		}
+	}()
+	return json.Marshal(v)
+}
+
 // MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing.
 // PERFORMANCE: Returns []byte directly to avoid string conversion when caller needs bytes.
+// SECURITY (SEC-003): user marshaler panics are converted to errors (see marshalStdSafe).
 func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, error) {
 	if pretty {
-		return json.MarshalIndent(value, prefix, indent)
+		return marshalIndentStdSafe(value, prefix, indent)
 	}
-	return json.Marshal(value)
+	return marshalStdSafe(value)
+}
+
+// marshalIndentStdSafe is marshalStdSafe for the indented form.
+func marshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+		}
+	}()
+	return json.MarshalIndent(v, prefix, indent)
 }
 
 // IsSpace reports whether the character is a JSON whitespace character

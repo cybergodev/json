@@ -121,23 +121,24 @@ var htmlEscapeBytesPool = sync.Pool{
 }
 
 // HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result.
-// PERFORMANCE: Works directly on byte slices to avoid string conversion.
-// This is the most efficient path for encoder output.
+// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as
+// \u00XX. PERFORMANCE: works directly on byte slices to avoid string
+// conversion.
+//
+// CONTRACT (SP-001r2): callers MUST pre-check NeedsHTMLEscapeBytes and skip
+// this call on clean data — the internal early-return was removed because
+// every production caller already pre-checks, and the duplicate scan doubled
+// the cost of the HTML-dirty encode path. Without a pre-check, clean data
+// still produces correct (content-equal) output, just through a wasted copy.
+// The result is always a freshly allocated buffer (or the input itself when
+// empty), so it is always safe to pass to PutHTMLEscapeBytes.
 func HTMLEscapeBytes(data []byte) []byte {
 	n := len(data)
 	if n == 0 {
 		return data
 	}
 
-	// Fast path: no escapable bytes — return the input unchanged.
-	// NOTE: the returned slice aliases the caller's memory on this path, so it
-	// must NOT be passed to PutHTMLEscapeBytes (which pools the backing array).
-	// Production callers pre-check NeedsHTMLEscapeBytes and never reach here.
-	if !NeedsHTMLEscapeBytes(data) {
-		return data
-	}
-
-	// Slow path: perform escaping
+	// Perform escaping
 	// Estimate: worst case each char becomes 6 chars (\u003c)
 	result := htmlEscapeBytesPool.Get().(*[]byte)
 	*result = (*result)[:0]
@@ -189,13 +190,17 @@ func HTMLEscapeBytes(data []byte) []byte {
 // PutHTMLEscapeBytes returns a byte slice obtained from HTMLEscapeBytes to the pool.
 // Call this after using the result if you don't need it anymore.
 //
-// CONTRACT: only pass slices that HTMLEscapeBytes actually allocated — i.e.
-// results of calls whose input contained escapable bytes (checked via
-// NeedsHTMLEscapeBytes). HTMLEscapeBytes returns its INPUT unchanged on the
-// no-escape fast path; pooling that slice would insert caller-owned memory
-// into the pool and the next escape would write into it (data corruption).
+// CONTRACT: pass only slices HTMLEscapeBytes returned. Since SP-001r2 removed
+// the internal no-escape early return, every non-empty result is a freshly
+// allocated buffer and safe to pool; (the historical hazard — pooling the
+// aliased INPUT from the removed clean-data fast path — no longer exists,
+// but do not pass caller-owned slices that never went through HTMLEscapeBytes).
 func PutHTMLEscapeBytes(b []byte) {
-	if cap(b) <= MaxPoolBufferSize/4 && cap(b) > 0 {
+	// SSP-002: len == 0 rejects the empty-input alias — HTMLEscapeBytes returns
+	// the caller's own slice for empty input, and pooling it would let a later
+	// escape on another goroutine write into caller-owned memory. Every
+	// non-empty result has len > 0, so correct callers are unaffected.
+	if len(b) > 0 && cap(b) <= MaxPoolBufferSize/4 {
 		// Only pool reasonably sized buffers
 		htmlEscapeBytesPool.Put(&b)
 	}

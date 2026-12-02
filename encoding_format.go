@@ -139,7 +139,6 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 }
 
 // Prettify formats JSON string with indentation.
-// This is the recommended method for formatting JSON strings.
 // Uses default indentation of 2 spaces, configurable via Config.Indent and Config.Prefix.
 //
 // Errors:
@@ -159,7 +158,7 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 //	// Custom indentation
 //	cfg := json.DefaultConfig()
 //	cfg.Indent = "    " // 4 spaces
-//	pretty, err := processor.Prettify(jsonStr, cfg)
+//	pretty, err = processor.Prettify(jsonStr, cfg)
 func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
 	// D-002/R9 (m3): governance — Prettify reads/writes the result cache and
 	// the validator. Standalone op (decoder-only body): no governed callee.
@@ -387,17 +386,23 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		if err := p.beginGovernedOp(); err != nil {
 			return err
 		}
+		// SSP-002: deferred release mirrors Compact and every other governed
+		// op. The former manual endGovernedOp() stranded the governance slot
+		// (and its activeOps count) if prepareOptions/validation panicked —
+		// every later Close() on this processor then burned the full
+		// closeOperationTimeout. Defers run LIFO: options first, then the slot
+		// (Set's release order).
+		defer p.endGovernedOp()
 		options, err := p.prepareOptions(cfg...)
-		if err == nil {
-			if options.SkipValidation {
-				err = p.validateInputEssential(string(src))
-			} else {
-				err = p.validateInputForOptions(string(src), options)
-			}
-			releaseConfig(options)
-		}
-		p.endGovernedOp()
 		if err != nil {
+			return err
+		}
+		defer releaseConfig(options)
+		if options.SkipValidation {
+			if err := p.validateInputEssential(string(src)); err != nil {
+				return err
+			}
+		} else if err := p.validateInputForOptions(string(src), options); err != nil {
 			return err
 		}
 	}

@@ -134,32 +134,9 @@ func TestProcessor_StreamJSONL(t *testing.T) {
 	}
 }
 
-func TestProcessor_StreamJSONL_RejectsDeepNesting(t *testing.T) {
-	processor, err := New()
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer processor.Close()
-
-	// A single JSONL line nested deeper than the default MaxNestingDepthSecurity
-	// (200). Without the per-line nesting guard this would be handed straight to
-	// json.Unmarshal — a stack-overflow / DoS vector. The guard must reject it.
-	depth := 300
-	deep := strings.Repeat("[", depth) + strings.Repeat("]", depth)
-	input := `{"ok":1}` + "\n" + deep
-
-	var count int
-	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-		count++
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected nesting-depth error for deeply nested JSONL line, got nil")
-	}
-	if count != 1 {
-		t.Errorf("expected exactly 1 successful line before the rejected line, got %d", count)
-	}
-}
+// TestProcessor_StreamJSONL_RejectsDeepNesting was removed in the FIX-001
+// consolidation: TestProcessor_StreamJSONL_NestingLimit below is the
+// configurable superset of the same per-line nesting guard.
 
 func TestProcessor_StreamJSONL_EarlyStop(t *testing.T) {
 	processor, err := New()
@@ -420,6 +397,8 @@ func TestProcessor_FirstJSONL(t *testing.T) {
 // (boundary_test.go).
 
 func TestJSONLWriter_Write(t *testing.T) {
+	// All rows use single-key containers, so each wire form is deterministic
+	// and pinned exactly (JSONL lines are compact JSON + "\n").
 	tests := []struct {
 		name     string
 		data     any
@@ -431,8 +410,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			data:    map[string]any{"key": "value"},
 			wantErr: false,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, `"key"`) || !strings.Contains(output, `"value"`) {
-					t.Errorf("Output should contain key and value, got: %s", output)
+				if output != "{\"key\":\"value\"}\n" {
+					t.Errorf("Output = %q, want exactly one compact line", output)
 				}
 			},
 		},
@@ -441,8 +420,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			data:    []any{1, 2, 3},
 			wantErr: false,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "[") {
-					t.Errorf("Output should be an array, got: %s", output)
+				if output != "[1,2,3]\n" {
+					t.Errorf("Output = %q, want exactly [1,2,3] + newline", output)
 				}
 			},
 		},
@@ -451,8 +430,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			data:    map[string]any{"inner": map[string]any{"deep": "value"}},
 			wantErr: false,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "inner") || !strings.Contains(output, "deep") {
-					t.Errorf("Output should contain nested keys, got: %s", output)
+				if output != "{\"inner\":{\"deep\":\"value\"}}\n" {
+					t.Errorf("Output = %q, want compact nested object line", output)
 				}
 			},
 		},
@@ -461,8 +440,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			data:    "hello",
 			wantErr: false,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "hello") {
-					t.Errorf("Output should contain string, got: %s", output)
+				if output != "\"hello\"\n" {
+					t.Errorf("Output = %q, want quoted string + newline", output)
 				}
 			},
 		},
@@ -471,8 +450,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			data:    42,
 			wantErr: false,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "42") {
-					t.Errorf("Output should contain number, got: %s", output)
+				if output != "42\n" {
+					t.Errorf("Output = %q, want 42 + newline", output)
 				}
 			},
 		},
@@ -812,33 +791,14 @@ func TestStreamJSONL_IterableValueMethods(t *testing.T) {
 	}
 }
 
-// TestProcessor_FirstJSONL_NotFound tests FirstJSONL when no match exists
-func TestProcessor_FirstJSONL_NotFound(t *testing.T) {
-	processor, err := New()
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer processor.Close()
+// TestProcessor_FirstJSONL_NotFound was removed in the FIX-001 consolidation:
+// the "FirstJSONL not found" row of TestPackageLevel_JSONLDelegation below
+// covers the no-match path.
 
-	input := `{"name":"Alice"}
-{"name":"Bob"}`
-
-	item, found, err := processor.FirstJSONL(strings.NewReader(input), func(item *IterableValue) bool {
-		return false // never match
-	})
-
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if found {
-		t.Error("Expected found=false when no match")
-	}
-	if item != nil {
-		t.Errorf("Expected nil item, got %v", item)
-	}
-}
-
-// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods
+// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods. The
+// "malformed JSON returns error" subtest was removed in the FIX-001
+// consolidation: TestProcessor_StreamJSONL_InvalidLine below pins the same
+// parse-error path plus the line-number annotation.
 func TestProcessor_JSONLEdgeCases(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -871,26 +831,6 @@ func TestProcessor_JSONLEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed JSON returns error", func(t *testing.T) {
-		input := "{\"valid\":1}\n{bad json}"
-		err := processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-			return nil
-		})
-		if err == nil {
-			t.Error("Expected error for malformed JSON")
-		}
-	})
-
-	t.Run("ForeachJSONL error propagation", func(t *testing.T) {
-		input := "{\"a\":1}\n{\"a\":2}"
-		err := processor.ForeachJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-			return fmt.Errorf("stop at line %d", lineNum)
-		})
-		if err == nil || !strings.Contains(err.Error(), "stop at line") {
-			t.Errorf("Expected propagated error, got %v", err)
-		}
-	})
-
 	t.Run("CollectJSONL empty", func(t *testing.T) {
 		items, err := processor.CollectJSONL(strings.NewReader(""))
 		if err != nil {
@@ -901,13 +841,43 @@ func TestProcessor_JSONLEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("MapJSONL error", func(t *testing.T) {
-		input := "{\"a\":1}"
-		_, err := processor.MapJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) (any, error) {
-			return nil, fmt.Errorf("map error")
-		})
-		if err == nil || !strings.Contains(err.Error(), "map error") {
-			t.Errorf("Expected map error, got %v", err)
+	// Callback errors must propagate out of the JSONL combinators verbatim.
+	t.Run("callback error propagation", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			run          func() error
+			wantContains string
+		}{
+			{
+				name: "ForeachJSONL",
+				run: func() error {
+					input := "{\"a\":1}\n{\"a\":2}"
+					return processor.ForeachJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+						return fmt.Errorf("stop at line %d", lineNum)
+					})
+				},
+				wantContains: "stop at line",
+			},
+			{
+				name: "MapJSONL",
+				run: func() error {
+					input := "{\"a\":1}"
+					_, err := processor.MapJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) (any, error) {
+						return nil, fmt.Errorf("map error")
+					})
+					return err
+				},
+				wantContains: "map error",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := tt.run()
+				if err == nil || !strings.Contains(err.Error(), tt.wantContains) {
+					t.Errorf("Expected propagated %q error, got %v", tt.wantContains, err)
+				}
+			})
 		}
 	})
 }
@@ -1440,6 +1410,400 @@ func TestForeachFile_WrapperErrors(t *testing.T) {
 			if total != 3 {
 				t.Errorf("chunkSize=%d visited %d elements, want 3", size, total)
 			}
+		}
+	})
+}
+
+// ============================================================================
+// GAP-004 coverage batch: JSONL stream arms (json.go / processor_streamjsonl.go
+// / file.go stream wrappers) the happy-path tables skip.
+// ============================================================================
+
+// gapWriteFailsAfter counts writes and fails once the budget is exhausted.
+type gapWriteFailsAfter struct {
+	remaining int
+	wrote     *int
+}
+
+func (w *gapWriteFailsAfter) Write(p []byte) (int, error) {
+	*w.wrote++
+	if w.remaining <= 0 {
+		return 0, errors.New("gap injected write failure")
+	}
+	w.remaining--
+	return len(p), nil
+}
+
+// TestJSONL_Gap_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
+// error and tolerance branches (json.go).
+func TestJSONL_Gap_StreamLineArms(t *testing.T) {
+	reader := strings.NewReader("{\"a\":1}\n{\"b\":2}\n")
+
+	t.Run("nilProcessor", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: nil processor guard.
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](nil, reader, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-processor error")
+		}
+	})
+
+	t.Run("nilReader", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, nil, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("closedProcessor", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: governance rejects after Close.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, reader, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("continueOnErrSkipsBadLines", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: JSONLContinueOnErr tolerates
+		// per-line unmarshal failures.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		results, err := StreamLinesInto[map[string]any](
+			strings.NewReader("notjson\n{\"a\":1}\n"),
+			func(lineNum int, data map[string]any) error { return nil },
+			Config{JSONLContinueOnErr: true})
+		if err != nil {
+			t.Fatalf("StreamLinesInto: %v", err)
+		}
+		if len(results) != 1 {
+			t.Fatalf("results = %#v, want the single good line", results)
+		}
+	})
+
+	t.Run("scannerLineTooLong", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: bufio.ErrTooLong is wrapped with
+		// the stream op name.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		long := strings.Repeat("a", 4096)
+		_, err = StreamLinesInto[map[string]any](
+			strings.NewReader("\""+long+"\"\n"),
+			func(lineNum int, data map[string]any) error { return nil },
+			Config{JSONLMaxLineSize: 64})
+		if err == nil {
+			t.Fatal("expected too-long error")
+		}
+	})
+}
+
+// TestJSONL_Gap_StreamEngines pins StreamJSONL/StreamJSONLChunked/
+// StreamJSONLParallelWithContext guards and callback-error arms
+// (processor_streamjsonl.go).
+func TestJSONL_Gap_StreamEngines(t *testing.T) {
+	good := "{\"a\":1}\n{\"a\":2}\n"
+
+	t.Run("streamJSONLNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONL: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONL(nil, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("chunkedNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONLChunked(nil, 2, func([]*IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("chunkedCallbackBreak", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: errBreak from a chunk
+		// callback is a clean stop.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		calls := 0
+		err = p.StreamJSONLChunked(strings.NewReader(good), 1, func(chunk []*IterableValue) error {
+			calls++
+			return errBreak
+		})
+		if err != nil {
+			t.Fatalf("StreamJSONLChunked with break: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("chunk callback ran %d times, want 1", calls)
+		}
+	})
+
+	t.Run("chunkedCallbackError", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: plain callback errors
+		// propagate.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		boom := errors.New("gap chunk failure")
+		if err := p.StreamJSONLChunked(strings.NewReader(good), 1, func([]*IterableValue) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+	})
+
+	t.Run("parallelNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLParallelWithContext: nil reader.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONLParallelWithContext(context.Background(), nil, 2, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("parallelContextCancellation", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLParallelWithContext: a cancelled
+		// context surfaces ctx.Err().
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := p.StreamJSONLParallelWithContext(ctx, strings.NewReader(good), 2, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected context error")
+		}
+	})
+
+	t.Run("parallelCallbackError", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLParallelWithContext: worker
+		// callback errors propagate.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		boom := errors.New("gap parallel failure")
+		err = p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(good), 2,
+			func(int, *IterableValue) error { return boom })
+		if err == nil {
+			t.Fatal("expected callback error")
+		}
+	})
+}
+
+// TestJSONL_Gap_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches
+// (json.go).
+func TestJSONL_Gap_ToJSONLArms(t *testing.T) {
+	t.Run("parseJSONLClosed", func(t *testing.T) {
+		// json.go Processor.ParseJSONL: closed-processor rejection.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ParseJSONL([]byte("{\"a\":1}\n")); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("toJSONLClosed", func(t *testing.T) {
+		// json.go Processor.ToJSONL: closed-processor rejection.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ToJSONL([]any{1}); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("toJSONLGovernanceExhausted", func(t *testing.T) {
+		// json.go Processor.ToJSONL: beginGovernedOp rejection when the
+		// concurrency slot is already held.
+		p, err := New(Config{MaxConcurrency: 1})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.acquireSemaphore(); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if _, err := p.ToJSONL([]any{1}); err == nil {
+			t.Fatal("expected concurrency rejection")
+		}
+		p.releaseSemaphore()
+	})
+
+	t.Run("toJSONLUnencodableItem", func(t *testing.T) {
+		// json.go Processor.ToJSONL: per-item encode failure propagates.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.ToJSONL([]any{make(chan int)}); err == nil {
+			t.Fatal("expected encode error")
+		}
+		if _, err := ToJSONLString([]any{make(chan int)}); err == nil {
+			t.Fatal("expected ToJSONLString error")
+		}
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.ToJSONLString([]any{make(chan int)}); err == nil {
+			t.Fatal("expected processor ToJSONLString error")
+		}
+	})
+
+	t.Run("writeRawArms", func(t *testing.T) {
+		// json.go JSONLWriter.WriteRaw: nil underlying writer and write
+		// failure arms; successful raw writes gain a newline.
+		var count int
+		w := NewJSONLWriter(&gapWriteFailsAfter{remaining: 0, wrote: &count})
+		if err := w.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected write error")
+		}
+		if err := w.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected cached error on second call")
+		}
+
+		nilWriter := NewJSONLWriter(nil)
+		if err := nilWriter.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected nil-writer error")
+		}
+
+		var sb strings.Builder
+		okw := NewJSONLWriter(&sb)
+		if err := okw.WriteRaw([]byte("{\"a\":1}")); err != nil {
+			t.Fatalf("WriteRaw: %v", err)
+		}
+		if !strings.HasSuffix(sb.String(), "\n") {
+			t.Fatalf("output = %q, want trailing newline", sb.String())
+		}
+	})
+
+	t.Run("ndjsonProcessFileArms", func(t *testing.T) {
+		// file.go NDJSONProcessor.ProcessFile: nil receiver, parse errors, and
+		// callback errors on a real temp file.
+		var nilNP *NDJSONProcessor
+		if err := nilNP.ProcessFile("", func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-processor error")
+		}
+
+		np := NewNDJSONProcessor()
+		bad := filepath.Join(t.TempDir(), "bad.jsonl")
+		if err := os.WriteFile(bad, []byte("notjson\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := np.ProcessFile(bad, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected parse error")
+		}
+
+		good := filepath.Join(t.TempDir(), "good.jsonl")
+		if err := os.WriteFile(good, []byte("{\"a\":1}\n{\"a\":2}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		boom := errors.New("gap ndjson callback")
+		if err := np.ProcessFile(good, func(int, map[string]any) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+		seen := 0
+		if err := np.ProcessFile(good, func(int, map[string]any) error { seen++; return nil }); err != nil {
+			t.Fatalf("ProcessFile good: %v", err)
+		}
+		if seen != 2 {
+			t.Fatalf("saw %d lines, want 2", seen)
+		}
+	})
+
+	t.Run("foreachFileChunkedArms", func(t *testing.T) {
+		// file.go ForeachFileChunked: missing file and callback error arms.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		missing := filepath.Join(t.TempDir(), "missing.jsonl")
+		if err := p.ForeachFileChunked(missing, 2, func([]*IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected missing-file error")
+		}
+
+		// ForeachFileChunked treats the file as ONE JSON array document and
+		// walks it in chunks, so the fixture is an array, not JSONL.
+		good := filepath.Join(t.TempDir(), "good.json")
+		if err := os.WriteFile(good, []byte("[{\"a\":1},{\"a\":2}]"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		chunks := 0
+		if err := p.ForeachFileChunked(good, 1, func(chunk []*IterableValue) error {
+			chunks++
+			return nil
+		}); err != nil {
+			t.Fatalf("ForeachFileChunked: %v", err)
+		}
+		if chunks != 2 {
+			t.Fatalf("chunks = %d, want 2", chunks)
+		}
+		if err := p.ForeachFileChunked(good, 1, func([]*IterableValue) error {
+			return errors.New("gap foreach failure")
+		}); err == nil {
+			t.Fatal("expected callback error")
+		}
+	})
+
+	t.Run("streamJSONLFileArms", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLFile: missing file and callback
+		// error arms.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		missing := filepath.Join(t.TempDir(), "missing.jsonl")
+		if err := p.StreamJSONLFile(missing, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected missing-file error")
+		}
+
+		good := filepath.Join(t.TempDir(), "good.jsonl")
+		if err := os.WriteFile(good, []byte("{\"a\":1}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := p.StreamJSONLFile(good, func(int, *IterableValue) error {
+			return errors.New("gap stream file failure")
+		}); err == nil {
+			t.Fatal("expected callback error")
 		}
 	})
 }

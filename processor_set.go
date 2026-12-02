@@ -115,10 +115,8 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// when the processor default has it on. When no Config is supplied, the
 	// processor's own setting applies (not the global default singleton, which
 	// would silently re-enable CreatePaths on a processor built with it off).
-	createPaths := p.config.CreatePaths
-	if len(cfg) > 0 {
-		createPaths = options.CreatePaths
-	}
+	// Resolution via the shared D-006 helper (AD-002 P2).
+	createPaths := resolveBoolOption(len(cfg) > 0, options.CreatePaths, p.config.CreatePaths)
 
 	// GEN-001: root paths ("", ".", and the JSON Pointer root "/") replace the
 	// whole document with value — previously "cannot set root value". Root
@@ -239,11 +237,6 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}
 	}
 
-	// Count the operation for stats — see Set for the rationale (mutations
-	// previously went unreported, undercounting GetStats). Error returns below
-	// increment the error counter, as Get does.
-	p.incrementOperationCount()
-
 	// Per-call custom parser: delegate (see delegateForPerCallParser).
 	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
 		if derr != nil {
@@ -253,6 +246,34 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
 		return q.SetMultiple(jsonStr, updates)
 	}
+
+	// Count the operation for stats — see Set for the rationale (mutations
+	// previously went unreported, undercounting GetStats). Error returns below
+	// increment the error counter, as Get does. Positioned AFTER delegation
+	// (AD-002 P2) so p does not count an op it handed off to q.
+	p.incrementOperationCount()
+
+	// Metrics timing, matching Get/Set (AD-002 R6 M2): SetMultiple was the
+	// one governed mutation absent from RecordOperation/concurrent-op
+	// accounting — write-heavy batch workloads showed zero latency samples
+	// in GetStats/GetHealthStatus. No-op unless EnableMetrics is set.
+	var metricsCollector *internal.MetricsCollector
+	var startTime time.Time
+	if p.metrics != nil && p.metrics.enabled {
+		metricsCollector = p.metrics.collector
+		if metricsCollector != nil {
+			startTime = time.Now()
+			metricsCollector.StartConcurrentOperation()
+		}
+	}
+	defer func() {
+		if metricsCollector != nil {
+			metricsCollector.EndConcurrentOperation()
+			if !startTime.IsZero() {
+				metricsCollector.RecordOperation(time.Since(startTime), err == nil, 0)
+			}
+		}
+	}()
 
 	// Run registered hooks around the batch operation (D-002): SetMultiple
 	// previously ran NO hooks, so audit/transform coverage silently
@@ -290,21 +311,13 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// ignoring SkipValidation — a behavioral divergence from Set.
 	// GEN-001 P1: effectiveSkipValidation also honors the processor's baked
 	// SkipValidation for no-cfg calls.
-	if p.effectiveSkipValidation(options) {
-		if err := p.validateInputEssential(jsonStr); err != nil {
-			p.incrementErrorCount()
-			return jsonStr, err
-		}
-	} else if p.config.EnableCache {
-		if err := p.validateInputForOptionsHashed(jsonStr, options, jsonHash); err != nil {
-			p.incrementErrorCount()
-			return jsonStr, err
-		}
-	} else {
-		if err := p.validateInputForOptions(jsonStr, options); err != nil {
-			p.incrementErrorCount()
-			return jsonStr, err
-		}
+	// R6回查: collapsed into validateOperationInputHashed — this was a
+	// byte-for-byte duplicate of the helper's body minus path checks (path ""
+	// is root access and passes), the exact drift shape the helper exists to
+	// prevent.
+	if err := p.validateOperationInputHashed(jsonStr, "", options, jsonHash, p.config.EnableCache); err != nil {
+		p.incrementErrorCount()
+		return jsonStr, err
 	}
 
 	// Validate all paths before processing. Path SYNTAX is always validated —
@@ -319,17 +332,25 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	sortedPaths := sortedMapKeys(updates)
 	for _, path := range sortedPaths {
 		var pathErr error
-		if options.SkipValidation {
+		// AD-002 P1 (C2): resolve SkipValidation like Set's
+		// validateOperationInputHashed — the raw per-call field previously
+		// ignored a processor built with SkipValidation=true, so no-cfg
+		// SetMultiple ran the FULL security path scan on every path (up to
+		// 2000 scans/batch) while Set on the same processor ran the cheap
+		// syntax check, and the two accepted different path spellings.
+		if p.effectiveSkipValidation(options) {
 			pathErr = internal.ValidatePath(path)
 		} else {
 			pathErr = p.validatePath(path)
 		}
 		if pathErr != nil {
 			p.incrementErrorCount()
+			// Message display-caps the path (GEN-001); the Path field keeps
+			// the full value for errors.Is matching.
 			return jsonStr, &JsonsError{
 				Op:      "set_multiple",
 				Path:    path,
-				Message: fmt.Sprintf("invalid path '%s': %v", path, pathErr),
+				Message: fmt.Sprintf("invalid path '%s': %v", truncateString(path, errDisplayMaxLen), pathErr),
 				Err:     pathErr,
 			}
 		}
@@ -366,12 +387,14 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// when the processor default has it on. When no Config is supplied, the
 	// processor's own setting applies (not the global default singleton, which
 	// would silently re-enable CreatePaths on a processor built with it off).
-	createPaths := p.config.CreatePaths
-	if len(cfg) > 0 {
-		createPaths = options.CreatePaths
-	}
-
-	// Apply all updates on the parsed data
+	createPaths := resolveBoolOption(len(cfg) > 0, options.CreatePaths, p.config.CreatePaths)
+	// AD-002 P1 (C1): resolve ContinueOnError by the same D-006 rule as
+	// createPaths directly above — the loop below previously read the
+	// per-call field unconditionally, so a processor built with
+	// ContinueOnError=true was ignored on every no-cfg SetMultiple (the
+	// singleton's false aborted the batch at the first failing path) while
+	// SetMultipleCreate (which always passes a cfg) honored the baked value.
+	continueOnError := resolveBoolOption(len(cfg) > 0, options.ContinueOnError, p.config.ContinueOnError)
 	//
 	// failures accumulates per-path errors under ContinueOnError so a partial
 	// batch is REPORTED (D-002): previously a 1-of-N failure with
@@ -407,7 +430,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 					Err:     err,
 				}
 				failures = append(failures, lastError)
-				if !options.ContinueOnError {
+				if !continueOnError {
 					p.incrementErrorCount()
 					return jsonStr, lastError
 				}
@@ -419,7 +442,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 					Err:     err,
 				}
 				failures = append(failures, lastError)
-				if !options.ContinueOnError {
+				if !continueOnError {
 					p.incrementErrorCount()
 					return jsonStr, lastError
 				}

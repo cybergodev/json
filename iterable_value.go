@@ -120,6 +120,9 @@ func (iv *IterableValue) Get(path string) any {
 		// pool reuse; skipping the Release is harmless (GC). (AD-002 m9: the
 		// old "do NOT Release cached paths" note described the pre-clone
 		// design and contradicted the cache's contract.)
+		// AD-002 P1 (C3): this always uses the BUILT-IN parser — IterableValue
+		// is processor-independent, so Config.CustomPathParser does not apply
+		// here (the Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
 			return nil
@@ -138,6 +141,22 @@ func (iv *IterableValue) Get(path string) any {
 		if i == len(path) || path[i] == '.' {
 			if i > start {
 				part := path[start:i]
+				// R6 (M4): a bare numeric dot part is array-index grammar in
+				// the canonical parser ("items.0.id" == "items[0].id"), so the
+				// map-only descent below returned nil the moment current was
+				// an array — Get resolved the path while IterableValue.Get
+				// silently missed. Index arrays on numeric parts; numeric
+				// parts on MAPS keep key semantics (the recursive engine's
+				// documented {"0":"x"} behavior).
+				if arr, ok := current.([]any); ok {
+					idx, isIdx := internal.ParseArrayIndex(part)
+					if !isIdx || idx < 0 || idx >= len(arr) {
+						return nil
+					}
+					current = arr[idx]
+					start = i + 1
+					continue
+				}
 				obj, ok := current.(map[string]any)
 				if !ok {
 					return nil

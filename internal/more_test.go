@@ -1,7 +1,10 @@
 package internal
 
 import (
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -290,62 +293,8 @@ func TestIsValidJSONPrimitive(t *testing.T) {
 // ARRAY UTILITIES TESTS
 // ============================================================================
 
-// TestNormalizeIndex tests the NormalizeIndex function
-func TestNormalizeIndex(t *testing.T) {
-	tests := []struct {
-		index    int
-		length   int
-		expected int
-	}{
-		{0, 5, 0},
-		{2, 5, 2},
-		{4, 5, 4},
-		{-1, 5, 4},
-		{-2, 5, 3},
-		{-5, 5, 0},
-		{5, 5, 5},   // Out of bounds, returns as-is
-		{-6, 5, -1}, // Out of bounds, returns as-is
-	}
-
-	for _, tt := range tests {
-		t.Run("", func(t *testing.T) {
-			result := NormalizeIndex(tt.index, tt.length)
-			if result != tt.expected {
-				t.Errorf("NormalizeIndex(%d, %d) = %d, want %d", tt.index, tt.length, result, tt.expected)
-			}
-		})
-	}
-}
-
-// TestParseArrayIndex_Internal tests the ParseArrayIndex function
-func TestParseArrayIndex_Internal(t *testing.T) {
-	tests := []struct {
-		input      string
-		expected   int
-		expectedOk bool
-	}{
-		{"0", 0, true},
-		{"5", 5, true},
-		{"10", 10, true},
-		{"-1", -1, true},
-		{"-5", -5, true},
-		{"abc", 0, false},
-		{"", 0, false},
-		{"1.5", 0, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result, ok := ParseArrayIndex(tt.input)
-			if ok != tt.expectedOk {
-				t.Errorf("ParseArrayIndex(%q) ok = %v, want %v", tt.input, ok, tt.expectedOk)
-			}
-			if tt.expectedOk && result != tt.expected {
-				t.Errorf("ParseArrayIndex(%q) = %d, want %d", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
+// TestNormalizeIndex and TestParseArrayIndex_Internal were merged into
+// TestArrayIndexLayers (path_test.go) in the FIX-001 cleanup.
 
 // TestParseSliceComponents tests the ParseSliceComponents function
 func TestParseSliceComponents(t *testing.T) {
@@ -422,50 +371,34 @@ func TestParseSliceComponents(t *testing.T) {
 // ENCODING HELPERS TESTS
 // ============================================================================
 
-// TestIsSpace tests the IsSpace function
-func TestIsSpace(t *testing.T) {
+// TestIsSpaceAndDigit merges the former TestIsSpace and TestIsDigit into one
+// char-class table.
+func TestIsSpaceAndDigit(t *testing.T) {
 	tests := []struct {
+		name     string
+		fn       func(byte) bool
 		char     byte
 		expected bool
 	}{
-		{' ', true},
-		{'\t', true},
-		{'\n', true},
-		{'\r', true},
-		{'a', false},
-		{'0', false},
-		{'_', false},
+		{"space", IsSpace, ' ', true},
+		{"tab", IsSpace, '\t', true},
+		{"newline", IsSpace, '\n', true},
+		{"carriage return", IsSpace, '\r', true},
+		{"letter not space", IsSpace, 'a', false},
+		{"digit not space", IsSpace, '0', false},
+		{"underscore not space", IsSpace, '_', false},
+		{"zero", IsDigit, '0', true},
+		{"five", IsDigit, '5', true},
+		{"nine", IsDigit, '9', true},
+		{"letter not digit", IsDigit, 'a', false},
+		{"space not digit", IsDigit, ' ', false},
+		{"minus not digit", IsDigit, '-', false},
 	}
 
 	for _, tt := range tests {
-		t.Run(string(tt.char), func(t *testing.T) {
-			result := IsSpace(tt.char)
-			if result != tt.expected {
-				t.Errorf("IsSpace(%q) = %v, want %v", tt.char, result, tt.expected)
-			}
-		})
-	}
-}
-
-// TestIsDigit tests the IsDigit function
-func TestIsDigit(t *testing.T) {
-	tests := []struct {
-		char     byte
-		expected bool
-	}{
-		{'0', true},
-		{'5', true},
-		{'9', true},
-		{'a', false},
-		{' ', false},
-		{'-', false},
-	}
-
-	for _, tt := range tests {
-		t.Run(string(tt.char), func(t *testing.T) {
-			result := IsDigit(tt.char)
-			if result != tt.expected {
-				t.Errorf("IsDigit(%q) = %v, want %v", tt.char, result, tt.expected)
+		t.Run(tt.name, func(t *testing.T) {
+			if result := tt.fn(tt.char); result != tt.expected {
+				t.Errorf("%s(%q) = %v, want %v", tt.name, tt.char, result, tt.expected)
 			}
 		})
 	}
@@ -531,12 +464,19 @@ func TestPerformArraySlice(t *testing.T) {
 	})
 
 	t.Run("negative step", func(t *testing.T) {
+		// start=9, end=-1 on length 10: end wraps to 9, so the range is empty
+		// (9 > 9 is false) — Python's arr[9:-1:-1] is also empty. Pin that.
 		start, end, step := 9, -1, -1
 		result := PerformArraySlice(arr, &start, &end, &step)
-		// Negative step goes backwards, the exact behavior depends on implementation
-		if len(result) == 0 {
-			// If negative step with -1 end doesn't work as expected, just verify it doesn't panic
-			t.Log("Negative step slice returned empty result")
+		if len(result) != 0 {
+			t.Errorf("PerformArraySlice(9, -1, -1) returned %d items, want 0 (end=-1 wraps to start)", len(result))
+		}
+
+		// True reverse slice: no bounds with step -1 must yield 9..0.
+		revStep := -1
+		result = PerformArraySlice(arr, nil, nil, &revStep)
+		if len(result) != 10 || result[0] != 9 || result[9] != 0 {
+			t.Errorf("PerformArraySlice(nil, nil, -1) = %v, want [9..0]", result)
 		}
 	})
 
@@ -599,14 +539,14 @@ func TestKeyIntern_SizeAndRoundTrip(t *testing.T) {
 func TestKeyIntern_HotCacheTrim(t *testing.T) {
 	ki := NewKeyIntern()
 	for i := 0; i < 10000+50; i++ {
-		ki.Intern(strconvItoa(i))
+		ki.Intern(strconv.Itoa(i))
 	}
 	// Must not panic and must remain internally consistent.
 	if got := ki.Size(); got != 10000+50 {
 		t.Errorf("Size = %d, want %d", got, 10000+50)
 	}
 	// A previously interned key is still resolvable (returns an equal string).
-	first := ki.Intern(strconvItoa(0))
+	first := ki.Intern(strconv.Itoa(0))
 	if first != "0" {
 		t.Errorf("re-intern of key 0 = %q, want %q", first, "0")
 	}
@@ -624,25 +564,69 @@ func TestCopyString_LargeInput(t *testing.T) {
 	}
 }
 
-// strconvItoa avoids importing strconv just for one call site.
-func strconvItoa(i int) string {
-	if i == 0 {
-		return "0"
+// The former strconvItoa helper (negative-safe local int→string) was deleted
+// in the FIX-001 cleanup — all call sites now use strconv.Itoa directly (they
+// were all non-negative anyway).
+
+// --- AD-002 R6 / SSP-002 key-intern regressions (consolidated from ad002_r6_test.go and ssp002_test.go) ---
+
+// R6 (M7): hotKeyCount must not drift upward when shard eviction removes hot
+// entries. Single-threaded and concentrated on one shard so the invariant is
+// exact: the counter equals the live hot-entry count.
+func TestR6_KeyInternHotCountNoDrift(t *testing.T) {
+	ki := NewKeyIntern()
+
+	// Fill ONE shard past its 204.8KB eviction watermark: pick keys that all
+	// hash to the same shard, each ~200 bytes, until the shard has cycled
+	// through many evictions while entries were hot.
+	target := ki.getShard("seed")
+	prefix := strings.Repeat("x", 190)
+	inserted := 0
+	for i := 0; inserted < 4000; i++ {
+		key := prefix + strconv.Itoa(i)
+		if ki.getShard(key) != target {
+			continue
+		}
+		_ = ki.Intern(key)
+		// Re-intern a few earlier keys to promote them hot before eviction.
+		if inserted%8 == 0 && inserted > 16 {
+			_ = ki.Intern(prefix + strconv.Itoa(inserted-9))
+		}
+		inserted++
 	}
-	neg := i < 0
-	if neg {
-		i = -i
+
+	live := 0
+	ki.hotKeys.Range(func(_, _ any) bool {
+		live++
+		return true
+	})
+	count := int(ki.hotKeyCount)
+	if count < live-10 || count > live+10 {
+		t.Fatalf("hotKeyCount=%d vs live hot entries=%d — counter drifted (pre-fix it only ever grew)", count, live)
 	}
-	var b [20]byte
-	pos := len(b)
-	for i > 0 {
-		pos--
-		b[pos] = byte('0' + i%10)
-		i /= 10
+}
+
+// TestSSP002_KeyInternTrimCountsOnlyRemovedKeys pins the trimHotCache fix in
+// dormant-but-exported code: a trim sweep must decrement hotKeyCount only for
+// keys it actually removed (LoadAndDelete), never double-decrementing keys a
+// concurrent shard eviction already accounted for, and the counter must never
+// go negative under mixed promotion/eviction pressure.
+func TestSSP002_KeyInternTrimCountsOnlyRemovedKeys(t *testing.T) {
+	ki := NewKeyIntern()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 3000; i++ {
+				ki.Intern(string(rune('a'+w)) + strconv.Itoa(i))
+			}
+		}(w)
 	}
-	if neg {
-		pos--
-		b[pos] = '-'
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&ki.hotKeyCount); got < 0 {
+		t.Fatalf("hotKeyCount = %d, want >= 0 (double-decrement regression)", got)
 	}
-	return string(b[pos:])
 }

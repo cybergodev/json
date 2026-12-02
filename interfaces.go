@@ -1,5 +1,3 @@
-// Package json provides extension interfaces for customizing JSON processing behavior.
-// These interfaces enable users to inject custom validation, encoding, and middleware logic.
 package json
 
 import (
@@ -190,8 +188,13 @@ type Hook interface {
 //	    },
 //	})
 type HookFunc struct {
+	// BeforeFn, when non-nil, runs before the operation; returning an error
+	// rejects it (mirrors Hook.Before).
 	BeforeFn func(ctx HookContext) error
-	AfterFn  func(ctx HookContext, result any, err error) (any, error)
+
+	// AfterFn, when non-nil, runs after the operation and may replace the
+	// result or amend the error (mirrors Hook.After).
+	AfterFn func(ctx HookContext, result any, err error) (any, error)
 }
 
 // Before calls the BeforeFn if set, otherwise returns nil.

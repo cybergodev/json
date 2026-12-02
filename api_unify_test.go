@@ -2,14 +2,13 @@ package json
 
 import (
 	"bytes"
-	"context"
 	stdjson "encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -50,8 +49,10 @@ import (
 //	TestUnify_Foreach_Family                   <- _PackageForwardsCfg / _FamilyAcceptsCfg
 //	    / _Deprecated_VariantsSurfaceErrors
 //	TestUnify_JSONL_Family                     <- _StreamJSONL_NoCfg_BehaviorUnchanged
-//	    / _CollectJSONL_AcceptsCfgAndMirrors / _JSONL_FamilyAcceptsCfg
+//	    / _CollectJSONL_AcceptsCfgAndMirrors
 //	    / _ToJSONL_EmptyData_NoProcessorInteraction / _StreamJSONLChunked_PerCallCfgEffect
+//	TestJSONLFamilyCfgParity                   <- _JSONL_Family_ProcessorPerCallCfg
+//	    + _JSONL_FamilyAcceptsCfg (every JSONL wrapper × both API layers; FIX-001 round 2)
 //	TestUnify_D006_BakedConfigWins             <- _D006_* (MergeJSON, Encode, ProcessBatch, SetMultiple)
 //	TestUnify_D007_CfgOverridesBaked           <- _D007_* (MergeMode, MaxBatchSize, EncodePretty)
 //	TestUnify_Mirror_Composites                <- _GetTypedWithProcessor_Mirror
@@ -425,43 +426,6 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 			},
 		},
 		{
-			name: "CompactString_MirrorsProcessor",
-			run: func(t *testing.T) {
-				// Map key order is non-deterministic when SortKeys=false (see
-				// file header), so the package and processor outputs are
-				// compared by parsed value, not by byte-equality — matching the
-				// contract this file documents for maps.
-				in := "{\n  \"name\": \"Alice\",\n  \"age\": 30\n}"
-				cfg := DefaultConfig()
-				cfg.PreserveNumbers = true
-
-				pkgOut, err := CompactString(in, cfg)
-				if err != nil {
-					t.Fatalf("package CompactString: %v", err)
-				}
-				p, err := New()
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				defer p.Close()
-				procOut, err := p.Compact(in, cfg)
-				if err != nil {
-					t.Fatalf("processor Compact: %v", err)
-				}
-
-				var pkgVal, procVal any
-				if err := stdjson.Unmarshal([]byte(pkgOut), &pkgVal); err != nil {
-					t.Fatalf("unmarshal package CompactString output: %v", err)
-				}
-				if err := stdjson.Unmarshal([]byte(procOut), &procVal); err != nil {
-					t.Fatalf("unmarshal processor Compact output: %v", err)
-				}
-				if !reflect.DeepEqual(pkgVal, procVal) {
-					t.Errorf("package CompactString and processor Compact diverged by value:\n pkg=%q\nproc=%q", pkgOut, procOut)
-				}
-			},
-		},
-		{
 			name: "StreamJSONL_Mirror",
 			run: func(t *testing.T) {
 				data := "// c\n" + `{"n":1}` + "\n" + `{"n":2}` + "\n"
@@ -492,120 +456,43 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 			},
 		},
 		{
-			// Exercises cfg forwarding through the combinator methods and the
-			// file/parallel engines.
-			name: "JSONL_Family_ProcessorPerCallCfg",
+			// Merged from the former CompactString_MirrorsProcessor +
+			// CompactString_Mirror rows (FIX-001 round 2). Guards both the
+			// cfg'd mirror json.CompactString(s, cfg) ≡ p.Compact(s, cfg) and
+			// the D-005 Phase 2 alias json.CompactString(s) ≡ p.CompactString(s)
+			// ≡ p.Compact(s). Byte-compare is safe here: the input is a
+			// single-key object, so the compacted output has deterministic
+			// token order (compaction strips whitespace, it does not re-order
+			// keys — unlike re-encoding a multi-key map).
+			name: "CompactString_Mirror",
 			run: func(t *testing.T) {
-				data := "// c\n" + `{"n":1}` + "\n" + `{"n":2}` + "\n"
-				skip := DefaultConfig()
-				skip.JSONLSkipComments = true
+				src := "{\n  \"name\": \"Alice\"\n}\n"
+				cfg := DefaultConfig()
+				cfg.PreserveNumbers = true
 
+				// cfg'd mirror: package vs processor.
+				pkgCfg, err := CompactString(src, cfg)
+				if err != nil {
+					t.Fatalf("package CompactString(cfg): %v", err)
+				}
 				p, err := New()
 				if err != nil {
 					t.Fatalf("New: %v", err)
 				}
 				defer p.Close()
-
-				vals, err := p.MapJSONL(strings.NewReader(data), func(_ int, item *IterableValue) (any, error) {
-					return item.GetInt("n"), nil
-				}, skip)
+				procCfg, err := p.Compact(src, cfg)
 				if err != nil {
-					t.Errorf("p.MapJSONL per-call cfg: %v", err)
-				} else if !reflect.DeepEqual(vals, []any{1, 2}) {
-					t.Errorf("p.MapJSONL = %v, want [1 2]", vals)
+					t.Fatalf("processor Compact(cfg): %v", err)
+				}
+				if pkgCfg != procCfg {
+					t.Errorf("cfg'd CompactString mirror diverged:\n pkg=%s\nproc=%s", pkgCfg, procCfg)
 				}
 
-				items, err := p.CollectJSONL(strings.NewReader(data), skip)
-				if err != nil {
-					t.Errorf("p.CollectJSONL per-call cfg: %v", err)
-				} else if len(items) != 2 {
-					t.Errorf("p.CollectJSONL len = %d, want 2", len(items))
-				}
-
-				first, ok, err := p.FirstJSONL(strings.NewReader(data), func(item *IterableValue) bool {
-					return item.GetInt("n") == 2
-				}, skip)
-				if err != nil || !ok || first == nil {
-					t.Errorf("p.FirstJSONL per-call cfg: ok=%v err=%v", ok, err)
-				}
-
-				filtered, err := p.FilterJSONL(strings.NewReader(data), func(item *IterableValue) bool {
-					return item.GetInt("n") == 1
-				}, skip)
-				if err != nil {
-					t.Errorf("p.FilterJSONL per-call cfg: %v", err)
-				} else if len(filtered) != 1 {
-					t.Errorf("p.FilterJSONL len = %d, want 1", len(filtered))
-				}
-
-				sum, err := p.ReduceJSONL(strings.NewReader(data), 0, func(acc any, item *IterableValue) any {
-					return acc.(int) + item.GetInt("n")
-				}, skip)
-				if err != nil {
-					t.Errorf("p.ReduceJSONL per-call cfg: %v", err)
-				} else if sum.(int) != 3 {
-					t.Errorf("p.ReduceJSONL = %v, want 3", sum)
-				}
-
-				if err := p.ForeachJSONL(strings.NewReader(data), func(_ int, _ *IterableValue) error { return nil }, skip); err != nil {
-					t.Errorf("p.ForeachJSONL per-call cfg: %v", err)
-				}
-				if err := p.StreamJSONLChunked(strings.NewReader(data), 1, func(_ []*IterableValue) error { return nil }, skip); err != nil {
-					t.Errorf("p.StreamJSONLChunked per-call cfg: %v", err)
-				}
-
-				// Parallel engine: callback order is nondeterministic, compare
-				// as a set. The callback runs concurrently on worker goroutines,
-				// so the collector needs its own mutex.
-				var mu sync.Mutex
-				var lines []int
-				if err := p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(data), 2, func(lineNum int, _ *IterableValue) error {
-					mu.Lock()
-					defer mu.Unlock()
-					lines = append(lines, lineNum)
-					return nil
-				}, skip); err != nil {
-					t.Errorf("p.StreamJSONLParallelWithContext per-call cfg: %v", err)
-				}
-				slices.Sort(lines)
-				if !reflect.DeepEqual(lines, []int{2, 3}) {
-					t.Errorf("parallel lines = %v, want [2 3]", lines)
-				}
-
-				// File-based variant forwards cfg too.
-				path := filepath.Join(t.TempDir(), "unify.jsonl")
-				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-					t.Fatalf("WriteFile: %v", err)
-				}
-				fileCount := 0
-				if err := p.StreamJSONLFile(path, func(_ int, _ *IterableValue) error {
-					fileCount++
-					return nil
-				}, skip); err != nil {
-					t.Errorf("p.StreamJSONLFile per-call cfg: %v", err)
-				}
-				if fileCount != 2 {
-					t.Errorf("p.StreamJSONLFile visits = %d, want 2", fileCount)
-				}
-			},
-		},
-		{
-			// Guards json.CompactString(s, cfg) ≡ p.CompactString(s, cfg) ≡
-			// p.Compact(s, cfg) (D-005 Phase 2 alias).
-			name: "CompactString_Mirror",
-			run: func(t *testing.T) {
-				src := "{\n  \"name\": \"Alice\",\n  \"age\": 30\n}\n"
-
+				// No-cfg alias chain across all three surfaces.
 				pkg, err := CompactString(src)
 				if err != nil {
 					t.Fatalf("CompactString: %v", err)
 				}
-
-				p, err := New()
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				defer p.Close()
 				alias, err := p.CompactString(src)
 				if err != nil {
 					t.Fatalf("p.CompactString: %v", err)
@@ -618,8 +505,8 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 				if pkg != alias || alias != underlying {
 					t.Errorf("CompactString mirror diverged:\n pkg=%s\nalias=%s\nunder=%s", pkg, alias, underlying)
 				}
-				if pkg != `{"name":"Alice","age":30}` {
-					t.Errorf("CompactString = %q", pkg)
+				if pkg != `{"name":"Alice"}` {
+					t.Errorf("CompactString = %q, want {\"name\":\"Alice\"}", pkg)
 				}
 			},
 		},
@@ -1320,59 +1207,6 @@ func TestUnify_JSONL_Family(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_JSONL_FamilyAcceptsCfg is a smoke guard that every
-			// formerly-cfg-less JSONL wrapper now accepts a trailing cfg and
-			// still produces correct results.
-			name: "JSONL_FamilyAcceptsCfg",
-			run: func(t *testing.T) {
-				data := `{"n":1}` + "\n" + `{"n":2}` + "\n"
-				r := strings.NewReader
-
-				vals, err := MapJSONL(r(data), func(lineNum int, item *IterableValue) (any, error) {
-					return item.GetInt("n"), nil
-				}, DefaultConfig())
-				if err != nil {
-					t.Errorf("MapJSONL with cfg: %v", err)
-				}
-				if len(vals) != 2 {
-					t.Errorf("MapJSONL count = %d, want 2", len(vals))
-				}
-
-				item, ok, err := FirstJSONL(r(data), func(item *IterableValue) bool { return true }, DefaultConfig())
-				if err != nil || !ok || item == nil {
-					t.Errorf("FirstJSONL with cfg: ok=%v err=%v", ok, err)
-				}
-
-				filt, err := FilterJSONL(r(data), func(item *IterableValue) bool { return true }, DefaultConfig())
-				if err != nil {
-					t.Errorf("FilterJSONL with cfg: %v", err)
-				}
-				if len(filt) != 2 {
-					t.Errorf("FilterJSONL count = %d, want 2", len(filt))
-				}
-
-				acc, err := ReduceJSONL(r(data), 0, func(acc any, item *IterableValue) any {
-					return acc.(int) + item.GetInt("n")
-				}, DefaultConfig())
-				if err != nil {
-					t.Errorf("ReduceJSONL with cfg: %v", err)
-				}
-				if acc.(int) != 3 {
-					t.Errorf("ReduceJSONL sum = %v, want 3", acc)
-				}
-
-				if err := ForeachJSONL(r(data), func(lineNum int, item *IterableValue) error { return nil }, DefaultConfig()); err != nil {
-					t.Errorf("ForeachJSONL with cfg: %v", err)
-				}
-				if err := StreamJSONLChunked(r(data), 2, func(chunk []*IterableValue) error { return nil }, DefaultConfig()); err != nil {
-					t.Errorf("StreamJSONLChunked with cfg: %v", err)
-				}
-				if err := StreamJSONLParallel(r(data), 2, func(lineNum int, item *IterableValue) error { return nil }, DefaultConfig()); err != nil {
-					t.Errorf("StreamJSONLParallel with cfg: %v", err)
-				}
-			},
-		},
-		{
 			// TestUnify_ToJSONL_EmptyData_NoProcessorInteraction locks the
 			// re-review fix: empty input returns before any processor
 			// interaction (the pre-Phase-2 package contract), so even a closed
@@ -1436,6 +1270,228 @@ func TestUnify_JSONL_Family(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, tc.run)
+	}
+}
+
+// ============================================================================
+// JSONL family cfg parity (FIX-001 round 2)
+//
+// TestJSONLFamilyCfgParity merges the former JSONL_Family_ProcessorPerCallCfg
+// row (processor layer, lived in TestUnify_PackageMirrorsProcessor) and the
+// JSONL_FamilyAcceptsCfg row (package layer, lived in TestUnify_JSONL_Family)
+// into one table: every JSONL wrapper × both API layers, with a runner column.
+//
+// Each row drives one wrapper with a per-call cfg that enables
+// JSONLSkipComments over a fixture containing a comment line: only a wrapper
+// that actually honors the cfg parses the stream, so a dropped or misrouted
+// cfg fails its layer's row with a parse error instead of passing vacuously.
+// ============================================================================
+
+// jsonlParityData is the shared parity fixture: a comment line plus two
+// numbered JSON lines. It only parses when JSONLSkipComments is honored.
+const jsonlParityData = "// c\n" + `{"n":1}` + "\n" + `{"n":2}` + "\n"
+
+// jsonlParitySkipCfg returns the per-call cfg forwarded to every wrapper row.
+func jsonlParitySkipCfg() Config {
+	cfg := DefaultConfig()
+	cfg.JSONLSkipComments = true
+	return cfg
+}
+
+// jsonlParityLayer selects the API layer a row drives.
+type jsonlParityLayer int
+
+const (
+	jsonlPackageLayer   jsonlParityLayer = iota // package-level functions
+	jsonlProcessorLayer                         // Processor methods
+)
+
+func (l jsonlParityLayer) String() string {
+	if l == jsonlPackageLayer {
+		return "package"
+	}
+	return "processor"
+}
+
+// TestJSONLFamilyCfgParity asserts every JSONL wrapper forwards the per-call
+// cfg identically on both API layers (9 wrappers × 2 layers).
+func TestJSONLFamilyCfgParity(t *testing.T) {
+	tests := []struct {
+		name string
+		want int // items the wrapper must visit (ReduceJSONL: the sum)
+		// run drives ONE wrapper on ONE layer, returning how many JSONL items
+		// it visited (FirstJSONL: 1 on a match) and the wrapper's error.
+		run func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error)
+	}{
+		{
+			name: "MapJSONL",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				fn := func(_ int, item *IterableValue) (any, error) { return item.GetInt("n"), nil }
+				if layer == jsonlPackageLayer {
+					vals, err := MapJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+					return len(vals), err
+				}
+				vals, err := p.MapJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+				return len(vals), err
+			},
+		},
+		{
+			name: "CollectJSONL",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				if layer == jsonlPackageLayer {
+					items, err := CollectJSONL(strings.NewReader(jsonlParityData), jsonlParitySkipCfg())
+					return len(items), err
+				}
+				items, err := p.CollectJSONL(strings.NewReader(jsonlParityData), jsonlParitySkipCfg())
+				return len(items), err
+			},
+		},
+		{
+			name: "FirstJSONL",
+			want: 1, // predicate matches n==2; the scan stops at the first match
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				pred := func(item *IterableValue) bool { return item.GetInt("n") == 2 }
+				if layer == jsonlPackageLayer {
+					item, ok, err := FirstJSONL(strings.NewReader(jsonlParityData), pred, jsonlParitySkipCfg())
+					if err != nil || !ok || item == nil {
+						return 0, err
+					}
+					return 1, nil
+				}
+				item, ok, err := p.FirstJSONL(strings.NewReader(jsonlParityData), pred, jsonlParitySkipCfg())
+				if err != nil || !ok || item == nil {
+					return 0, err
+				}
+				return 1, nil
+			},
+		},
+		{
+			name: "FilterJSONL",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				pred := func(item *IterableValue) bool { return true }
+				if layer == jsonlPackageLayer {
+					filt, err := FilterJSONL(strings.NewReader(jsonlParityData), pred, jsonlParitySkipCfg())
+					return len(filt), err
+				}
+				filt, err := p.FilterJSONL(strings.NewReader(jsonlParityData), pred, jsonlParitySkipCfg())
+				return len(filt), err
+			},
+		},
+		{
+			name: "ReduceJSONL",
+			want: 3, // sum of n = 1 + 2
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				fn := func(acc any, item *IterableValue) any { return acc.(int) + item.GetInt("n") }
+				if layer == jsonlPackageLayer {
+					acc, err := ReduceJSONL(strings.NewReader(jsonlParityData), 0, fn, jsonlParitySkipCfg())
+					if err != nil {
+						return 0, err
+					}
+					return acc.(int), nil
+				}
+				acc, err := p.ReduceJSONL(strings.NewReader(jsonlParityData), 0, fn, jsonlParitySkipCfg())
+				if err != nil {
+					return 0, err
+				}
+				return acc.(int), nil
+			},
+		},
+		{
+			name: "ForeachJSONL",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				count := 0
+				fn := func(_ int, _ *IterableValue) error { count++; return nil }
+				// Run first, read count after: a `return count, f(...)` form
+				// would evaluate count before the call and always report 0.
+				var err error
+				if layer == jsonlPackageLayer {
+					err = ForeachJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+				} else {
+					err = p.ForeachJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+				}
+				return count, err
+			},
+		},
+		{
+			name: "StreamJSONLChunked",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				items := 0
+				fn := func(chunk []*IterableValue) error { items += len(chunk); return nil }
+				var err error
+				if layer == jsonlPackageLayer {
+					err = StreamJSONLChunked(strings.NewReader(jsonlParityData), 1, fn, jsonlParitySkipCfg())
+				} else {
+					err = p.StreamJSONLChunked(strings.NewReader(jsonlParityData), 1, fn, jsonlParitySkipCfg())
+				}
+				return items, err
+			},
+		},
+		{
+			// Parallel engine: callbacks run concurrently on worker goroutines,
+			// so the counter is atomic.
+			name: "StreamJSONLParallel",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				var count atomic.Int64
+				fn := func(_ int, _ *IterableValue) error { count.Add(1); return nil }
+				var err error
+				if layer == jsonlPackageLayer {
+					err = StreamJSONLParallel(strings.NewReader(jsonlParityData), 2, fn, jsonlParitySkipCfg())
+				} else {
+					err = p.StreamJSONLParallel(strings.NewReader(jsonlParityData), 2, fn, jsonlParitySkipCfg())
+				}
+				return int(count.Load()), err
+			},
+		},
+		{
+			// File-based variant forwards cfg too (fixture written per run).
+			name: "StreamJSONLFile",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				path := filepath.Join(t.TempDir(), "parity.jsonl")
+				if err := os.WriteFile(path, []byte(jsonlParityData), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				count := 0
+				fn := func(_ int, _ *IterableValue) error { count++; return nil }
+				var streamErr error
+				if layer == jsonlPackageLayer {
+					streamErr = StreamJSONLFile(path, fn, jsonlParitySkipCfg())
+				} else {
+					streamErr = p.StreamJSONLFile(path, fn, jsonlParitySkipCfg())
+				}
+				return count, streamErr
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, layer := range []jsonlParityLayer{jsonlPackageLayer, jsonlProcessorLayer} {
+			t.Run(tt.name+"/"+layer.String(), func(t *testing.T) {
+				var p *Processor
+				if layer == jsonlProcessorLayer {
+					q, err := New()
+					if err != nil {
+						t.Fatalf("New: %v", err)
+					}
+					defer q.Close()
+					p = q
+				}
+
+				got, err := tt.run(t, layer, p)
+				if err != nil {
+					t.Fatalf("%s (%s layer) with per-call cfg: %v", tt.name, layer, err)
+				}
+				if got != tt.want {
+					t.Errorf("%s (%s layer) visited %d items, want %d", tt.name, layer, got, tt.want)
+				}
+			})
+		}
 	}
 }
 

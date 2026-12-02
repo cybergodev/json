@@ -16,53 +16,60 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// compareValues compares two values for equality
-func compareValues(a, b any) bool {
-	if a == nil && b == nil {
-		return true
-	}
+// equalValues is the consolidated comparator for decoded-JSON test values
+// across this package's tests (it replaces the former per-file compareValues /
+// compareResults / numericEqual trio): numeric leaves compare by value across
+// all Go numeric types (int, float32/64, json.Number, Number — so a parsed
+// Number("1") equals 1.0), composites compare with reflect.DeepEqual (which
+// never panics on nested composites, unlike the old map branch's == on
+// interface values), and every other scalar requires identical type and value.
+func equalValues(a, b any) bool {
 	if a == nil || b == nil {
-		return false
+		return a == nil && b == nil
 	}
+	if af, ok := numericValue(a); ok {
+		bf, ok2 := numericValue(b)
+		return ok2 && af == bf
+	}
+	return reflect.DeepEqual(a, b)
+}
 
-	switch va := a.(type) {
-	case string:
-		vb, ok := b.(string)
-		return ok && va == vb
+// numericValue widens any Go numeric leaf (including the library's Number and
+// json.Number) to float64; non-numeric values report false.
+func numericValue(v any) (float64, bool) {
+	switch n := v.(type) {
 	case int:
-		vb, ok := b.(int)
-		return ok && va == vb
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
 	case float64:
-		vb, ok := b.(float64)
-		return ok && va == vb
-	case bool:
-		vb, ok := b.(bool)
-		return ok && va == vb
-	case []any:
-		vb, ok := b.([]any)
-		if !ok || len(va) != len(vb) {
-			return false
-		}
-		for i := range va {
-			if !compareValues(va[i], vb[i]) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		vb, ok := b.(map[string]any)
-		if !ok || len(va) != len(vb) {
-			return false
-		}
-		for key := range va {
-			if !compareValues(va[key], vb[key]) {
-				return false
-			}
-		}
-		return true
-	default:
-		return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
+		return n, true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case Number:
+		f, err := n.Float64()
+		return f, err == nil
 	}
+	return 0, false
 }
 
 // ============================================================================
@@ -83,80 +90,6 @@ func BenchmarkIterableValueGet(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = iv.Get("user.name")
 	}
-}
-
-func BenchmarkSafeTypeAssert(b *testing.B) {
-	input := 42
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = safeTypeAssert[int](input)
-	}
-}
-
-// TestDefaultValues tests default value methods
-func TestDefaultValues(t *testing.T) {
-	data := map[string]any{
-		"name": "Alice",
-		"age":  30,
-	}
-
-	iv := newIterableValue(data)
-
-	t.Run("GetStringWithDefault", func(t *testing.T) {
-		result := iv.GetStringWithDefault("name", "Unknown")
-		if result != "Alice" {
-			t.Errorf("Expected 'Alice', got '%s'", result)
-		}
-
-		result = iv.GetStringWithDefault("email", "unknown@example.com")
-		if result != "unknown@example.com" {
-			t.Errorf("Expected default, got '%s'", result)
-		}
-	})
-
-	t.Run("GetIntWithDefault", func(t *testing.T) {
-		result := iv.GetIntWithDefault("age", 0)
-		if result != 30 {
-			t.Errorf("Expected 30, got %d", result)
-		}
-
-		result = iv.GetIntWithDefault("score", 100)
-		if result != 100 {
-			t.Errorf("Expected default 100, got %d", result)
-		}
-	})
-
-	t.Run("GetFloat64WithDefault", func(t *testing.T) {
-		result := iv.GetFloat64WithDefault("age", 0.0)
-		if result != 30.0 {
-			t.Errorf("Expected 30.0, got %f", result)
-		}
-
-		result = iv.GetFloat64WithDefault("price", 9.99)
-		if result != 9.99 {
-			t.Errorf("Expected default 9.99, got %f", result)
-		}
-	})
-
-	t.Run("GetBoolWithDefault", func(t *testing.T) {
-		result := iv.GetBoolWithDefault("active", false)
-		if result != false {
-			t.Errorf("Expected default false, got %v", result)
-		}
-	})
-
-	t.Run("GetWithDefault", func(t *testing.T) {
-		result := iv.GetWithDefault("name", "Unknown")
-		if result != "Alice" {
-			t.Errorf("Expected 'Alice', got %v", result)
-		}
-
-		result = iv.GetWithDefault("missing", "default_value")
-		if result != "default_value" {
-			t.Errorf("Expected default, got %v", result)
-		}
-	})
 }
 
 // TestIsSimplePropertyAccess tests simple property access detection
@@ -194,11 +127,13 @@ func asAny[A any](f func(*IterableValue, string) A) func(*IterableValue, string)
 	return func(iv *IterableValue, key string) any { return f(iv, key) }
 }
 
-// TestIterableValueTypedGetters consolidates the nine structurally identical
-// per-method tables (Exists/Get/GetArray/GetBool/GetFloat64/GetInt/GetObject/
-// GetString/IsEmpty/IsNull) into one table-driven test over a single fixture.
-// Rows are prefixed with the method they exercise; want is compared with the
-// recursive compareValues helper so maps/slices assert by full value.
+// TestIterableValueTypedGetters consolidates the per-method tables
+// (Exists/Get/GetArray/GetBool/GetFloat64/GetInt/GetObject/GetString/IsEmpty/
+// IsNull, plus the *WithDefault fallback rows from the former TestDefaultValues
+// and TestIterableValueWithDefaultComplexPath) into one table-driven test over
+// a single fixture. Rows are prefixed with the method they exercise; want is
+// compared with the shared equalValues helper so maps/slices assert by full
+// value.
 func TestIterableValueTypedGetters(t *testing.T) {
 	data := map[string]any{
 		"name":     "Alice",
@@ -297,12 +232,30 @@ func TestIterableValueTypedGetters(t *testing.T) {
 		{"IsNull/null value", "email", asAny((*IterableValue).IsNull), true},
 		{"IsNull/nested null", "user.deleted", asAny((*IterableValue).IsNull), true},
 		{"IsNull/missing key", "missing", asAny((*IterableValue).IsNull), true},
+		// *WithDefault fallback rows (from the former TestDefaultValues and
+		// TestIterableValueWithDefaultComplexPath): an existing, convertible
+		// value wins; a missing key or non-convertible value returns the
+		// caller's default. The default is captured per-row in the closure.
+		{"GetStringWithDefault/existing value", "name", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "Unknown") }, "Alice"},
+		{"GetStringWithDefault/missing key", "missing", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "N/A") }, "N/A"},
+		{"GetStringWithDefault/nested missing path", "user.missing", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "N/A") }, "N/A"},
+		{"GetIntWithDefault/existing value", "age", func(iv *IterableValue, key string) any { return iv.GetIntWithDefault(key, 0) }, 30},
+		{"GetIntWithDefault/missing key", "missing", func(iv *IterableValue, key string) any { return iv.GetIntWithDefault(key, -1) }, -1},
+		{"GetIntWithDefault/nested missing path", "user.missing", func(iv *IterableValue, key string) any { return iv.GetIntWithDefault(key, 99) }, 99},
+		{"GetFloat64WithDefault/existing value", "price", func(iv *IterableValue, key string) any { return iv.GetFloat64WithDefault(key, 0.0) }, 19.99},
+		{"GetFloat64WithDefault/missing key", "missing", func(iv *IterableValue, key string) any { return iv.GetFloat64WithDefault(key, -1.0) }, -1.0},
+		{"GetFloat64WithDefault/nested missing path", "user.missing", func(iv *IterableValue, key string) any { return iv.GetFloat64WithDefault(key, -1.0) }, -1.0},
+		{"GetBoolWithDefault/existing value", "active", func(iv *IterableValue, key string) any { return iv.GetBoolWithDefault(key, false) }, true},
+		{"GetBoolWithDefault/missing key returns default true", "missing", func(iv *IterableValue, key string) any { return iv.GetBoolWithDefault(key, true) }, true},
+		{"GetBoolWithDefault/nested missing path", "user.missing", func(iv *IterableValue, key string) any { return iv.GetBoolWithDefault(key, true) }, true},
+		{"GetWithDefault/existing value", "name", func(iv *IterableValue, key string) any { return iv.GetWithDefault(key, "Unknown") }, "Alice"},
+		{"GetWithDefault/missing key", "missing", func(iv *IterableValue, key string) any { return iv.GetWithDefault(key, "default_value") }, "default_value"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := tt.call(iv, tt.key)
-			if !compareValues(got, tt.want) {
+			if !equalValues(got, tt.want) {
 				t.Errorf("%s: got %v (%T), want %v (%T)", tt.key, got, got, tt.want, tt.want)
 			}
 		})
@@ -326,6 +279,16 @@ func TestIterableValueTypedGetters(t *testing.T) {
 		}
 		if got := iv.GetObject("missing"); got != nil {
 			t.Errorf("GetObject(missing key) = %#v, want nil", got)
+		}
+	})
+
+	// From the former TestIterableValueWithDefaultComplexPath: GetWithDefault
+	// on a value that is not an object cannot resolve any path and must return
+	// the caller's default.
+	t.Run("GetWithDefault on non-object root returns default", func(t *testing.T) {
+		iv := newIterableValue("string data")
+		if got := iv.GetWithDefault("any.key", "fallback"); got != "fallback" {
+			t.Errorf("GetWithDefault on string root = %v, want fallback", got)
 		}
 	})
 }
@@ -389,57 +352,11 @@ func TestIterableValue_EdgeCases(t *testing.T) {
 	})
 }
 
-// TestIterableValue_ForeachNestedWithPath tests ForeachNested with path navigation
-func TestIterableValue_ForeachNestedWithPath(t *testing.T) {
-	jsonStr := `{
-		"users": [
-			{"name": "Alice", "age": 25},
-			{"name": "Bob", "age": 30},
-			{"name": "Charlie", "age": 35}
-		]
-	}`
-
-	var data map[string]any
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-		t.Fatalf("Failed to parse JSON: %v", err)
-	}
-
-	iv := &IterableValue{data: data}
-
-	t.Run("ForeachOverArray", func(t *testing.T) {
-		usersArray := iv.GetArray("users")
-		if usersArray == nil || len(usersArray) != 3 {
-			t.Fatalf("GetArray(users) = %v, want array of length 3", usersArray)
-		}
-
-		count := 0
-		for _, user := range usersArray {
-			userIV := &IterableValue{data: user}
-			count++
-			name := userIV.GetString("name")
-			if name == "" {
-				t.Errorf("Expected non-empty name at index %d", count-1)
-			}
-		}
-
-		if count != 3 {
-			t.Errorf("Iterated over %d users, want 3", count)
-		}
-	})
-
-	t.Run("ForeachNestedRecursive", func(t *testing.T) {
-		// Test that ForeachNested recursively iterates over all nested values
-		count := 0
-		iv.ForeachNested("users", func(key any, item *IterableValue) {
-			count++
-		})
-
-		// ForeachNested recursively iterates, so count should be > 3
-		if count < 3 {
-			t.Errorf("ForeachRecursive count = %d, want at least 3 (it's recursive)", count)
-		}
-	})
-}
+// TestIterableValue_ForeachNestedWithPath was removed in the FIX-001 test
+// consolidation: its "ForeachOverArray" subtest was a plain Go range loop
+// (misnamed — not a Foreach API at all) and "ForeachNestedRecursive" duplicated
+// TestIterableValueForeachNested below, which also carries the ForeachNested
+// boundary rows.
 
 // TestIterableValue_MixedPathAndKeyAccess tests mixing path and key access
 func TestIterableValue_MixedPathAndKeyAccess(t *testing.T) {
@@ -482,14 +399,15 @@ func TestIterableValue_MixedPathAndKeyAccess(t *testing.T) {
 	}
 }
 
-// TestIterableValue_PathNavigation tests the path navigation functionality
+// TestIterableValue_PathNavigation pins dotted navigation over objects and
+// arrays, including positive and Python-style negative indices. The duplicated
+// getter/default/Exists coverage that used to live in this test's subtests
+// moved to TestIterableValueTypedGetters; the rows here are the unique
+// navigation shapes.
 func TestIterableValue_PathNavigation(t *testing.T) {
 	jsonStr := `{
 		"user": {
 			"name": "John Doe",
-			"age": 30,
-			"active": true,
-			"score": 95.5,
 			"address": {
 				"city": "New York",
 				"zip": "10001"
@@ -522,166 +440,32 @@ func TestIterableValue_PathNavigation(t *testing.T) {
 
 	iv := &IterableValue{data: data}
 
-	t.Run("SimplePropertyAccess", func(t *testing.T) {
-		tests := []struct {
-			name     string
-			path     string
-			expected string
-		}{
-			{"Single key", "user.name", "John Doe"},
-			{"Nested path", "user.address.city", "New York"},
-			{"Deep nested", "user.address.zip", "10001"},
-		}
+	tests := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"simple key", "user.name", "John Doe"},
+		{"nested object path", "user.address.city", "New York"},
+		{"deep nested object path", "user.address.zip", "10001"},
+		{"array first element", "user.hobbies[0]", "reading"},
+		{"array middle element", "user.hobbies[1]", "gaming"},
+		{"array last element", "user.hobbies[2]", "coding"},
+		{"object inside array", "user.posts[0].title", "First Post"},
+		{"array inside array object", "user.posts[1].tags[0]", "update"},
+		{"negative index last element", "user.hobbies[-1]", "coding"},
+		{"negative index second to last", "user.hobbies[-2]", "gaming"},
+		{"negative index through object", "user.posts[-1].title", "Second Post"},
+		{"negative index on root array", "thumbnails[-1].url", "large.jpg"},
+	}
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := iv.GetString(tt.path)
-				if result != tt.expected {
-					t.Errorf("GetString(%q) = %q, want %q", tt.path, result, tt.expected)
-				}
-			})
-		}
-	})
-
-	t.Run("ArrayIndexAccess", func(t *testing.T) {
-		tests := []struct {
-			name     string
-			path     string
-			expected string
-		}{
-			{"First element", "user.hobbies[0]", "reading"},
-			{"Second element", "user.hobbies[1]", "gaming"},
-			{"Last element", "user.hobbies[2]", "coding"},
-			{"Nested array", "user.posts[0].title", "First Post"},
-			{"Nested array deep", "user.posts[1].tags[0]", "update"},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := iv.GetString(tt.path)
-				if result != tt.expected {
-					t.Errorf("GetString(%q) = %q, want %q", tt.path, result, tt.expected)
-				}
-			})
-		}
-	})
-
-	t.Run("NegativeArrayIndex", func(t *testing.T) {
-		tests := []struct {
-			name     string
-			path     string
-			expected string
-		}{
-			{"Last element with -1", "user.hobbies[-1]", "coding"},
-			{"Second to last with -2", "user.hobbies[-2]", "gaming"},
-			{"First from end", "user.posts[-1].title", "Second Post"},
-			{"Thumbnail last", "thumbnails[-1].url", "large.jpg"},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := iv.GetString(tt.path)
-				if result != tt.expected {
-					t.Errorf("GetString(%q) = %q, want %q", tt.path, result, tt.expected)
-				}
-			})
-		}
-	})
-
-	t.Run("TypeSpecificGetters", func(t *testing.T) {
-		t.Run("GetInt", func(t *testing.T) {
-			if age := iv.GetInt("user.age"); age != 30 {
-				t.Errorf("GetInt(user.age) = %d, want 30", age)
-			}
-			if postID := iv.GetInt("user.posts[0].id"); postID != 1 {
-				t.Errorf("GetInt(user.posts[0].id) = %d, want 1", postID)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := iv.GetString(tt.path); got != tt.want {
+				t.Errorf("GetString(%q) = %q, want %q", tt.path, got, tt.want)
 			}
 		})
-
-		t.Run("GetFloat64", func(t *testing.T) {
-			if score := iv.GetFloat64("user.score"); score != 95.5 {
-				t.Errorf("GetFloat64(user.score) = %f, want 95.5", score)
-			}
-		})
-
-		t.Run("GetBool", func(t *testing.T) {
-			if active := iv.GetBool("user.active"); !active {
-				t.Errorf("GetBool(user.active) = false, want true")
-			}
-		})
-
-		t.Run("GetArray", func(t *testing.T) {
-			hobbies := iv.GetArray("user.hobbies")
-			if hobbies == nil || len(hobbies) != 3 {
-				t.Errorf("GetArray(user.hobbies) = %v, want array of length 3", hobbies)
-			}
-		})
-
-		t.Run("GetObject", func(t *testing.T) {
-			address := iv.GetObject("user.address")
-			if address == nil {
-				t.Errorf("GetObject(user.address) = nil, want map")
-			}
-		})
-	})
-
-	t.Run("DefaultValues", func(t *testing.T) {
-		t.Run("GetStringWithDefault", func(t *testing.T) {
-			if val := iv.GetStringWithDefault("user.nonexistent", "default"); val != "default" {
-				t.Errorf("GetStringWithDefault(nonexistent) = %q, want 'default'", val)
-			}
-			if val := iv.GetStringWithDefault("user.name", "default"); val != "John Doe" {
-				t.Errorf("GetStringWithDefault(user.name) = %q, want 'John Doe'", val)
-			}
-		})
-
-		t.Run("GetIntWithDefault", func(t *testing.T) {
-			if val := iv.GetIntWithDefault("user.nonexistent", 99); val != 99 {
-				t.Errorf("GetIntWithDefault(nonexistent) = %d, want 99", val)
-			}
-			if val := iv.GetIntWithDefault("user.age", 99); val != 30 {
-				t.Errorf("GetIntWithDefault(user.age) = %d, want 30", val)
-			}
-		})
-	})
-
-	t.Run("ExistsAndNull", func(t *testing.T) {
-		t.Run("Exists", func(t *testing.T) {
-			if !iv.Exists("user.name") {
-				t.Error("Exists(user.name) = false, want true")
-			}
-			if iv.Exists("user.nonexistent") {
-				t.Error("Exists(user.nonexistent) = true, want false")
-			}
-		})
-
-		t.Run("IsNull", func(t *testing.T) {
-			if iv.IsNull("user.name") {
-				t.Error("IsNull(user.name) = true, want false")
-			}
-			// Note: we can't test null values in this JSON as we don't have any
-		})
-	})
-
-	t.Run("GetGeneric", func(t *testing.T) {
-		t.Run("GetString", func(t *testing.T) {
-			if val := iv.Get("user.name"); val != "John Doe" {
-				t.Errorf("Get(user.name) = %v, want 'John Doe'", val)
-			}
-		})
-
-		t.Run("GetNested", func(t *testing.T) {
-			if val := iv.Get("user.address.city"); val != "New York" {
-				t.Errorf("Get(user.address.city) = %v, want 'New York'", val)
-			}
-		})
-
-		t.Run("GetArrayElement", func(t *testing.T) {
-			if val := iv.Get("user.hobbies[0]"); val != "reading" {
-				t.Errorf("Get(user.hobbies[0]) = %v, want 'reading'", val)
-			}
-		})
-	})
+	}
 }
 
 // TestIterableValue_RealWorldScenario tests real-world JSON parsing scenarios
@@ -769,218 +553,101 @@ func TestIterableValue_RealWorldScenario(t *testing.T) {
 	})
 }
 
-// TestIteratorHasNext tests Iterator.HasNext method
-func TestIteratorHasNext(t *testing.T) {
-	t.Run("array iterator", func(t *testing.T) {
-		data := []any{1, 2, 3}
-		it := NewIterator(data)
+// TestIteratorBasics consolidates the former HasNext and Next tables: arrays
+// deliver elements in order, objects deliver every value (keys are sorted
+// internally, so only the count is asserted for multi-key objects), and every
+// iterator reports exhaustion with (nil, false) plus HasNext() == false.
+func TestIteratorBasics(t *testing.T) {
+	tests := []struct {
+		name      string
+		data      any
+		want      []any // exact expected element sequence (nil = assert count only)
+		wantCount int
+	}{
+		{"array strings in order", []any{"a", "b", "c"}, []any{"a", "b", "c"}, 3},
+		{"array numbers in order", []any{1, 2, 3}, []any{1, 2, 3}, 3},
+		{"empty array yields nothing", []any{}, nil, 0},
+		{"object yields all values", map[string]any{"a": 1, "b": 2, "c": 3}, nil, 3},
+		{"single-key object yields its value", map[string]any{"k": 42}, []any{42}, 1},
+	}
 
-		count := 0
-		for it.HasNext() {
-			it.Next()
-			count++
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			it := NewIterator(tt.data)
 
-		if count != 3 {
-			t.Errorf("Expected 3 iterations, got %d", count)
-		}
-	})
-
-	t.Run("object iterator", func(t *testing.T) {
-		data := map[string]any{"a": 1, "b": 2, "c": 3}
-		it := NewIterator(data)
-
-		count := 0
-		for it.HasNext() {
-			it.Next()
-			count++
-		}
-
-		if count != 3 {
-			t.Errorf("Expected 3 iterations, got %d", count)
-		}
-	})
-
-	t.Run("empty array", func(t *testing.T) {
-		data := []any{}
-		it := NewIterator(data)
-
-		if it.HasNext() {
-			t.Error("Expected no elements in empty array")
-		}
-	})
-}
-
-// TestIteratorNext tests Iterator.Next method
-func TestIteratorNext(t *testing.T) {
-	t.Run("array elements", func(t *testing.T) {
-		data := []any{"a", "b", "c"}
-		it := NewIterator(data)
-
-		expected := []any{"a", "b", "c"}
-		for i := 0; i < len(expected); i++ {
-			result, ok := it.Next()
-			if !ok {
-				t.Errorf("Expected element at index %d", i)
+			var got []any
+			for it.HasNext() {
+				v, ok := it.Next()
+				if !ok {
+					t.Fatalf("Next returned ok=false while HasNext was true")
+				}
+				got = append(got, v)
 			}
-			if result != expected[i] {
-				t.Errorf("Element %d = %v; want %v", i, result, expected[i])
+
+			if len(got) != tt.wantCount {
+				t.Fatalf("iterated %d elements (%v), want %d", len(got), got, tt.wantCount)
 			}
-		}
-
-		// Should return false after exhausting
-		_, ok := it.Next()
-		if ok {
-			t.Error("Expected false after exhaustion")
-		}
-	})
-
-	t.Run("object values", func(t *testing.T) {
-		data := map[string]any{"a": 1, "b": 2}
-		it := NewIterator(data)
-
-		count := 0
-		for it.HasNext() {
-			_, ok := it.Next()
-			if !ok {
-				t.Error("Expected valid element")
+			if tt.want != nil {
+				for i := range tt.want {
+					if got[i] != tt.want[i] {
+						t.Errorf("element %d = %v, want %v", i, got[i], tt.want[i])
+					}
+				}
 			}
-			count++
-		}
 
-		if count != 2 {
-			t.Errorf("Expected 2 iterations, got %d", count)
-		}
-	})
+			// Exhaustion contract: one past the end, both signals agree.
+			if it.HasNext() {
+				t.Error("HasNext after exhaustion should be false")
+			}
+			if _, ok := it.Next(); ok {
+				t.Error("Next after exhaustion should return ok=false")
+			}
+		})
+	}
 }
 
 // TestNewIterableValue tests creating IterableValue from different data types (internal)
 func TestNewIterableValue(t *testing.T) {
 	tests := []struct {
-		name  string
-		data  any
-		valid bool
+		name string
+		data any
 	}{
-		{
-			name:  "from map",
-			data:  map[string]any{"name": "Alice"},
-			valid: true,
-		},
-		{
-			name:  "from array",
-			data:  []any{1, 2, 3},
-			valid: true,
-		},
-		{
-			name:  "from string",
-			data:  "hello",
-			valid: true,
-		},
-		{
-			name:  "from nil",
-			data:  nil,
-			valid: true,
-		},
-		{
-			name:  "from int",
-			data:  42,
-			valid: true,
-		},
+		{"from map", map[string]any{"name": "Alice"}},
+		{"from array", []any{1, 2, 3}},
+		{"from string", "hello"},
+		{"from nil", nil},
+		{"from int", 42},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			iv := newIterableValue(tt.data)
 			if iv == nil {
-				t.Error("Expected non-nil IterableValue")
+				t.Fatal("Expected non-nil IterableValue")
 			}
-			// Just verify the data was set; equality checks fail for maps
-			if tt.valid && iv.data == nil && tt.data != nil {
-				t.Error("Expected data to be set")
+			// newIterableValue must wrap exactly the caller's data (identity,
+			// not a copy): every reader method navigates this reference.
+			// Containers compare by header pointer (a plain != panics on
+			// map/slice dynamic types); scalars compare by value.
+			if !wrapsSameData(iv.data, tt.data) {
+				t.Errorf("iv.data = %v, want the identical %v value", iv.data, tt.data)
 			}
 		})
 	}
 }
 
-// TestSafeTypeAssert tests SafeTypeAssert function
-func TestSafeTypeAssert(t *testing.T) {
-	tests := []struct {
-		name          string
-		input         any
-		targetType    string
-		shouldSucceed bool
-		validate      func(t *testing.T, result any)
-	}{
-		{
-			name:          "same type int",
-			input:         42,
-			targetType:    "int",
-			shouldSucceed: true,
-			validate: func(t *testing.T, result any) {
-				if result.(int) != 42 {
-					t.Errorf("Expected 42, got %v", result)
-				}
-			},
-		},
-		{
-			name:          "same type string",
-			input:         "hello",
-			targetType:    "string",
-			shouldSucceed: true,
-			validate: func(t *testing.T, result any) {
-				if result.(string) != "hello" {
-					t.Errorf("Expected 'hello', got %v", result)
-				}
-			},
-		},
-		{
-			name:          "nil value",
-			input:         nil,
-			targetType:    "string",
-			shouldSucceed: false,
-		},
-		{
-			name:          "int to float64 (convertible)",
-			input:         42,
-			targetType:    "float64",
-			shouldSucceed: true,
-			validate: func(t *testing.T, result any) {
-				if result.(float64) != 42.0 {
-					t.Errorf("Expected 42.0, got %v", result)
-				}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			switch tt.targetType {
-			case "int":
-				result, ok := safeTypeAssert[int](tt.input)
-				if ok != tt.shouldSucceed {
-					t.Errorf("safeTypeAssert[int](%v) success = %v; want %v", tt.input, ok, tt.shouldSucceed)
-				}
-				if tt.validate != nil {
-					tt.validate(t, result)
-				}
-			case "string":
-				result, ok := safeTypeAssert[string](tt.input)
-				if ok != tt.shouldSucceed {
-					t.Errorf("safeTypeAssert[string](%v) success = %v; want %v", tt.input, ok, tt.shouldSucceed)
-				}
-				if tt.validate != nil {
-					tt.validate(t, result)
-				}
-			case "float64":
-				result, ok := safeTypeAssert[float64](tt.input)
-				if ok != tt.shouldSucceed {
-					t.Errorf("safeTypeAssert[float64](%v) success = %v; want %v", tt.input, ok, tt.shouldSucceed)
-				}
-				if tt.validate != nil {
-					tt.validate(t, result)
-				}
-			}
-		})
+// wrapsSameData reports whether got is the same reference as want for
+// container data (map/slice header identity) and the same value for scalars.
+func wrapsSameData(got, want any) bool {
+	switch w := want.(type) {
+	case map[string]any:
+		g, ok := got.(map[string]any)
+		return ok && reflect.ValueOf(g).Pointer() == reflect.ValueOf(w).Pointer()
+	case []any:
+		g, ok := got.([]any)
+		return ok && reflect.ValueOf(g).Pointer() == reflect.ValueOf(w).Pointer()
+	default:
+		return got == want // strings, numbers, bools, nil are comparable
 	}
 }
 
@@ -1060,6 +727,36 @@ func TestIterableValueForeachNested(t *testing.T) {
 			t.Fatalf("expected 0 iterations for invalid path, got %d", count)
 		}
 	})
+
+	// Boundary rows (absorbing the removed TestIterableValue_ForeachNestedWithPath):
+	// navigateToPathSimple only descends maps by word segments, so a path that
+	// resolves to a scalar yields no callbacks, and bracket syntax ("users[0]")
+	// is a literal-key miss that also yields no callbacks.
+	t.Run("path resolving to a scalar yields no callbacks", func(t *testing.T) {
+		iv := newIterableValue(map[string]any{"users": []any{map[string]any{"name": "Alice"}}})
+
+		count := 0
+		iv.ForeachNested("users.0.name", func(key any, item *IterableValue) {
+			count++
+		})
+		if count != 0 {
+			t.Errorf("scalar-resolved path: got %d callbacks, want 0 (only arrays/maps are walked)", count)
+		}
+	})
+
+	t.Run("array-index path is not supported yields no callbacks", func(t *testing.T) {
+		iv := newIterableValue(map[string]any{
+			"users": []any{map[string]any{"name": "Alice"}, map[string]any{"name": "Bob"}},
+		})
+
+		count := 0
+		iv.ForeachNested("users[0]", func(key any, item *IterableValue) {
+			count++
+		})
+		if count != 0 {
+			t.Errorf("bracket path: got %d callbacks, want 0 (navigateToPathSimple has no bracket syntax)", count)
+		}
+	})
 }
 
 // TestIterableValueWithDefaultComplexPath tests *WithDefault methods with complex paths
@@ -1119,209 +816,147 @@ func TestIterableValueWithDefaultComplexPath(t *testing.T) {
 }
 
 // ============================================================================
-// Additional coverage tests for low-coverage functions
+// Foreach WRAPPER MATRIX
 // ============================================================================
 
-// TestForeachWithError tests the package-level ForeachWithError function.
-func TestForeachWithError(t *testing.T) {
+// foreachWrapper identifies which package-level Foreach wrapper a matrix row
+// exercises.
+type foreachWrapper int
+
+const (
+	foreachWithErrorWrapper foreachWrapper = iota
+	foreachNestedWithErrorWrapper
+	foreachWithPathIteratorWrapper
+	foreachWithPathControlWrapper
+)
+
+// TestForeachWrappers consolidates the four former wrapper tests
+// (TestForeachWithError, TestForeachNestedWithErrorCoverage,
+// TestForeachWithPathAndIterator, TestForeachWithPathAndControl) into one
+// control/error matrix. One runner selects the wrapper by row; the shared
+// callback shape records invocations, paths and keys, and applies the row's
+// error/break/continue policy.
+//
+// Pinned split (see Processor.ForeachWithError's godoc): the Error-variant
+// wrappers silently no-op on a scalar root while the Path* variants report
+// ErrTypeMismatch ("value is not iterable") — row
+// "PathControl/non-iterable scalar errors".
+func TestForeachWrappers(t *testing.T) {
 	tests := []struct {
 		name        string
 		jsonStr     string
 		path        string
+		wrapper     foreachWrapper
 		expectErr   bool
-		callbackErr bool
+		callbackErr bool // return a plain error once count exceeds 1
+		breakAfter  int  // return IteratorBreak once count reaches this (0 = never)
+		useContinue bool // return IteratorContinue instead of IteratorNormal
+		wantCount   int  // expected callback invocations (0 = don't check)
+		wantPaths   []string
+		wantKeys    []string
 	}{
-		{
-			name:      "successful iteration over array",
-			jsonStr:   `{"items":[1,2,3]}`,
-			path:      "items",
-			expectErr: false,
-		},
-		{
-			name:        "error propagation from callback",
-			jsonStr:     `{"items":[10,20,30]}`,
-			path:        "items",
-			expectErr:   true,
-			callbackErr: true,
-		},
-		{
-			name:      "invalid JSON returns error",
-			jsonStr:   "{invalid}",
-			path:      ".",
-			expectErr: true,
-		},
-		{
-			name:      "invalid path returns error",
-			jsonStr:   `{"items":[1,2,3]}`,
-			path:      "nonexistent",
-			expectErr: true,
-		},
+		// ForeachWithError: error-returning callback over a resolved path.
+		{"WithError/successful array iteration", `{"items":[1,2,3]}`, "items", foreachWithErrorWrapper, false, false, 0, false, 3, nil, nil},
+		{"WithError/callback error propagates", `{"items":[10,20,30]}`, "items", foreachWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"WithError/invalid JSON errors", `{invalid}`, ".", foreachWithErrorWrapper, true, false, 0, false, 0, nil, nil},
+		{"WithError/invalid path errors", `{"items":[1,2,3]}`, "nonexistent", foreachWithErrorWrapper, true, false, 0, false, 0, nil, nil},
+		// ForeachNestedWithError: recursive walk of the whole document.
+		{"NestedWithError/recursive count", `{"a":1,"b":{"c":2}}`, "", foreachNestedWithErrorWrapper, false, false, 0, false, 3, nil, nil},
+		{"NestedWithError/callback error propagates", `{"items":[1,2,3]}`, "", foreachNestedWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"NestedWithError/flat object", `{"x":10,"y":20}`, "", foreachNestedWithErrorWrapper, false, false, 0, false, 2, nil, nil},
+		{"NestedWithError/invalid JSON errors", "bad json", "", foreachNestedWithErrorWrapper, true, false, 0, false, 0, nil, nil},
+		// ForeachWithPathAndIterator: currentPath tracking + break control.
+		{"PathIterator/path tracking over array", `{"items":[{"id":1},{"id":2},{"id":3}]}`, "items", foreachWithPathIteratorWrapper, false, false, 0, false, 3, []string{"[0]", "[1]", "[2]"}, nil},
+		{"PathIterator/break stops iteration", `{"items":[10,20,30,40,50]}`, "items", foreachWithPathIteratorWrapper, false, false, 1, false, 1, []string{"[0]"}, nil},
+		// ForeachWithPathAndControl: break/continue over raw values.
+		{"PathControl/break after first returns nil error", `{"items":[1,2,3,4,5]}`, "items", foreachWithPathControlWrapper, false, false, 1, false, 1, nil, nil},
+		{"PathControl/continue visits all", `{"items":[10,20,30]}`, "items", foreachWithPathControlWrapper, false, false, 0, true, 3, nil, nil},
+		{"PathControl/non-iterable scalar errors", `{"value":42}`, "value", foreachWithPathControlWrapper, true, false, 0, false, 0, nil, nil},
+		{"PathControl/object keys in sorted order", `{"data":{"b":2,"a":1,"c":3}}`, "data", foreachWithPathControlWrapper, false, false, 0, false, 3, nil, []string{"a", "b", "c"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var collected []any
-			callCount := 0
-			err := ForeachWithError(tt.jsonStr, tt.path, func(key any, item *IterableValue) error {
-				callCount++
-				if tt.callbackErr && callCount > 1 {
-					return fmt.Errorf("callback error at item %d", callCount)
-				}
-				collected = append(collected, item.GetData())
-				return nil
-			})
+			var (
+				paths []string
+				keys  []string
+				count int
+				err   error
+			)
+
+			switch tt.wrapper {
+			case foreachWithErrorWrapper:
+				err = ForeachWithError(tt.jsonStr, tt.path, func(key any, item *IterableValue) error {
+					count++
+					if tt.callbackErr && count > 1 {
+						return fmt.Errorf("callback error at item %d", count)
+					}
+					return nil
+				})
+			case foreachNestedWithErrorWrapper:
+				err = ForeachNestedWithError(tt.jsonStr, func(key any, item *IterableValue) error {
+					count++
+					if tt.callbackErr {
+						return fmt.Errorf("nested callback error")
+					}
+					return nil
+				})
+			case foreachWithPathIteratorWrapper:
+				err = ForeachWithPathAndIterator(tt.jsonStr, tt.path, func(key any, item *IterableValue, currentPath string) IteratorControl {
+					count++
+					paths = append(paths, currentPath)
+					if tt.breakAfter > 0 && count >= tt.breakAfter {
+						return IteratorBreak
+					}
+					return IteratorNormal
+				})
+			case foreachWithPathControlWrapper:
+				err = ForeachWithPathAndControl(tt.jsonStr, tt.path, func(key any, value any) IteratorControl {
+					count++
+					if k, ok := key.(string); ok {
+						keys = append(keys, k)
+					}
+					if tt.breakAfter > 0 && count >= tt.breakAfter {
+						return IteratorBreak
+					}
+					if tt.useContinue {
+						return IteratorContinue
+					}
+					return IteratorNormal
+				})
+			}
 
 			if tt.expectErr {
 				if err == nil {
 					t.Error("expected error, got nil")
 				}
-			} else {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-				if len(collected) != 3 {
-					t.Errorf("collected %d items, want 3", len(collected))
-				}
+				return
 			}
-		})
-	}
-}
-
-// TestForeachNestedWithErrorCoverage tests the package-level ForeachNestedWithError function.
-func TestForeachNestedWithErrorCoverage(t *testing.T) {
-	tests := []struct {
-		name        string
-		jsonStr     string
-		expectCount int
-		expectErr   bool
-		callbackErr bool
-	}{
-		{
-			name:        "successful nested iteration",
-			jsonStr:     `{"a":1,"b":{"c":2}}`,
-			expectCount: 3,
-			expectErr:   false,
-		},
-		{
-			name:        "error propagation from callback",
-			jsonStr:     `{"items":[1,2,3]}`,
-			expectCount: 1,
-			expectErr:   true,
-			callbackErr: true,
-		},
-		{
-			name:        "flat object iteration",
-			jsonStr:     `{"x":10,"y":20}`,
-			expectCount: 2,
-			expectErr:   false,
-		},
-		{
-			name:      "invalid JSON returns error",
-			jsonStr:   "bad json",
-			expectErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			count := 0
-			err := ForeachNestedWithError(tt.jsonStr, func(key any, item *IterableValue) error {
-				count++
-				if tt.callbackErr {
-					return fmt.Errorf("nested callback error")
-				}
-				return nil
-			})
-
-			if tt.expectErr {
-				if err == nil {
-					t.Error("expected error, got nil")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-				if tt.expectCount > 0 && count != tt.expectCount {
-					t.Errorf("callback called %d times, want %d", count, tt.expectCount)
-				}
-			}
-		})
-	}
-}
-
-// TestForeachWithPathAndIterator tests the package-level ForeachWithPathAndIterator function.
-func TestForeachWithPathAndIterator(t *testing.T) {
-	tests := []struct {
-		name        string
-		jsonStr     string
-		path        string
-		expectPaths []string
-		breakEarly  bool
-	}{
-		{
-			name:        "path tracking over array",
-			jsonStr:     `{"items":[{"id":1},{"id":2},{"id":3}]}`,
-			path:        "items",
-			expectPaths: []string{"[0]", "[1]", "[2]"},
-		},
-		{
-			name:        "break control stops iteration",
-			jsonStr:     `{"items":[10,20,30,40,50]}`,
-			path:        "items",
-			expectPaths: []string{"[0]"},
-			breakEarly:  true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var paths []string
-			err := ForeachWithPathAndIterator(tt.jsonStr, tt.path, func(key any, item *IterableValue, currentPath string) IteratorControl {
-				paths = append(paths, currentPath)
-				if tt.breakEarly {
-					return IteratorBreak
-				}
-				return IteratorNormal
-			})
-
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Fatalf("unexpected error: %v", err)
 			}
-
-			if len(paths) != len(tt.expectPaths) {
-				t.Errorf("got %d paths %v, want %d paths %v", len(paths), paths, len(tt.expectPaths), tt.expectPaths)
+			if tt.wantCount > 0 && count != tt.wantCount {
+				t.Errorf("callback called %d times, want %d", count, tt.wantCount)
+			}
+			if tt.wantPaths != nil {
+				if strings.Join(paths, ",") != strings.Join(tt.wantPaths, ",") {
+					t.Errorf("paths = %v, want %v", paths, tt.wantPaths)
+				}
+			}
+			if tt.wantKeys != nil {
+				if strings.Join(keys, ",") != strings.Join(tt.wantKeys, ",") {
+					t.Errorf("keys = %v, want %v (sorted order)", keys, tt.wantKeys)
+				}
 			}
 		})
 	}
 }
 
-// TestParallelIteratorCloseCoverage covers Close before and after processing.
-func TestParallelIteratorCloseCoverage(t *testing.T) {
-	t.Run("close without processing", func(t *testing.T) {
-		data := []any{1, 2, 3}
-		it := NewParallelIterator(data)
-		it.Close()
-	})
+// TestParallelIteratorCloseCoverage was removed in the FIX-001 test
+// consolidation: lifecycle_test.go's TestParallelIteratorClose survives and
+// now asserts the zero-delivery-after-Close contract as well.
 
-	t.Run("close after processing", func(t *testing.T) {
-		data := []any{1, 2, 3}
-		it := NewParallelIterator(data)
-		err := it.ForEach(func(i int, v any) error {
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ForEach error: %v", err)
-		}
-		it.Close()
-	})
-
-	t.Run("double close does not panic", func(t *testing.T) {
-		data := []any{1, 2}
-		it := NewParallelIterator(data)
-		it.Close()
-		it.Close()
-	})
-}
+// TestStreamIteratorSingleValue tests StreamIterator.Next with non-array input.
 
 // TestStreamIteratorSingleValue tests StreamIterator.Next with non-array input.
 func TestStreamIteratorSingleValue(t *testing.T) {
@@ -1361,7 +996,7 @@ func TestStreamIteratorSingleValue(t *testing.T) {
 			}
 
 			val := it.Value()
-			if !compareValues(val, tt.expectVal) {
+			if !equalValues(val, tt.expectVal) {
 				t.Errorf("Value() = %v (%T), want %v (%T)", val, val, tt.expectVal, tt.expectVal)
 			}
 
@@ -1438,7 +1073,7 @@ func TestGetBoolWithDefault(t *testing.T) {
 	}
 
 	// Dotted-path missing/existing rows are covered by
-	// TestIterableValueWithDefaultComplexPath's GetBoolWithDefault subtest.
+	// TestIterableValueTypedGetters's GetBoolWithDefault rows.
 }
 
 // TestForeachWithPathAndControl tests break and continue control flow.
@@ -1618,6 +1253,21 @@ func TestParallelIteratorForEach(t *testing.T) {
 	})
 }
 
+// TestD002R4_ParallelIteratorMapNoMutex pins the Map mutex removal (moved
+// from regression_test.go in the FIX-001 consolidation): distinct-index
+// writes are safe without a mutex; the result must be complete and ordered.
+func TestD002R4_ParallelIteratorMapNoMutex(t *testing.T) {
+	it := NewParallelIterator([]any{1, 2, 3, 4, 5})
+	defer it.Close()
+	res, err := it.Map(func(i int, v any) (any, error) { return i * 2, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 5 || res[0] != 0 || res[4] != 8 {
+		t.Errorf("Map result = %v, want [0 2 4 6 8]", res)
+	}
+}
+
 func TestParallelIteratorMap(t *testing.T) {
 	t.Run("MultiplyByTwo", func(t *testing.T) {
 		data := []any{float64(1), float64(2), float64(3), float64(4), float64(5)}
@@ -1788,6 +1438,51 @@ func TestParallelIteratorPanicRecovery(t *testing.T) {
 	})
 }
 
+// TestParallelIteratorBatchErrorAndEmpty pins the plain (non-panic) callback
+// error propagation of ForEachBatch — the panic path is covered by
+// TestParallelIteratorPanicRecovery above — and Map/Filter on empty data
+// (zero workers short-circuit to a nil error and an empty result).
+func TestParallelIteratorBatchErrorAndEmpty(t *testing.T) {
+	t.Run("ForEachBatch propagates callback error", func(t *testing.T) {
+		iter := NewParallelIterator([]any{1, 2, 3})
+		defer iter.Close()
+
+		testErr := errors.New("batch callback error")
+		err := iter.ForEachBatch(2, func(batchIdx int, batch []any) error {
+			if batchIdx == 0 {
+				return testErr
+			}
+			return nil
+		})
+		if !errors.Is(err, testErr) {
+			t.Errorf("ForEachBatch should propagate the callback error, got %v", err)
+		}
+	})
+
+	t.Run("Map on empty data returns empty result", func(t *testing.T) {
+		iter := NewParallelIterator([]any{})
+		defer iter.Close()
+
+		result, err := iter.Map(func(idx int, val any) (any, error) { return val, nil })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result) != 0 {
+			t.Errorf("Map on empty data = %v, want empty result", result)
+		}
+	})
+
+	t.Run("Filter on empty data returns empty result", func(t *testing.T) {
+		iter := NewParallelIterator([]any{})
+		defer iter.Close()
+
+		result := iter.Filter(func(idx int, val any) bool { return true })
+		if len(result) != 0 {
+			t.Errorf("Filter on empty data = %v, want empty result", result)
+		}
+	})
+}
+
 // ============================================================================
 // StreamIterator / StreamObjectIterator / BatchIterator TESTS
 // (merged from stream_iterator_test.go)
@@ -1897,6 +1592,46 @@ func TestStreamIterator(t *testing.T) {
 		}
 		if count != n {
 			t.Errorf("expected %d elements, got %d", n, count)
+		}
+	})
+}
+
+// TestStreamIteratorMalformedInput pins StreamIterator behavior on truncated
+// and trailing-garbage array streams (stdlib decoder semantics): truncation
+// mid-stream surfaces as an error on the NEXT call AFTER the already-valid
+// elements were delivered (partial delivery, then Err() != nil), while garbage
+// after the closing bracket is never read — iteration ends cleanly with
+// Err() == nil, so trailing garbage is NOT detected by this iterator.
+func TestStreamIteratorMalformedInput(t *testing.T) {
+	t.Run("truncated after valid elements delivers them then errors", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(`[1,2,`))
+
+		var got []any
+		for iter.Next() {
+			got = append(got, iter.Value())
+		}
+
+		if !equalValues(got, []any{float64(1), float64(2)}) {
+			t.Errorf("delivered %v, want [1 2] before the error surfaced", got)
+		}
+		if err := iter.Err(); err == nil {
+			t.Error("expected Err() to report the mid-stream truncation, got nil")
+		}
+	})
+
+	t.Run("trailing garbage after closing bracket is not detected", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(`[1,2] x`))
+
+		var got []any
+		for iter.Next() {
+			got = append(got, iter.Value())
+		}
+
+		if !equalValues(got, []any{float64(1), float64(2)}) {
+			t.Errorf("delivered %v, want [1 2]", got)
+		}
+		if err := iter.Err(); err != nil {
+			t.Errorf("trailing garbage after the closing bracket is unread: want Err() nil, got %v", err)
 		}
 	})
 }
@@ -2114,34 +1849,8 @@ func TestBatchIterator(t *testing.T) {
 		}
 	})
 
-	t.Run("TotalBatches", func(t *testing.T) {
-		tests := []struct {
-			name      string
-			dataLen   int
-			batchSize int
-			expected  int
-		}{
-			{"exact_multiple", 6, 3, 2},
-			{"non_multiple", 7, 3, 3},
-			{"single_batch", 3, 5, 1},
-			{"empty", 0, 3, 0},
-			{"one_item", 1, 5, 1},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				data := make([]any, tt.dataLen)
-				cfg := DefaultConfig()
-				cfg.MaxBatchSize = tt.batchSize
-				iter := NewBatchIterator(data, cfg)
-
-				total := iter.TotalBatches()
-				if total != tt.expected {
-					t.Errorf("TotalBatches() = %d, want %d", total, tt.expected)
-				}
-			})
-		}
-	})
+	// TotalBatches rows moved to TestBatchIterator_TotalBatches (FIX-001
+	// consolidation with TestBatchIterator_TotalBatchesEdges).
 
 	t.Run("CurrentIndexAndRemaining", func(t *testing.T) {
 		data := []any{1, 2, 3, 4, 5}
@@ -2291,6 +2000,73 @@ func TestForeachReturn(t *testing.T) {
 	} else if !errors.Is(err, ErrInvalidJSON) {
 		t.Errorf("ForeachReturn on invalid JSON should wrap ErrInvalidJSON, got %v", err)
 	}
+
+	// Input-shape rows: the wrapper iterates whatever the root is — array
+	// elements with their integer indices, and scalars/empty objects with zero
+	// callbacks — and re-marshals the untouched root.
+	t.Run("root array yields indexed elements", func(t *testing.T) {
+		var keys []int
+		result, err := ForeachReturn(`[1,2,3]`, func(key any, item *IterableValue) {
+			k, ok := key.(int)
+			if !ok {
+				t.Errorf("array key = %v (%T), want int index", key, key)
+			}
+			keys = append(keys, k)
+		})
+		if err != nil {
+			t.Fatalf("ForeachReturn error: %v", err)
+		}
+		if !equalValues(keys, []int{0, 1, 2}) {
+			t.Errorf("keys = %v, want [0 1 2]", keys)
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(result), &parsed); err != nil {
+			t.Fatalf("result is not valid JSON: %v (%s)", err, result)
+		}
+		if !equalValues(parsed, []any{float64(1), float64(2), float64(3)}) {
+			t.Errorf("result = %s, want the original array", result)
+		}
+	})
+
+	t.Run("root scalar yields zero callbacks", func(t *testing.T) {
+		count := 0
+		result, err := ForeachReturn(`42`, func(key any, item *IterableValue) {
+			count++
+		})
+		if err != nil {
+			t.Fatalf("ForeachReturn error: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("scalar root: got %d callbacks, want 0", count)
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(result), &parsed); err != nil {
+			t.Fatalf("result is not valid JSON: %v (%s)", err, result)
+		}
+		if !equalValues(parsed, float64(42)) {
+			t.Errorf("result = %s, want 42", result)
+		}
+	})
+
+	t.Run("empty object yields zero callbacks and empty result", func(t *testing.T) {
+		count := 0
+		result, err := ForeachReturn(`{}`, func(key any, item *IterableValue) {
+			count++
+		})
+		if err != nil {
+			t.Fatalf("ForeachReturn error: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("empty object: got %d callbacks, want 0", count)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(result), &parsed); err != nil {
+			t.Fatalf("result is not valid JSON: %v (%s)", err, result)
+		}
+		if len(parsed) != 0 {
+			t.Errorf("result = %s, want {}", result)
+		}
+	})
 }
 
 // TestIterableValueReleaseDoubleGuard covers Release's double-put guard: a
@@ -2306,55 +2082,44 @@ func TestIterableValueReleaseDoubleGuard(t *testing.T) {
 	iv2.Release()
 }
 
-// safeTypeAssert is a test-only helper moved out of iterator.go (AD-002
-// minor: zero production callers — unifiedTypeConversion is the live
-// conversion path). Mirrors the deleted production version verbatim.
-func safeTypeAssert[T any](value any) (T, bool) {
-	var zero T
-
-	if value == nil {
-		return zero, false
-	}
-
-	if result, ok := value.(T); ok {
-		return result, true
-	}
-
-	val := reflect.ValueOf(value)
-	targetType := reflect.TypeOf(zero)
-
-	if targetType != nil && val.Type().ConvertibleTo(targetType) {
-		converted := val.Convert(targetType)
-		if result, ok := converted.Interface().(T); ok {
-			return result, true
-		}
-	}
-
-	return zero, false
-}
-
-// TestBatchIterator_TotalBatchesEdges covers TotalBatches' division and
-// degenerate rows. NewBatchIterator clamps non-positive sizes to 100, so the
-// <=0 branch is reachable only via in-package construction.
-func TestBatchIterator_TotalBatchesEdges(t *testing.T) {
-	data := []any{1, 2, 3, 4, 5}
-
-	cases := []struct {
+// TestBatchIterator_TotalBatches merges the NewBatchIterator-level table with
+// the former in-package TestBatchIterator_TotalBatchesEdges degenerate rows:
+// TotalBatches is ceiling division of data length by batch size, and 0 for a
+// non-positive size. NewBatchIterator clamps non-positive sizes to 100, so the
+// <=0 branch is reachable only via in-package construction (direct=true).
+func TestBatchIterator_TotalBatches(t *testing.T) {
+	tests := []struct {
 		name      string
+		dataLen   int
 		batchSize int
+		direct    bool // construct BatchIterator directly, bypassing NewBatchIterator's clamp
 		want      int
 	}{
-		{"zero batch size", 0, 0},
-		{"negative batch size", -3, 0},
-		{"exact division", 5, 1},
-		{"ragged tail", 2, 3},
-		{"batch larger than data", 10, 1},
+		{"exact multiple", 6, 3, false, 2},
+		{"non multiple ragged tail", 7, 3, false, 3},
+		{"single batch", 3, 5, false, 1},
+		{"empty data", 0, 3, false, 0},
+		{"one item", 1, 5, false, 1},
+		{"zero batch size", 5, 0, true, 0},
+		{"negative batch size", 5, -3, true, 0},
+		{"exact division", 5, 5, true, 1},
+		{"ragged tail direct", 5, 2, true, 3},
+		{"batch larger than data", 5, 10, true, 1},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			it := &BatchIterator{data: data, batchSize: tc.batchSize}
-			if got := it.TotalBatches(); got != tc.want {
-				t.Errorf("TotalBatches(batchSize=%d) = %d, want %d", tc.batchSize, got, tc.want)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := make([]any, tt.dataLen)
+			var it *BatchIterator
+			if tt.direct {
+				it = &BatchIterator{data: data, batchSize: tt.batchSize}
+			} else {
+				cfg := DefaultConfig()
+				cfg.MaxBatchSize = tt.batchSize
+				it = NewBatchIterator(data, cfg)
+			}
+			if got := it.TotalBatches(); got != tt.want {
+				t.Errorf("TotalBatches(len=%d, size=%d) = %d, want %d", tt.dataLen, tt.batchSize, got, tt.want)
 			}
 		})
 	}

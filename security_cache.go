@@ -17,10 +17,12 @@ import (
 // conflates "release cache" with validator shutdown.
 // ============================================================================
 
-// validationCacheEntry holds a cache entry with access time for LRU eviction
+// validationCacheEntry holds a cache entry with access time for eviction.
 // SECURITY FIX: Track access time for better cache management
+// Entry existence IS the success marker: store() runs only after a fully
+// successful validation (rejections are never cached), so no `validated` flag
+// is needed — R6 removed the vestigial always-true field.
 type validationCacheEntry struct {
-	validated  bool
 	lastAccess int64  // Unix timestamp for LRU eviction
 	input      string // exact validated input; compared on hit to defeat hash collisions
 	// generation snapshots globalPatternGeneration at validation time. The
@@ -74,7 +76,8 @@ const (
 
 // validationCache caches successful validation results, keyed by document
 // length + FNV-1a hash, with exact-input collision defense, a pinned-bytes
-// budget, and LRU eviction.
+// budget, and oldest-first (FIFO-flavored) eviction — lookups do not refresh
+// lastAccess (RACE-FIX), so eviction orders by insertion, not use.
 //
 // NIL SAFETY: every method is safe on a nil *validationCache — lookup reports
 // a miss and store/disable are no-ops. A validator that never caches (or a
@@ -114,7 +117,7 @@ func (vc *validationCache) disable() {
 
 // lookup reports whether jsonStr was previously validated successfully under
 // cacheKey. The key is computed (or shared from Get's prehash, P-001) by the
-// caller. RACE-FIX: access time is not updated under the read lock; the LRU
+// caller. RACE-FIX: access time is not updated under the read lock; the eviction
 // still works with occasional access-time updates during store.
 // Nil-cache safe (reports a miss).
 func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
@@ -133,30 +136,42 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	// The access time will be updated when the entry is re-validated or during eviction
 	vc.mu.RUnlock()
 
-	if !cached || !entry.validated {
+	if !cached {
+		return false
+	}
+	// SECURITY: the cache key is a non-cryptographic FNV hash pair and is therefore
+	// collision-constructible. A hash collision must NOT be trusted as "already
+	// validated" — compare the exact input before skipping any security checks.
+	if entry.input != jsonStr {
 		return false
 	}
 	// AD-002 M3: a pattern registered (or removed) after this entry was
 	// written changes what a scan must check — treat the entry as stale. The
 	// mismatch path costs one atomic load on every hit; the common
 	// no-registration case pays nothing beyond it.
-	if entry.generation != globalPatternGeneration.Load() {
-		return false
-	}
-	// SECURITY: the cache key is a non-cryptographic FNV hash pair and is therefore
-	// collision-constructible. A hash collision must NOT be trusted as "already
-	// validated" — compare the exact input before skipping any security checks.
-	return entry.input == jsonStr
+	// SSP-002: compared AFTER the exact-input match (was before). Checking the
+	// generation last shrinks the window in which a registration landing
+	// mid-hit still returns the pre-registration verdict: any add() that
+	// completes before this Load is caught on this very hit instead of the
+	// next one.
+	return entry.generation == globalPatternGeneration.Load()
 }
 
 // store marks a JSON string as successfully validated under cacheKey.
 // PERFORMANCE: accepts a pre-computed cache key to avoid double hash
 // computation for large JSON.
-// SECURITY FIX: uses LRU-style eviction at 80% capacity to prevent memory
+// SECURITY FIX: uses age-ordered eviction at 80% capacity to prevent memory
 // spikes; stores the exact validated input so lookup can reject hash
 // collisions instead of trusting a non-cryptographic FNV key as identity.
 // Nil-cache safe (no-op) — transient one-shot validators never allocate.
-func (vc *validationCache) store(cacheKey validationKey, jsonStr string) {
+//
+// generation is the pattern-generation snapshot taken BEFORE the scan that
+// produced this verdict (S4). Stamping a fresh globalPatternGeneration.Load()
+// here reopens the hole S4 closed: a registration landing between the caller's
+// post-scan check and this write (a window that spans this function's lock,
+// CAS, and eviction) would stamp the entry with a generation it was never
+// scanned under, permanently exempting the input from the new pattern.
+func (vc *validationCache) store(cacheKey validationKey, jsonStr string, generation uint64) {
 	// MEMORY BOUND (D-002): see validationCacheMaxInputSize. Checked before
 	// taking the lock — oversized inputs never reach the map.
 	if len(jsonStr) > validationCacheMaxInputSize {
@@ -187,7 +202,7 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string) {
 	// (see validationCacheBytesBudget, P-003).
 	const cacheHighWatermark = securityCacheHighWatermark
 	if len(vc.entries) >= cacheHighWatermark || vc.cachedBytes+len(jsonStr) > validationCacheBytesBudget {
-		vc.evictLRU()
+		vc.evictLRU(len(jsonStr))
 	}
 
 	// A replacement (hash collision storing a different input, or re-caching
@@ -198,10 +213,9 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string) {
 	}
 	vc.cachedBytes += len(jsonStr)
 	vc.entries[cacheKey] = &validationCacheEntry{
-		validated:  true,
 		lastAccess: time.Now().Unix(),
 		input:      jsonStr,
-		generation: globalPatternGeneration.Load(),
+		generation: generation,
 	}
 }
 
@@ -221,7 +235,13 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string) {
 // insert; the buffer is only touched while mu (held by the caller, store) is
 // locked, so reuse is race-free. sort.Slice is replaced by the
 // reflection-free slices.SortFunc.
-func (vc *validationCache) evictLRU() {
+//
+// incomingBytes is the size of the entry store() is about to insert. R6: the
+// phase-2 stop previously tested only the pre-insert cachedBytes, so an insert
+// that triggered eviction by size could still land with pinned bytes above
+// validationCacheBytesBudget (bounded overshoot ≤ one max-size input,
+// self-correcting on the next insert — but a budget violation regardless).
+func (vc *validationCache) evictLRU(incomingBytes int) {
 	n := len(vc.entries)
 	if n == 0 {
 		return
@@ -244,9 +264,10 @@ func (vc *validationCache) evictLRU() {
 	toRemove := max(len(entries)/4, 1)
 
 	// Phase 1 removes the batch above unconditionally; phase 2 keeps removing
-	// the oldest while pinned bytes still exceed the budget.
+	// the oldest while pinned bytes (plus the incoming insert) still exceed
+	// the budget.
 	for i := 0; i < len(entries); i++ {
-		if i >= toRemove && vc.cachedBytes <= validationCacheBytesBudget {
+		if i >= toRemove && vc.cachedBytes+incomingBytes <= validationCacheBytesBudget {
 			break
 		}
 		if v, ok := vc.entries[entries[i].key]; ok {

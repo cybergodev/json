@@ -17,11 +17,6 @@ const (
 )
 
 // ----------------------------------------------------------------------------
-// STRING BUILDER POOL - For string building operations
-// PERFORMANCE: Reduces allocations in string concatenation
-// ----------------------------------------------------------------------------
-
-// ----------------------------------------------------------------------------
 // SORTED KEYS POOL - For SortedEntries' multi-key collect-and-sort path
 // ----------------------------------------------------------------------------
 

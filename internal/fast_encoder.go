@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -97,7 +98,10 @@ var needsEscapeTable = [256]bool{
 	'\\': true,
 }
 
-// Note: hexChars, StringToBytes, BufferPool are defined in encoding.go
+// Note: hexChars and StringToBytes are defined in encoding.go; the byte
+// buffer pools live in encoding.go (encoderBufferPool) and below
+// (FastBufferPool). (R6: a former note here pointed at a nonexistent
+// "BufferPool" symbol.)
 
 // ============================================================================
 // FAST JSON ENCODER
@@ -191,9 +195,27 @@ var largeEncoderPool = sync.Pool{
 	},
 }
 
-// GetEncoder retrieves an encoder from the pool
+// encoderPoolRot drives GetEncoder's round-robin across the three tiers.
+var encoderPoolRot atomic.Uint32
+
+// GetEncoder retrieves an encoder from the pool.
+// AD-002 P2: rotate across ALL three tiers — PutEncoder routes buffers grown
+// past their tier into medium/large, whose only former exit was
+// GetEncoderWithSize (no production caller), so grown encoders accumulated
+// there unreusable while every GetEncoder allocated a fresh 512B object.
+// Rotation drains every tier; checkout-side resetState makes cross-tier
+// reuse safe (depth/cap state never crosses pool boundaries), and buffers
+// grow to need on demand regardless of which tier an encoder came from.
 func GetEncoder() *FastEncoder {
-	e := encoderPool.Get().(*FastEncoder)
+	var e *FastEncoder
+	switch encoderPoolRot.Add(1) % 3 {
+	case 0:
+		e = encoderPool.Get().(*FastEncoder)
+	case 1:
+		e = mediumEncoderPool.Get().(*FastEncoder)
+	default:
+		e = largeEncoderPool.Get().(*FastEncoder)
+	}
 	e.resetState()
 	return e
 }
@@ -201,8 +223,9 @@ func GetEncoder() *FastEncoder {
 // GetEncoderWithSize retrieves an encoder with appropriate capacity hint
 // PERFORMANCE: Use tiered pools for better memory management and reduced allocations
 //
-// NOTE (D-002/R8 M5): no production caller — every site uses GetEncoder;
-// retained for tests/future use.
+// NOTE (D-002/R8 M5): still no production caller — GetEncoder now drains all
+// three tiers itself (AD-002 P2), so grown buffers circulate regardless.
+// Retained for tests/future use.
 func GetEncoderWithSize(hint int) *FastEncoder {
 	var e *FastEncoder
 	switch {
@@ -442,8 +465,9 @@ func (e *FastEncoder) EncodeValue(v any) error {
 
 // encodeSlow uses standard library for complex types
 func (e *FastEncoder) encodeSlow(v any) error {
-	// Use stdlib marshal
-	data, err := json.Marshal(v)
+	// Use stdlib marshal (SEC-003: v may carry a panicking user marshaler —
+	// stdlib re-panics those on json/v2 toolchains; see marshalStdSafe)
+	data, err := marshalStdSafe(v)
 	if err != nil {
 		return err
 	}
@@ -544,52 +568,9 @@ func isSafeString(s string) bool {
 	return true
 }
 
-// needsEscape checks if a string needs JSON escaping (without UTF-8 validation)
-// PERFORMANCE: Uses SWAR (SIMD Within A Register) technique for batch processing
-// Note: Use isSafeString for combined escape + UTF-8 check
-//
-// NOTE (D-002/R8 M5): no production caller — isSafeString superseded it;
-// retained for tests/future use.
-func needsEscape(s string) bool {
-	n := len(s)
-	if n == 0 {
-		return false
-	}
-
-	// Process 8 bytes at a time using SWAR technique
-	for i := 0; i+8 <= n; i += 8 {
-		// Load 8 bytes
-		b0, b1, b2, b3 := s[i], s[i+1], s[i+2], s[i+3]
-		b4, b5, b6, b7 := s[i+4], s[i+5], s[i+6], s[i+7]
-
-		// Check for control characters (< 0x20) using bit manipulation
-		// A byte is a control char if (byte - 0x20) has the sign bit set
-		ctrlMask := ((b0 - 0x20) & 0x80) | ((b1 - 0x20) & 0x80) | ((b2 - 0x20) & 0x80) | ((b3 - 0x20) & 0x80) |
-			((b4 - 0x20) & 0x80) | ((b5 - 0x20) & 0x80) | ((b6 - 0x20) & 0x80) | ((b7 - 0x20) & 0x80)
-
-		// Quick check for common safe case: no control chars, no quotes, no backslashes
-		if ctrlMask != 0 ||
-			b0 == '"' || b1 == '"' || b2 == '"' || b3 == '"' ||
-			b4 == '"' || b5 == '"' || b6 == '"' || b7 == '"' ||
-			b0 == '\\' || b1 == '\\' || b2 == '\\' || b3 == '\\' ||
-			b4 == '\\' || b5 == '\\' || b6 == '\\' || b7 == '\\' {
-			// Found potential escape needed, verify with table lookup
-			if needsEscapeTable[b0] || needsEscapeTable[b1] || needsEscapeTable[b2] || needsEscapeTable[b3] ||
-				needsEscapeTable[b4] || needsEscapeTable[b5] || needsEscapeTable[b6] || needsEscapeTable[b7] {
-				return true
-			}
-		}
-	}
-
-	// Check remaining bytes (less than 8)
-	for i := n &^ 7; i < n; i++ {
-		if needsEscapeTable[s[i]] {
-			return true
-		}
-	}
-
-	return false
-}
+// needsEscape was deleted in the FIX-001 dead-code cleanup (FIX-001 item 18):
+// it had no production caller — isSafeString superseded it — and only the test
+// referenced it. Use isSafeString for combined escape + UTF-8 checks.
 
 // escapeString escapes special characters for JSON
 // PERFORMANCE: Batch copies safe segments to reduce append calls
@@ -1280,7 +1261,9 @@ func (e *FastEncoder) EncodeTime(t time.Time) error {
 		return fmt.Errorf("json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]")
 	}
 	e.buf = append(e.buf, '"')
-	e.buf = append(e.buf, t.Format(time.RFC3339Nano)...)
+	// SP-001r2: AppendFormat writes straight into e.buf — t.Format allocated
+	// a throwaway string per encoded timestamp.
+	e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
 	e.buf = append(e.buf, '"')
 	return nil
 }
@@ -1467,37 +1450,9 @@ func FastParseInt(b []byte) (int64, error) {
 	return n, nil
 }
 
-// FastParseFloat parses a float from a byte slice
-// SECURITY: Rejects NaN and Infinity values which are invalid in standard JSON (RFC 8259)
-//
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
-func FastParseFloat(b []byte) (float64, error) {
-	// SECURITY: Fast check for invalid JSON float values
-	// NaN, Inf, +Inf, -Inf are not valid JSON numbers per RFC 8259
-	if len(b) >= 3 {
-		// Check first 3 characters (case-insensitive)
-		c0, c1, c2 := b[0], b[1], b[2]
-		// Check for "nan", "inf" (with optional sign)
-		if (c0 == 'N' || c0 == 'n') && (c1 == 'A' || c1 == 'a') && (c2 == 'N' || c2 == 'n') {
-			return 0, strconv.ErrSyntax
-		}
-		if (c0 == 'I' || c0 == 'i') && (c1 == 'N' || c1 == 'n') && (c2 == 'F' || c2 == 'f') {
-			return 0, strconv.ErrSyntax
-		}
-		// Check for "+inf", "-inf", "+nan", "-nan"
-		if len(b) >= 4 && (c0 == '+' || c0 == '-') {
-			c1, c2, c3 := b[1], b[2], b[3]
-			if (c1 == 'N' || c1 == 'n') && (c2 == 'A' || c2 == 'a') && (c3 == 'N' || c3 == 'n') {
-				return 0, strconv.ErrSyntax
-			}
-			if (c1 == 'I' || c1 == 'i') && (c2 == 'N' || c2 == 'n') && (c3 == 'F' || c3 == 'f') {
-				return 0, strconv.ErrSyntax
-			}
-		}
-	}
-	// Use strconv for actual parsing
-	return strconv.ParseFloat(string(b), 64)
-}
+// FastParseFloat was deleted in the FIX-001 dead-code cleanup (FIX-001 item
+// 18): it had no production or cross-package caller; NaN/Inf rejection on the
+// live parse path is handled by the JSON scanner.
 
 // ============================================================================
 // FAST MARSHAL/UNMARSHAL FUNCTIONS
@@ -1586,12 +1541,22 @@ func GetStructEncoder(t reflect.Type) []StructFieldInfo {
 
 		if jsonTag != "" {
 			parts := splitTag(jsonTag)
-			if parts[0] != "" && parts[0] != "-" {
-				name = parts[0]
-			}
-			for _, p := range parts[1:] {
-				if p == "omitempty" {
-					omitEmpty = true
+			// AD-002 P3 (deviation pin): `json:"-"` (skip the whole field in
+			// stdlib) is NOT honored here — the name falls back to f.Name and
+			// the field is encoded. Divergent from stdlib; correct this
+			// BEFORE ever wiring the struct-encoder chain (a bare "-" must
+			// skip the field; "-" with options like "-,omitempty" must not).
+			// R6: splitTag drops empty segments, so the option-only tag `","`
+			// yields a nil slice — guard the index (same fix category as the
+			// "-" deviation above: boundary of the tag grammar).
+			if len(parts) > 0 {
+				if parts[0] != "" && parts[0] != "-" {
+					name = parts[0]
+				}
+				for _, p := range parts[1:] { // parts[1:] panics on the empty slice — see guard note above
+					if p == "omitempty" {
+						omitEmpty = true
+					}
 				}
 			}
 		}
@@ -1816,14 +1781,9 @@ func splitTag(tag string) []string {
 // ============================================================================
 // ZERO-COPY STRING OPERATIONS
 // ============================================================================
-
-// IsValidUTF8 checks if a byte slice is valid UTF-8
-//
-// NOTE (D-002/R8 M5): no production caller (encoders use utf8.DecodeRune*
-// inline); retained for tests/future use.
-func IsValidUTF8(b []byte) bool {
-	return utf8.Valid(b)
-}
+// IsValidUTF8 was deleted in the FIX-001 dead-code cleanup (FIX-001 item 18):
+// it had no production caller — the encoders validate inline via
+// utf8.DecodeRune* (see escapeString).
 
 // ============================================================================
 // ADDITIONAL BUFFER POOLS FOR ENCODING

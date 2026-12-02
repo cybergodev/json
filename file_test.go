@@ -257,7 +257,47 @@ func TestMarshalToFile(t *testing.T) {
 	})
 }
 
-// TestDefaultConfigLargeFile tests that DefaultConfig has proper large file settings
+// TestPackageFileAPI pins the package-level (global-processor) entry points
+// LoadFromReader / SaveToWriter / MarshalToFile — the method-level variants
+// above do not exercise the api.go delegation wrappers.
+func TestPackageFileAPI(t *testing.T) {
+	t.Run("LoadFromReader", func(t *testing.T) {
+		loaded, err := LoadFromReader(strings.NewReader(`{"key":"value"}`))
+		if err != nil {
+			t.Fatalf("LoadFromReader failed: %v", err)
+		}
+		if !strings.Contains(loaded, `"key":"value"`) {
+			t.Errorf("LoadFromReader = %q, want it to contain key/value", loaded)
+		}
+	})
+
+	t.Run("SaveToWriter", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := SaveToWriter(&buf, map[string]interface{}{"key": "value"}, DefaultConfig()); err != nil {
+			t.Fatalf("SaveToWriter failed: %v", err)
+		}
+		if !strings.Contains(buf.String(), `"key":"value"`) {
+			t.Errorf("SaveToWriter wrote %q, want it to contain key/value", buf.String())
+		}
+	})
+
+	t.Run("MarshalToFile", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "marshal_pkg.json")
+		if err := MarshalToFile(filePath, map[string]interface{}{"key": "value"}); err != nil {
+			t.Fatalf("MarshalToFile failed: %v", err)
+		}
+		loaded, err := LoadFromFile(filePath)
+		if err != nil {
+			t.Fatalf("LoadFromFile failed: %v", err)
+		}
+		if !strings.Contains(loaded, `"key":"value"`) {
+			t.Errorf("LoadFromFile = %q, want it to contain key/value", loaded)
+		}
+	})
+}
+
+// TestDefaultConfigLargeFile tests that DefaultConfig has proper large file settings.
+// config-default guard; see also TestConfigValidation in core_test.go
 func TestDefaultConfigLargeFile(t *testing.T) {
 	config := DefaultConfig()
 
@@ -287,7 +327,9 @@ func TestNDJSONProcessor(t *testing.T) {
 {"id":2,"name":"second"}
 {"id":3,"name":"third"}
 `
-		os.WriteFile(filePath, []byte(content), 0644)
+		if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
+			t.Fatalf("Failed to write test file: %v", err)
+		}
 
 		np := NewNDJSONProcessor()
 
@@ -512,7 +554,9 @@ func TestForeachFileChunked(t *testing.T) {
 		}
 	})
 
-	t.Run("BreakInChunk", func(t *testing.T) {
+	// Renamed from "BreakInChunk": a plain error from the callback PROPAGATES
+	// (it does not break silently) — ForeachFileChunked returns it verbatim.
+	t.Run("CallbackErrorPropagates", func(t *testing.T) {
 		tempDir := t.TempDir()
 		filePath := filepath.Join(tempDir, "test.json")
 		testData := `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
@@ -536,6 +580,37 @@ func TestForeachFileChunked(t *testing.T) {
 		}
 		if batches != 2 {
 			t.Errorf("Expected 2 batches before error, got %d", batches)
+		}
+	})
+
+	// item.Break() in a chunked callback stops iteration WITHOUT an error.
+	t.Run("BreakInChunk", func(t *testing.T) {
+		tempDir := t.TempDir()
+		filePath := filepath.Join(tempDir, "test.json")
+		testData := `[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]`
+
+		err := os.WriteFile(filePath, []byte(testData), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write test file: %v", err)
+		}
+
+		seen := 0
+		err = processor.ForeachFileChunked(filePath, 2, func(chunk []*IterableValue) error {
+			seen += len(chunk)
+			for _, item := range chunk {
+				if item.GetInt("id") == 2 {
+					return item.Break()
+				}
+			}
+			return nil
+		})
+
+		if err != nil {
+			t.Errorf("item.Break() must stop chunked iteration without error, got: %v", err)
+		}
+		// Chunk 1 carries ids 1,2 — Break fires there; chunks 3-5 never run.
+		if seen != 2 {
+			t.Errorf("Expected 2 items seen before break, got %d", seen)
 		}
 	})
 
@@ -919,6 +994,365 @@ func TestFilePath_WriteValidation(t *testing.T) {
 		}
 		if err := restricted.SaveToFile(filepath.Join(allowed, "ok.json"), map[string]any{"k": 1}); err != nil {
 			t.Errorf("write inside AllowedFileDirs must succeed: %v", err)
+		}
+	})
+}
+
+// errWriter is an io.Writer that always fails, for pinning the write-error
+// paths of the file APIs.
+type errWriter struct{}
+
+func (errWriter) Write(p []byte) (int, error) { return 0, errors.New("injected write failure") }
+
+// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs
+// (FIX-001 gap fill). Each subtest documents the current contract; these are
+// disclosed behaviors, not permanent guarantees.
+func TestFileOps_BoundaryBehaviors(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("LoadFromFileOnDirectoryErrors", func(t *testing.T) {
+		// Validation passes (a directory is a legal path with size 0), but the
+		// read step fails on every platform ("is a directory" / access denied).
+		if _, err := p.LoadFromFile(t.TempDir()); err == nil {
+			t.Error("LoadFromFile on a directory path must error")
+		}
+	})
+
+	t.Run("LoadFromFileZeroByteFile", func(t *testing.T) {
+		// A 0-byte file passes validation and reads as empty content with a
+		// nil error — parsing is the caller's next step, not the loader's.
+		empty := filepath.Join(t.TempDir(), "empty.json")
+		if err := os.WriteFile(empty, nil, 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		got, err := p.LoadFromFile(empty)
+		if err != nil {
+			t.Fatalf("LoadFromFile on 0-byte file: %v", err)
+		}
+		if got != "" {
+			t.Errorf("LoadFromFile on 0-byte file = %q, want empty string", got)
+		}
+	})
+
+	t.Run("ProcessFileNonexistent", func(t *testing.T) {
+		np := NewNDJSONProcessor()
+		missing := filepath.Join(t.TempDir(), "missing.ndjson")
+		if err := np.ProcessFile(missing, func(int, map[string]interface{}) error { return nil }); err == nil {
+			t.Error("ProcessFile on a nonexistent file must error")
+		}
+	})
+
+	t.Run("NDJSONCallbackErrorAborts", func(t *testing.T) {
+		// JSONLContinueOnErr=false (the default): a callback error aborts the
+		// stream and is returned verbatim; no further lines are processed.
+		cfg := DefaultConfig()
+		cfg.JSONLContinueOnErr = false
+		np := NewNDJSONProcessor(cfg)
+
+		abort := errors.New("callback abort")
+		lines := 0
+		err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n"),
+			func(lineNum int, obj map[string]interface{}) error {
+				lines++
+				if lineNum == 2 {
+					return abort
+				}
+				return nil
+			})
+		if !errors.Is(err, abort) {
+			t.Errorf("callback error = %v, want the injected error propagated", err)
+		}
+		if lines != 2 {
+			t.Errorf("processed %d lines, want 2 (aborted on line 2)", lines)
+		}
+	})
+
+	t.Run("SaveToWriterFailingWriter", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Pretty = false
+		if err := p.SaveToWriter(errWriter{}, map[string]any{"k": 1}, cfg); err == nil {
+			t.Error("SaveToWriter with a failing writer must error")
+		}
+	})
+
+	t.Run("LoadFromReaderEmpty", func(t *testing.T) {
+		// An exhausted reader is empty content with a nil error — the reader
+		// twin of the 0-byte file case.
+		got, err := p.LoadFromReader(strings.NewReader(""))
+		if err != nil {
+			t.Fatalf("LoadFromReader on empty reader: %v", err)
+		}
+		if got != "" {
+			t.Errorf("LoadFromReader on empty reader = %q, want empty string", got)
+		}
+	})
+
+	t.Run("ForeachFileEmptyArray", func(t *testing.T) {
+		// An empty top-level array iterates zero times with a nil error.
+		path := filepath.Join(t.TempDir(), "empty_arr.json")
+		if err := os.WriteFile(path, []byte(`[]`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		iterations := 0
+		if err := p.ForeachFile(path, func(key any, item *IterableValue) error {
+			iterations++
+			return nil
+		}); err != nil {
+			t.Fatalf("ForeachFile on [] file: %v", err)
+		}
+		if iterations != 0 {
+			t.Errorf("ForeachFile on [] iterated %d times, want 0", iterations)
+		}
+	})
+}
+
+// TestPreprocessDataForEncoding pins the Save-pipeline input normalization
+// (file.go): string/[]byte JSON inputs are parsed to prevent double-encoding
+// and invalid ones surface as preprocess_data errors; other types pass
+// through untouched.
+func TestPreprocessDataForEncoding(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	parsed, err := p.preprocessDataForEncoding(`{"k":"v"}`)
+	if err != nil {
+		t.Fatalf("string input: %v", err)
+	}
+	if m, ok := parsed.(map[string]any); !ok || m["k"] != "v" {
+		t.Fatalf("string input not parsed: %T (%v)", parsed, parsed)
+	}
+
+	if _, err := p.preprocessDataForEncoding("{not json"); err == nil {
+		t.Fatal("invalid JSON string must error")
+	} else if je, ok := err.(*JsonsError); !ok || je.Op != "preprocess_data" {
+		t.Fatalf("error = %v, want JsonsError{Op: preprocess_data}", err)
+	}
+
+	parsed, err = p.preprocessDataForEncoding([]byte(`[1,2]`))
+	if err != nil {
+		t.Fatalf("bytes input: %v", err)
+	}
+	if s, ok := parsed.([]any); !ok || len(s) != 2 {
+		t.Fatalf("bytes input not parsed: %T (%v)", parsed, parsed)
+	}
+
+	if _, err := p.preprocessDataForEncoding([]byte("{bad")); err == nil {
+		t.Fatal("invalid JSON bytes must error")
+	}
+
+	passthrough := map[string]any{"k": 1}
+	got, err := p.preprocessDataForEncoding(passthrough)
+	if err != nil {
+		t.Fatalf("non-JSON input must pass through: %v", err)
+	}
+	if m, ok := got.(map[string]any); !ok || m["k"] != 1 {
+		t.Fatalf("passthrough altered input: %T (%v)", got, got)
+	}
+}
+
+// TestSaveToWriterStringInput is the end-to-end guard for the normalization
+// above: a raw JSON string must be encoded as the document, not as a quoted
+// JSON-string scalar (the double-encoding regression).
+func TestSaveToWriterStringInput(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	var buf bytes.Buffer
+	if err := p.SaveToWriter(&buf, `{"k":"v"}`, DefaultConfig()); err != nil {
+		t.Fatalf("SaveToWriter(string) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"k":"v"`) {
+		t.Fatalf("SaveToWriter(string) = %q, want the parsed document encoded", buf.String())
+	}
+}
+
+// TestLoadFromFileSizeLimit pins the read-side size cap wiring: a file larger
+// than MaxJSONSize must be rejected; the same file under the default limit
+// loads fine.
+func TestLoadFromFileSizeLimit(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	path := filepath.Join(t.TempDir(), "big.json")
+	content := `{"k":"` + strings.Repeat("a", 2048) + `"}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.MaxJSONSize = 1024
+	if _, err := p.LoadFromFile(path, cfg); err == nil {
+		t.Fatal("read above MaxJSONSize must fail")
+	}
+
+	if _, err := p.LoadFromFile(path); err != nil {
+		t.Fatalf("same file under the default limit must load: %v", err)
+	}
+}
+
+// ============================================================================
+// GAP-005 coverage batch: file API branches (file.go) the existing tables
+// skip: read size limits, allowlist enforcement, write failure arms, and the
+// path-validation helpers.
+// ============================================================================
+
+// TestFileOps_Gap pins the file read/write branches that need specific config
+// or filesystem conditions.
+func TestFileOps_Gap(t *testing.T) {
+	t.Run("readSizeLimit", func(t *testing.T) {
+		// file.go readValidatedFileOp: a file larger than the configured
+		// MaxJSONSize is rejected on load.
+		dir := t.TempDir()
+		big := filepath.Join(dir, "big.json")
+		if err := os.WriteFile(big, []byte(`{"pad":"`+strings.Repeat("x", 256)+`"}`), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 64
+		if _, err := p.LoadFromFile(big, cfg); err == nil {
+			t.Fatal("expected size-limit error")
+		}
+	})
+
+	t.Run("readerSizeLimit", func(t *testing.T) {
+		// file.go readValidatedReader: same limit for LoadFromReader.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 16
+		if _, err := p.LoadFromReader(strings.NewReader(`{"pad":"`+strings.Repeat("x", 256)+`"}`), cfg); err == nil {
+			t.Fatal("expected size-limit error")
+		}
+	})
+
+	t.Run("unmarshalFromFileMissing", func(t *testing.T) {
+		// file.go UnmarshalFromFile: read failure propagates.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		missing := filepath.Join(t.TempDir(), "missing.json")
+		if err := p.UnmarshalFromFile(missing, &map[string]any{}); err == nil {
+			t.Fatal("expected missing-file error")
+		}
+	})
+
+	t.Run("saveToWriterFails", func(t *testing.T) {
+		// file.go SaveToWriter: underlying writer failure propagates.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.SaveToWriter(errWriter{}, map[string]int{"a": 1}); err == nil {
+			t.Fatal("expected write error")
+		}
+	})
+
+	t.Run("saveToFileUnencodable", func(t *testing.T) {
+		// file.go writeFileJSON: encode failure for unsupported values.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		target := filepath.Join(t.TempDir(), "chan.json")
+		if err := p.SaveToFile(target, make(chan int)); err == nil {
+			t.Fatal("expected encode error")
+		}
+	})
+
+	t.Run("saveToFileDisallowedList", func(t *testing.T) {
+		// file.go atomicWriteFileValidated: a path outside the allowlist is
+		// rejected before any write happens.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		allowed := t.TempDir()
+		cfg := DefaultConfig()
+		cfg.AllowedFileDirs = []string{allowed}
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		if err := p.SaveToFile(outside, map[string]int{"a": 1}, cfg); err == nil {
+			t.Fatal("expected allowlist rejection")
+		}
+	})
+
+	t.Run("validatePathFileSizeArms", func(t *testing.T) {
+		// file.go validatePathFileSize: stat failure and the size bound.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		// A nil FileInfo skips both arms; a symlinked path whose target is
+		// unreachable also returns nil (documented tolerance).
+		if err := p.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, 100); err != nil {
+			t.Fatalf("nil info must skip the size check, got %v", err)
+		}
+		small := filepath.Join(t.TempDir(), "small.json")
+		if err := os.WriteFile(small, []byte(`{"a":1}`), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		info, err := os.Stat(small)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if err := p.validatePathFileSize(small, info, 3); err == nil {
+			t.Fatal("expected size-limit error")
+		}
+	})
+
+	t.Run("pathWithinDirArms", func(t *testing.T) {
+		// file.go pathWithinDir: prefix mismatch and sibling-directory
+		// (no separator) rejections.
+		if pathWithinDir(filepath.Join("c", "a", "b.txt"), filepath.Join("c", "a")) != true {
+			t.Fatal("nested path must be within dir")
+		}
+		if pathWithinDir(filepath.Join("c", "x", "b.txt"), filepath.Join("c", "a")) {
+			t.Fatal("sibling path must not be within dir")
+		}
+	})
+
+	t.Run("saveRelativePath", func(t *testing.T) {
+		// file.go createDirectoryIfNotExists: a relative path in the working
+		// directory has no directory component to create.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		base, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd: %v", err)
+		}
+		target := filepath.Join(base, "_tmp_gap_save.json")
+		defer os.Remove(target)
+		if err := p.SaveToFile("_tmp_gap_save.json", map[string]int{"a": 1}); err != nil {
+			t.Fatalf("SaveToFile relative: %v", err)
 		}
 	})
 }

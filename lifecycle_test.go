@@ -75,8 +75,10 @@ func TestFinishDeferredTeardownOnceGuard(t *testing.T) {
 }
 
 // TestSnapshotHooksLifecycle covers snapshotHooks across the nil-receiver,
-// no-hooks, hooked, and post-Close states, plus hooksForOptions merging of
-// per-call cfg.Hooks with installed hooks.
+// no-hooks, hooked, and post-Close states, hooksForOptions merging of
+// per-call cfg.Hooks with installed hooks, and — folded from
+// TestHooksClearedOnClose (FIX-001 consolidation) — the Close-time contract
+// that nils the hooks slice so hook closure references become collectable.
 func TestSnapshotHooksLifecycle(t *testing.T) {
 	var nilP *Processor
 	if nilP.snapshotHooks() != nil {
@@ -87,48 +89,57 @@ func TestSnapshotHooksLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	defer p.Close() // idempotent: the test closes explicitly below
 
 	if p.snapshotHooks() != nil {
 		t.Error("no hooks installed: snapshot must be nil")
 	}
 
-	rec := &countingHook{}
-	p.AddHook(rec)
+	// Hooks capturing a large closure: AddHook must accumulate all of them and
+	// the snapshot must see the full chain.
+	const closureHooks = 10
+	largeData := make([]byte, 1024*1024) // 1MB per closure capture
+	for i := 0; i < closureHooks; i++ {
+		p.AddHook(&testClosureHook{data: largeData})
+	}
+	p.hooksMu.Lock()
+	hookCount := len(p.hooks)
+	p.hooksMu.Unlock()
+	if hookCount != closureHooks {
+		t.Fatalf("AddHook accumulation: got %d hooks, want %d", hookCount, closureHooks)
+	}
 
 	hc := p.snapshotHooks()
-	if len(hc) != 1 {
-		t.Fatalf("snapshot len = %d, want 1", len(hc))
+	if len(hc) != closureHooks {
+		t.Fatalf("snapshot len = %d, want %d", len(hc), closureHooks)
 	}
 
 	// hooksForOptions: nil options → processor chain only.
-	if got := len(p.hooksForOptions(nil)); got != 1 {
-		t.Errorf("hooksForOptions(nil) len = %d, want 1", got)
+	if got := len(p.hooksForOptions(nil)); got != closureHooks {
+		t.Errorf("hooksForOptions(nil) len = %d, want %d", got, closureHooks)
 	}
 	// Per-call hooks are appended after processor hooks (D-002 semantics).
 	perCall := &Config{Hooks: []Hook{&HookFunc{}}}
 	merged := p.hooksForOptions(perCall)
-	if len(merged) != 2 {
-		t.Errorf("hooksForOptions(perCall) len = %d, want 2", len(merged))
+	if len(merged) != closureHooks+1 {
+		t.Errorf("hooksForOptions(perCall) len = %d, want %d", len(merged), closureHooks+1)
 	}
 
-	// Close clears hooks: snapshots become empty again.
+	// Close must nil the hooks (not just empty them): the slice header itself
+	// is the last reference to the captured 1MB buffers, so nil'ing it is what
+	// releases the closures for GC (Fix #4 / former TestHooksClearedOnClose).
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
+	}
+	p.hooksMu.Lock()
+	hooksAfter := p.hooks
+	p.hooksMu.Unlock()
+	if hooksAfter != nil {
+		t.Errorf("post-Close p.hooks must be nil (release closure references), got %d hooks", len(hooksAfter))
 	}
 	if p.snapshotHooks() != nil {
 		t.Error("post-Close snapshot must be nil")
 	}
-}
-
-// countingHook is a minimal Hook implementation for lifecycle tests.
-type countingHook struct{ calls int }
-
-func (h *countingHook) Before(HookContext) error { h.calls++; return nil }
-
-func (h *countingHook) After(ctx HookContext, result any, err error) (any, error) {
-	h.calls++
-	return result, err
 }
 
 // TestSetLoggerWiring covers both SetLogger branches (nil → default, custom →
@@ -722,46 +733,136 @@ func countGoroutines() int {
 // PROCESSOR CLOSE TESTS
 // ============================================================================
 
-// TestProcessorCloseGoroutineCleanup verifies that Processor.Close() properly
-// cleans up all goroutines including the drain goroutine
-func TestProcessorCloseGoroutineCleanup(t *testing.T) {
-	initialGoroutines := countGoroutines()
+// TestGoroutineLeakHygiene table-drives the four goroutine-hygiene tests
+// (the former TestProcessorCloseGoroutineCleanup,
+// TestParallelIteratorForEachNoLeak, TestConcurrentProcessorOperations and
+// TestEvictionGoroutinesBounded — FIX-001 consolidation): each row runs a
+// workload, lets goroutines settle, and bounds the goroutine delta via the
+// shared countGoroutines helper.
+func TestGoroutineLeakHygiene(t *testing.T) {
+	tests := []struct {
+		name      string
+		skipShort bool
+		workload  func(t *testing.T)
+		settle    time.Duration
+		tolerance int // allowed goroutine variance for test infrastructure
+	}{
+		{
+			// Processor.Close must clean up all goroutines including the drain
+			// goroutine after operations populated the semaphore.
+			name: "ProcessorCloseGoroutineCleanup",
+			workload: func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.MaxConcurrency = 10
+				processor, err := New(cfg)
+				if err != nil {
+					t.Fatalf("Failed to create processor: %v", err)
+				}
 
-	// Create a processor with concurrency limits
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 10
-	processor, err := New(cfg)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
+				var wg sync.WaitGroup
+				for i := 0; i < 5; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_, _ = processor.Get(`{"test": "value"}`, ".")
+					}()
+				}
+				wg.Wait()
+
+				if err := processor.Close(); err != nil {
+					t.Errorf("Processor.Close() returned error: %v", err)
+				}
+			},
+			settle:    100 * time.Millisecond,
+			tolerance: 2,
+		},
+		{
+			// ForEach must not leak worker goroutines even across repeated
+			// successful iterations.
+			name: "ParallelIteratorForEachNoLeak",
+			workload: func(t *testing.T) {
+				data := make([]any, 50)
+				for i := range data {
+					data[i] = i
+				}
+				for i := 0; i < 10; i++ {
+					cfg := DefaultConfig()
+					cfg.MaxConcurrency = 4
+					iterator := NewParallelIterator(data, cfg)
+					if err := iterator.ForEach(func(idx int, val any) error { return nil }); err != nil {
+						t.Errorf("ForEach returned error: %v", err)
+					}
+				}
+			},
+			settle:    100 * time.Millisecond,
+			tolerance: 2,
+		},
+		{
+			name: "ConcurrentProcessorOperations", skipShort: true,
+			workload: func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.MaxConcurrency = 10
+				cfg.EnableCache = true
+				processor, err := New(cfg)
+				if err != nil {
+					t.Fatalf("Failed to create processor: %v", err)
+				}
+
+				var wg sync.WaitGroup
+				for i := 0; i < 50; i++ {
+					wg.Add(1)
+					go func(id int) {
+						defer wg.Done()
+						for j := 0; j < 20; j++ {
+							_, _ = processor.Get(`{"test": "value"}`, ".")
+							_, _ = processor.Get(`{"nested": {"key": `+string(rune('0'+j%10))+`}}`, ".nested")
+						}
+					}(i)
+				}
+				wg.Wait()
+
+				if err := processor.Close(); err != nil {
+					t.Errorf("Processor.Close() returned error: %v", err)
+				}
+			},
+			settle:    200 * time.Millisecond,
+			tolerance: 5,
+		},
+		{
+			// Eviction close goroutines must not accumulate beyond the cache
+			// eviction batch (Fix #5).
+			name: "EvictionGoroutinesBounded", skipShort: true,
+			workload: func(t *testing.T) {
+				for round := 0; round < 5; round++ {
+					for i := 0; i < configProcessorCacheLimit+configProcessorCacheEvictNum; i++ {
+						cfg := DefaultConfig()
+						cfg.MaxConcurrency = round*1000 + i // unique config
+						_, _ = getProcessorWithConfig(cfg)
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			},
+			settle:    500 * time.Millisecond,
+			tolerance: 5,
+		},
 	}
 
-	// Perform some operations to populate the semaphore
-	var wg sync.WaitGroup
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = processor.Get(`{"test": "value"}`, ".")
-		}()
-	}
-	wg.Wait()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.skipShort && testing.Short() {
+				t.Skip("Skipping stress test in short mode")
+			}
 
-	// Close the processor
-	err = processor.Close()
-	if err != nil {
-		t.Errorf("Processor.Close() returned error: %v", err)
-	}
+			initial := countGoroutines()
+			tt.workload(t)
+			time.Sleep(tt.settle) // allow goroutines to settle
 
-	// Allow goroutines to settle
-	time.Sleep(100 * time.Millisecond)
-
-	// Verify goroutine count hasn't increased significantly
-	finalGoroutines := countGoroutines()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 { // Allow small variance for test infrastructure
-		t.Errorf("Potential goroutine leak: started with %d, ended with %d (leaked: %d)",
-			initialGoroutines, finalGoroutines, leaked)
+			final := countGoroutines()
+			if leaked := final - initial; leaked > tt.tolerance {
+				t.Errorf("Potential goroutine leak in %s: started with %d, ended with %d (leaked: %d)",
+					tt.name, initial, final, leaked)
+			}
+		})
 	}
 }
 
@@ -890,170 +991,135 @@ func TestProcessorCloseCompletes(t *testing.T) {
 // PARALLEL ITERATOR CONTEXT TESTS
 // ============================================================================
 
-// TestParallelIteratorForEachWithContextCancellation verifies that
-// ForEachWithContext properly cancels goroutines when context is cancelled
-func TestParallelIteratorForEachWithContextCancellation(t *testing.T) {
-	data := make([]any, 100)
-	for i := range data {
-		data[i] = i
+// TestParallelIteratorContextContract table-drives the four context tests
+// (the former TestParallelIteratorForEachWithContextCancellation,
+// TestParallelIteratorForEachBatchWithContextCancellation,
+// TestSemaphoreAcquireRespectsContext and TestBatchSemaphoreAcquireRespectsContext
+// — FIX-001 consolidation): item|batch × manual-cancel|deadline skeletons.
+// Shared skeleton drives the right method; per-row checks keep the specifics
+// (error identity, elapsed bound, partial progress).
+func TestParallelIteratorContextContract(t *testing.T) {
+	tests := []struct {
+		name        string
+		batch       bool
+		batchSize   int
+		dataLen     int
+		workers     int
+		workPerItem time.Duration
+		cancel      bool // manual cancel-after-sleep vs WithTimeout deadline
+		cancelAfter time.Duration
+		timeout     time.Duration
+		check       func(t *testing.T, err error, processed int32, elapsed time.Duration, ctxErr error)
+	}{
+		{
+			// Cancellation must stop item processing and surface context.Canceled:
+			// forEachParallel adjudicates cancellation after the join (post-join
+			// priority: ctx > Close > recorded error), so the exact error is
+			// guaranteed — hence Errorf, not Logf (FIX-001 item 11).
+			name: "ForEachWithContext/cancel", dataLen: 100, workers: 4,
+			workPerItem: 50 * time.Millisecond, cancel: true, cancelAfter: 30 * time.Millisecond,
+			check: func(t *testing.T, err error, processed int32, _ time.Duration, _ error) {
+				if err != context.Canceled {
+					t.Errorf("ForEachWithContext err = %v, want context.Canceled", err)
+				}
+				if processed >= 100 {
+					t.Errorf("Expected cancellation to stop processing, but %d items were processed", processed)
+				}
+			},
+		},
+		{
+			name: "ForEachBatchWithContext/cancel", batch: true, batchSize: 10, dataLen: 200, workers: 4,
+			workPerItem: 30 * time.Millisecond, cancel: true, cancelAfter: 50 * time.Millisecond,
+			check: func(t *testing.T, err error, processed int32, _ time.Duration, _ error) {
+				if err != context.Canceled {
+					t.Errorf("ForEachBatchWithContext err = %v, want context.Canceled", err)
+				}
+				if processed >= 20 { // 200 items / batchSize 10 = 20 batches
+					t.Errorf("Expected cancellation to stop batch processing, but %d batches were processed", processed)
+				}
+			},
+		},
+		{
+			// Semaphore acquire must not block past the context deadline
+			// (regression test for fix C-3): the elapsed bound is the assertion,
+			// the deadline always expires mid-run here (20×50ms / 2 workers ≫ 100ms).
+			name: "ForEachWithContext/deadline", dataLen: 20, workers: 2,
+			workPerItem: 50 * time.Millisecond, timeout: 100 * time.Millisecond,
+			check: func(t *testing.T, err error, _ int32, elapsed time.Duration, ctxErr error) {
+				if ctxErr != nil && err == nil {
+					t.Error("expected error when context expired during semaphore acquire")
+				}
+				if elapsed > 2*time.Second {
+					t.Errorf("ForEachWithContext took %v — semaphore acquire may not respect context", elapsed)
+				}
+			},
+		},
+		{
+			// Batch variant of the C-3 regression.
+			name: "ForEachBatchWithContext/deadline", batch: true, batchSize: 5, dataLen: 50, workers: 2,
+			workPerItem: 50 * time.Millisecond, timeout: 100 * time.Millisecond,
+			check: func(t *testing.T, err error, _ int32, elapsed time.Duration, ctxErr error) {
+				if ctxErr != nil && err == nil {
+					t.Error("expected error when context expired during batch processing")
+				}
+				if elapsed > 2*time.Second {
+					t.Errorf("ForEachBatchWithContext took %v — semaphore acquire may not respect context", elapsed)
+				}
+			},
+		},
 	}
 
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 4
-	iterator := NewParallelIterator(data, cfg)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := make([]any, tt.dataLen)
+			for i := range data {
+				data[i] = i
+			}
 
-	// Use a context that we'll cancel
-	ctx, cancel := context.WithCancel(context.Background())
+			cfg := DefaultConfig()
+			cfg.MaxConcurrency = tt.workers
+			iterator := NewParallelIterator(data, cfg)
 
-	var processedCount int32
-	var goroutineCount int32
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tt.cancel {
+				ctx, cancel = context.WithCancel(context.Background())
+			} else {
+				ctx, cancel = context.WithTimeout(context.Background(), tt.timeout)
+			}
+			defer cancel()
 
-	// Start processing
-	done := make(chan error, 1)
-	go func() {
-		err := iterator.ForEachWithContext(ctx, func(idx int, val any) error {
-			atomic.AddInt32(&goroutineCount, 1)
-			// Simulate work
-			time.Sleep(50 * time.Millisecond)
-			atomic.AddInt32(&processedCount, 1)
-			return nil
+			var processed int32
+			itemFn := func(idx int, val any) error {
+				atomic.AddInt32(&processed, 1)
+				time.Sleep(tt.workPerItem)
+				return nil
+			}
+			batchFn := func(idx int, batch []any) error {
+				atomic.AddInt32(&processed, 1)
+				time.Sleep(tt.workPerItem)
+				return nil
+			}
+
+			start := time.Now()
+			done := make(chan error, 1)
+			go func() {
+				if tt.batch {
+					done <- iterator.ForEachBatchWithContext(ctx, tt.batchSize, batchFn)
+				} else {
+					done <- iterator.ForEachWithContext(ctx, itemFn)
+				}
+			}()
+			if tt.cancel {
+				time.Sleep(tt.cancelAfter)
+				cancel()
+			}
+			err := <-done
+			elapsed := time.Since(start)
+
+			tt.check(t, err, atomic.LoadInt32(&processed), elapsed, ctx.Err())
 		})
-		done <- err
-	}()
-
-	// Cancel after a short time
-	time.Sleep(30 * time.Millisecond)
-	cancel()
-
-	// Wait for completion
-	err := <-done
-
-	// Should return context cancelled error
-	if err != context.Canceled {
-		t.Logf("ForEachWithContext returned: %v (expected context.Canceled)", err)
 	}
-
-	// Verify not all items were processed (cancellation worked)
-	processed := atomic.LoadInt32(&processedCount)
-	if processed >= 100 {
-		t.Errorf("Expected cancellation to stop processing, but %d items were processed", processed)
-	}
-}
-
-// TestParallelIteratorForEachBatchWithContextCancellation verifies that
-// ForEachBatchWithContext properly cancels goroutines when context is cancelled
-func TestParallelIteratorForEachBatchWithContextCancellation(t *testing.T) {
-	data := make([]any, 200)
-	for i := range data {
-		data[i] = i
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 4
-	iterator := NewParallelIterator(data, cfg)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	var batchCount int32
-
-	done := make(chan error, 1)
-	go func() {
-		err := iterator.ForEachBatchWithContext(ctx, 10, func(idx int, batch []any) error {
-			atomic.AddInt32(&batchCount, 1)
-			time.Sleep(30 * time.Millisecond)
-			return nil
-		})
-		done <- err
-	}()
-
-	// Cancel after processing some batches
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-
-	err := <-done
-
-	// Should return context cancelled error or nil
-	t.Logf("ForEachBatchWithContext returned: %v, processed %d batches", err, batchCount)
-
-	// Verify not all batches were processed
-	batches := atomic.LoadInt32(&batchCount)
-	if batches >= 20 {
-		t.Errorf("Expected cancellation to stop batch processing, but %d batches were processed", batches)
-	}
-}
-
-// TestParallelIteratorForEachNoLeak verifies that ForEach doesn't leak
-// goroutines even when all items are processed successfully
-func TestParallelIteratorForEachNoLeak(t *testing.T) {
-	initialGoroutines := countGoroutines()
-
-	data := make([]any, 50)
-	for i := range data {
-		data[i] = i
-	}
-
-	// Run multiple iterations
-	for i := 0; i < 10; i++ {
-		cfg := DefaultConfig()
-		cfg.MaxConcurrency = 4
-		iterator := NewParallelIterator(data, cfg)
-		err := iterator.ForEach(func(idx int, val any) error {
-			return nil
-		})
-		if err != nil {
-			t.Errorf("ForEach returned error: %v", err)
-		}
-	}
-
-	// Allow goroutines to settle
-	time.Sleep(100 * time.Millisecond)
-
-	finalGoroutines := countGoroutines()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 2 {
-		t.Errorf("Potential goroutine leak after ForEach: started with %d, ended with %d (leaked: %d)",
-			initialGoroutines, finalGoroutines, leaked)
-	}
-}
-
-// ============================================================================
-// CHANNEL LEAK TESTS
-// ============================================================================
-
-// TestParallelIteratorChannelCleanup drives 50 short-lived ParallelIterators
-// to completion and verifies every element is delivered. (Channel teardown
-// itself is unobservable from here; the hard assertion is iteration
-// correctness — leaked/closed channels would surface as missed elements.)
-func TestParallelIteratorChannelCleanup(t *testing.T) {
-	data := make([]any, 20)
-	for i := range data {
-		data[i] = i
-	}
-
-	// Create multiple iterators and verify they don't leak channels
-	var processed atomic.Int64 // callbacks run on worker goroutines: atomic
-	for i := 0; i < 50; i++ {
-		cfg := DefaultConfig()
-		cfg.MaxConcurrency = 4
-		iterator := NewParallelIterator(data, cfg)
-		if err := iterator.ForEach(func(idx int, val any) error {
-			processed.Add(1)
-			return nil
-		}); err != nil {
-			t.Fatalf("iteration %d: ForEach: %v", i, err)
-		}
-		iterator.Close()
-	}
-
-	if got := processed.Load(); got != int64(50*len(data)) {
-		t.Errorf("processed %d elements across 50 iterators, want %d", got, 50*len(data))
-	}
-
-	runtime.GC()
-	time.Sleep(50 * time.Millisecond)
-
-	// Settle after GC: keeps the -race allocator steady for the next tests.
 }
 
 // ============================================================================
@@ -1084,9 +1150,12 @@ func TestParallelIteratorWithTimeout(t *testing.T) {
 		return nil
 	})
 
-	// Should timeout
+	// The deadline always expires mid-run here (100 items × 20ms / 4 workers =
+	// 500ms ≫ the 50ms timeout) and forEachParallel adjudicates cancellation
+	// after the join, so the exact error is guaranteed — this check CAN fail
+	// (FIX-001 item 11: was a cannot-fail t.Logf).
 	if err != context.DeadlineExceeded {
-		t.Logf("Expected context.DeadlineExceeded, got: %v", err)
+		t.Errorf("ForEachWithContext err = %v, want context.DeadlineExceeded", err)
 	}
 
 	processed := atomic.LoadInt32(&processedCount)
@@ -1098,62 +1167,13 @@ func TestParallelIteratorWithTimeout(t *testing.T) {
 }
 
 // ============================================================================
-// STRESS TESTS
-// ============================================================================
-
-// TestConcurrentProcessorOperations verifies no leaks under concurrent load
-func TestConcurrentProcessorOperations(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping stress test in short mode")
-	}
-
-	initialGoroutines := countGoroutines()
-
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 10
-	cfg.EnableCache = true
-
-	processor, _ := New(cfg)
-
-	var wg sync.WaitGroup
-	// Launch many concurrent operations
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < 20; j++ {
-				_, _ = processor.Get(`{"test": "value"}`, ".")
-				_, _ = processor.Get(`{"nested": {"key": `+string(rune('0'+j%10))+`}}`, ".nested")
-			}
-		}(i)
-	}
-
-	wg.Wait()
-
-	// Close processor
-	_ = processor.Close()
-
-	// Allow cleanup
-	time.Sleep(200 * time.Millisecond)
-
-	finalGoroutines := countGoroutines()
-	leaked := finalGoroutines - initialGoroutines
-
-	if leaked > 5 {
-		t.Errorf("Goroutine leak detected after concurrent operations: started with %d, ended with %d (leaked: %d)",
-			initialGoroutines, finalGoroutines, leaked)
-	}
-}
-
-// ============================================================================
-// RESOURCE MANAGER COUNTER TESTS
-// ============================================================================
-
-// ============================================================================
 // PARALLEL ITERATOR CLOSE TESTS
 // ============================================================================
 
-// TestParallelIteratorClose verifies that Close method works correctly
+// TestParallelIteratorClose verifies Close's observable contract, not just the
+// absence of a panic: after Close, a fresh ForEach delivers zero callbacks and
+// returns nil (the iterator's done channel wins the post-join adjudication,
+// "Close wins over a recorded error"), and double Close stays safe via CAS.
 func TestParallelIteratorClose(t *testing.T) {
 	data := make([]any, 20)
 	for i := range data {
@@ -1169,11 +1189,21 @@ func TestParallelIteratorClose(t *testing.T) {
 		return nil
 	})
 
-	// Close should not panic
+	// Close should not panic; multiple Close calls are safe (CAS guard).
+	iterator.Close()
 	iterator.Close()
 
-	// Multiple Close calls should be safe
-	iterator.Close()
+	// Observable is-closed check: every element must be dropped post-Close.
+	var delivered atomic.Int32
+	if err := iterator.ForEach(func(idx int, val any) error {
+		delivered.Add(1)
+		return nil
+	}); err != nil {
+		t.Errorf("ForEach after Close returned error: %v", err)
+	}
+	if got := delivered.Load(); got != 0 {
+		t.Errorf("ForEach after Close delivered %d items, want 0", got)
+	}
 }
 
 // ============================================================================
@@ -1220,45 +1250,9 @@ func TestClearPathTypeCacheOnProcessorClose(t *testing.T) {
 	}
 }
 
-// TestHooksClearedOnClose verifies that hooks slice is nil'd on Close(),
-// releasing closure references for GC (Fix #4).
-func TestHooksClearedOnClose(t *testing.T) {
-	processor, err := New(DefaultConfig())
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-
-	// Add hooks that capture large closures
-	largeData := make([]byte, 1024*1024) // 1MB
-	for i := 0; i < 10; i++ {
-		hook := &testClosureHook{data: largeData}
-		processor.AddHook(hook)
-	}
-
-	// Verify hooks are present
-	processor.hooksMu.Lock()
-	hookCount := len(processor.hooks)
-	processor.hooksMu.Unlock()
-	if hookCount != 10 {
-		t.Fatalf("Expected 10 hooks, got %d", hookCount)
-	}
-
-	// Close should nil the hooks
-	err = processor.Close()
-	if err != nil {
-		t.Fatalf("Close returned error: %v", err)
-	}
-
-	processor.hooksMu.Lock()
-	hooksAfter := processor.hooks
-	processor.hooksMu.Unlock()
-
-	if hooksAfter != nil {
-		t.Errorf("Expected hooks to be nil after Close(), got %d hooks", len(hooksAfter))
-	}
-}
-
 // testClosureHook is a test hook that captures a reference to external data.
+// (Its consumer, the Close-releases-closures assertion, lives inside
+// TestSnapshotHooksLifecycle — folded from TestHooksClearedOnClose.)
 type testClosureHook struct {
 	data []byte
 }
@@ -1268,102 +1262,17 @@ func (h *testClosureHook) After(ctx HookContext, result any, err error) (any, er
 	return result, err
 }
 
-// TestEvictionGoroutinesBounded verifies that eviction close goroutines
-// don't accumulate beyond the semaphore limit (Fix #5).
-func TestEvictionGoroutinesBounded(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping stress test in short mode")
-	}
-
-	initial := countGoroutines()
-
-	// Create and evict many processors by exceeding cache limit repeatedly
-	for round := 0; round < 5; round++ {
-		for i := 0; i < configProcessorCacheLimit+configProcessorCacheEvictNum; i++ {
-			cfg := DefaultConfig()
-			cfg.MaxConcurrency = round*1000 + i // unique config
-			_, _ = getProcessorWithConfig(cfg)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Allow goroutines to settle
-	time.Sleep(500 * time.Millisecond)
-
-	final := countGoroutines()
-	leaked := final - initial
-	if leaked > 5 {
-		t.Errorf("Goroutine leak after eviction stress: before=%d after=%d leaked=%d",
-			initial, final, leaked)
-	}
-}
+// TestEvictionGoroutinesBounded was folded into TestGoroutineLeakHygiene
+// (row "EvictionGoroutinesBounded") in the FIX-001 consolidation.
 
 // ============================================================================
 // FIX VERIFICATION TESTS (2026-04-12 resource leak audit — round 2)
 // ============================================================================
 
-// TestSemaphoreAcquireRespectsContext verifies that ForEachWithContext does not
-// block on semaphore acquire when context is cancelled and all workers are busy.
-// This is the regression test for fix C-3.
-func TestSemaphoreAcquireRespectsContext(t *testing.T) {
-	data := make([]any, 20)
-	for i := range data {
-		data[i] = i
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 2
-	iterator := NewParallelIterator(data, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	err := iterator.ForEachWithContext(ctx, func(idx int, val any) error {
-		time.Sleep(50 * time.Millisecond) // slow work
-		return nil
-	})
-	elapsed := time.Since(start)
-
-	if ctx.Err() != nil && err == nil {
-		t.Error("expected error when context expired during semaphore acquire")
-	}
-
-	// Must NOT take much longer than the timeout — old code would block.
-	if elapsed > 2*time.Second {
-		t.Errorf("ForEachWithContext took %v — semaphore acquire may not respect context", elapsed)
-	}
-}
-
-// TestBatchSemaphoreAcquireRespectsContext is the batch variant of the above.
-func TestBatchSemaphoreAcquireRespectsContext(t *testing.T) {
-	data := make([]any, 50)
-	for i := range data {
-		data[i] = i
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 2
-	iterator := NewParallelIterator(data, cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	err := iterator.ForEachBatchWithContext(ctx, 5, func(idx int, batch []any) error {
-		time.Sleep(50 * time.Millisecond)
-		return nil
-	})
-	elapsed := time.Since(start)
-
-	if elapsed > 2*time.Second {
-		t.Errorf("ForEachBatchWithContext took %v — semaphore acquire may not respect context", elapsed)
-	}
-
-	if ctx.Err() != nil && err == nil {
-		t.Error("expected error when context expired during batch processing")
-	}
-}
+// TestSemaphoreAcquireRespectsContext and TestBatchSemaphoreAcquireRespectsContext
+// (fix C-3 regressions) were folded into TestParallelIteratorContextContract
+// (rows "ForEachWithContext/deadline" and "ForEachBatchWithContext/deadline")
+// in the FIX-001 consolidation.
 
 // TestStreamJSONLParallelWithContextCancellation verifies that
 // StreamJSONLParallelWithContext properly cancels workers and scanner.
@@ -1628,102 +1537,98 @@ func TestGovernance_EncodeFunnelNoNestedAcquire(t *testing.T) {
 	}
 }
 
-// TestGovernance_StreamJSONLWorksUnderConcurrencyLimit confirms that acquiring
-// governance once for the whole stream does not break normal streaming and does
-// not self-reject when MaxConcurrency is small.
-func TestGovernance_StreamJSONLWorksUnderConcurrencyLimit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 2
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer p.Close()
-
-	in := `{"i":1}
-{"i":2}
-{"i":3}
-`
-	count := 0
-	err = p.StreamJSONL(strings.NewReader(in), func(lineNum int, item *IterableValue) error {
-		count++
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("StreamJSONL under MaxConcurrency=2: %v", err)
-	}
-	if count != 3 {
-		t.Fatalf("expected 3 lines, got %d", count)
-	}
-}
-
-// TestGovernance_StreamJSONLParallelUnderLimit exercises the parallel stream: the
-// scanner goroutine holds the single in-flight slot for the whole run while worker
-// goroutines run unregistered. Under MaxConcurrency=1 this must still succeed —
-// workers must not contend the limit, only the outer stream call registers.
-func TestGovernance_StreamJSONLParallelUnderLimit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 1
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer p.Close()
-
-	var sb strings.Builder
-	for i := 1; i <= 20; i++ {
-		sb.WriteString(`{"i":`)
-		sb.WriteString(strconv.Itoa(i))
-		sb.WriteString("}\n")
-	}
-
-	// The callback runs concurrently on the worker pool, so the counter must
-	// be atomic (a plain int raced and lost updates under -race).
-	var count atomic.Int64
-	err = p.StreamJSONLParallelWithContext(
-		context.Background(),
-		strings.NewReader(sb.String()),
-		4,
-		func(lineNum int, item *IterableValue) error {
-			count.Add(1)
-			return nil
+// TestGovernance_StreamJSONLFamily table-drives the three governance-stream
+// variants (the former TestGovernance_StreamJSONLWorksUnderConcurrencyLimit,
+// TestGovernance_StreamJSONLParallelUnderLimit and
+// TestGovernance_StreamJSONLChunkedUnderLimit — FIX-001 consolidation):
+// acquiring governance once for the whole stream must not break streaming and
+// must not self-reject under a tight MaxConcurrency, while delivering every
+// line. TestGovernance_EncodeFunnelNoNestedAcquire above stays separate — it
+// guards a different invariant (no nested acquire in the encode funnel).
+func TestGovernance_StreamJSONLFamily(t *testing.T) {
+	tests := []struct {
+		name           string
+		maxConcurrency int
+		lines          int
+		// stream drives one variant, returning how many JSONL items it visited.
+		stream func(p *Processor, in string) (int, error)
+	}{
+		{
+			name:           "StreamJSONL/sequential",
+			maxConcurrency: 2,
+			lines:          3,
+			stream: func(p *Processor, in string) (int, error) {
+				count := 0
+				err := p.StreamJSONL(strings.NewReader(in), func(lineNum int, item *IterableValue) error {
+					count++
+					return nil
+				})
+				return count, err
+			},
 		},
-	)
-	if err != nil {
-		t.Fatalf("StreamJSONLParallelWithContext under MaxConcurrency=1: %v", err)
+		{
+			// The scanner goroutine holds the single in-flight slot for the whole
+			// run while worker goroutines run unregistered: under MaxConcurrency=1
+			// workers must not contend the limit, only the outer call registers.
+			name:           "StreamJSONLParallelWithContext",
+			maxConcurrency: 1,
+			lines:          20,
+			stream: func(p *Processor, in string) (int, error) {
+				// The callback runs concurrently on the worker pool, so the
+				// counter must be atomic (a plain int raced and lost updates
+				// under -race).
+				var count atomic.Int64
+				err := p.StreamJSONLParallelWithContext(
+					context.Background(),
+					strings.NewReader(in),
+					4,
+					func(lineNum int, item *IterableValue) error {
+						count.Add(1)
+						return nil
+					},
+				)
+				return int(count.Load()), err
+			},
+		},
+		{
+			name:           "StreamJSONLChunked",
+			maxConcurrency: 1,
+			lines:          25,
+			stream: func(p *Processor, in string) (int, error) {
+				processed := 0
+				err := p.StreamJSONLChunked(strings.NewReader(in), 10, func(chunk []*IterableValue) error {
+					processed += len(chunk)
+					return nil
+				})
+				return processed, err
+			},
+		},
 	}
-	if count.Load() != 20 {
-		t.Fatalf("expected 20 lines, got %d", count.Load())
-	}
-}
 
-// TestGovernance_StreamJSONLChunkedUnderLimit confirms the chunked stream variant
-// is also governed exactly once and works under a tight limit.
-func TestGovernance_StreamJSONLChunkedUnderLimit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 1
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer p.Close()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MaxConcurrency = tt.maxConcurrency
+			p, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer p.Close()
 
-	var sb strings.Builder
-	for i := 1; i <= 25; i++ {
-		sb.WriteString(`{"i":`)
-		sb.WriteString(strconv.Itoa(i))
-		sb.WriteString("}\n")
-	}
+			var sb strings.Builder
+			for i := 1; i <= tt.lines; i++ {
+				sb.WriteString(`{"i":`)
+				sb.WriteString(strconv.Itoa(i))
+				sb.WriteString("}\n")
+			}
 
-	processed := 0
-	err = p.StreamJSONLChunked(strings.NewReader(sb.String()), 10, func(chunk []*IterableValue) error {
-		processed += len(chunk)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("StreamJSONLChunked under MaxConcurrency=1: %v", err)
-	}
-	if processed != 25 {
-		t.Fatalf("expected 25 items, got %d", processed)
+			got, err := tt.stream(p, sb.String())
+			if err != nil {
+				t.Fatalf("%s under MaxConcurrency=%d: %v", tt.name, tt.maxConcurrency, err)
+			}
+			if got != tt.lines {
+				t.Fatalf("%s visited %d items, want %d", tt.name, got, tt.lines)
+			}
+		})
 	}
 }

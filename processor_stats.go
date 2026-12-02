@@ -52,6 +52,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 		maxBatchSize = options.MaxBatchSize
 	}
 	if len(operations) > maxBatchSize {
+		p.incrementErrorCount() // R6 (m7): batch-level rejections were invisible to GetStats().ErrorCount — SetMultiple's byte-identical check counts
 		return nil, &JsonsError{
 			Op:      "process_batch",
 			Message: fmt.Sprintf("batch size %d exceeds maximum %d", len(operations), maxBatchSize),
@@ -76,6 +77,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 			result.Result = map[string]any{"valid": valid}
 			result.Error = err
 		default:
+			p.incrementErrorCount() // R6 (m7): same accounting gap as the size bound above
 			result.Error = fmt.Errorf("unknown operation type: %s", op.Type)
 		}
 
@@ -137,18 +139,28 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	// ErrConcurrencyLimit. The release runs via defer inside the closure (回查:
 	// the flat acquire/validate/release sequence left a panic window that
 	// would strand the slot — every other governed op defers its release).
-	var jsonErr error
+	// R5 (AD-002): the matching beginGovernedOp had been lost — the orphan end
+	// drove activeOps/concurrentOps negative on every call, corrupting both
+	// Close()'s drain check (premature resource teardown racing in-flight ops)
+	// and the MaxConcurrency semaphore (permanently over-issued). Governance
+	// errors return raw and uncounted, matching Set/Delete's prepareOperation
+	// policy; the closure's release shape is unchanged. R5回查: validPaths is
+	// allocated BEFORE the acquire so nothing can panic between begin and the
+	// closure's defer registration.
 	validPaths := make([]string, 0, len(paths))
+	if err := p.beginGovernedOp(); err != nil {
+		return nil, err
+	}
+	var jsonErr error
 	func() {
 		defer p.endGovernedOp()
 
 		// Validate JSON input. GEN-001 P1 review: honor SkipValidation like the
 		// other input funnels (essential size/depth checks only).
-		if p.effectiveSkipValidation(options) {
-			jsonErr = p.validateInputEssential(jsonStr)
-		} else {
-			jsonErr = p.validateInputForOptions(jsonStr, options)
-		}
+		// R6回查: collapsed into validateOperationInputHashed (path "" is root
+		// access, passes trivially) — third and last hand-rolled copy of the
+		// SkipValidation branch.
+		jsonErr = p.validateOperationInputHashed(jsonStr, "", options, 0, false)
 		if jsonErr != nil {
 			return
 		}
@@ -159,6 +171,11 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		for _, path := range paths {
 			if err := p.validatePath(path); err != nil {
 				errorCount++
+				// AD-002 P3: surface in GetStats().ErrorCount like every
+				// other operation's failures (previously only the local
+				// WarmupErrorCount moved, so global error accounting
+				// silently skipped warmup rejections).
+				p.incrementErrorCount()
 				failedPaths = append(failedPaths, path)
 				lastError = &JsonsError{
 					Op:      "warmup_cache",
@@ -196,6 +213,11 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 		if getErr != nil {
 			errorCount++
+			// AD-002 P3 回查修正: no p.incrementErrorCount() here — the
+			// delegated p.Get already counted its own failure internally, so
+			// this site's increment would double-count warmup Get failures.
+			// Only the validation-loop site above (validatePath does not
+			// self-count) needs the explicit increment.
 			failedPaths = append(failedPaths, path)
 			lastError = &JsonsError{
 				Op:      "warmup_cache",
@@ -298,7 +320,7 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 	internalStatus := healthChecker.CheckHealth()
 
 	// Convert internal.HealthStatus to HealthStatus
-	checks := make(map[string]CheckResult)
+	checks := make(map[string]CheckResult, len(internalStatus.Checks))
 	for name, result := range internalStatus.Checks {
 		checks[name] = CheckResult{
 			Healthy: result.Healthy,
@@ -306,9 +328,24 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 		}
 	}
 
+	// R6 (M4): with EnableMetrics=false (the default) the collector is nil and
+	// the internal checker reports metrics/error_rate as unhealthy — a
+	// default-config processor was permanently Healthy=false, which reads as
+	// a fault to monitoring endpoints. Metrics being disabled is a
+	// configuration choice, not a fault: report those two checks as
+	// skipped-healthy and let the live memory check decide overall health.
+	// With metrics enabled the internal verdict passes through unchanged.
+	overall := internalStatus.Healthy
+	if p.metrics.collector == nil {
+		const skipped = "skipped: metrics collection disabled (Config.EnableMetrics=false)"
+		checks["metrics"] = CheckResult{Healthy: true, Message: skipped}
+		checks["error_rate"] = CheckResult{Healthy: true, Message: skipped}
+		overall = checks["memory"].Healthy
+	}
+
 	return HealthStatus{
 		Timestamp: internalStatus.Timestamp,
-		Healthy:   internalStatus.Healthy,
+		Healthy:   overall,
 		Checks:    checks,
 	}
 }
@@ -346,17 +383,18 @@ func (p *Processor) checkRateLimit() error {
 	return nil
 }
 
-// incrementErrorCount atomically increments the error counter with optional logging
+// incrementErrorCount atomically increments the error counter. Rate limiting
+// lives in checkRateLimit (R6: the old "with rate limiting" wording sent
+// readers looking for limiting logic that moved out long ago).
 func (p *Processor) incrementErrorCount() {
 	atomic.AddInt64(&p.metrics.errorCount, 1)
 }
 
 // logError logs an error with structured logging
 func (p *Processor) logError(ctx context.Context, operation, path string, err error) {
+	// getLogger never returns nil (SetLogger and New both store non-nil; a
+	// nil receiver falls back to slog.Default), so no nil guard is needed.
 	logger := p.getLogger()
-	if logger == nil {
-		return
-	}
 
 	errorType := "unknown"
 	var jsonErr *JsonsError
@@ -468,13 +506,17 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	// Transient one-shot validator: validationCache.store is a no-op on the
-	// nil cache (AD-002 M10), so nothing is ever allocated or cached here.
+	// Transient one-shot validator: caching is opted out (AD-002 P1 — the
+	// lazy CAS otherwise allocated a validationCache + entry on first
+	// success, ~14KB per cfg'd call, pinning large inputs until GC).
+	// Nothing is ever allocated or cached here.
+	sv.disableValidationCache()
 	return sv.validateJSONInput(jsonStr)
 }
 
 // validateInputForOptionsHashed is validateInputForOptions for callers that
-// already hold the document's FNV-1a hash (P-001): the hash feeds the
+// already hold the document's identity hash (P-001; internal.HashStringIdentity
+// — runtime maphash, NOT FNV-1a, since SP-001): the hash feeds the
 // validation-cache lookup on BOTH branches — the processor's cached validator
 // and the per-call-cfg transient validator (whose cache is disabled anyway, so
 // the shared hash only replaces its internal computation).
@@ -494,8 +536,9 @@ func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Confi
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	// Transient one-shot validator: validationCache.store is a no-op on the
-	// nil cache (AD-002 M10), so nothing is ever allocated or cached here.
+	// Transient one-shot validator: caching is opted out (AD-002 P1, see
+	// validateInputForOptions). Nothing is ever allocated or cached here.
+	sv.disableValidationCache()
 	return sv.validateJSONInputPrehashed(jsonStr, jsonHash)
 }
 

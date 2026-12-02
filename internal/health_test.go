@@ -10,101 +10,48 @@ import (
 // NewHealthChecker TESTS
 // ============================================================================
 
-func TestNewHealthChecker_DefaultConfig(t *testing.T) {
-	metrics := NewMetricsCollector()
-	hc := NewHealthChecker(metrics, nil)
-
-	if hc == nil {
-		t.Fatal("NewHealthChecker returned nil")
-	}
-	if hc.metrics != metrics {
-		t.Error("metrics not set correctly")
-	}
-	if hc.maxMemoryBytes != defaultMaxMemoryBytes {
-		t.Errorf("expected default maxMemoryBytes %d, got %d", defaultMaxMemoryBytes, hc.maxMemoryBytes)
-	}
-	if hc.maxErrorRatePercent != defaultMaxErrorRatePercent {
-		t.Errorf("expected default maxErrorRatePercent %.1f, got %.1f", defaultMaxErrorRatePercent, hc.maxErrorRatePercent)
-	}
-}
-
-func TestNewHealthChecker_CustomConfig(t *testing.T) {
-	metrics := NewMetricsCollector()
-	config := &HealthCheckerConfig{
-		MaxMemoryBytes:      512 * 1024 * 1024, // 512MB
-		MaxErrorRatePercent: 5.0,
-	}
-	hc := NewHealthChecker(metrics, config)
-
-	if hc.maxMemoryBytes != 512*1024*1024 {
-		t.Errorf("expected maxMemoryBytes 512MB, got %d", hc.maxMemoryBytes)
-	}
-	if hc.maxErrorRatePercent != 5.0 {
-		t.Errorf("expected maxErrorRatePercent 5.0, got %.1f", hc.maxErrorRatePercent)
-	}
-}
-
-func TestNewHealthChecker_NilMetrics(t *testing.T) {
-	hc := NewHealthChecker(nil, nil)
-
-	if hc == nil {
-		t.Fatal("NewHealthChecker returned nil")
-	}
-	if hc.metrics != nil {
-		t.Error("expected nil metrics")
-	}
-}
-
-func TestNewHealthChecker_PartialConfig(t *testing.T) {
-	metrics := NewMetricsCollector()
+// TestNewHealthChecker merges the former TestNewHealthChecker_{DefaultConfig,
+// CustomConfig, NilMetrics, PartialConfig, BoundaryValues} into one
+// constructor table. Invalid thresholds are silently replaced by the defaults
+// (AD-002 P3, disclosed on NewHealthChecker): MaxMemoryBytes <= 0 and
+// MaxErrorRatePercent outside (0, 100] both fall back.
+func TestNewHealthChecker(t *testing.T) {
+	mb := func(m uint64) uint64 { return m * 1024 * 1024 } // MiB
 
 	tests := []struct {
 		name              string
+		useMetrics        bool
 		config            *HealthCheckerConfig
 		expectedMemory    uint64
 		expectedErrorRate float64
 	}{
-		{
-			name:              "only MaxMemoryBytes",
-			config:            &HealthCheckerConfig{MaxMemoryBytes: 256 * 1024 * 1024},
-			expectedMemory:    256 * 1024 * 1024,
-			expectedErrorRate: defaultMaxErrorRatePercent,
-		},
-		{
-			name:              "only MaxErrorRatePercent",
-			config:            &HealthCheckerConfig{MaxErrorRatePercent: 20.0},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: 20.0,
-		},
-		{
-			name:              "zero MaxMemoryBytes (should use default)",
-			config:            &HealthCheckerConfig{MaxMemoryBytes: 0, MaxErrorRatePercent: 15.0},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: 15.0,
-		},
-		{
-			name:              "zero MaxErrorRatePercent (should use default)",
-			config:            &HealthCheckerConfig{MaxMemoryBytes: 100 * 1024 * 1024, MaxErrorRatePercent: 0},
-			expectedMemory:    100 * 1024 * 1024,
-			expectedErrorRate: defaultMaxErrorRatePercent,
-		},
-		{
-			name:              "MaxErrorRatePercent over 100 (should use default)",
-			config:            &HealthCheckerConfig{MaxErrorRatePercent: 150.0},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: defaultMaxErrorRatePercent,
-		},
-		{
-			name:              "negative MaxErrorRatePercent (should use default)",
-			config:            &HealthCheckerConfig{MaxErrorRatePercent: -5.0},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: defaultMaxErrorRatePercent,
-		},
+		{"nil config uses defaults", true, nil, defaultMaxMemoryBytes, defaultMaxErrorRatePercent},
+		{"custom both fields", true, &HealthCheckerConfig{MaxMemoryBytes: mb(512), MaxErrorRatePercent: 5.0}, mb(512), 5.0},
+		{"nil metrics", false, nil, defaultMaxMemoryBytes, defaultMaxErrorRatePercent},
+		{"only MaxMemoryBytes", true, &HealthCheckerConfig{MaxMemoryBytes: mb(256)}, mb(256), defaultMaxErrorRatePercent},
+		{"only MaxErrorRatePercent", true, &HealthCheckerConfig{MaxErrorRatePercent: 20.0}, defaultMaxMemoryBytes, 20.0},
+		{"zero MaxMemoryBytes uses default", true, &HealthCheckerConfig{MaxErrorRatePercent: 15.0}, defaultMaxMemoryBytes, 15.0},
+		{"zero MaxErrorRatePercent uses default", true, &HealthCheckerConfig{MaxMemoryBytes: mb(100)}, mb(100), defaultMaxErrorRatePercent},
+		{"MaxErrorRatePercent over 100 uses default", true, &HealthCheckerConfig{MaxErrorRatePercent: 150.0}, defaultMaxMemoryBytes, defaultMaxErrorRatePercent},
+		{"negative MaxErrorRatePercent uses default", true, &HealthCheckerConfig{MaxErrorRatePercent: -5.0}, defaultMaxMemoryBytes, defaultMaxErrorRatePercent},
+		{"MaxErrorRatePercent exactly 100 kept", true, &HealthCheckerConfig{MaxErrorRatePercent: 100.0}, defaultMaxMemoryBytes, 100.0},
+		{"MaxErrorRatePercent slightly above 100 uses default", true, &HealthCheckerConfig{MaxErrorRatePercent: 100.1}, defaultMaxMemoryBytes, defaultMaxErrorRatePercent},
+		{"very large MaxMemoryBytes kept", true, &HealthCheckerConfig{MaxMemoryBytes: 1 << 62}, 1 << 62, defaultMaxErrorRatePercent},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var metrics *MetricsCollector
+			if tt.useMetrics {
+				metrics = NewMetricsCollector()
+			}
 			hc := NewHealthChecker(metrics, tt.config)
+			if hc == nil {
+				t.Fatal("NewHealthChecker returned nil")
+			}
+			if hc.metrics != metrics {
+				t.Error("metrics not set correctly")
+			}
 			if hc.maxMemoryBytes != tt.expectedMemory {
 				t.Errorf("expected maxMemoryBytes %d, got %d", tt.expectedMemory, hc.maxMemoryBytes)
 			}
@@ -192,7 +139,7 @@ func TestCheckHealth_HighErrorRate(t *testing.T) {
 
 func TestCheckMetrics_NilMetrics(t *testing.T) {
 	hc := NewHealthChecker(nil, nil)
-	result := hc.checkMetrics()
+	result := hc.checkMetrics(Metrics{})
 
 	if result.Healthy {
 		t.Error("expected unhealthy with nil metrics")
@@ -207,12 +154,28 @@ func TestCheckMetrics_ValidMetrics(t *testing.T) {
 	metrics.RecordOperation(100*time.Millisecond, true, 1024)
 
 	hc := NewHealthChecker(metrics, nil)
-	result := hc.checkMetrics()
+	result := hc.checkMetrics(metrics.GetMetrics())
 
 	if !result.Healthy {
 		t.Errorf("expected healthy with valid metrics: %s", result.Message)
 	}
 	if !strings.Contains(result.Message, "operations processed") {
+		t.Errorf("unexpected message: %s", result.Message)
+	}
+}
+
+// TestCheckMetrics_NegativeSnapshot pins the corrupt-snapshot guard
+// (health.go:96-101): a negative TotalOperations means invalid metrics data
+// and must fail the check even though the collector itself is wired up.
+func TestCheckMetrics_NegativeSnapshot(t *testing.T) {
+	metrics := NewMetricsCollector()
+	hc := NewHealthChecker(metrics, nil)
+	result := hc.checkMetrics(Metrics{TotalOperations: -1})
+
+	if result.Healthy {
+		t.Errorf("expected unhealthy with negative TotalOperations: %s", result.Message)
+	}
+	if !strings.Contains(result.Message, "Invalid metrics data") {
 		t.Errorf("unexpected message: %s", result.Message)
 	}
 }
@@ -227,24 +190,35 @@ func TestCheckMemoryUsage_WithinLimit(t *testing.T) {
 		MaxMemoryBytes: 10 * 1024 * 1024 * 1024, // 10GB - very high limit
 	}
 	hc := NewHealthChecker(metrics, config)
-	result := hc.checkMemoryUsage()
+	result := hc.checkMemoryUsage(metrics.GetMetrics())
 
 	if !result.Healthy {
 		t.Errorf("expected healthy memory check: %s", result.Message)
 	}
+	// Message-format checks folded in from the former
+	// TestCheckMemoryUsage_MessageFormat: both the "Memory:" prefix and the
+	// MB unit must appear.
 	if !strings.Contains(result.Message, "Memory:") {
 		t.Errorf("unexpected message format: %s", result.Message)
 	}
-}
-
-func TestCheckMemoryUsage_MessageFormat(t *testing.T) {
-	metrics := NewMetricsCollector()
-	hc := NewHealthChecker(metrics, nil)
-	result := hc.checkMemoryUsage()
-
-	// Should contain memory info
 	if !strings.Contains(result.Message, "MB") {
 		t.Errorf("message should contain MB: %s", result.Message)
+	}
+}
+
+// TestCheckMemoryUsage_OverLimit pins the unhealthy branch (health.go:131-136):
+// with a 1-byte limit every live allocation exceeds it, so the check must
+// report "High memory usage" and Healthy=false.
+func TestCheckMemoryUsage_OverLimit(t *testing.T) {
+	metrics := NewMetricsCollector()
+	hc := NewHealthChecker(metrics, &HealthCheckerConfig{MaxMemoryBytes: 1})
+	result := hc.checkMemoryUsage(metrics.GetMetrics())
+
+	if result.Healthy {
+		t.Errorf("expected unhealthy memory check with 1-byte limit: %s", result.Message)
+	}
+	if !strings.Contains(result.Message, "High memory usage") {
+		t.Errorf("unexpected message: %s", result.Message)
 	}
 }
 
@@ -254,7 +228,7 @@ func TestCheckMemoryUsage_MessageFormat(t *testing.T) {
 
 func TestCheckErrorRates_NilMetrics(t *testing.T) {
 	hc := NewHealthChecker(nil, nil)
-	result := hc.checkErrorRates()
+	result := hc.checkErrorRates(Metrics{})
 
 	if result.Healthy {
 		t.Error("expected unhealthy with nil metrics")
@@ -264,80 +238,48 @@ func TestCheckErrorRates_NilMetrics(t *testing.T) {
 	}
 }
 
-func TestCheckErrorRates_NoOperations(t *testing.T) {
-	metrics := NewMetricsCollector()
-	hc := NewHealthChecker(metrics, nil)
-	result := hc.checkErrorRates()
-
-	if !result.Healthy {
-		t.Errorf("expected healthy with no operations: %s", result.Message)
-	}
-	if !strings.Contains(result.Message, "No operations") {
-		t.Errorf("unexpected message: %s", result.Message)
-	}
-}
-
-func TestCheckErrorRates_LowErrorRate(t *testing.T) {
-	metrics := NewMetricsCollector()
-	// 5% error rate
-	for i := 0; i < 95; i++ {
-		metrics.RecordOperation(10*time.Millisecond, true, 0)
-	}
-	for i := 0; i < 5; i++ {
-		metrics.RecordOperation(10*time.Millisecond, false, 0)
-	}
-
-	config := &HealthCheckerConfig{MaxErrorRatePercent: 10.0}
-	hc := NewHealthChecker(metrics, config)
-	result := hc.checkErrorRates()
-
-	if !result.Healthy {
-		t.Errorf("expected healthy with low error rate: %s", result.Message)
-	}
-	if !strings.Contains(result.Message, "healthy") {
-		t.Errorf("unexpected message: %s", result.Message)
-	}
-}
-
-func TestCheckErrorRates_HighErrorRate(t *testing.T) {
-	metrics := NewMetricsCollector()
-	// 50% error rate
-	for i := 0; i < 50; i++ {
-		metrics.RecordOperation(10*time.Millisecond, true, 0)
-	}
-	for i := 0; i < 50; i++ {
-		metrics.RecordOperation(10*time.Millisecond, false, 0)
+// TestCheckErrorRates merges the former per-rate tests (NoOperations,
+// LowErrorRate, HighErrorRate, ExactThreshold, AllSuccesses, AllFailures) into
+// one {successes, failures, maxRate, wantHealthy} threshold table. The
+// comparison is strictly `errorRate > maxRate` (health.go:165), so the exact
+// threshold and both 0%/100% boundaries are pinned.
+func TestCheckErrorRates(t *testing.T) {
+	tests := []struct {
+		name           string
+		successes      int
+		failures       int
+		maxRatePercent float64
+		wantHealthy    bool
+		wantMsgSubstr  string
+	}{
+		{"no operations", 0, 0, 10.0, true, "No operations"},
+		{"zero percent error", 100, 0, 10.0, true, "healthy"},
+		{"low error rate 5%", 95, 5, 10.0, true, "healthy"},
+		{"exact threshold 10%", 90, 10, 10.0, true, "healthy"}, // not > threshold
+		{"high error rate 50%", 50, 50, 10.0, false, "High error rate"},
+		{"all failures 100%", 0, 100, 10.0, false, "High error rate"},
 	}
 
-	config := &HealthCheckerConfig{MaxErrorRatePercent: 10.0}
-	hc := NewHealthChecker(metrics, config)
-	result := hc.checkErrorRates()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics := NewMetricsCollector()
+			for i := 0; i < tt.successes; i++ {
+				metrics.RecordOperation(10*time.Millisecond, true, 0)
+			}
+			for i := 0; i < tt.failures; i++ {
+				metrics.RecordOperation(10*time.Millisecond, false, 0)
+			}
 
-	if result.Healthy {
-		t.Error("expected unhealthy with high error rate")
-	}
-	if !strings.Contains(result.Message, "High error rate") {
-		t.Errorf("unexpected message: %s", result.Message)
-	}
-}
+			hc := NewHealthChecker(metrics, &HealthCheckerConfig{MaxErrorRatePercent: tt.maxRatePercent})
+			result := hc.checkErrorRates(metrics.GetMetrics())
 
-func TestCheckErrorRates_ExactThreshold(t *testing.T) {
-	metrics := NewMetricsCollector()
-	// Exactly 10% error rate
-	for i := 0; i < 90; i++ {
-		metrics.RecordOperation(10*time.Millisecond, true, 0)
-	}
-	for i := 0; i < 10; i++ {
-		metrics.RecordOperation(10*time.Millisecond, false, 0)
-	}
-
-	config := &HealthCheckerConfig{MaxErrorRatePercent: 10.0}
-	hc := NewHealthChecker(metrics, config)
-	result := hc.checkErrorRates()
-
-	// At exactly 10%, it should still be healthy (not > threshold)
-	if !result.Healthy {
-		t.Errorf("expected healthy at exact threshold: %s", result.Message)
+			if result.Healthy != tt.wantHealthy {
+				t.Errorf("Healthy = %v, want %v: %s", result.Healthy, tt.wantHealthy, result.Message)
+			}
+			if !strings.Contains(result.Message, tt.wantMsgSubstr) {
+				t.Errorf("message %q does not contain %q", result.Message, tt.wantMsgSubstr)
+			}
+		})
 	}
 }
 
@@ -484,11 +426,12 @@ func TestHealthStatus_GetFailedChecks_AllFailed(t *testing.T) {
 // Integration TESTS
 // ============================================================================
 
+// TestHealthCheck_Integration: compact smoke test — a realistic workload must
+// come back healthy with all three checks present and no failures. (The
+// former t.Logf summary dump was dropped in the FIX-001 cleanup; deeper
+// per-check behavior is covered by the dedicated check tests above.)
 func TestHealthCheck_Integration(t *testing.T) {
-	// Create metrics collector
 	metrics := NewMetricsCollector()
-
-	// Simulate some workload
 	for i := 0; i < 100; i++ {
 		metrics.RecordOperation(time.Duration(i+1)*time.Millisecond, true, 1024)
 	}
@@ -499,34 +442,20 @@ func TestHealthCheck_Integration(t *testing.T) {
 	metrics.RecordCacheHit()
 	metrics.RecordCacheMiss()
 
-	// Create health checker with custom config
-	config := &HealthCheckerConfig{
+	hc := NewHealthChecker(metrics, &HealthCheckerConfig{
 		MaxMemoryBytes:      2 * 1024 * 1024 * 1024, // 2GB
 		MaxErrorRatePercent: 10.0,
-	}
-	hc := NewHealthChecker(metrics, config)
+	})
 
-	// Perform health check
 	status := hc.CheckHealth()
-
-	// Verify results
 	if !status.Healthy {
-		t.Error("expected system to be healthy")
+		t.Errorf("expected system to be healthy, failed checks: %v", status.GetFailedChecks())
 	}
-
-	summary := status.GetSummary()
-	t.Logf("Health Summary:\n%s", summary)
-
-	failed := status.GetFailedChecks()
-	if len(failed) > 0 {
-		t.Errorf("unexpected failed checks: %v", failed)
-	}
-
-	// Verify all checks are present
-	expectedChecks := []string{"metrics", "memory", "error_rate"}
-	for _, check := range expectedChecks {
-		if _, ok := status.Checks[check]; !ok {
+	for _, check := range []string{"metrics", "memory", "error_rate"} {
+		if c, ok := status.Checks[check]; !ok {
 			t.Errorf("missing check: %s", check)
+		} else if !c.Healthy {
+			t.Errorf("check %q should be healthy: %s", check, c.Message)
 		}
 	}
 }
@@ -581,36 +510,8 @@ func TestHealthCheck_Integration_FailingSystem(t *testing.T) {
 // ============================================================================
 // Edge Cases TESTS
 // ============================================================================
-
-func TestCheckErrorRates_AllFailures(t *testing.T) {
-	metrics := NewMetricsCollector()
-	// 100% error rate
-	for i := 0; i < 100; i++ {
-		metrics.RecordOperation(10*time.Millisecond, false, 0)
-	}
-
-	hc := NewHealthChecker(metrics, nil)
-	result := hc.checkErrorRates()
-
-	if result.Healthy {
-		t.Error("expected unhealthy with 100% error rate")
-	}
-}
-
-func TestCheckErrorRates_AllSuccesses(t *testing.T) {
-	metrics := NewMetricsCollector()
-	// 0% error rate
-	for i := 0; i < 100; i++ {
-		metrics.RecordOperation(10*time.Millisecond, true, 0)
-	}
-
-	hc := NewHealthChecker(metrics, nil)
-	result := hc.checkErrorRates()
-
-	if !result.Healthy {
-		t.Errorf("expected healthy with 0%% error rate: %s", result.Message)
-	}
-}
+// TestCheckErrorRates_{AllFailures,AllSuccesses} were merged into the
+// TestCheckErrorRates threshold table (FIX-001).
 
 func TestHealthStatus_Timestamp(t *testing.T) {
 	before := time.Now()
@@ -624,47 +525,8 @@ func TestHealthStatus_Timestamp(t *testing.T) {
 	}
 }
 
-func TestNewHealthChecker_BoundaryValues(t *testing.T) {
-	metrics := NewMetricsCollector()
-
-	tests := []struct {
-		name              string
-		config            *HealthCheckerConfig
-		expectedMemory    uint64
-		expectedErrorRate float64
-	}{
-		{
-			name:              "MaxErrorRatePercent exactly 100",
-			config:            &HealthCheckerConfig{MaxErrorRatePercent: 100.0},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: 100.0,
-		},
-		{
-			name:              "MaxErrorRatePercent slightly above 100",
-			config:            &HealthCheckerConfig{MaxErrorRatePercent: 100.1},
-			expectedMemory:    defaultMaxMemoryBytes,
-			expectedErrorRate: defaultMaxErrorRatePercent, // should use default
-		},
-		{
-			name:              "very large MaxMemoryBytes",
-			config:            &HealthCheckerConfig{MaxMemoryBytes: 1 << 62},
-			expectedMemory:    1 << 62,
-			expectedErrorRate: defaultMaxErrorRatePercent,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hc := NewHealthChecker(metrics, tt.config)
-			if hc.maxMemoryBytes != tt.expectedMemory {
-				t.Errorf("expected maxMemoryBytes %d, got %d", tt.expectedMemory, hc.maxMemoryBytes)
-			}
-			if hc.maxErrorRatePercent != tt.expectedErrorRate {
-				t.Errorf("expected maxErrorRatePercent %.1f, got %.1f", tt.expectedErrorRate, hc.maxErrorRatePercent)
-			}
-		})
-	}
-}
+// TestNewHealthChecker_BoundaryValues was merged into TestNewHealthChecker
+// (FIX-001).
 
 // ============================================================================
 // Concurrent TESTS

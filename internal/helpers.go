@@ -37,8 +37,11 @@ func (m MergeMode) String() string {
 	}
 }
 
-// DeepMerge recursively merges two JSON values using union merge strategy (default)
-// This is kept for backward compatibility - it delegates to DeepMergeWithMode
+// DeepMerge recursively merges two JSON values using union merge strategy
+// (default). NOTE: no production caller — retained for tests and future use
+// (an internal/ package has no external compatibility surface; R6 corrected
+// the former "backward compatibility" rationale, which was meaningless here).
+// Delegates to DeepMergeWithMode.
 func DeepMerge(base, override any) any {
 	return DeepMergeWithMode(base, override, MergeUnion)
 }
@@ -238,7 +241,13 @@ func slicePtr(s []any) uintptr {
 
 // mergeArrays handles array merging based on mode
 func mergeArrays(baseArray, overrideArray []any, mode MergeMode, visited map[uintptr]bool) []any {
-	// Cycle detection - use slicePtr to avoid reflect.ValueOf wrapper allocation
+	// R6回查 (disclosure): this array-side cycle bookkeeping is currently
+	// DEAD defense — mergeArrays* are flat (deepMergeWithMode recurses only
+	// through mergeObjects), so no array is ever re-entered while its entry
+	// is live. It stays as forward-looking protection: if array merging ever
+	// becomes element-recursive, the map-side cycle detection alone will not
+	// cover array loops. (The uintptr-0 nil-header collision is unreachable:
+	// a nil-base merge iterates nothing and never descends.)
 	basePtr := slicePtr(baseArray)
 	overridePtr := slicePtr(overrideArray)
 
@@ -276,6 +285,13 @@ type arrayMergeContext struct {
 }
 
 // prepareArrayMergeContext creates a shared context for array merge operations
+//
+// SP-001r2 note: a shared-merge-encoder variant (one encoder per merge,
+// prefix-in-buffer keys) was measured against this shape and REVERTED —
+// the eliminable per-element overhead (pool round trip + one string concat,
+// ~30-50ns) is noise next to the semantically-required per-element encode,
+// and the variant measured +3 allocs/op from pool dynamics. Data in
+// changes.log 2026-12-01 Group C.
 func prepareArrayMergeContext(baseArray, overrideArray []any) *arrayMergeContext {
 	overrideSet := make(map[string]bool, len(overrideArray))
 	for _, item := range overrideArray {
@@ -375,15 +391,19 @@ func ArrayItemKey(item any) string {
 		if err := encoder.EncodeMap(v); err == nil {
 			return "o:" + string(encoder.Bytes())
 		}
-		// Fallback without fmt.Sprintf
-		return "o:map"
+		// AD-002 P3: pointer-identity fallback — the former constant "o:map"
+		// made two DISTINCT unencodable maps dedupe to one element (silent
+		// loss in mergeArraysUnion). %p keeps distinct values distinct for
+		// the life of one merge; reachable only via DeepMerge's `any` inputs
+		// (func/chan fields), never via pure encoding/json output.
+		return fmt.Sprintf("o:%p", v)
 	case []any:
 		encoder := GetEncoder()
 		defer PutEncoder(encoder)
 		if err := encoder.EncodeArray(v); err == nil {
 			return "a:" + string(encoder.Bytes())
 		}
-		return "a:arr"
+		return fmt.Sprintf("a:%p", v)
 	default:
 		return fmt.Sprintf("other:%v", v)
 	}
@@ -404,13 +424,6 @@ func FormatNumberForDedup(f float64) string {
 // NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
 func IsArrayPath(path string) bool {
 	return strings.Contains(path, "[") && strings.Contains(path, "]")
-}
-
-// IsSlicePath checks if a path contains slice notation
-//
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
-func IsSlicePath(path string) bool {
-	return strings.Contains(path, "[") && strings.Contains(path, ":") && strings.Contains(path, "]")
 }
 
 // IndexIgnoreCase finds a pattern in s case-insensitively without allocation
@@ -530,54 +543,124 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 // AD-002 (m11, disclosure): empty STRING values are removed too — the
 // IsNilOrEmpty filter treats "" as empty. User-visible via
 // Processor.Delete's CleanupNulls option.
-// PERFORMANCE: Pre-allocates result containers with capacity hints
+//
+// SP-001r2 CONTRACT (copy-on-write): subtrees with nothing to clean are
+// returned as-is, so the result MAY ALIAS input subtrees (and, for a fully
+// clean input, the input itself). Callers must not mutate the result in
+// place. The only production caller (Processor.Delete) freshly parses the
+// tree per operation and immediately re-encodes it, which the aliasing is
+// safe for; any future caller that mutates the result must deep-copy first.
 func CleanupNullValues(data any, compactArrays bool) any {
+	cleaned, _ := cleanupNullValuesCOW(data, compactArrays)
+	return cleaned
+}
+
+// cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed
+// cleaning, cleanedData == data and changed is false — untouched containers
+// are returned as-is instead of being rebuilt. Divergence is tracked by the
+// bool, never by interface-to-interface comparison (comparing two non-nil
+// interfaces with non-comparable dynamic types panics).
+//
+// Map copy-on-first-divergence is correct despite randomized map iteration:
+// every entry visited BEFORE the first divergence had cleanedValue == value
+// (else it would have been the divergence), so a plain copy of v is exactly
+// right for them, and entries after it are rewritten/deleted in place below.
+func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 	switch v := data.(type) {
 	case map[string]any:
-		// PERFORMANCE: Pre-allocate with original size hint
-		result := make(map[string]any, len(v))
+		var result map[string]any // nil until the first divergence
 		for key, value := range v {
-			if value != nil {
-				cleanedValue := CleanupNullValues(value, compactArrays)
-				if cleanedValue != nil && !IsNilOrEmpty(cleanedValue) {
-					result[key] = cleanedValue
+			cleanedValue, childChanged := cleanupNullValuesCOW(value, compactArrays)
+			drop := value == nil || cleanedValue == nil || IsNilOrEmpty(cleanedValue)
+			if !drop && !childChanged {
+				continue
+			}
+			if result == nil {
+				result = make(map[string]any, len(v))
+				for k2, v2 := range v {
+					result[k2] = v2
 				}
 			}
+			if drop {
+				delete(result, key)
+			} else {
+				result[key] = cleanedValue
+			}
 		}
-		return result
+		if result == nil {
+			return data, false // original interface (no re-box)
+		}
+		return result, true
 
 	case []any:
 		if compactArrays {
-			return cleanupArrayCompact(v, compactArrays)
-		}
-		// PERFORMANCE: Pre-allocate with exact size
-		result := make([]any, len(v))
-		for i, item := range v {
-			if item != nil {
-				result[i] = CleanupNullValues(item, compactArrays)
+			cleanedArr, changed := cleanupArrayCompactCOW(v, compactArrays)
+			if !changed {
+				// Return the ORIGINAL interface: re-boxing the unboxed slice
+				// header costs a 24B heap allocation per unchanged array.
+				return data, false
 			}
+			return cleanedArr, true
 		}
-		return result
+		var result []any
+		for i, item := range v {
+			cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
+			// R6 (M5): !childChanged alone is the skip condition — the callee
+			// returns the input unchanged by construction when it reports no
+			// change. The former `item != nil &&` conjunct made every KEPT
+			// null slot diverge (non-compact mode keeps nulls by design, and
+			// cleanupNullValuesCOW(nil) reports (nil, false)), forcing a full
+			// copy of this array and every ancestor for "array containing a
+			// null" — the exact shape the COW contract promises to alias.
+			if !childChanged {
+				continue // slot keeps the original (identical to cleaned)
+			}
+			if result == nil {
+				result = make([]any, len(v))
+				copy(result, v)
+			}
+			result[i] = cleanedItem
+		}
+		if result == nil {
+			// Original interface, per the boxing note above.
+			return data, false
+		}
+		return result, true
 
 	default:
-		return data
+		return data, false
 	}
 }
 
-// cleanupArrayCompact removes null elements from an array while recursively cleaning nested values
-// PERFORMANCE: Pre-allocates result with array capacity hint
-func cleanupArrayCompact(arr []any, compactArrays bool) []any {
-	// PERFORMANCE: Pre-allocate with array size hint
-	result := make([]any, 0, len(arr))
-	for _, item := range arr {
-		if item != nil {
-			cleanedItem := CleanupNullValues(item, compactArrays)
-			if cleanedItem != nil && !IsNilOrEmpty(cleanedItem) {
+// cleanupArrayCompactCOW removes null elements from an array while recursively
+// cleaning nested values. On the first divergence it copies the PREFIX as-is
+// (correct by the same argument as the map case: earlier entries were all
+// kept unchanged), then continues appending from there. Returns a typed slice
+// so the unchanged case never boxes a fresh interface header — the caller
+// returns the original `data` instead (see the boxing note above).
+func cleanupArrayCompactCOW(arr []any, compactArrays bool) ([]any, bool) {
+	var result []any
+	for i, item := range arr {
+		cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
+		keep := item != nil && cleanedItem != nil && !IsNilOrEmpty(cleanedItem)
+		if keep && !childChanged {
+			if result != nil {
 				result = append(result, cleanedItem)
 			}
+			continue
+		}
+		if result == nil {
+			result = make([]any, 0, len(arr))
+			result = append(result, arr[:i]...)
+		}
+		if keep {
+			result = append(result, cleanedItem)
 		}
 	}
-	return result
+	if result == nil {
+		return arr, false
+	}
+	return result, true
 }
 
 // ConvertNumbersToFloat recursively converts json.Number and Number types to float64

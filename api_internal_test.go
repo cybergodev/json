@@ -66,62 +66,11 @@ func TestHashCustomEscapes_DifferentMaps(t *testing.T) {
 }
 
 // ============================================================================
-// CONFIG FIELDS EQUAL TESTS
-// ============================================================================
-
-// TestConfigFieldsEqual tests the configFieldsEqual function with various configs
-func TestConfigFieldsEqual(t *testing.T) {
-	tests := []struct {
-		name     string
-		a        Config
-		b        Config
-		expected bool
-	}{
-		{
-			name:     "both default",
-			a:        DefaultConfig(),
-			b:        DefaultConfig(),
-			expected: true,
-		},
-		{
-			name:     "different MaxJSONSize",
-			a:        Config{MaxJSONSize: 1000},
-			b:        Config{MaxJSONSize: 2000},
-			expected: false,
-		},
-		{
-			name:     "different EnableCache",
-			a:        Config{EnableCache: true},
-			b:        Config{EnableCache: false},
-			expected: false,
-		},
-		{
-			name:     "different CustomEscapes",
-			a:        Config{CustomEscapes: map[rune]string{'<': "\\u003c"}},
-			b:        Config{CustomEscapes: nil},
-			expected: false,
-		},
-		{
-			name:     "equal CustomEscapes",
-			a:        Config{CustomEscapes: map[rune]string{'<': "\\u003c"}},
-			b:        Config{CustomEscapes: map[rune]string{'<': "\\u003c"}},
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := configFieldsEqual(tt.a, tt.b)
-			if result != tt.expected {
-				t.Errorf("configFieldsEqual() = %v, want %v", result, tt.expected)
-			}
-		})
-	}
-}
-
-// ============================================================================
 // IS DEFAULT CONFIG TESTS
 // ============================================================================
+// (The former TestConfigFieldsEqual was removed in the FIX-001 consolidation:
+// TestConfigFieldSync's per-field loop below is its superset — it asserts
+// configFieldsEqual on every modified field plus hash-sync and identity.)
 
 // TestIsDefaultConfig tests the isDefaultConfig function
 func TestIsDefaultConfig(t *testing.T) {

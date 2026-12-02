@@ -682,6 +682,21 @@ func normalizeJSONNullContainers(v any) any {
 }
 
 func normalizeNilContainers(v any) (any, bool) {
+	return normalizeNilContainersAtDepth(v, 0)
+}
+
+// normalizeNilContainersAtDepth is the depth-tracked worker for
+// normalizeNilContainers. The depth gate mirrors the DeepCopy family's
+// deepCopyMaxDepth bound (AD-002 P0): this walker previously had no cycle or
+// depth defense, so a self-referencing value passed to SetMultiple drove
+// unlimited recursion into an unrecoverable fatal stack overflow — the only
+// recursive walker in the library without a bound. Beyond the cap the value is
+// kept as-is (fail-open, same semantics as DeepCopy's limit), which turns the
+// crash into a downstream depth error when the tree is later encoded.
+func normalizeNilContainersAtDepth(v any, depth int) (any, bool) {
+	if depth > deepCopyMaxDepth {
+		return v, false
+	}
 	switch t := v.(type) {
 	case map[string]any:
 		if t == nil {
@@ -689,7 +704,7 @@ func normalizeNilContainers(v any) (any, bool) {
 		}
 		var out map[string]any
 		for k, e := range t {
-			ne, changed := normalizeNilContainers(e)
+			ne, changed := normalizeNilContainersAtDepth(e, depth+1)
 			if changed {
 				if out == nil {
 					out = make(map[string]any, len(t))
@@ -708,7 +723,7 @@ func normalizeNilContainers(v any) (any, bool) {
 		}
 		var out []any
 		for i, e := range t {
-			ne, changed := normalizeNilContainers(e)
+			ne, changed := normalizeNilContainersAtDepth(e, depth+1)
 			if changed {
 				if out == nil {
 					out = make([]any, len(t))
@@ -727,7 +742,7 @@ func normalizeNilContainers(v any) (any, bool) {
 		}
 		var out map[any]any
 		for k, e := range t {
-			ne, changed := normalizeNilContainers(e)
+			ne, changed := normalizeNilContainersAtDepth(e, depth+1)
 			if changed {
 				if out == nil {
 					out = make(map[any]any, len(t))
@@ -846,8 +861,10 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 		copy(result, v)
 		return result, nil
 	default:
-		// Fallback to marshal/unmarshal for unknown types (structs, custom types, etc.)
-		jsonBytes, err := json.Marshal(data)
+		// Fallback to marshal/unmarshal for unknown types (structs, custom
+		// types, etc.). SEC-003: data may carry user marshalers — stdlib
+		// re-panics those on json/v2 toolchains (see marshalStdSafe).
+		jsonBytes, err := marshalStdSafe(data)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal data for deep copy: %w", err)
 		}
@@ -1206,13 +1223,14 @@ func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bo
 //	// Intersection merge
 //	cfg := json.DefaultConfig()
 //	cfg.MergeMode = json.MergeIntersection
-//	result, err := json.MergeJSON(a, b, cfg)
+//	result, err = json.MergeJSON(a, b, cfg)
 //
 //	// Difference merge
 //	cfg.MergeMode = json.MergeDifference
-//	result, err := json.MergeJSON(a, b, cfg)
+//	result, err = json.MergeJSON(a, b, cfg)
 //
 // Errors:
+//   - an error if either argument exceeds the essential size/depth/container limits
 //   - an error if either argument is not valid JSON
 //   - an error if either argument is not a JSON object
 //   - an error if number conversion or final encoding fails
@@ -1227,9 +1245,10 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
 // omitted), deep-merges the two objects under Config.MergeMode, and re-encodes the
 // result with this processor.
 //
-// Like the package-level function, MergeJSON performs no security validation — it is
-// a structural utility that only decodes, deep-merges, and re-encodes. CompareJSON, by
-// contrast, validates when configuration is supplied.
+// Essential DoS-floor limits (MaxJSONSize, nesting depth, per-container caps)
+// apply to every input before decoding. The dangerous-pattern scan is still not
+// applied — merge remains a structural utility; CompareJSON, by contrast,
+// validates when configuration is supplied.
 //
 // Example:
 //
@@ -1242,6 +1261,7 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
 //	result, err = processor.MergeJSON(a, b, cfg)
 //
 // Errors:
+//   - an error if either argument exceeds the essential size/depth/container limits
 //   - an error if either argument is not valid JSON
 //   - an error if either argument is not a JSON object
 //   - an error if number conversion or final encoding fails
@@ -1255,6 +1275,22 @@ func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (string, error
 		return "", err
 	}
 	defer releaseConfig(options)
+
+	// Essential DoS-floor limits on every input (GEN-001 must-fix): merge
+	// previously decoded with no size/depth/container checks, so a document
+	// Get rejects merged freely here. D-006: on no-cfg calls the baked
+	// configuration governs (prepareOptions returns the DEFAULT singleton,
+	// which would ignore New(cfg)-baked limits).
+	limits := options
+	if len(cfg) == 0 {
+		limits = &p.config
+	}
+	if err := mergeInputEssential(limits, json1); err != nil {
+		return "", fmt.Errorf("first argument: %w", err)
+	}
+	if err := mergeInputEssential(limits, json2); err != nil {
+		return "", fmt.Errorf("second argument: %w", err)
+	}
 
 	// No-cfg: the processor's baked configuration applies (doc contract;
 	// D-006 — previously options carried DefaultConfig values here, so
@@ -1270,9 +1306,19 @@ func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (string, error
 	})
 }
 
+// mergeInputEssential runs the essential DoS-floor checks (size, nesting
+// depth, per-container caps, opt-in duplicate keys) on one merge input
+// document, under the limits resolved for the call (GEN-001 must-fix: merge
+// previously decoded with no floor at all).
+func mergeInputEssential(limits *Config, doc string) error {
+	return validateEssentialLimits(doc, limits.MaxJSONSize, limits.MaxNestingDepthSecurity,
+		limits.MaxObjectKeys, limits.MaxArrayElements, limits.DetectDuplicateKeys)
+}
+
 // mergeJSONWithMode decodes both inputs, requires both to be JSON objects, deep-merges
 // them under the given mode, normalizes the library's Number type to float64, and
-// encodes the result with the provided marshal function. It performs no security
+// encodes the result with the provided marshal function. Essential DoS-floor limits
+// are enforced by the callers before decode; this helper itself performs no
 // validation.
 func mergeJSONWithMode(json1, json2 string, mode MergeMode, marshal func(any) (string, error)) (string, error) {
 	decoder := newNumberPreservingDecoder(true)
@@ -1365,7 +1411,12 @@ func convertLibraryNumbersWithDepth(data any, depth int) (any, error) {
 //	// Intersection merge
 //	cfg := json.DefaultConfig()
 //	cfg.MergeMode = json.MergeIntersection
-//	result, err := json.MergeMany([]string{config1, config2, config3}, cfg)
+//	result, err = json.MergeMany([]string{config1, config2, config3}, cfg)
+//
+// Errors:
+//   - an error if fewer than 2 JSON strings are provided
+//   - an error if any input exceeds the essential size/depth/container limits
+//   - an error if any merge step fails (wrapped with the failing index)
 func MergeMany(jsons []string, cfg ...Config) (string, error) {
 	return withProcessor(func(p *Processor) (string, error) {
 		return p.MergeMany(jsons, cfg...)
@@ -1390,6 +1441,7 @@ func MergeMany(jsons []string, cfg ...Config) (string, error) {
 //
 // Errors:
 //   - an error if fewer than 2 JSON strings are provided
+//   - an error if any input exceeds the essential size/depth/container limits
 //   - an error if any merge step fails (wrapped with the failing index)
 func (p *Processor) MergeMany(jsons []string, cfg ...Config) (string, error) {
 	if err := p.checkClosed(); err != nil {
@@ -1414,6 +1466,20 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (string, error) {
 	mergeMode := options.MergeMode
 	if options == &defaultConfigSingleton {
 		mergeMode = p.config.MergeMode
+	}
+
+	// Essential DoS-floor limits on every input (GEN-001 must-fix, see
+	// MergeJSON). D-006: baked configuration governs no-cfg calls. No total
+	// folded-size cap: MergeMany holds all inputs in memory by contract, the
+	// per-input cap bounds each decode.
+	limits := options
+	if options == &defaultConfigSingleton {
+		limits = &p.config
+	}
+	for i, doc := range jsons {
+		if err := mergeInputEssential(limits, doc); err != nil {
+			return "", fmt.Errorf("merge failed at index %d: %w", i+1, err)
+		}
 	}
 
 	decoder := newNumberPreservingDecoder(true)
@@ -1527,8 +1593,12 @@ func convertToTypedCore[T any](value any, path string) (T, error) {
 		return converted, nil
 	}
 
-	// Fallback: re-marshal and unmarshal for complex types
-	jsonBytes, err := json.Marshal(value)
+	// Fallback: re-marshal and unmarshal for complex types.
+	// SEC-003: T may implement UnmarshalJSON — stdlib re-panics those on
+	// json/v2 toolchains (see unmarshalStdSafe). The marshal side guards for
+	// symmetry: value may be a caller-supplied Go value, not only a parse
+	// product, depending on the entry point.
+	jsonBytes, err := marshalStdSafe(value)
 	if err != nil {
 		return zero, &JsonsError{
 			Op:      "get_typed",
@@ -1539,7 +1609,7 @@ func convertToTypedCore[T any](value any, path string) (T, error) {
 	}
 
 	var finalResult T
-	if err := json.Unmarshal(jsonBytes, &finalResult); err != nil {
+	if err := unmarshalStdSafe(jsonBytes, &finalResult); err != nil {
 		return zero, &JsonsError{
 			Op:      "get_typed",
 			Path:    path,
@@ -1612,6 +1682,15 @@ func isEmptyOrZero(v any) bool {
 	case map[any]any:
 		return len(val) == 0
 	default:
+		// AD-002 P3: honor the documented "slices, maps" contract for TYPED
+		// containers too ([]string{}, map[string]string{}) — previously only
+		// the JSON-native shapes returned true and an empty typed slice/map
+		// read as non-empty (IterableValue.IsEmpty inherited the wrong
+		// answer). Strings stay excluded: the contract is container types.
+		switch reflect.ValueOf(v).Kind() {
+		case reflect.Slice, reflect.Map, reflect.Array:
+			return reflect.ValueOf(v).Len() == 0
+		}
 		return false
 	}
 }

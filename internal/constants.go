@@ -32,7 +32,8 @@ const (
 	MinPoolBufferSize = 256   // Minimum capacity to pool (smaller buffers not worth pooling)
 	MaxPoolBufferSize = 32768 // Upper bound on pooled byte-slice capacity. The
 	// encoder and HTML-escape pools retain only up to MaxPoolBufferSize/4
-	// (8KB) — escaping/encoding outputs of the full 32KB are discarded — and
-	// the string-builder pool uses an unrelated 16KB cutoff. Tune the per-pool
-	// divisors where the pools are defined, not here.
+	// (8KB) — escaping/encoding outputs of the full 32KB are discarded. (R6:
+	// a former note here pointed at a "string-builder pool with a 16KB
+	// cutoff" that does not exist — no such pool survives in this package.)
+	// Tune the per-pool divisors where the pools are defined, not here.
 )

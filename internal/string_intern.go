@@ -61,11 +61,14 @@ func NewStringIntern(maxSize int64) *StringIntern {
 }
 
 // Intern returns an interned version of the string
-// If the string is already interned, returns the existing copy
-// Otherwise, stores and returns a copy of the string
-// SECURITY: Fixed race condition and memory exhaustion with proactive eviction at 80%
-// PERFORMANCE: copyString allocates directly (no pool — interned strings are
-// long-lived, so pooling would only add a churn round-trip).
+// If the string is already interned, returns the existing entry.
+// AD-002 P3 (doc correction): the stored value is the CALLER's string, not a
+// copy — every internable length (<=256) is far below maxStringCopyThreshold,
+// so the copyString path is unreachable from here and the intern table pins
+// the caller's backing storage. This is safe for normal Go strings
+// (immutable); a string carved from a reused/pooled buffer would alias that
+// buffer's lifetime. Contrast KeyIntern.Intern, which always copies.
+// SECURITY: Fixed race condition and memory exhaustion with proactive eviction at 80%.
 func (si *StringIntern) Intern(s string) string {
 	if len(s) == 0 {
 		return ""
@@ -346,8 +349,14 @@ func (ki *KeyIntern) trimHotCache() {
 		if deleted >= int64(toDelete) {
 			return false
 		}
-		ki.hotKeys.Delete(key)
-		deleted++
+		// SSP-002: count only keys this sweep actually removed. A plain Delete
+		// is a no-op when evictShardLocked's LoadAndDelete won the same key
+		// concurrently (and already decremented for it); counting it anyway
+		// double-decremented hotKeyCount, permanently shrinking the maxHotKeys
+		// bound.
+		if _, existed := ki.hotKeys.LoadAndDelete(key); existed {
+			deleted++
+		}
 		return true
 	})
 
@@ -388,8 +397,21 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 	// 1. Remove from hot cache (fast path lookup will fail)
 	// 2. Remove from shard (slow path lookup will also fail)
 	// sync.Map.Delete is safe for concurrent use
+	// R6 (M7): also decrement hotKeyCount for entries that WERE hot — without
+	// it the counter drifted monotonically upward on every shard eviction,
+	// permanently shrinking the maxHotKeys bound until every promotion ran a
+	// full trimHotCache sweep that deleted almost nothing.
+	hotDeleted := int64(0)
 	for _, k := range keysToDelete {
-		ki.hotKeys.Delete(k)
+		if _, wasHot := ki.hotKeys.LoadAndDelete(k); wasHot {
+			hotDeleted++
+		}
+	}
+	if hotDeleted > 0 {
+		newCount := atomic.AddInt64(&ki.hotKeyCount, -hotDeleted)
+		if newCount < 0 {
+			atomic.StoreInt64(&ki.hotKeyCount, 0)
+		}
 	}
 
 	// Now delete from shard

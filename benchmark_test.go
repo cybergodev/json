@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -120,62 +121,53 @@ func generateLargeJSONObject(size int) string {
 	return genJSONObject(size)
 }
 
-func BenchmarkLargeJSONArray_Parse_1000(b *testing.B) {
-	jsonStr := generateLargeJSONArray(1000)
-	processor, _ := New()
-	defer processor.Close()
+// BenchmarkLargeJSON_Get consolidates the four same-body large-JSON Get
+// benchmarks (2 generators x {default, CacheSharedResults}) into sub-benches:
+//
+//	BenchmarkLargeJSON_Get/array1000_default
+//	BenchmarkLargeJSON_Get/array1000_cache
+//	BenchmarkLargeJSON_Get/object1000_default
+//	BenchmarkLargeJSON_Get/object1000_cache
+//
+// The `cache` variants enable Config.CacheSharedResults: on cache hits the
+// defensive deep copy (the dominant cost of the default benchmarks) is
+// skipped, so repeated root Gets return shared references directly.
+func BenchmarkLargeJSON_Get(b *testing.B) {
+	cases := []struct {
+		name   string
+		body   func(size int) string
+		shared bool
+	}{
+		{"array1000_default", generateLargeJSONArray, false},
+		{"array1000_cache", generateLargeJSONArray, true},
+		{"object1000_default", generateLargeJSONObject, false},
+		{"object1000_cache", generateLargeJSONObject, true},
+	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = processor.Get(jsonStr, ".")
+	for _, bc := range cases {
+		b.Run(bc.name, func(b *testing.B) {
+			jsonStr := bc.body(1000)
+			var processor *Processor
+			if bc.shared {
+				cfg := DefaultConfig()
+				cfg.CacheSharedResults = true
+				processor, _ = New(cfg)
+			} else {
+				processor, _ = New()
+			}
+			defer processor.Close()
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, _ = processor.Get(jsonStr, ".")
+			}
+		})
 	}
 }
 
 func BenchmarkLargeJSONArray_Parse_10000(b *testing.B) {
 	jsonStr := generateLargeJSONArray(10000)
 	processor, _ := New()
-	defer processor.Close()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = processor.Get(jsonStr, ".")
-	}
-}
-
-func BenchmarkLargeJSONObject_Parse_1000(b *testing.B) {
-	jsonStr := generateLargeJSONObject(1000)
-	processor, _ := New()
-	defer processor.Close()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = processor.Get(jsonStr, ".")
-	}
-}
-
-// BenchmarkLargeJSONArray_Parse_1000_SharedCache mirrors the default-config
-// benchmark above but enables Config.CacheSharedResults. On cache hits the
-// defensive deep copy (the dominant cost of the default benchmark) is skipped,
-// so repeated root Gets return shared references directly.
-func BenchmarkLargeJSONArray_Parse_1000_SharedCache(b *testing.B) {
-	jsonStr := generateLargeJSONArray(1000)
-	cfg := DefaultConfig()
-	cfg.CacheSharedResults = true
-	processor, _ := New(cfg)
-	defer processor.Close()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = processor.Get(jsonStr, ".")
-	}
-}
-
-// BenchmarkLargeJSONObject_Parse_1000_SharedCache mirrors the object variant.
-func BenchmarkLargeJSONObject_Parse_1000_SharedCache(b *testing.B) {
-	jsonStr := generateLargeJSONObject(1000)
-	cfg := DefaultConfig()
-	cfg.CacheSharedResults = true
-	processor, _ := New(cfg)
 	defer processor.Close()
 
 	b.ResetTimer()
@@ -251,6 +243,31 @@ func BenchmarkPathParsing_Extract(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = internal.ParsePath(path)
+	}
+}
+
+// BenchmarkValidatePathNormal and BenchmarkValidatePathComplex (moved from
+// security_test.go in the FIX-001 consolidation) measure the file-path
+// security pipeline (validateFilePath) on a plain and a multi-segment path.
+func BenchmarkValidatePathNormal(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	path := "data/users/profile.json"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = processor.validateFilePath(path)
+	}
+}
+
+func BenchmarkValidatePathComplex(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	path := "data/users/admin/config/settings.production.json"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = processor.validateFilePath(path)
 	}
 }
 
@@ -816,6 +833,32 @@ func BenchmarkValidateInput_Distinct(b *testing.B) {
 	}
 }
 
+// BenchmarkValidateInput_LargeDoc_NoCache isolates the security scan pipeline
+// on a ~100KB document with the validation cache disabled (the transient
+// validator shape validateInputForOptions uses for per-call configs) — the
+// only regime in which the rolling-window scan and the fragment second pass
+// (security.go, >2×window documents) actually run. The existing
+// ValidateInput_Distinct uses ~80-byte documents, which return at the
+// small-document early-out and never reach the large-document machinery
+// this benchmark guards (SP-001r2 E1 gate workload).
+func BenchmarkValidateInput_LargeDoc_NoCache(b *testing.B) {
+	doc := genLargeDoc()
+	cfg := DefaultConfig()
+	sv := newSecurityValidator(
+		cfg.MaxJSONSize, maxPathLength, cfg.MaxNestingDepthSecurity,
+		cfg.FullSecurityScan, cfg.DisableDefaultPatterns, cfg.DetectDuplicateKeys,
+		nil, cfg.MaxObjectKeys, cfg.MaxArrayElements,
+	)
+	sv.disableValidationCache()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := sv.validateJSONInput(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkSetMultiple_MultiKey covers SetMultiple with several updates:
 // path validation, single parse, in-place application, and re-encoding.
 func BenchmarkSetMultiple_MultiKey(b *testing.B) {
@@ -1146,4 +1189,483 @@ func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// --- SP-001-R2/R3 audit benchmarks ---
+
+// ============================================================================
+// SP-001 round 2 benchmarks
+//
+// These cover paths the existing suite cannot see: mutation-path cache
+// invalidation on a POPULATED cache (the existing Concurrent_Set never
+// populates the cache, so it only exercises the empty-cache fast exit),
+// the HTML-dirty encode branch, and the flat-extract two-phase navigation.
+// Each benchmark guards one optimization group of this round.
+// ============================================================================
+
+// populateResultCache fills the result cache with docs×paths entries using
+// distinct small documents (genDistinctInputs keeps the validation cache from
+// absorbing the Get cost) and returns one representative document.
+func populateResultCache(b *testing.B, processor *Processor, docs, paths int) string {
+	inputs := genDistinctInputs(docs)
+	allPaths := []string{"id", "name", "active"}
+	if paths > len(allPaths) {
+		paths = len(allPaths)
+	}
+	for _, doc := range inputs {
+		for _, p := range allPaths[:paths] {
+			if _, err := processor.Get(doc, p); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	return inputs[0]
+}
+
+// BenchmarkSet_PopulatedCache isolates Set's mutation-path cache invalidation
+// against a populated result cache: every Set walks the cache for the one
+// document's entries while ~600 unrelated entries stay put.
+func BenchmarkSet_PopulatedCache(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := populateResultCache(b, processor, 200, 3)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := processor.Set(doc, "id", i); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkDelete_PopulatedCache mirrors BenchmarkSet_PopulatedCache for the
+// Delete mutation path.
+func BenchmarkDelete_PopulatedCache(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := populateResultCache(b, processor, 200, 3)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := processor.Delete(doc, "name"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkConcurrent_GetSetMixed drives the realistic read-modify-write cache
+// churn: concurrent Get repopulates what concurrent Set invalidates, so the
+// invalidation sweep runs against a non-empty cache throughout.
+func BenchmarkConcurrent_GetSetMixed(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	jsonStr := `{"a":1,"b":2,"c":3,"d":4,"e":5}`
+
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			if i%2 == 0 {
+				_, _ = processor.Get(jsonStr, "a")
+			} else {
+				_, _ = processor.Set(jsonStr, "a", i)
+			}
+			i++
+		}
+	})
+}
+
+// BenchmarkMarshal_Large_HTMLDirty covers the encode fast path's HTML-escape
+// branch: string values containing <, >, & force the post-encode escape pass.
+func BenchmarkMarshal_Large_HTMLDirty(b *testing.B) {
+	data := make(map[string]any, 100)
+	for i := 0; i < 100; i++ {
+		data[fmt.Sprintf("key%d", i)] = fmt.Sprintf("<b>value & %d</b> &gt; label %d", i, i)
+	}
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Marshal(data)
+	}
+}
+
+// genFlatExtractDoc builds {"orders":[{"id":i,"items":[0..9]},...]} — a
+// container array whose flat-extracted field is itself an array.
+func genFlatExtractDoc(orders int) string {
+	var sb strings.Builder
+	sb.WriteString(`{"orders":[`)
+	for i := 0; i < orders; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"id":%d,"items":[0,1,2,3,4,5,6,7,8,9]}`, i)
+	}
+	sb.WriteString(`]}`)
+	return sb.String()
+}
+
+// BenchmarkGet_FlatExtract_ThenSlice exercises the two-phase flat-extract path
+// (orders{flat:items}[0:4]): a flat segment with post-ops makes the main
+// navigation run's result get discarded and phases 1+2 re-run from the root.
+// Result caching is disabled so the benchmark measures the double navigation
+// traversal rather than a cache hit + deep copy.
+func BenchmarkGet_FlatExtract_ThenSlice(b *testing.B) {
+	jsonStr := genFlatExtractDoc(20)
+	cfg := DefaultConfig()
+	cfg.CacheResults = false
+	processor, _ := New(cfg)
+	defer processor.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Get(jsonStr, "orders{flat:items}[0:4]")
+	}
+}
+
+// ============================================================================
+// SP-001 round 3 benchmarks
+//
+// Each benchmark guards a path the round targets:
+//
+//   BenchmarkValidateInput_ArmedGate     — armed fragment-gate validation
+//                                          workload (Group A: fragment table)
+//   BenchmarkJSONLWriter_Write           — JSONL writer copy chain (Group D)
+//   BenchmarkJSONLWriter_Write_HTMLDirty — writer HTML-escape branch (Group D)
+//   BenchmarkToJSONLString_100           — ToJSONLString final copy (Group D2)
+//   BenchmarkSafeGet                     — SafeGet %T type name (Group E)
+// ============================================================================
+
+// genRealisticTriggerDoc builds a ~170KB flat object whose string values
+// contain benign English words the round-2 fragment table treats as threat
+// fragments ("description"→script, "protocol"→proto, "evaluate"→eval,
+// "functionality"→function, "documented"→document, "window"/"token" as plain
+// words, "monkey"→onkey). The size exceeds the armed window's small-document
+// early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)), forcing the
+// rolling-window path where the fragment gate lives.
+func genRealisticTriggerDoc() string {
+	triggers := []string{
+		"a detailed description of the event flow",
+		"the authentication protocol reference",
+		"evaluate the configuration policy",
+		"core functionality overview",
+		"a documented best practice note",
+		"browser window resize handler notes",
+		"session token rotation schedule",
+		"the monkey jumped over the fence",
+		"keyboard shortcuts documentation",
+		"media playback metadata",
+	}
+	var sb strings.Builder
+	sb.Grow(3000 * 62)
+	sb.WriteByte('{')
+	for i := 0; i < 2800; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `"key%d":{"value":%q,"n":%d}`, i, triggers[i%len(triggers)], i)
+	}
+	sb.WriteByte('}')
+	return sb.String()
+}
+
+// armedGatePattern returns a custom pattern long enough to force the D-002
+// window-growth branch (overlapSize >= securityScanWindowSize arms the
+// fragment gate on every rolling validation).
+func armedGatePattern() string {
+	return strings.Repeat("A", securityScanWindowSize+232) // 33000 bytes
+}
+
+// newArmedGateValidator mirrors the BenchmarkValidateInput_LargeDoc_NoCache
+// validator shape plus one oversized registered pattern that arms the gate.
+func newArmedGateValidator(cfg Config) *securityValidator {
+	sv := newSecurityValidator(
+		cfg.MaxJSONSize, maxPathLength, cfg.MaxNestingDepthSecurity,
+		cfg.FullSecurityScan, cfg.DisableDefaultPatterns, cfg.DetectDuplicateKeys,
+		[]dangerousPattern{{pattern: armedGatePattern(), name: "bench-armed-gate"}},
+		cfg.MaxObjectKeys, cfg.MaxArrayElements,
+	)
+	sv.disableValidationCache()
+	return sv
+}
+
+// BenchmarkValidateInput_ArmedGate measures large-document validation with
+// the fragment gate armed: every rolling validation runs hasPatternFragments
+// over the full document, and with the round-2 table the benign trigger words
+// above force a second full-document pattern scan. Group A tightens the
+// fragment table so this workload stops paying the second scan.
+func BenchmarkValidateInput_ArmedGate(b *testing.B) {
+	doc := genRealisticTriggerDoc()
+	sv := newArmedGateValidator(DefaultConfig())
+
+	// Sanity: the trigger doc must validate clean (no enforced pattern hit),
+	// otherwise the workload measures an error path, not the gate.
+	if err := sv.validateJSONInput(doc); err != nil {
+		b.Fatalf("trigger doc must validate clean: %v", err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := sv.validateJSONInput(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkJSONLWriter_Write measures the per-line JSONL writer path on
+// HTML-clean values: fast-encode, optional escape probe, buffer assembly,
+// single Write. io.Discard keeps the measured work on encode/assembly.
+func BenchmarkJSONLWriter_Write(b *testing.B) {
+	line := map[string]any{
+		"event":  "login",
+		"user":   "alice-42",
+		"host":   "10.0.0.7",
+		"ms":     123,
+		"active": true,
+	}
+	w := NewJSONLWriter(io.Discard)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := w.Write(line); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkJSONLWriter_Write_HTMLDirty measures the writer's HTML-escape
+// branch: values that NeedHTMLEscapeBytes forces through the escape round
+// trip (pooled escape buffer + string copy + line-buffer copy at baseline).
+func BenchmarkJSONLWriter_Write_HTMLDirty(b *testing.B) {
+	line := make(map[string]any, 100)
+	for i := 0; i < 100; i++ {
+		line[fmt.Sprintf("key%d", i)] = fmt.Sprintf("<b>value & %d</b> &gt; label %d", i, i)
+	}
+	w := NewJSONLWriter(io.Discard)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := w.Write(line); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkToJSONLString_100 measures ToJSONLString's assemble + final copy
+// on a 100-element value slice.
+func BenchmarkToJSONLString_100(b *testing.B) {
+	data := make([]any, 100)
+	for i := range data {
+		data[i] = map[string]any{"id": i, "name": fmt.Sprintf("item-%d", i), "ok": true}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ToJSONLString(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkSafeGet measures SafeGet on the cached hit path — the per-call
+// fmt.Sprintf("%T", value) type-name construction sits inside this loop.
+func BenchmarkSafeGet(b *testing.B) {
+	doc := `{"user":{"profile":{"email":"alice@example.com","age":30}}}`
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := processor.SafeGet(doc, "user.profile.email")
+		if !res.Exists {
+			b.Fatal("expected hit")
+		}
+	}
+}
+
+// BenchmarkFlatExtractPhase_AB measures the skip in one process: "legacy"
+// drives the retired full-pass-then-two-phase shape (legacyFlatExtractShape,
+// sp001_perf_parity_test.go); "skip-first-pass" drives production. Same doc,
+// same path, shared machine state.
+func BenchmarkFlatExtractPhase_AB(b *testing.B) {
+	processor, err := New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer processor.Close()
+	rp := newRecursiveProcessor(processor)
+
+	doc := genFlatExtractDoc(20)
+	data, err := processor.ParseAny(doc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const path = "orders{flat:items}[0:4]"
+
+	b.Run("legacy-full-pass", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink any
+		for i := 0; i < b.N; i++ {
+			r, err := legacyFlatExtractShape(rp, data, path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = r
+		}
+		if sink == nil {
+			b.Fatal("unreachable sink")
+		}
+	})
+
+	b.Run("skip-first-pass", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink any
+		for i := 0; i < b.N; i++ {
+			r, err := rp.processRecursivelyWithOptions(data, path, opGet, nil, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = r
+		}
+		if sink == nil {
+			b.Fatal("unreachable sink")
+		}
+	})
+}
+
+// BenchmarkFlatExtractPhase_AB_Reverse is the same pair with the legs
+// swapped. b.Run legs execute sequentially, so the second leg inherits the
+// machine's thermal drift; running both orders cancels the ordering bias
+// when the two files are read together (bench/sp001r3/NOTES.md).
+func BenchmarkFlatExtractPhase_AB_Reverse(b *testing.B) {
+	processor, err := New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer processor.Close()
+	rp := newRecursiveProcessor(processor)
+
+	doc := genFlatExtractDoc(20)
+	data, err := processor.ParseAny(doc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const path = "orders{flat:items}[0:4]"
+
+	b.Run("skip-first-pass", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink any
+		for i := 0; i < b.N; i++ {
+			r, err := rp.processRecursivelyWithOptions(data, path, opGet, nil, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = r
+		}
+		if sink == nil {
+			b.Fatal("unreachable sink")
+		}
+	})
+
+	b.Run("legacy-full-pass", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink any
+		for i := 0; i < b.N; i++ {
+			r, err := legacyFlatExtractShape(rp, data, path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = r
+		}
+		if sink == nil {
+			b.Fatal("unreachable sink")
+		}
+	})
+}
+
+// BenchmarkJSONLWriter_Write_AB isolates Group D in one process:
+// "legacy-string-roundtrip" drives the retired body (legacyJSONLWriteLine,
+// sp001_perf_parity_test.go); "single-buffer" drives production. Run with
+// both HTML-clean and HTML-dirty lines.
+func BenchmarkJSONLWriter_Write_AB(b *testing.B) {
+	clean := map[string]any{"event": "login", "user": "alice-42", "ms": 123, "ok": true}
+	dirty := make(map[string]any, 100)
+	for i := 0; i < 100; i++ {
+		dirty[fmt.Sprintf("key%d", i)] = fmt.Sprintf("<b>value & %d</b> &gt; %d", i, i)
+	}
+
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{"clean", clean},
+		{"html-dirty", dirty},
+	}
+
+	for _, tc := range cases {
+		b.Run("legacy-string-roundtrip/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := legacyJSONLWriteLine(tc.value, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run("single-buffer/"+tc.name, func(b *testing.B) {
+			w := NewJSONLWriter(io.Discard)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if err := w.Write(tc.value); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkFragmentGate_Armed_AB isolates the changed region: the trigger
+// probe plus the conditional second scan, on the realistic trigger document.
+// "legacy-fragment-probe" drives the retired table (legacyHasPatternFragments,
+// sp001_perf_parity_test.go); "existence-scan" drives production. Detection
+// parity on a real-pattern doc is asserted up front — both gates MUST find it.
+func BenchmarkFragmentGate_Armed_AB(b *testing.B) {
+	sv := newArmedGateValidatorForTest()
+
+	doc := genRealisticTriggerDoc()
+	if err := sv.validateJSONInput(doc); err != nil {
+		b.Fatalf("trigger doc must validate clean: %v", err)
+	}
+
+	// Detection parity: a doc carrying a real pattern must trip BOTH gates.
+	attackDoc := genRealisticTriggerDoc()
+	attack := attackDoc[:96] + "<script>alert(1)</script>" + attackDoc[96:]
+	if !legacyHasPatternFragments(attack) || !sv.hasEnforcedPatternOccurrence(attack) {
+		b.Fatal("gate parity broken: real pattern must trip both trigger probes")
+	}
+
+	b.Run("legacy-fragment-probe", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if legacyHasPatternFragments(doc) {
+				_ = sv.scanWindowForPatterns(doc, nil) // nil = empty global snapshot
+			}
+		}
+	})
+
+	b.Run("existence-scan", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if sv.hasEnforcedPatternOccurrence(doc) {
+				_ = sv.scanWindowForPatterns(doc, nil) // nil = empty global snapshot
+			}
+		}
+	})
 }

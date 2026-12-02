@@ -26,18 +26,47 @@ func (p *Processor) SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 		return AccessResult{Exists: false}
 	}
 
-	// Determine the type (nil check first — fmt.Sprintf("%T", nil) returns "<nil>", not "null")
-	var valueType string
-	if value == nil {
-		valueType = "null"
-	} else {
-		valueType = fmt.Sprintf("%T", value)
-	}
+	// Determine the type. typeName mirrors fmt.Sprintf("%T") for the JSON
+	// value universe (nil -> "null" per the AccessResult contract) without
+	// the per-call reflection: Sprintf was 98.3% of SafeGet's benchmark
+	// allocations (bench/sp001r3/mem-E3.prof).
+	valueType := typeName(value)
 
 	return AccessResult{
 		Value:  value,
 		Exists: true,
 		Type:   valueType,
+	}
+}
+
+// typeName returns the type label AccessResult.Type carries: byte-identical
+// to fmt.Sprintf("%T", v) for every JSON value shape (including json.Number
+// from preserve-numbers decoding), with nil mapped to "null" per the
+// SafeGet contract. Exotic types fall back to Sprintf.
+func typeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case float64:
+		return "float64"
+	case string:
+		return "string"
+	case Number:
+		return "json.Number"
+	case json.Number:
+		return "json.Number"
+	case map[string]any:
+		return "map[string]interface {}"
+	case []any:
+		return "[]interface {}"
+	case int64:
+		return "int64"
+	case int:
+		return "int"
+	default:
+		return fmt.Sprintf("%T", v)
 	}
 }
 
@@ -71,9 +100,6 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		}
 	}
 
-	// Increment operation counter for statistics
-	p.incrementOperationCount()
-
 	options, err := p.prepareOptions(cfg...)
 	if err != nil {
 		p.incrementErrorCount()
@@ -90,6 +116,12 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
 		return q.Get(jsonStr, path)
 	}
+
+	// Increment operation counter for statistics — AFTER delegation (AD-002
+	// P2): the pre-delegate position double-counted (p counted an op it
+	// handed off AND q counted the same op); the delegation-aware order used
+	// by Delete/Set is the reference.
+	p.incrementOperationCount()
 
 	// PERFORMANCE: Metrics tracking — only allocate closures when metrics are enabled
 	var metricsCollector *internal.MetricsCollector
@@ -187,6 +219,9 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			if val, exists := m[path]; exists {
 				return val, nil
 			}
+			// R5: counted like every other error exit — the recursive path
+			// below counts the same failure, so the fast path must too.
+			p.incrementErrorCount()
 			return nil, ErrPathNotFound
 		}
 		// Not an object — fall through to full recursive processor
@@ -337,10 +372,12 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 		return nil, err
 	}
 
-	// Check for context cancellation before starting
+	// Check for context cancellation before starting. R6 (m5): not counted as
+	// an operation error — a cancelled context is a lifecycle rejection (the
+	// same policy as Set's pre-op rejections), and the post-op branch below
+	// never counted its identical cancellation either.
 	select {
 	case <-ctx.Done():
-		p.incrementErrorCount()
 		p.logError(ctx, "get_with_context", path, ctx.Err())
 		return nil, ctx.Err()
 	default:
@@ -524,6 +561,18 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		return nil, err
 	}
 
+	// AD-002 P1 (R2): root paths mirror Processor.Set's GEN-001 handling. The
+	// engine's opSet-on-empty-path returns the REPLACEMENT VALUE, which this
+	// method discards (it returns the modified document) — so ""/"." were
+	// silent no-ops, and "/" (JSON Pointer root parses as an empty-key
+	// property segment) wrote a "" key into the document. Replace the
+	// document outright instead. R6 (m6): checked BEFORE the deep copy — the
+	// root branch never reads dataCopy, so a multi-MB tree was copied and
+	// dropped for GC on every root replacement.
+	if path == "" || path == "." || path == "/" {
+		return &ParsedJSON{data: value}, nil
+	}
+
 	// Deep copy the data before modification
 	dataCopy, err := deepCopy(parsed.data)
 	if err != nil {
@@ -539,10 +588,12 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	// D-002/R10: no-cfg resolves CreatePaths from the baked config (mirrors
 	// Set) — the singleton's true previously re-enabled path creation on a
 	// processor built with CreatePaths=false.
-	createPaths := p.config.CreatePaths
-	if options != &defaultConfigSingleton {
-		createPaths = options.CreatePaths
-	}
+	// R5 (AD-002 P2 parity): D-006 via the shared resolver — the former
+	// hand-rolled singleton comparison was behaviorally identical but
+	// bypassed the single decision point every other boolean option read
+	// goes through.
+	createPaths := resolveBoolOption(len(cfg) > 0, options.CreatePaths, p.config.CreatePaths)
+
 	_, err = p.recursiveProcessor.processRecursivelyWithOptions(dataCopy, path, opSet, value, createPaths)
 	if err != nil {
 		return nil, &JsonsError{
@@ -716,12 +767,10 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 
 	// GEN-001 P1 review: honor SkipValidation like Get/Set/Parse (essential
 	// size/depth checks only) — this funnel previously ignored it entirely.
-	if p.effectiveSkipValidation(options) {
-		if err := p.validateInputEssential(jsonStr); err != nil {
-			p.incrementErrorCount()
-			return nil, err
-		}
-	} else if err := p.validateInputForOptions(jsonStr, options); err != nil {
+	// R6回查: collapsed into validateOperationInputHashed (path "" is root
+	// access, validatePath returns nil for it — behaviorally identical, one
+	// implementation of the SkipValidation branch instead of a third copy).
+	if err := p.validateOperationInputHashed(jsonStr, "", options, 0, false); err != nil {
 		p.incrementErrorCount()
 		return nil, err
 	}

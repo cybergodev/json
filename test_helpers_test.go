@@ -3,28 +3,14 @@ package json
 import (
 	stdjson "encoding/json"
 	"fmt"
-	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 // testHelper provides utilities for testing JSON operations
 type testHelper struct {
 	t *testing.T
-}
-
-// testProcessorResourcePools tests processor resource pool functionality
-func testProcessorResourcePools(processor *Processor) bool {
-	// Test path segments pool
-	segments := processor.getPathSegments()
-	if segments == nil {
-		return false
-	}
-	processor.putPathSegments(segments)
-
-	return true
 }
 
 // newTestHelper creates a new test helper
@@ -132,15 +118,11 @@ func (h *testHelper) AssertNil(value any, msgAndArgs ...any) {
 }
 
 // testDataGenerator generates test data for various scenarios
-type testDataGenerator struct {
-	rand *rand.Rand
-}
+type testDataGenerator struct{}
 
 // newTestDataGenerator creates a new test data generator
 func newTestDataGenerator() *testDataGenerator {
-	return &testDataGenerator{
-		rand: rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
+	return &testDataGenerator{}
 }
 
 // generateComplexJSON generates complex nested JSON structures
@@ -389,14 +371,6 @@ func mustParseMap(t *testing.T, jsonStr string) map[string]any {
 		t.Fatalf("invalid JSON %q: %v", jsonStr, err)
 	}
 	return m
-}
-
-// assertContains fails the test when the JSON string lacks the substring.
-func assertContains(t *testing.T, jsonStr, substr string) {
-	t.Helper()
-	if !strings.Contains(jsonStr, substr) {
-		t.Errorf("expected JSON to contain %q, got %q", substr, jsonStr)
-	}
 }
 
 // assertJSONEqual compares two JSON strings by normalizing both.
