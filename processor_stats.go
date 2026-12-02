@@ -31,7 +31,15 @@ func (p *Processor) checkClosed() error {
 }
 
 // ProcessBatch processes multiple operations in a single batch
-func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]BatchResult, error) {
+func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (results []BatchResult, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+			err = recoverInternalPanic("ProcessBatch", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -58,7 +66,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 		}
 	}
 
-	results := make([]BatchResult, len(operations))
+	results = make([]BatchResult, len(operations))
 
 	for i, op := range operations {
 		result := BatchResult{ID: op.ID}
@@ -86,7 +94,15 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 }
 
 // WarmupCache pre-loads commonly used paths into cache to improve first-access performance
-func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (*WarmupResult, error) {
+func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (result *WarmupResult, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("WarmupCache", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -222,7 +238,7 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		successRate = float64(successCount) / float64(len(paths)) * 100
 	}
 
-	result := &WarmupResult{
+	result = &WarmupResult{
 		TotalPaths:  len(paths),
 		Successful:  successCount,
 		Failed:      errorCount,

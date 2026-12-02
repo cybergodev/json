@@ -58,9 +58,27 @@ func processorForCfg(cfg ...Config) (*Processor, error) {
 // Generic Processor Helpers - Reduces repetitive error handling patterns
 // =============================================================================
 
+// recoverInternalPanic formats an unexpected panic recovered from library
+// internals as an error wrapping errInternalPanic (errors.Is-classifiable).
+// It MUST be called only from a deferred closure registered in the public
+// entry point's own frame (recover() works nowhere else). op names the entry
+// point for diagnosis.
+func recoverInternalPanic(op string, r any) error {
+	return fmt.Errorf("json: %w in %s: %v", errInternalPanic, op, r)
+}
+
 // withProcessor is a generic helper that handles processor retrieval and error checking.
 // This eliminates repetitive getProcessorOrFail() patterns across API functions.
-func withProcessor[T any](fn func(*Processor) (T, error)) (T, error) {
+func withProcessor[T any](fn func(*Processor) (T, error)) (result T, err error) {
+	// SAFETY: package-level entry boundary — a panic escaping the processor
+	// call chain must surface as an error, never crash the caller's process.
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			result = zero
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		var zero T
@@ -71,7 +89,14 @@ func withProcessor[T any](fn func(*Processor) (T, error)) (T, error) {
 
 // withProcessorStringResult handles operations that return string and should
 // preserve the original jsonStr on error.
-func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr string) (string, error) {
+func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr string) (result string, err error) {
+	// SAFETY: package-level entry boundary — see withProcessor.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		return jsonStr, err
@@ -80,7 +105,13 @@ func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr stri
 }
 
 // withProcessorError handles operations that only return an error.
-func withProcessorError(fn func(*Processor) error) error {
+func withProcessorError(fn func(*Processor) error) (err error) {
+	// SAFETY: package-level entry boundary — see withProcessor.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		return err
@@ -90,7 +121,19 @@ func withProcessorError(fn func(*Processor) error) error {
 
 // withTypedGetter handles the processor-or-default pattern for typed getters.
 // Eliminates boilerplate in GetString, GetInt, GetFloat, GetBool, GetArray, GetObject.
-func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr, path string, defaultValue ...T) T {
+func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr, path string, defaultValue ...T) (result T) {
+	// SAFETY: package-level entry boundary — typed getters have no error
+	// return, so a panic degrades to the documented default value.
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			result = zero
+			if len(defaultValue) > 0 {
+				result = defaultValue[0]
+			}
+			_ = recoverInternalPanic("package-level API", r) // converted to default; no error channel exists
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		if len(defaultValue) > 0 {
@@ -1425,7 +1468,8 @@ func PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
 //   - JsonsError: parsed is nil
 //
 // CONTRACT: the parsed tree is shared with the processor's parse cache
-// and must not be mutated (see ParsedJSON.Data).
+// and must not be mutated (see ParsedJSON.Data). The optional cfg is
+// validation-only (see the Processor method's note).
 func GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
 	return withProcessor(func(p *Processor) (any, error) {
 		return p.GetFromParsed(parsed, path, cfg...)

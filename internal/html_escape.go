@@ -21,41 +21,18 @@ func init() {
 // Byte-level, like encoding/json.HTMLEscape: ranging over the string would
 // decode invalid UTF-8 bytes to U+FFFD and re-encode them as EF BF BD,
 // silently rewriting bytes that are not part of any escape rule.
+// Delegates to HTMLEscapeBytesTo over a zero-copy view — the escape loop only
+// READS the slice, per StringToBytes' contract — so the byte-level semantics
+// live in exactly one implementation.
 func HTMLEscapeTo(dst *bytes.Buffer, s string) {
-	n := len(s)
-	for i := 0; i < n; i++ {
-		c := s[i]
-		switch c {
-		case '<':
-			dst.WriteString("\\u003c")
-		case '>':
-			dst.WriteString("\\u003e")
-		case '&':
-			dst.WriteString("\\u0026")
-		case 0xE2:
-			// U+2028 (E2 80 A8) / U+2029 (E2 80 A9)
-			if i+2 < n && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9) {
-				if s[i+2] == 0xA8 {
-					dst.WriteString("\\u2028")
-				} else {
-					dst.WriteString("\\u2029")
-				}
-				i += 2
-				continue
-			}
-			dst.WriteByte(c)
-		default:
-			dst.WriteByte(c)
-		}
-	}
+	HTMLEscapeBytesTo(dst, StringToBytes(s))
 }
 
 // HTMLEscapeBytesTo writes HTML-escaped data to the destination buffer.
-// It is the []byte-input counterpart of HTMLEscapeTo (same byte-level
-// semantics, see that function's comment) for callers that already hold
-// encoder output as bytes: the JSONL batch encoder appends per-item encodings
-// straight into the shared output buffer, with no intermediate string or
-// pooled-slice copy.
+// It is the byte-level implementation behind both entry points (string
+// callers go through HTMLEscapeTo): the JSONL batch encoder appends per-item
+// encodings straight into the shared output buffer, with no intermediate
+// string or pooled-slice copy.
 func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 	n := len(data)
 	for i := 0; i < n; i++ {
@@ -137,7 +114,7 @@ func HTMLEscapeBytes(data []byte) []byte {
 	}
 
 	// Perform escaping
-	// Estimate: worst case each char becomes 6 chars (\u003c)
+	// Estimate: worst case each char becomes 6 chars (<)
 	result := htmlEscapeBytesPool.Get().(*[]byte)
 	*result = (*result)[:0]
 	if cap(*result) < n*2 {

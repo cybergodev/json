@@ -9,6 +9,16 @@ import (
 
 // Delete removes a value from JSON at the specified path
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
+	// SAFETY: an unexpected panic in library internals surfaces as an error
+	// carrying the original input (the documented Delete error contract),
+	// never as a process crash. Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("Delete", r)
+		}
+	}()
+
 	options, jsonHash, err := p.prepareOperation(jsonStr, path, cfg...)
 	if err != nil {
 		// Return the original input on failure, matching every other error path

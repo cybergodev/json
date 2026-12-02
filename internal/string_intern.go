@@ -317,6 +317,16 @@ func (ki *KeyIntern) Intern(key string) string {
 
 // promoteToHotCache adds a key to the hot cache with size limiting
 // SECURITY: Prevents unbounded growth of the hot key cache
+//
+// ORDERING NOTE: called from Intern's shard-write critical section, so a
+// triggered trimHotCache sweep (~maxHotKeys/4 sync.Map ops) runs under
+// shard.mu and briefly stalls concurrent Interns on that shard. Moving the
+// promotion outside the lock is NOT free: a delayed promotion re-adding a
+// key that evictShardLocked already cleared (hot-first-then-shard order)
+// would reintroduce exactly the hot-serves-evicted window that eviction
+// order exists to prevent. If this module is ever wired into a production
+// path, split promotion into the lock-free LoadOrStore (safe under the
+// lock) and a post-unlock trim.
 func (ki *KeyIntern) promoteToHotCache(key, interned string) {
 	// Use LoadOrStore for atomic check-and-set to prevent counter overcounting
 	if _, loaded := ki.hotKeys.LoadOrStore(key, interned); loaded {

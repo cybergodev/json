@@ -44,7 +44,15 @@ var (
 //   - ErrInvalidJSON: jsonStr is not valid JSON
 //   - ErrSizeLimit: jsonStr exceeds MaxJSONSize
 //   - a JsonsError (errOperationFailed) when schema is nil
-func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) ([]ValidationError, error) {
+func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) (violations []ValidationError, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			violations = nil
+			err = recoverInternalPanic("ValidateSchema", r)
+		}
+	}()
+
 	// Governance — validator + parseJSON (ungoverned callee),
 	// so no nesting.
 	if err := p.beginGovernedOp(); err != nil {
@@ -479,7 +487,8 @@ func (p *Processor) validateStringFormat(str, format, path string, errors *[]Val
 	case "ipv6":
 		p.validateIPv6Format(str, path, errors)
 	default:
-		// Unknown format - log warning but don't fail validation
+		// Unknown format: not validated, not an error — the schema's format
+		// vocabulary is open-ended by JSON Schema spec.
 	}
 }
 

@@ -39,6 +39,13 @@ var (
 	// Internal: not actionable by callers; always wrapped in JsonsError.
 	errInternalError = errors.New("internal error")
 
+	// errInternalPanic marks an error produced by the public-entry recover
+	// net (SEC-003): an unexpected panic inside library internals was
+	// converted to an error instead of crashing the caller's process.
+	// Callers can classify it via errors.Is; the panic value itself stays in
+	// the message text only.
+	errInternalPanic = errors.New("internal panic")
+
 	// errBreak is an internal signal to stop iteration.
 	// Use item.Break() to stop iteration from callback functions.
 	errBreak = errors.New("iteration break")
@@ -141,7 +148,9 @@ func (e *JsonsError) Unwrap() error {
 }
 
 // Is implements error matching for Go 1.13+ error handling
-// Compares Op, Path, and Err fields for complete equality.
+// Compares the Op and Path fields, and the Err fields via errors.Is (a
+// plain == on interface values panics when both hold the same uncomparable
+// dynamic type; chain matching subsumes equality for comparable values).
 // Note: Message is intentionally excluded as it's derived from other fields.
 func (e *JsonsError) Is(target error) bool {
 	if e == nil {
@@ -153,7 +162,7 @@ func (e *JsonsError) Is(target error) bool {
 
 	// Check if target is the same type using direct type assertion
 	if targetErr, ok := target.(*JsonsError); ok {
-		return e.Op == targetErr.Op && e.Path == targetErr.Path && e.Err == targetErr.Err
+		return e.Op == targetErr.Op && e.Path == targetErr.Path && errors.Is(e.Err, targetErr.Err)
 	}
 
 	// Check underlying error

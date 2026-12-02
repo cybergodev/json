@@ -157,7 +157,15 @@ func init() {
 			secondByte: p[1],
 		})
 	}
+	for _, c := range []byte("<>();=&") {
+		suspiciousDensityTable[c] = 1
+	}
 }
+
+// suspiciousDensityTable marks the bytes counted by
+// hasSuspiciousCharacterDensity (the XSS/injection payload characters) so its
+// counting loop is one table load per byte instead of seven comparisons.
+var suspiciousDensityTable [256]uint8
 
 // scanWindowPatterns is the single-pass built-in-pattern scanner behind
 // scanWindowForPatterns, in two modes:
@@ -634,7 +642,11 @@ func (sv *securityValidator) validateJSONInputPrehashed(jsonStr string, h1 uint6
 // validateJSONInputWithKey is the validateJSONInput body with a caller-supplied
 // cache key (either freshly computed or shared from Get's prehash).
 func (sv *securityValidator) validateJSONInputWithKey(jsonStr string, cacheKey validationKey) error {
-	if int64(len(jsonStr)) > sv.maxJSONSize {
+	// maxJSONSize <= 0 disables the size check, matching
+	// validateEssentialLimits — unreachable with Validate()-clamped
+	// constructors, but a raw zero-valued validator must not reject all
+	// input with a nonsense "exceeds maximum 0 bytes".
+	if sv.maxJSONSize > 0 && int64(len(jsonStr)) > sv.maxJSONSize {
 		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), sv.maxJSONSize)
 	}
 
@@ -1097,6 +1109,11 @@ func liveGlobalPatterns() []dangerousPattern {
 // When disableDefaultPatterns is true, only critical patterns are scanned
 // (the non-critical HTML/event-handler patterns are skipped).
 // Critical patterns (__proto__, constructor, prototype) are always enforced.
+// The enforcing gate for them is checkCriticalPatterns — every caller of this
+// function runs it first over the WHOLE string with no word-boundary
+// exemption, so the critical entries in the loops below are unreachable
+// defense-in-depth (a context-DANGEROUS subset of occurrences checkCriticalPatterns
+// already rejected); they must stay in case a future change drops the gate.
 // globalPats is the caller's snapshot of globally-registered patterns (see
 // liveGlobalPatterns).
 func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []dangerousPattern) error {
@@ -1209,11 +1226,9 @@ func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool 
 		}
 
 		for i := start; i < end; i++ {
-			c := jsonStr[i]
-			// Characters commonly found in XSS/injection payloads
-			if c == '<' || c == '>' || c == '(' || c == ')' || c == ';' || c == '=' || c == '&' {
-				count++
-			}
+			// Characters commonly found in XSS/injection payloads — table lookup
+			// (see suspiciousDensityTable) instead of seven comparisons per byte.
+			count += int(suspiciousDensityTable[jsonStr[i]])
 		}
 		return count, float64(count) / float64(end-start)
 	}
@@ -1700,6 +1715,30 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 					}
 				}
 				noteValueStart(stack)
+			}
+			// PERFORMANCE: bulk-skip the string body — most bytes of real JSON
+			// are string content with no structural role, and stepping the state
+			// machine per byte dominated large-document validation. IndexByte
+			// locates the closing quote (or the first escape) at memmove speed.
+			// Equivalence: the skipped bytes only produce JSONScanInString
+			// events, whose sole effect here is the large-mode consecutiveOpens
+			// reset — applied once per skipped run of >= 1 in-string byte. A
+			// backslash before the closing quote re-enters the per-byte walk on
+			// the backslash itself, so escape pairs and escaped quotes keep
+			// their exact semantics; no closing quote keeps the per-byte walk.
+			body := jsonStr[i+1:]
+			if q := strings.IndexByte(body, '"'); q >= 0 {
+				if bs := strings.IndexByte(body[:q], '\\'); bs >= 0 {
+					if large && bs >= 1 {
+						consecutiveOpens = 0
+					}
+					i += bs // loop's i++ lands on the backslash
+				} else {
+					if large && q >= 1 {
+						consecutiveOpens = 0
+					}
+					i += q // loop's i++ lands on the closing quote
+				}
 			}
 
 		case internal.JSONScanContainerOpen:

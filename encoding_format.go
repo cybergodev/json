@@ -20,15 +20,32 @@ func appendCompactJSON(dst, src []byte) []byte {
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inString {
-			dst = append(dst, c)
 			if escaped {
+				// The byte consumed by the prior escape: copied verbatim and can
+				// never close the string (an escaped quote stays string content).
+				dst = append(dst, c)
 				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
+				continue
 			}
-			continue
+			// PERFORMANCE: bulk-copy the string body up to the closing quote
+			// or the next escape (IndexByte memmove-speed scan instead of one
+			// append per byte). Landing on the backslash keeps escape-pair and
+			// escaped-quote semantics exact; an unterminated tail copies the rest.
+			rem := src[i:]
+			if q := bytes.IndexByte(rem, '"'); q >= 0 {
+				if bs := bytes.IndexByte(rem[:q], '\\'); bs >= 0 {
+					dst = append(dst, rem[:bs+1]...)
+					i += bs
+					escaped = true
+				} else {
+					dst = append(dst, rem[:q+1]...)
+					i += q
+					inString = false
+				}
+				continue
+			}
+			dst = append(dst, rem...)
+			break
 		}
 		switch c {
 		case ' ', '\t', '\r', '\n':
@@ -81,16 +98,30 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inString {
-			dst = append(dst, c)
 			if escaped {
+				// The byte consumed by the prior escape: copied verbatim and can
+				// never close the string (an escaped quote stays string content).
+				dst = append(dst, c)
 				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-				lineHasContent = true
+				continue
 			}
-			continue
+			// PERFORMANCE: bulk-copy the string body (see appendCompactJSON).
+			rem := src[i:]
+			if q := bytes.IndexByte(rem, '"'); q >= 0 {
+				if bs := bytes.IndexByte(rem[:q], '\\'); bs >= 0 {
+					dst = append(dst, rem[:bs+1]...)
+					i += bs
+					escaped = true
+				} else {
+					dst = append(dst, rem[:q+1]...)
+					i += q
+					inString = false
+					lineHasContent = true
+				}
+				continue
+			}
+			dst = append(dst, rem...)
+			break
 		}
 		switch c {
 		case ' ', '\t', '\r', '\n':
@@ -155,7 +186,15 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 //	cfg := json.DefaultConfig()
 //	cfg.Indent = "    " // 4 spaces
 //	pretty, err = processor.Prettify(jsonStr, cfg)
-func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
+func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = recoverInternalPanic("Prettify", r)
+		}
+	}()
+
 	// Governance: Prettify reads/writes the result cache and the validator.
 	// Standalone op (decoder-only body): no governed callee.
 	if err := p.beginGovernedOp(); err != nil {
@@ -209,7 +248,7 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
 		indent = "  "
 	}
 	buf := make([]byte, 0, len(jsonStr)+len(jsonStr)/4)
-	result := string(appendIndentJSON(buf, internal.StringToBytes(jsonStr), options.Prefix, indent))
+	result = string(appendIndentJSON(buf, internal.StringToBytes(jsonStr), options.Prefix, indent))
 
 	// Cache result if enabled
 	p.setCachedResult(cacheKey, result, options)
@@ -237,7 +276,15 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (string, error) {
 //	    "age": 30
 //	}`)
 //	// Output: {"name":"Alice","age":30}
-func (p *Processor) Compact(jsonStr string, cfg ...Config) (string, error) {
+func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = recoverInternalPanic("Compact", r)
+		}
+	}()
+
 	// Governance: see Prettify (same cache/validator profile;
 	// CompactString/CompactBuffer route through here).
 	if err := p.beginGovernedOp(); err != nil {
@@ -284,7 +331,7 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (string, error) {
 	// Elide insignificant whitespace with a byte-preserving pass:
 	// key order, number literals ("1e3", "1.10", >2^53 integers), and
 	// existing escapes are kept exactly, matching encoding/json.Compact.
-	result := string(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
+	result = string(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
 
 	// Cache result if enabled
 	p.setCachedResult(cacheKey, result, options)
@@ -342,7 +389,14 @@ func (p *Processor) CompactString(jsonStr string, cfg ...Config) (string, error)
 //     size-checked and can exceed the limit for inputs near it)
 //   - ErrDepthLimit: encoding exceeds the maximum nesting depth
 //   - any error returned while writing to dst
-func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) error {
+func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) (err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("Indent", r)
+		}
+	}()
+
 	// SECURITY: same gates as p.Unmarshal (closed check,
 	// size/depth/pattern limits), then re-indent with a byte-preserving pass:
 	// values, key order, number literals, and escapes are untouched — matching
@@ -387,17 +441,23 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 	}
 
-	// Syntax gate. On failure the original Unmarshal re-runs so its exact
-	// error surfaces; if the decoder accepts what the strict scan rejected
-	// (permissive-decoder edge), proceed to the format pass anyway.
+	// Syntax gate. On failure a plain stdlib re-decode surfaces the syntax
+	// error; if the decoder accepts what the strict scan rejected
+	// (permissive-decoder edge), proceed to the format pass anyway. The
+	// re-decode is deliberately ungoverned and un-revalidated: validation
+	// already ran above under these options, and routing through the
+	// governed Unmarshal would nest Parse's slot acquire under the one this
+	// method holds — a MaxConcurrency=1 processor would then report
+	// ErrConcurrencyLimit instead of ErrInvalidJSON. Both the cfg and no-cfg
+	// branches produce the same wrapped error for the same failure class.
 	if !json.Valid(src) {
 		var data any
-		if err := p.Unmarshal(src, &data, cfg...); err != nil {
-			return err
+		if err := json.Unmarshal(src, &data); err != nil {
+			return &JsonsError{Op: "indent", Message: err.Error(), Err: ErrInvalidJSON}
 		}
 	}
 
-	_, err := dst.Write(appendIndentJSON(make([]byte, 0, len(src)+len(src)/4), src, prefix, indent))
+	_, err = dst.Write(appendIndentJSON(make([]byte, 0, len(src)+len(src)/4), src, prefix, indent))
 	return err
 }
 

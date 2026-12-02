@@ -15,11 +15,21 @@ import (
 // handing the cached tree to mutation callbacks would poison it for concurrent
 // readers, mirroring safeCopyResult's "return nil rather than alias"
 // discipline.
-func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
+func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err error) {
+	// SAFETY: the Foreach* family's shared entry — a panic here would escape
+	// every iterator method; surface it as the family's normal error path
+	// (void-signature variants already skip callbacks on a nil data).
+	defer func() {
+		if r := recover(); r != nil {
+			data = nil
+			err = recoverInternalPanic("iteration", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
-	data, err := p.Get(jsonStr, path, cfg...)
+	data, err = p.Get(jsonStr, path, cfg...)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +210,15 @@ func (p *Processor) ForeachNestedWithError(jsonStr string, fn func(key any, item
 // every Get/Set on the same processor. Custom-compiled paths bypass the
 // compile cache (parser identity is not a cache key); Release() still returns
 // them to the shared object pool.
-func (p *Processor) CompilePath(path string) (*CompiledPath, error) {
+func (p *Processor) CompilePath(path string) (cp *CompiledPath, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			cp = nil
+			err = recoverInternalPanic("CompilePath", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -220,7 +238,15 @@ func (p *Processor) CompilePath(path string) (*CompiledPath, error) {
 // GetCompiled retrieves a value from JSON using a pre-compiled path.
 // PERFORMANCE: Skips path parsing for faster repeated operations.
 // SECURITY: Applies all configured validation (size, depth, patterns) before parsing.
-func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
+func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("GetCompiled", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}

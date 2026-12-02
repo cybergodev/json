@@ -152,8 +152,9 @@ func New(cfg ...Config) (*Processor, error) {
 	return p, nil
 }
 
-// configPool pools Config objects to reduce allocations in hot paths
-// PERFORMANCE: Reduces ~6GB allocations from prepareOptions calls
+// configPool reuses Config objects across prepareOptions/releaseConfig
+// cycles; releaseConfig must clear every reference field before Put so a
+// pooled Config never leaks prior-call data.
 var configPool = sync.Pool{
 	New: func() any {
 		return new(Config)
@@ -346,7 +347,7 @@ func (p *Processor) abandonGovernedOp() {
 // beginGovernedOp), prepares and validates options, then validates input and
 // path via the shared helper (handles SkipValidation).
 //
-// On success it returns the prepared options and the document's FNV-1a hash
+// On success it returns the prepared options and the document's identity hash
 // when the result cache is enabled (computed ONCE here, shared with
 // the validation prehash — validation skips its internal full-document scan —
 // and reused by the mutation callers for cache invalidation instead of
@@ -400,7 +401,7 @@ func (p *Processor) effectiveSkipValidation(options *Config) bool {
 // Handles the SkipValidation flag: when true, only essential size/depth checks
 // run. It reuses a caller-held document hash: callers that already
 // computed hashStringToUint64(jsonStr) for cache keys hand it here so the
-// input is FNV-scanned once instead of twice per operation. hasHash reports
+// input is identity-hashed once instead of twice per operation. hasHash reports
 // whether jsonHash was computed — with false the validation paths hash
 // internally.
 func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *Config, jsonHash uint64, hasHash bool) error {

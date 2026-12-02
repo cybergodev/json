@@ -2,6 +2,7 @@ package internal
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -174,21 +175,43 @@ func (cp *CompiledPath) IsEmpty() bool {
 // ============================================================================
 
 // Get retrieves a value from parsed JSON data using the compiled path
-func (cp *CompiledPath) Get(data any) (any, error) {
+func (cp *CompiledPath) Get(data any) (result any, err error) {
+	// SAFETY: public navigation entry (users hold *CompiledPath directly,
+	// not only via Processor.GetCompiled) — a panic in the recursive segment
+	// navigation surfaces as an error, never as a process crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("compiled path navigation panicked: %v", r)
+		}
+	}()
 	return cp.navigate(data)
 }
 
 // Exists checks if a value exists at the compiled path
-func (cp *CompiledPath) Exists(data any) bool {
+func (cp *CompiledPath) Exists(data any) (exists bool) {
+	// SAFETY: see Get.
+	defer func() {
+		if r := recover(); r != nil {
+			exists = false
+		}
+	}()
 	_, err := cp.navigate(data)
 	return err == nil
 }
 
 // navigate traverses the data structure using pre-parsed segments
 func (cp *CompiledPath) navigate(data any) (any, error) {
+	return navigateSegments(data, cp.segments)
+}
+
+// navigateSegments is navigate over an explicit segment slice; the
+// non-terminal wildcard distribution recurses on the tail this way.
+func navigateSegments(data any, segments []PathSegment) (any, error) {
 	current := data
 
-	for _, segment := range cp.segments {
+	for i := 0; i < len(segments); i++ {
+		segment := segments[i]
 		if current == nil {
 			return nil, NewPathError(segment.Key, "nil value in path", ErrPathNotFound)
 		}
@@ -207,6 +230,20 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 			}
 
 		case ArrayIndexSegment:
+			// Backward-compat fallback mirroring the recursive engine
+			// (recursive.go): a map holding a numeric-string key equal to
+			// the index resolves as a KEY lookup, so Get({"0":"x"}, "0")
+			// behaves identically through either engine. A map WITHOUT the
+			// numeric key keeps this engine's type-mismatch error (the
+			// recursive engine instead distributes the index over the map's
+			// values — a disclosed divergence).
+			if m, ok := current.(map[string]any); ok {
+				if val, exists := m[IntToStringFast(segment.Index)]; exists {
+					current = val
+					continue
+				}
+			}
+
 			arr, ok := current.([]any)
 			if !ok {
 				return nil, NewPathError("", "cannot access index on non-array", ErrTypeMismatch)
@@ -235,10 +272,11 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 			current = slice
 
 		case WildcardSegment:
-			// For wildcards, return all values as an array
+			// Collect element values in canonical order first.
+			var elems []any
 			switch v := current.(type) {
 			case []any:
-				current = v
+				elems = v
 			case map[string]any:
 				// Sorted key order: map iteration is randomized per call, so
 				// an unsorted copy would make the wildcard result
@@ -249,10 +287,44 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 				for _, key := range slices.Sorted(maps.Keys(v)) {
 					values = append(values, v[key])
 				}
-				current = values
+				elems = values
 			default:
 				return nil, NewPathError("", "wildcard requires array or object", ErrTypeMismatch)
 			}
+
+			if i < len(segments)-1 {
+				// Non-terminal wildcard: distribute the remaining segments
+				// over each element like the recursive engine's Get
+				// (handleWildcardSegmentUnified). Two element rules mirror
+				// that engine: (1) non-container elements (nulls, scalars)
+				// keep a NIL SLOT when the tail starts with a property,
+				// slice, or wildcard segment — the recursive engine returns
+				// (nil, nil) there (its "positional correspondence"
+				// contract); (2) container elements whose tail navigation
+				// fails (missing key, bad index) are SKIPPED, and
+				// successful nils are KEPT (an explicit JSON null is a real
+				// value). Known divergence: an INDEX tail over a
+				// non-container skips here where the recursive engine's own
+				// distribution behavior is error-shaped.
+				tail := segments[i+1:]
+				nilSlotForScalar := tail[0].Type == PropertySegment ||
+					tail[0].Type == ArraySliceSegment || tail[0].Type == WildcardSegment
+				results := make([]any, 0, len(elems))
+				for _, el := range elems {
+					if nilSlotForScalar && !isNavigationContainer(el) {
+						results = append(results, nil)
+						continue
+					}
+					r, err := navigateSegments(el, tail)
+					if err != nil {
+						continue
+					}
+					results = append(results, r)
+				}
+				return results, nil
+			}
+			// Terminal wildcard: return all values as an array.
+			current = elems
 
 		default:
 			// Extract ({a,b}), Append ([+]), and other segment types beyond
@@ -268,91 +340,42 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 	return current, nil
 }
 
-// applySlice applies a slice segment to an array
+// isNavigationContainer reports whether v is a container the compiled-path
+// navigator can descend into (the two JSON-native container kinds).
+func isNavigationContainer(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	}
+	return false
+}
+
+// applySlice applies a slice segment to an array.
+//
+// Single implementation: delegates to PerformArraySlice (the canonical
+// Python-style slicer the recursive engine routes through) — the 20-shape
+// parity matrix in ad002_r7_review_test.go pins the equivalence this
+// delegation replaced. The step==0 error stays ahead of the delegation:
+// PerformArraySlice treats a zero step as an empty result, while compiled
+// paths reject it as a path-syntax error (matching parse-time validation).
 func applySlice(arr []any, segment *PathSegment) ([]any, error) {
-	n := len(arr)
-
-	start := 0
+	if segment.HasStep() && segment.Step == 0 {
+		return nil, NewPathError("", "slice step cannot be zero", ErrInvalidPath)
+	}
+	var start, end, step *int
 	if segment.HasStart() {
-		start = segment.Index
-		if start < 0 {
-			start = n + start
-		}
+		v := segment.Index // raw form; PerformArraySlice normalizes negatives
+		start = &v
 	}
-
-	end := n
 	if segment.HasEnd() {
-		end = segment.End
-		if end < 0 {
-			end = n + end
-		}
+		v := segment.End
+		end = &v
 	}
-
-	step := 1
 	if segment.HasStep() {
-		step = segment.Step
-		if step == 0 {
-			return nil, NewPathError("", "slice step cannot be zero", ErrInvalidPath)
-		}
+		v := segment.Step
+		step = &v
 	}
-
-	// Handle negative step: Python-style slicing semantics
-	// For step < 0, start should be >= end (iterating downward)
-	if step < 0 {
-		// Python semantics: when start/end are omitted for a negative step,
-		// default to n-1 and -1 (iterate from the end backward). The
-		// positive-step defaults (0, n) set above would otherwise make
-		// start(0) <= end(n) and silently yield an empty result for [::-1].
-		if !segment.HasStart() {
-			start = n - 1
-		}
-		if !segment.HasEnd() {
-			end = -1
-		}
-		// Clamp bounds
-		if start < 0 {
-			start = -1
-		}
-		if start >= n {
-			start = n - 1
-		}
-		if end < -1 {
-			end = -1
-		}
-		if end > n {
-			end = n
-		}
-		// Empty result if start <= end (nothing to iterate downward through)
-		if start <= end {
-			return []any{}, nil
-		}
-		// Build result with negative step
-		result := make([]any, 0, (start-end-1)/(-step)+1)
-		for i := start; i > end; i += step {
-			result = append(result, arr[i])
-		}
-		return result, nil
-	}
-
-	// Positive step: standard forward slicing
-	// Clamp bounds
-	if start < 0 {
-		start = 0
-	}
-	if end > n {
-		end = n
-	}
-	if start >= end {
-		return []any{}, nil
-	}
-
-	// Build result
-	result := make([]any, 0, (end-start+step-1)/step)
-	for i := start; i < end; i += step {
-		result = append(result, arr[i])
-	}
-
-	return result, nil
+	return PerformArraySlice(arr, start, end, step), nil
 }
 
 // NewPathError creates a new path error

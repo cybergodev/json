@@ -456,8 +456,8 @@ func (e *FastEncoder) EncodeValue(v any) error {
 // encodeSlow uses standard library for complex types
 func (e *FastEncoder) encodeSlow(v any) error {
 	// Use stdlib marshal (SECURITY: v may carry a panicking user marshaler —
-	// stdlib re-panics those on json/v2 toolchains; see marshalStdSafe)
-	data, err := marshalStdSafe(v)
+	// stdlib re-panics those on json/v2 toolchains; see MarshalStdSafe)
+	data, err := MarshalStdSafe(v)
 	if err != nil {
 		return err
 	}
@@ -1451,11 +1451,21 @@ func FastMarshal(v any) ([]byte, error) {
 }
 
 // FastMarshalToString marshals a value to a JSON string
-func FastMarshalToString(v any) (string, error) {
+func FastMarshalToString(v any) (result string, err error) {
+	// SAFETY: shared single point behind the mutation re-encode paths
+	// (Set/SetMultiple/Delete/ForeachReturn) — a panic in the fast encoder
+	// surfaces as an error, never as a process crash. Mirrors MarshalStdSafe.
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = fmt.Errorf("fast marshal panicked: %v", r)
+		}
+	}()
+
 	e := GetEncoder()
 	defer PutEncoder(e)
 
-	err := e.EncodeValue(v)
+	err = e.EncodeValue(v)
 	if err != nil {
 		return "", err
 	}

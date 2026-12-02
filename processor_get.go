@@ -86,6 +86,16 @@ func typeName(v any) string {
 //	value, err := processor.Get(`{"user":{"name":"Alice"}}`, "user.name")
 //	name := value.(string)
 func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err error) {
+	// SAFETY: an unexpected panic in library internals (path resolution,
+	// security scanning, cache handling) surfaces as an error, never as a
+	// process crash. Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("Get", r)
+		}
+	}()
+
 	// Concurrency governance: register the in-flight op (so Close() can drain it
 	// via waitForActiveOps) and acquire the semaphore. Released by endGovernedOp.
 	if err := p.beginGovernedOp(); err != nil {
@@ -422,7 +432,15 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 //	defer parsed.Release()
 //	value1, _ := processor.GetFromParsed(parsed, "path1")
 //	value2, _ := processor.GetFromParsed(parsed, "path2")
-func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
+func (p *Processor) PreParse(jsonStr string, cfg ...Config) (parsed *ParsedJSON, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			parsed = nil
+			err = recoverInternalPanic("PreParse", r)
+		}
+	}()
+
 	// Governance — PreParse reads/writes the parse cache and
 	// validator. parseJSON (its heavy path) is ungoverned, so no nesting.
 	if err := p.beginGovernedOp(); err != nil {
@@ -477,7 +495,21 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error)
 // This is significantly faster than Get() for repeated queries on the same JSON.
 //
 // OPTIMIZED: Skips JSON parsing, goes directly to path navigation.
-func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
+//
+// The optional cfg is validation-only here (an invalid Config errors as
+// usual): navigation reads no encoding/security options, and the
+// defensive-copy decision follows the processor's baked
+// CacheSharedResults — matching Get's use of the baked value for cache
+// trees.
+func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (result any, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("GetFromParsed", r)
+		}
+	}()
+
 	if parsed == nil {
 		return nil, &JsonsError{
 			Op:      "get_from_parsed",
@@ -505,7 +537,7 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	}
 
 	// Use unified recursive processor for path navigation
-	result, err := p.recursiveProcessor.processRecursively(parsed.data, path, opGet, nil)
+	result, err = p.recursiveProcessor.processRecursively(parsed.data, path, opGet, nil)
 	if err != nil {
 		return nil, &JsonsError{
 			Op:      "get_from_parsed",
@@ -534,7 +566,15 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 // Returns a new ParsedJSON with the modified data (original is not modified).
 //
 // OPTIMIZED: Skips JSON parsing, works directly on parsed data.
-func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (*ParsedJSON, error) {
+func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (out *ParsedJSON, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = recoverInternalPanic("SetFromParsed", r)
+		}
+	}()
+
 	if parsed == nil {
 		return nil, &JsonsError{
 			Op:      "set_from_parsed",
@@ -657,6 +697,14 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 
 // GetMultiple retrieves multiple values from JSON using multiple path expressions
 func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (results map[string]any, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+			err = recoverInternalPanic("GetMultiple", r)
+		}
+	}()
+
 	// Concurrency governance — register the batch read as an in-flight op so
 	// Close() drains it like every other read and MaxConcurrency applies.
 	// parseJSON, validateInputForOptions, and the recursive engine are

@@ -280,12 +280,17 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 //
 // Errors:
 //   - the first error returned by transform (returned with a nil slice)
+//   - an error when the iterator is closed before every element is
+//     transformed: ForEach reports Close as success (Close wins over
+//     recorded errors), so Map counts completed transformations itself and
+//     refuses to return a partially-filled slice as success
 //   - nil if all elements transform successfully
 func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, error) {
 	result := make([]any, len(it.data))
+	var transformed atomic.Int64
 
 	err := it.ForEach(func(idx int, val any) error {
-		transformed, err := transform(idx, val)
+		v, err := transform(idx, val)
 		if err != nil {
 			return err
 		}
@@ -294,13 +299,19 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 		// slice elements do not race (separate memory locations). ForEach
 		// joins all workers via wg.Wait before returning, so every write is
 		// visible to the caller — no mutex required.
-		result[idx] = transformed
+		result[idx] = v
+		transformed.Add(1)
 
 		return nil
 	})
 
 	if err != nil {
 		return nil, err
+	}
+	if n := transformed.Load(); n != int64(len(it.data)) {
+		return nil, fmt.Errorf(
+			"parallel iterator Map incomplete: iterator closed before completion (%d/%d elements transformed)",
+			n, len(it.data))
 	}
 
 	return result, nil
@@ -310,15 +321,22 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 // Returns a new slice with elements that pass the predicate, preserving the
 // input order (results land in preallocated slots keyed by index, like Map —
 // appending under a mutex would return completion order instead).
+//
+// Filter has no error return: if the iterator is closed concurrently, the
+// result covers only the elements evaluated before the close and a warning
+// is logged (use ForEachWithContext when completeness must be observable as
+// an error).
 func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	slots := make([]any, len(it.data))
 	kept := make([]bool, len(it.data))
+	var evaluated atomic.Int64
 
 	if err := it.ForEach(func(idx int, val any) error {
 		if predicate(idx, val) {
 			slots[idx] = val
 			kept[idx] = true
 		}
+		evaluated.Add(1)
 		return nil
 	}); err != nil {
 		// ForEach returns a non-nil error only when a worker recovered a
@@ -326,6 +344,11 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 		// so log rather than silently swallow — keeps the panic visible without
 		// crashing the program.
 		slog.Error("parallel filter recovered a panic", slog.Any("error", err))
+	} else if n := evaluated.Load(); n != int64(len(it.data)) {
+		// ForEach reports Close as success (Close wins over recorded
+		// errors); the count is the only way Filter can see the abort.
+		slog.Warn("parallel filter incomplete: iterator closed before completion",
+			slog.Int64("evaluated", n), slog.Int64("total", int64(len(it.data))))
 	}
 
 	result := make([]any, 0, len(slots))

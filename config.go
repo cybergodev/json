@@ -461,8 +461,11 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	checkInt64Clamp(&c.MaxSecurityValidationSize, 1024*1024, 100*1024*1024, "MaxSecurityValidationSize")
 
 	// Cache settings
-	// SEMANTIC: MaxCacheSize uses < 0 check because 0 is valid (means "disabled")
-	// This differs from checkIntClamp which treats <= 0 as invalid
+	// SEMANTIC: MaxCacheSize uses a < 0 check because 0 is valid: EnableCache
+	// is the on/off switch, and with it on a zero MaxCacheSize keeps a
+	// minimal default-sized cache (hand-built Configs like
+	// Config{EnableCache: true} rely on this). Only a negative value forces
+	// EnableCache=false.
 	if c.MaxCacheSize < 0 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxCacheSize",
@@ -584,9 +587,10 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 
 	// CustomEscapes: the escape text is written verbatim into a
 	// quoted JSON string, so a mapping whose KEY is '"' or '\' (or a control
-	// rune), or whose VALUE contains '"', can silently produce invalid JSON —
-	// the encoder's own well-formedness floor forbids exactly these. Drop
-	// such entries with a warning (clamp-and-warn, like SaveFileMode above)
+	// rune), or whose VALUE contains '"' or a backslash that does not start a
+	// complete JSON escape sequence, can silently produce invalid JSON — the
+	// encoder's own well-formedness floor forbids exactly these. Drop such
+	// entries with a warning (clamp-and-warn, like SaveFileMode above)
 	// rather than erroring; escapeRune keeps a second hard guard.
 	if len(c.CustomEscapes) > 0 {
 		cleaned := make(map[rune]string, len(c.CustomEscapes))
@@ -599,11 +603,11 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 				})
 				continue
 			}
-			if strings.ContainsRune(replacement, '"') {
+			if strings.ContainsRune(replacement, '"') || !validEscapeText(replacement) {
 				warnings = append(warnings, ConfigWarning{
 					Field:    "CustomEscapes",
 					OldValue: string(r) + " => " + replacement,
-					Reason:   `escape text containing '"' would terminate the JSON string; entry dropped`,
+					Reason:   `escape text containing '"' or a stray backslash would produce invalid JSON; entry dropped`,
 				})
 				continue
 			}
@@ -613,6 +617,38 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	return warnings
+}
+
+// validEscapeText reports whether every backslash in s starts one of JSON's
+// escape sequences (\" \\ \/ \b \f \n \r \t \uXXXX). CustomEscapes text is
+// written verbatim into a quoted string, so any other backslash would
+// produce invalid JSON; sequences like é or \\ are legitimate and pass.
+func validEscapeText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(s) {
+			return false // trailing lone backslash
+		}
+		switch s[i+1] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			i++
+		case 'u':
+			if i+5 >= len(s) {
+				return false // \u without four hex digits
+			}
+			for j := i + 2; j <= i+5; j++ {
+				if hexVal(s[j]) < 0 {
+					return false
+				}
+			}
+			i += 5
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // =============================================================================

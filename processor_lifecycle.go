@@ -24,10 +24,18 @@ import (
 //	    return err
 //	}
 //	defer processor.Close()
-func (p *Processor) Close() error {
+func (p *Processor) Close() (err error) {
 	if p == nil {
 		return nil
 	}
+	// SAFETY: callers commonly `defer processor.Close()`; a panic inside
+	// cleanup must not crash the caller's process. Mirror the shutdown-sweep
+	// and asyncCloseProcessor guards.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("Close", r)
+		}
+	}()
 	p.cleanupOnce.Do(func() {
 		// Mark as closing so new operations fail fast via checkClosed().
 		atomic.StoreInt32(&p.state, processorStateClosing)

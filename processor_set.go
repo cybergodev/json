@@ -15,6 +15,16 @@ import (
 //   - On success: modified JSON string and nil error
 //   - On failure: original unmodified JSON string and error information
 func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result string, err error) {
+	// SAFETY: an unexpected panic in library internals surfaces as an error
+	// carrying the original input (the documented Set error contract), never
+	// as a process crash. Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("Set", r)
+		}
+	}()
+
 	options, jsonHash, err := p.prepareOperation(jsonStr, path, cfg...)
 	if err != nil {
 		// Match Get's accounting: lifecycle rejections (closed processor,
@@ -186,6 +196,15 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 //   - With ContinueOnError=true and partial failures: the modified JSON
 //     string (successes applied) and an errors.Join of every failed path
 func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...Config) (result string, err error) {
+	// SAFETY: see Set — internal panics surface as an error carrying the
+	// original input, never as a process crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("SetMultiple", r)
+		}
+	}()
+
 	// Concurrency governance first (includes the closed-check via beginGovernedOp),
 	// matching Set/Delete ordering.
 	if err := p.beginGovernedOp(); err != nil {

@@ -2174,6 +2174,21 @@ type CompiledPath = internal.CompiledPath
 
 A pre-parsed path for fast repeated operations. Create with `Processor.CompilePath`.
 
+Path semantics mirror `Get` for property access, array indexing (including
+negative indices and numeric-string map keys), slices, and wildcards —
+including a non-terminal wildcard distributing over the remaining segments
+(`items[*].name`): elements missing the tail are skipped, explicit nulls and
+null/scalar elements keep positional nil slots, exactly like `Get`.
+Extract (`{a,b}`), append (`[+]`), and deep-flattening forms are rejected
+with `ErrInvalidPath`; use `Get` for those. Residual divergences from `Get`
+(disclosed): an array index over a map WITHOUT the matching numeric-string
+key errors here (`ErrTypeMismatch`) where `Get` distributes the index over
+the map's values; property access applied directly to an ARRAY element
+under a distribution (`arr[*].x` where elements are arrays) skips the
+element here where `Get` broadcasts the property into the array; and an
+index tail over a null/scalar element skips here where `Get` reports an
+error.
+
 ---
 
 ### JSONLWriter

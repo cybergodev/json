@@ -192,6 +192,16 @@ func ShutdownGlobalProcessor() {
 			if p, ok := value.(*Processor); ok {
 				closeWG.Add(1)
 				go func(p *Processor) {
+					// SAFETY: this goroutine runs library cleanup as a side
+					// effect of a public shutdown call; a panic in Close()
+					// must not crash the caller. Registered first so
+					// closeWG.Done() and the semaphore release still run on
+					// panic (defers are LIFO) — matching asyncCloseProcessor.
+					defer func() {
+						if r := recover(); r != nil {
+							fmt.Fprintf(os.Stderr, "json: warning: shutdown processor close panicked: %v\n", r)
+						}
+					}()
 					defer closeWG.Done()
 					select {
 					case asyncCloseSem <- struct{}{}:
@@ -375,24 +385,29 @@ func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func
 		}
 
 		var data T
-		// The no-preserve path decodes straight to
-		// encoding/json exactly like StreamJSONL, the family reference (which
-		// never routes lines through p.Unmarshal's governed funnel — its
-		// checkClosed would reject EVERY line once a concurrent Close
-		// (config-cache eviction, ShutdownGlobalProcessor) flipped the state
-		// mid-stream); the gates above (line
-		// size, memory cap, depth) already bound each line.
-		// BEHAVIOR DISCLOSURE: this skips the per-line full document
+		// Both per-line decodes are UNGOVERNED, exactly like the StreamJSONL
+		// family reference (which never routes lines through p.Unmarshal's
+		// governed funnel — its nested beginGovernedOp would need a SECOND
+		// MaxConcurrency slot under the one this stream already holds, so a
+		// MaxConcurrency=1 processor rejected every PreserveNumbers line, and
+		// its checkClosed would reject every line once a concurrent Close
+		// (config-cache eviction, ShutdownGlobalProcessor, forced teardown)
+		// flipped the state mid-stream). The gates above (line size, memory
+		// cap, depth) already bound each line.
+		// BEHAVIOR DISCLOSURE: both paths skip the per-line full document
 		// validation (dangerous-pattern/UTF-8 scan) the funnel performs —
 		// stream lines are stream elements, not documents, and no other JSONL
-		// engine pattern-scans them. Syntax failures still surface as the
-		// same wrapped stdlib error. The PreserveNumbers path keeps
-		// p.Unmarshal (number-preserving typed decode lives in Parse's
-		// governed path) and therefore still fails under concurrent Close —
-		// a disclosed limitation.
+		// engine pattern-scans them. The per-line size bound is
+		// JSONLMaxLineSize (the scanner token cap), NOT MaxJSONSize: the
+		// preserve path previously re-enforced MaxJSONSize per line through
+		// Parse's funnel — a bound the non-preserve path never had — and now
+		// matches it (visible only when MaxJSONSize < JSONLMaxLineSize).
+		// Syntax failures still surface as wrapped stdlib errors;
+		// number-preserving typed decode goes through the same ungoverned
+		// chain Parse's preserve branch uses (decodePreservingTyped).
 		var err error
 		if opts.PreserveNumbers {
-			err = p.Unmarshal(line, &data, *opts)
+			err = decodePreservingTyped(string(line), &data, opts.DisallowUnknown)
 		} else {
 			err = json.Unmarshal(line, &data)
 		}
@@ -511,13 +526,21 @@ var jsonNewline = []byte{'\n'}
 //   - any error returned by writing to the underlying writer
 //
 // Once an error occurs it is cached on the writer and returned by subsequent calls.
-func (w *JSONLWriter) Write(data any) error {
+func (w *JSONLWriter) Write(data any) (err error) {
 	if w == nil {
 		return &JsonsError{Op: "jsonl_write", Message: "nil JSONLWriter"}
 	}
 	if w.err != nil {
 		return w.err
 	}
+	// SAFETY: see Get — an unexpected panic in the encoder internals becomes
+	// the writer's sticky error (WriteAll routes through here), never a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("JSONLWriter.Write", r)
+			w.err = err
+		}
+	}()
 	if w.nilWriter {
 		w.err = &JsonsError{Op: "jsonl_write", Message: "nil underlying writer"}
 		return w.err
@@ -690,13 +713,20 @@ func ParseJSONL(data []byte, cfg ...Config) ([]any, error) {
 //   - ErrInvalidJSON: a line is not valid JSON
 //   - any scanner error (including bufio.ErrTooLong when a line exceeds the
 //     configured limit)
-func (p *Processor) ParseJSONL(data []byte, cfg ...Config) ([]any, error) {
+func (p *Processor) ParseJSONL(data []byte, cfg ...Config) (results []any, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+			err = recoverInternalPanic("ParseJSONL", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
 
-	var results []any
-	err := p.StreamJSONL(bytes.NewReader(data), func(_ int, item *IterableValue) error {
+	err = p.StreamJSONL(bytes.NewReader(data), func(_ int, item *IterableValue) error {
 		results = append(results, item.GetData())
 		return nil
 	}, cfg...)
@@ -752,7 +782,15 @@ func ToJSONL(data []any, cfg ...Config) ([]byte, error) {
 //   - UnsupportedTypeError / UnsupportedValueError / MarshalerError: an element cannot be encoded
 //   - ErrSizeLimit: encoded output exceeds MaxJSONSize
 //   - ErrDepthLimit: encoding exceeds the maximum nesting depth
-func (p *Processor) ToJSONL(data []any, cfg ...Config) ([]byte, error) {
+func (p *Processor) ToJSONL(data []any, cfg ...Config) (out []byte, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = recoverInternalPanic("ToJSONL", r)
+		}
+	}()
+
 	// Empty input first (mirrors the package-level contract: no processor
 	// state is consulted for empty data).
 	if len(data) == 0 {

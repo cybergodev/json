@@ -18,6 +18,12 @@ type sizeLimitedReader struct {
 	maxSize int64
 }
 
+// maxConsecutiveEmptyProbes bounds the at-limit probe loop, mirroring
+// bufio.Reader's maxConsecutiveEmptyReads convention: a source that keeps
+// returning (0, nil) surfaces io.ErrNoProgress instead of spinning the
+// probe forever.
+const maxConsecutiveEmptyProbes = 100
+
 // Read reads from the underlying reader, enforcing the configured size cap
 // with ErrSizeLimit once it is exceeded.
 func (l *sizeLimitedReader) Read(p []byte) (int, error) {
@@ -27,7 +33,7 @@ func (l *sizeLimitedReader) Read(p []byte) (int, error) {
 		// oversized one. An oversized stream surfaces as an ErrSizeLimit
 		// JsonsError, consistent with the non-streaming paths.
 		var probe [1]byte
-		for {
+		for empty := 0; ; {
 			n, err := l.r.Read(probe[:])
 			if n > 0 {
 				return 0, &JsonsError{
@@ -42,7 +48,13 @@ func (l *sizeLimitedReader) Read(p []byte) (int, error) {
 				}
 				return 0, err
 			}
-			// (0, nil) is legal per io.Reader contract; retry the probe.
+			// (0, nil) is legal per io.Reader contract; retry the probe,
+			// but only a bounded number of times (bufio returns
+			// io.ErrNoProgress for the same condition — this reader sits
+			// under bufio, so its guard never sees these empty reads).
+			if empty++; empty >= maxConsecutiveEmptyProbes {
+				return 0, io.ErrNoProgress
+			}
 		}
 	}
 	if int64(len(p)) > l.remain {

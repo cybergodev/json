@@ -16,7 +16,7 @@ func (p *Processor) ClearCache() {
 
 // invalidateJSONCacheHashed removes all cached results associated with a
 // JSON document, preventing stale cache hits after mutations (Set, Delete,
-// SetMultiple). Callers that already hold the document's FNV-1a hash pass it
+// SetMultiple). Callers that already hold the document's identity hash pass it
 // directly: Set/Delete receive it from prepareOperation and
 // SetMultiple computes it once alongside its validation prehash — one
 // full-document scan per mutation instead of two (validation self-hash +
@@ -38,7 +38,7 @@ func (p *Processor) invalidateJSONCacheHashed(jsonHash uint64) {
 		return
 	}
 
-	// Cache entries are keyed by the document's FNV-1a hash, so
+	// Cache entries are keyed by the document's identity hash, so
 	// invalidation passes the hash directly — no hex-string formatting and no
 	// substring matching against composed keys (see DeleteByJSONHash).
 	p.cache.DeleteByJSONHash(jsonHash)
@@ -72,17 +72,21 @@ func hashStringToUint64(s string) uint64 {
 func (p *Processor) createCacheKeyWithHash(operation string, jsonHash uint64, path string, options *Config) internal.CacheKey {
 	// Determine if options are default. Pointer-identity covers the overwhelmingly
 	// common case (prepareOptions hands out the shared default singleton), avoiding
-	// a 40+ field configFieldsEqual scan on every cache-key build. The fallback
-	// handles a caller-supplied Config that happens to equal the default.
-	// A default-valued config maps to OptHash 0 whether it arrived as the
-	// singleton or by value, so both produce identical keys (mirrors the
-	// previous isDefault logic).
-	if options == nil || options == &defaultConfigSingleton || configFieldsEqual(*options, cachedDefaultConfigValue) {
+	// a 40+ field configFieldsEqual scan on every cache-key build.
+	//
+	// A value-supplied Config that happens to equal DefaultConfig() must NOT
+	// fold onto the no-cfg key: option RESOLUTION keys "was a cfg supplied" off
+	// the same pointer-identity test (see parseJSON's hasCfg), so on a
+	// processor whose baked config differs from the default the two modes
+	// decode differently (e.g. PreserveNumbers) and need distinct keys.
+	// Sharing OptHash 0 let whichever mode ran first poison the other's
+	// cached results.
+	if options == nil || options == &defaultConfigSingleton {
 		return internal.CacheKey{Op: operation, JSONHash: jsonHash, Path: path}
 	}
-	// hashConfig never sees a default-valued config here, so it returns the
-	// field-hash path. OptHash 0 is reserved for "default", and the field hash
-	// is 2^-64-unlikely to collide with it — remap defensively.
+	// hashConfig maps a default-valued cfg to the reserved hash 1 — distinct
+	// from the no-cfg OptHash 0 above. The field hash is 2^-64-unlikely to
+	// collide with 0 — remap defensively.
 	optHash := hashConfig(*options)
 	if optHash == 0 {
 		optHash = 1
@@ -96,7 +100,7 @@ func (p *Processor) createCacheKeyWithHash(operation string, jsonHash uint64, pa
 // It exists for the non-Get cache consumers (PreParse/Prettify/Compact/Valid),
 // which all follow the same validate → build-key sequence: the document hash
 // needed for the key is computed once HERE and threaded into the validation
-// cache lookup, so the input is FNV-scanned once per operation instead of
+// cache lookup, so the input is identity-hashed once per operation instead of
 // twice (validation self-hash + createCacheKey).
 //
 // With the result cache disabled there is no key to build — validation runs
@@ -106,7 +110,7 @@ func (p *Processor) createCacheKeyWithHash(operation string, jsonHash uint64, pa
 func (p *Processor) validateAndCacheKey(op, jsonStr string, options *Config) (internal.CacheKey, error) {
 	// Honor SkipValidation (essential DoS checks only) in Get's validation
 	// funnel. Under skip the zero CacheKey is returned: the result cache is
-	// bypassed, mirroring the validation-skipping intent (the FNV hash for a
+	// bypassed, mirroring the validation-skipping intent (the identity hash for a
 	// real key would re-scan the document anyway).
 	if p.effectiveSkipValidation(options) {
 		return internal.CacheKey{}, p.validateInputEssential(jsonStr)

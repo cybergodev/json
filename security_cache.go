@@ -33,7 +33,7 @@ type validationCacheEntry struct {
 }
 
 // validationKey is the map key for the validation cache. It is a fixed-size,
-// comparable value (length + one FNV-1a hash), so constructing it allocates
+// comparable value (length + one identity hash), so constructing it allocates
 // nothing.
 type validationKey struct {
 	length int
@@ -71,7 +71,7 @@ const (
 )
 
 // validationCache caches successful validation results, keyed by document
-// length + FNV-1a hash, with exact-input collision defense, a pinned-bytes
+// length + identity hash, with exact-input collision defense, a pinned-bytes
 // budget, and oldest-first (FIFO-flavored) eviction — lookups do not refresh
 // lastAccess, so eviction orders by insertion, not use.
 //
@@ -134,7 +134,7 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	if !cached {
 		return false
 	}
-	// SECURITY: the cache key is a non-cryptographic FNV hash pair and is therefore
+	// SECURITY: the cache key is a non-cryptographic hash pair and is therefore
 	// collision-constructible. A hash collision must NOT be trusted as "already
 	// validated" — compare the exact input before skipping any security checks.
 	if entry.input != jsonStr {
@@ -157,7 +157,7 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 // computation for large JSON.
 // Uses age-ordered eviction at 80% capacity to prevent memory
 // spikes; stores the exact validated input so lookup can reject hash
-// collisions instead of trusting a non-cryptographic FNV key as identity.
+// collisions instead of trusting a non-cryptographic hash key as identity.
 // Nil-cache safe (no-op) — transient one-shot validators never allocate.
 //
 // generation is the pattern-generation snapshot taken BEFORE the scan that

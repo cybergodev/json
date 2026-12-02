@@ -23,8 +23,10 @@ import (
 //	result, err := json.Set(data, "path", value, cfg)
 type Config struct {
 	// MaxCacheSize caps the number of cached entries (parsed paths and
-	// results). Zero disables the cache; negative resolves to zero; values
-	// above 2000 clamp to 2000.
+	// results). EnableCache is the on/off switch: with it on, zero keeps a
+	// minimal default-sized cache (the unset field of a hand-built
+	// Config{EnableCache: true}); a negative value resolves to zero and
+	// forces EnableCache off; values above 2000 clamp to 2000.
 	MaxCacheSize int `json:"max_cache_size"`
 
 	// CacheTTL is how long cached entries stay valid. Zero or negative
@@ -394,7 +396,8 @@ type Config struct {
 	// in addition to) the built-in platform blocklists.
 	// Entries must be absolute (relative entries are resolved against the
 	// working directory by Validate, with a warning); matching is by path
-	// prefix on the cleaned path. Default: empty (blocklist checks only).
+	// prefix on the cleaned path — a filesystem-root entry ("/" or "C:\")
+	// admits every path on that root. Default: empty (blocklist checks only).
 	// The deprecated NDJSONProcessor entry points are not allowlist-aware.
 	// A per-call Config with a non-empty list overrides the processor's list.
 	AllowedFileDirs []string `json:"allowed_file_dirs,omitempty"`

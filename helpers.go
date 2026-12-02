@@ -1117,7 +1117,15 @@ func CompareJSON(json1, json2 string, cfg ...Config) (bool, error) {
 //   - an error wrapping the parse failure if either argument is not valid JSON
 //   - an error if number normalization or marshaling fails
 //   - an error if either argument fails security validation
-func (p *Processor) CompareJSON(json1, json2 string, cfg ...Config) (bool, error) {
+func (p *Processor) CompareJSON(json1, json2 string, cfg ...Config) (equal bool, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			equal = false
+			err = recoverInternalPanic("CompareJSON", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return false, err
 	}
@@ -1261,7 +1269,15 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
 //   - an error if either argument is not valid JSON
 //   - an error if either argument is not a JSON object
 //   - an error if number conversion or final encoding fails
-func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
+func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (result string, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = recoverInternalPanic("MergeJSON", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return "", err
 	}
@@ -1432,7 +1448,15 @@ func MergeMany(jsons []string, cfg ...Config) (string, error) {
 //   - an error if fewer than 2 JSON strings are provided
 //   - an error if any input exceeds the essential size/depth/container limits
 //   - an error if any merge step fails (wrapped with the failing index)
-func (p *Processor) MergeMany(jsons []string, cfg ...Config) (string, error) {
+func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = recoverInternalPanic("MergeMany", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return "", err
 	}

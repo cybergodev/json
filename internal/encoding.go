@@ -20,12 +20,13 @@ func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 	return string(resultBytes), nil
 }
 
-// marshalStdSafe wraps a stdlib Marshal call whose value graph can contain
+// MarshalStdSafe wraps a stdlib Marshal call whose value graph can contain
 // user-implemented MarshalJSON/MarshalText methods. On json/v2-backed
 // toolchains stdlib RE-PANICS a panic raised inside such a method, so without
 // this guard a misbehaving implementation crashes the caller through the
-// public API.
-func marshalStdSafe(v any) (data []byte, err error) {
+// public API. The root package delegates to this single implementation
+// (encoding.go's marshalStdSafe) — keep them wired together.
+func MarshalStdSafe(v any) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
@@ -36,16 +37,16 @@ func marshalStdSafe(v any) (data []byte, err error) {
 
 // MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing.
 // PERFORMANCE: Returns []byte directly to avoid string conversion when caller needs bytes.
-// SECURITY: user marshaler panics are converted to errors (see marshalStdSafe).
+// SECURITY: user marshaler panics are converted to errors (see MarshalStdSafe).
 func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, error) {
 	if pretty {
-		return marshalIndentStdSafe(value, prefix, indent)
+		return MarshalIndentStdSafe(value, prefix, indent)
 	}
-	return marshalStdSafe(value)
+	return MarshalStdSafe(value)
 }
 
-// marshalIndentStdSafe is marshalStdSafe for the indented form.
-func marshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
+// MarshalIndentStdSafe is MarshalStdSafe for the indented form.
+func MarshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
@@ -166,9 +167,13 @@ func ParseIntFast(s string) (int, bool) {
 		if result > cutoff || (result == cutoff && digit > maxInt64%10) {
 			// Would overflow int64
 			if negative {
-				// Check if this is exactly MinInt64: only valid on 64-bit platforms
+				// Check if this is exactly MinInt64: only valid on 64-bit
+				// platforms, and only when this digit is the FINAL byte —
+				// returning mid-loop would also accept garbage suffixes
+				// ("-9223372036854775808x") and longer overflows
+				// ("-92233720368547758080") as MinInt64.
 				const minInt64 int64 = -9223372036854775808
-				if result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
+				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
 					return int(minInt64), true
 				}
 			}

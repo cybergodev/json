@@ -207,7 +207,7 @@ argument uses it. But `New()` also accepts a **partially filled** `Config`, and
 |---|---|---|
 | 0 → **default** (D-005 Phase 3, option A) | The five live acceptance limits — `MaxJSONSize`, `MaxObjectKeys`, `MaxArrayElements`, `MaxBatchSize`, `MaxNestingDepthSecurity` — plus `MaxConcurrency`, `CacheTTL` (≤0), `SaveFileMode` (→0644 at write site) | Friendly: matches `DefaultConfig()` |
 | 0 → **package fallback cap** (AD-002 P0) | `MaxDepth` (→ `MaxNestingDepth`, 200 — matches what the fast encoder already applied to unset caps) | Consistent across fast/custom encode paths |
-| 0 → **valid disabled/limit-off** | `MaxOperationsPerSecond` (disabled), `MaxCacheSize` (caching off), `FloatPrecision` (-1 = auto) | Documented opt-outs |
+| 0 → **valid disabled/limit-off** | `MaxOperationsPerSecond` (disabled), `MaxCacheSize` (minimal default-sized cache when `EnableCache` is on — `EnableCache=false` is the off switch; a *negative* size forces it off), `FloatPrecision` (-1 = auto) | Documented opt-outs |
 | 0 → **clamped to minimum** | Resource/buffer knobs only: `ParallelThreshold`→1, `MaxSecurityValidationSize`→1MB (dead field), `BufferSize`→4KB, `ChunkSize`→64KB, `MaxMemory`→10MB, `SampleSize`→100, all `JSONL*` sizes/workers/chunk | Smaller-is-safer for resource knobs; documented |
 
 Two invariants hold for all fields under this policy: **explicit positive

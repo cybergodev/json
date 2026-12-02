@@ -111,12 +111,13 @@ func (iv *IterableValue) Get(path string) any {
 
 	// Use enhanced path navigation for complex paths
 	if isComplexPathIterator(path) {
-		// Use compiled path cache for complex paths. Get returns an
-		// INDEPENDENT CLONE (compiled_path.go) — callers may Release() it for
-		// pool reuse; skipping the Release is harmless (GC).
-		// This always uses the BUILT-IN parser — IterableValue
-		// is processor-independent, so Config.CustomPathParser does not apply
-		// here (the Config.CustomPathParser godoc discloses this exception).
+		// Complex-path results are, like the simple-path results below, live
+		// references into the wrapped data (CompiledPath.Get navigates the
+		// tree without copying) — mutating a returned map/slice writes
+		// through to the source. This always uses the BUILT-IN parser —
+		// IterableValue is processor-independent, so
+		// Config.CustomPathParser does not apply here (the
+		// Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
 			return nil

@@ -69,13 +69,12 @@ func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool
 
 	if memoryUsed > 0 {
 		atomic.AddInt64(&mc.totalMemoryAllocated, memoryUsed)
-		newUsage := atomic.AddInt64(&mc.cumulativeMemoryUsage, memoryUsed)
+		atomic.AddInt64(&mc.cumulativeMemoryUsage, memoryUsed)
 		// Peak tracks the per-operation memoryUsed high-water mark, NOT the
 		// monotone CUMULATIVE counter — a cumulative maximum always equals
 		// its current value, so "Peak" would carry no independent signal and
 		// would always equal CurrentMemoryUsage.
 		updateMax(&mc.peakMemoryUsage, memoryUsed)
-		_ = newUsage
 	}
 
 	// Lazily refresh cached memory stats to avoid STW in GetMetrics

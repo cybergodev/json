@@ -2,6 +2,7 @@ package json
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -168,7 +169,17 @@ func pathWithinDir(path, dir string) bool {
 		return false
 	}
 	rest := path[len(dir):]
-	return rest == "" || rest[0] == os.PathSeparator || rest[0] == '/'
+	if rest == "" {
+		return true
+	}
+	// A cleaned absolute dir only ends in a separator when it IS a
+	// filesystem root ("/", "C:\"): the anchor consumes the separator, so
+	// every continuation is inside it — without this branch a root
+	// allowlist entry would match only the root itself.
+	if strings.HasSuffix(dir, string(os.PathSeparator)) || strings.HasSuffix(dir, "/") {
+		return true
+	}
+	return rest[0] == os.PathSeparator || rest[0] == '/'
 }
 
 // validateFileDirAllowlist enforces Config.AllowedFileDirs: when
@@ -1276,11 +1287,25 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 // This prevents stack overflow from deeply nested JSON structures.
 // The string/escape/depth state machine is shared with
 // validateStructureLimits (internal.JSONScanState).
+// PERFORMANCE: string bodies are skipped in bulk via IndexByte (plain-body
+// fast path); an escape inside the string re-enters the per-byte walk on the
+// backslash, keeping escape-pair and escaped-quote semantics exact.
 func checkNestingDepth(data []byte, maxDepth int) error {
 	var sc internal.JSONScanState
-	for _, b := range data {
-		if sc.Step(b) == internal.JSONScanContainerOpen && sc.Depth() > maxDepth {
-			return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d", sc.Depth(), maxDepth)
+	for i := 0; i < len(data); i++ {
+		switch sc.Step(data[i]) {
+		case internal.JSONScanContainerOpen:
+			if sc.Depth() > maxDepth {
+				return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d", sc.Depth(), maxDepth)
+			}
+		case internal.JSONScanQuoteOpen:
+			if q := bytes.IndexByte(data[i+1:], '"'); q >= 0 {
+				if bs := bytes.IndexByte(data[i+1:i+1+q], '\\'); bs >= 0 {
+					i += bs // loop's i++ lands on the backslash
+				} else {
+					i += q // loop's i++ lands on the closing quote
+				}
+			}
 		}
 	}
 	return nil

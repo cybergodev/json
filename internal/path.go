@@ -167,6 +167,9 @@ func evictPathCacheEntries() {
 
 // EscapeJSONPointer escapes special characters for JSON Pointer
 // Uses single-pass algorithm to avoid multiple allocations
+//
+// Currently test-only: production pointer handling only DECODES
+// (UnescapeJSONPointer in the parse path); nothing composes pointers.
 func EscapeJSONPointer(s string) string {
 	// Fast path: check if escaping is needed
 	hasTilde := false
@@ -540,7 +543,12 @@ func ParsePath(path string) ([]PathSegment, error) {
 			hasSpecial := false
 			for i := 0; i < len(path); i++ {
 				c := path[i]
-				if c == '.' || c == '[' || c == ']' || c == '{' || c == '}' {
+				// '\\' must detour to parseDotNotation too: that is where
+				// the documented \. \\ \[ \] \{ \} escapes are unescaped, and
+				// storing the key verbatim here made the SAME escaped
+				// spelling resolve differently at the root ("a\\b") vs one
+				// level nested ("x.a\\b").
+				if c == '.' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' {
 					hasSpecial = true
 					break
 				}

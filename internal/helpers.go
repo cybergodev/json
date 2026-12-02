@@ -424,7 +424,11 @@ func IsArrayPath(path string) bool {
 
 // IndexIgnoreCase finds a pattern in s case-insensitively without allocation
 // This is a shared utility function used by multiple packages for security pattern matching
-// PERFORMANCE: Reduced branching and batch processing
+// PERFORMANCE: candidate positions are located by strings.IndexByte, whose
+// SIMD scan runs at memmove speed, instead of one folded compare per byte.
+// A case-insensitive first byte can only match its own upper/lower ASCII
+// variants, so the earliest IndexByte hit of either variant is always at or
+// before the next true candidate — no match can be skipped.
 func IndexIgnoreCase(s, pattern string) int {
 	plen := len(pattern)
 	if plen == 0 {
@@ -443,26 +447,38 @@ func IndexIgnoreCase(s, pattern string) int {
 	// Search window
 	maxStart := slen - plen
 
-	// Process 4 positions at a time for better branch prediction
-	for i := 0; i <= maxStart; i++ {
-		c := s[i]
-		cLower := c | 0x20
-
-		// Fast check: if first chars don't match, skip
+	for i := 0; i <= maxStart; {
+		var next int
 		if isAlpha {
-			if cLower != firstCharLower {
-				continue
+			// Earliest occurrence of the lower or upper variant of the first byte.
+			lo := strings.IndexByte(s[i:], firstCharLower)
+			hi := strings.IndexByte(s[i:], firstCharLower&0x5F)
+			switch {
+			case lo < 0:
+				next = hi
+			case hi < 0:
+				next = lo
+			case lo < hi:
+				next = lo
+			default:
+				next = hi
 			}
 		} else {
-			if c != firstChar {
-				continue
-			}
+			// Non-letter first byte: exact match only.
+			next = strings.IndexByte(s[i:], firstChar)
 		}
-
+		if next < 0 {
+			return -1
+		}
+		pos := i + next
+		if pos > maxStart {
+			return -1
+		}
 		// First char matches, check rest
-		if matchPatternIgnoreCaseFast(s[i:i+plen], pattern) {
-			return i
+		if matchPatternIgnoreCaseFast(s[pos:pos+plen], pattern) {
+			return pos
 		}
+		i = pos + 1
 	}
 	return -1
 }

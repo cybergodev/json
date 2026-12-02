@@ -41,7 +41,16 @@ import (
 //	cfg.PreserveNumbers = true
 //	var data any
 //	err := processor.Parse(`{"price":19.99}`, &data, cfg)
-func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
+func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error) {
+	// SAFETY: an unexpected panic in library internals (decoder, validation,
+	// security scanning) surfaces as an error, never as a process crash.
+	// Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("Parse", r)
+		}
+	}()
+
 	// Concurrency governance for the whole parse — in-flight
 	// registration (so Close() drains via waitForActiveOps) plus the
 	// MaxConcurrency slot. Parse touches the security validator and is the
@@ -136,58 +145,74 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 
 	// Parse with number preservation to maintain original format
 	if preserveNumbers {
-		// Use numberPreservingDecoder to keep json.Number as-is
-		decoder := newNumberPreservingDecoder(true)
-		data, err := decoder.decodeToAny(jsonStr)
-		if err != nil {
-			return &JsonsError{
-				Op:      "parse",
-				Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
-				Err:     ErrInvalidJSON,
-			}
+		if err := decodePreservingTyped(jsonStr, target, options.DisallowUnknown); err != nil {
+			return err
 		}
+		return nil
+	}
 
-		// For *any type, directly assign the result
-		if anyPtr, ok := target.(*any); ok {
-			*anyPtr = data
-			return nil
-		}
-
-		// For other types, use custom encoder/decoder to preserve numbers
-		config := PrettyConfig()
-		config.PreserveNumbers = true
-
-		encoder := newCustomEncoder(config)
-		defer encoder.close()
-
-		encodedJSON, err := encoder.encode(data)
-		if err != nil {
-			return &JsonsError{
-				Op:      "parse",
-				Message: fmt.Sprintf("failed to encode data for target type %T", target),
-				Err:     err,
-			}
-		}
-
-		// Use number-preserving unmarshal for final conversion
-		if err := preservingUnmarshal(stringToBytes(encodedJSON), target, true, options.DisallowUnknown); err != nil {
-			return &JsonsError{
-				Op:      "parse",
-				Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
-				Err:     ErrInvalidJSON,
-			}
-		}
-	} else {
-		// Standard parsing without number preservation
-		if err := preservingUnmarshal(stringToBytes(jsonStr), target, false, options.DisallowUnknown); err != nil {
-			return &JsonsError{
-				Op:      "parse",
-				Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
-				Err:     ErrInvalidJSON,
-			}
+	// Standard parsing without number preservation
+	if err := preservingUnmarshal(stringToBytes(jsonStr), target, false, options.DisallowUnknown); err != nil {
+		return &JsonsError{
+			Op:      "parse",
+			Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
+			Err:     ErrInvalidJSON,
 		}
 	}
 
+	return nil
+}
+
+// decodePreservingTyped decodes jsonStr into target with number preservation
+// (json.Number survives), UNGOVERNED: no beginGovernedOp and no input
+// validation — callers run their own governance and validation funnels
+// before reaching this (Parse validates ahead of the call; the JSONL stream
+// engines hold a stream-level slot and apply the shared per-line gates).
+// This is the shared body of Parse's preserve branch and
+// StreamLinesIntoWithProcessor's per-line decode; splitting it out keeps the
+// stream engine from nesting Parse's governed acquire under the slot it
+// already holds (a MaxConcurrency=1 processor would reject every line).
+func decodePreservingTyped(jsonStr string, target any, disallowUnknown bool) error {
+	// Use numberPreservingDecoder to keep json.Number as-is
+	data, err := newNumberPreservingDecoder(true).decodeToAny(jsonStr)
+	if err != nil {
+		return &JsonsError{
+			Op:      "parse",
+			Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
+			Err:     ErrInvalidJSON,
+		}
+	}
+
+	// For *any type, directly assign the result
+	if anyPtr, ok := target.(*any); ok {
+		*anyPtr = data
+		return nil
+	}
+
+	// For other types, use custom encoder/decoder to preserve numbers
+	config := PrettyConfig()
+	config.PreserveNumbers = true
+
+	encoder := newCustomEncoder(config)
+	defer encoder.close()
+
+	encodedJSON, err := encoder.encode(data)
+	if err != nil {
+		return &JsonsError{
+			Op:      "parse",
+			Message: fmt.Sprintf("failed to encode data for target type %T", target),
+			Err:     err,
+		}
+	}
+
+	// Use number-preserving unmarshal for final conversion
+	if err := preservingUnmarshal(stringToBytes(encodedJSON), target, true, disallowUnknown); err != nil {
+		return &JsonsError{
+			Op:      "parse",
+			Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
+			Err:     ErrInvalidJSON,
+		}
+	}
 	return nil
 }
 
@@ -239,7 +264,15 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 //	if valid {
 //	    // JSON is valid
 //	}
-func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
+func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error) {
+	// SAFETY: see Parse — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			valid = false
+			err = recoverInternalPanic("Valid", r)
+		}
+	}()
+
 	// Governance (Close-drain + MaxConcurrency) — Valid reads
 	// and writes the result cache and the security validator. Standalone op:
 	// no governed callee, so the acquire is never nested.

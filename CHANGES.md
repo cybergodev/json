@@ -4,6 +4,81 @@ All notable changes to the cybergodev/json library will be documented in this fi
 
 ---
 
+## v1.6.0 - Audit Hardening, Panic Safety, Performance & Documentation (2026-12-03)
+
+### Breaking Changes
+
+- None — no exported symbol removed or signature changed; all behavior changes align with documented contracts (v1.5.x disclosure policy)
+- Critical dangerous patterns (`__proto__`, `constructor[`, `prototype.`) are rejected in any letter case at any position regardless of document size (verdicts previously drifted with size and spelling)
+- Zero values of `MaxJSONSize`/`MaxObjectKeys`/`MaxArrayElements`/`MaxBatchSize`/`MaxNestingDepthSecurity` now mean "use the default" — a partially filled config no longer silently clamps input limits to 1MB
+- `MaxDepth=0` falls back to the package encoding cap (200) on every encoder path — the documented "no limit" opt-out never took effect on the fast path; explicit positive values unchanged
+- Escaped-key paths work end-to-end (`a\.b`, `a\[0]`, `a\{b\}` previously mis-rejected or wrote junk keys)
+- `Set`/`Delete` now error explicitly on step-0 slices (`[1:3:0]`), empty extraction keys (`{}.x`), distributed-slice tails (`m[0:2][0]`), and `{extract}[slice]` with a trailing segment — previously silent no-ops or corrupt writes reporting success
+- JSON Pointer `"+N"` segments are treated as property keys on `Set` (RFC 6901; previously wrote array slot N that `Get` could not read back), and `CreatePaths=false` no longer creates missing intermediate layers via Pointer paths
+- `MergeJSON`/`MergeMany` enforce essential security limits (size/depth/container caps) on every input — oversized merges previously bypassed the DoS floors entirely and succeeded
+- `ParallelIterator.Map` returns a "closed before completion" error when interrupted by `Close` (previously a zero-value slice with nil error); `Filter` returns partial results with a logged warning
+- Processors with metrics disabled (the default) now report `Healthy` — metrics/error-rate checks are skipped instead of permanently failing the verdict
+- JSONL errors carry sentinels: BOM lines → `ErrInvalidJSON`, over-deep lines → `ErrDepthLimit`, oversized lines → `ErrSizeLimit`; JSONL lines no longer receive per-line document-level pattern scanning (family-wide alignment)
+- `StreamLinesInto`(WithProcessor) with `PreserveNumbers` works under `MaxConcurrency=1` (previously failed on the first line) and survives concurrent `Close`
+- `DisableEscaping` output escapes U+2028/U+2029 (previously raw bytes that strict parsers reject)
+- Truncated primitive literals (`tr`, `12e`) report `io.ErrUnexpectedEOF` as the `Decoder` contract documents
+- `IncludeNulls=false` filters nil slices/maps/typed-nil pointers too (previously only nil interface/pointer values)
+- `GetCompiled`/`CompiledPath.Get` match `Get` semantics: numeric string map keys resolve as keys and trailing wildcards distribute (previously divergent results on the same path)
+- Depth limits count containers consistently across all encoder paths — a chain of exactly `MaxDepth+1` levels with an empty innermost container now errors uniformly
+
+### Added
+
+- `Processor.GetTypedWithProcessor[T]` and `StreamLinesIntoWithProcessor[T]` — Processor-layer mirrors of the package-level generics
+- Package-level `PreParse`/`GetFromParsed`/`SetFromParsed`/`CompilePath`/`GetCompiled` mirrors
+- Panic safety net (SEC-003): an unexpected internal panic on any public entry point is converted to an error (typed getters return the documented default) instead of crashing the process
+- User `MarshalJSON`/`MarshalText`/`UnmarshalJSON` panics return errors on every encode/decode path (including the stdlib go1.27 re-panic behavior)
+- Runnable godoc examples with verified `// Output:` assertions — the library's first compile-checked examples
+- Fuzzing: `FuzzGetSetRoundTrip` (root), `FuzzPathValidateParseAgreement` differential fuzz (internal), and a bounded CI fuzz smoke job (30s per target, crash-failing)
+
+### Fixed
+
+- Float encoding byte-parity with `encoding/json`: rebuilt common-float table, float32 integer fast path, and `*json.Number` under the custom encoder (previously quoted)
+- Self-referential anonymous embedded structs no longer exhaust the stack; tagged nil embedded pointers encode `"name":null` like stdlib
+- `EncodeFields` no longer corrupts integers beyond 2^53; no-cfg `Marshal` honors the processor's baked encoding options (previously disagreed with `Encode`)
+- `SetMultiple` with typed-nil map values no longer panics; `MergeJSON` intersection keeps null-valued keys; negative-index write-back is uniform across navigation and write paths
+- Array extension budgets cap aggregate memory amplification (`items[*].y[999999]` N× growth patterns)
+- `\uXXXX` escape pairs decode correctly — legal JSON containing literal `\uXXXX` text is no longer falsely rejected
+- `DetectDuplicateKeys` normalizes escapes before comparing; `%25`-chained multi-layer percent-encoding payloads are now detected
+- Registered dangerous patterns invalidate cached validation verdicts via generation stamps (a cached "clean" could previously outlive a pattern registration)
+- `StreamJSONLParallel` no longer deadlocks when a worker panics; cache cleanup goroutines no longer hit WaitGroup misuse
+- `CompiledPath.Release` is idempotent (double-Release previously returned the same pooled object to concurrent writers)
+- WarmupCache/ProcessBatch governance accounting fixed — one `WarmupCache` permanently broke `MaxConcurrency` and `Close` draining
+- Nested governance slots eliminated: `StreamLinesInto` (PreserveNumbers) and `Indent` no longer self-deadlock at `MaxConcurrency=1`
+- Hooks registered on the processor now fire on per-call `CustomPathParser` delegation
+
+### Changed
+
+- Path parsing unified: `splitPath` delegates to the canonical `ParsePath` — the second parser pipeline and its divergence class are gone (machine-checked by differential fuzz)
+- Documentation overhaul: all 589 exported symbols documented, `Errors:` sections on every error-returning package function, marketing language removed, runnable examples added
+- docs/ accuracy pass (API_REFERENCE/COMPATIBILITY/SECURITY/QUICK_REFERENCE verified against implementation with 300+ compile probes and 40+ behavior probes); README/README_zh-CN synced
+- Test suite consolidated (62→41 files, ~740 top-level tests) with coverage raised to 93.1% overall (root 92.9%, internal 93.4%)
+- 17 exported methods on unexported types privatized (unreachable externally — zero API impact)
+- `MaxPathDepth`/`MaxSecurityValidationSize` marked deprecated (inert; enforced by internal constants)
+- Examples: accuracy pass across all 17, plus `GetTypedWithProcessor`/`StreamLinesIntoWithProcessor` demos
+
+### Performance
+
+- `Prettify`/`Compact`/`Indent` 5–6× faster (syntax gate replaces full document decode)
+- Large-document validation −40% and large formatting −16% (bulk in-string skipping, table-based density checks)
+- Parallel iterator worker pool: 10k callbacks 3.4× faster, allocations 20k→13
+- Path segment cache rewritten to sharded RWMutex — −60% insert cost, no clock reads on hits
+- Result-cache invalidation via secondary index: populated-cache `Set` −27%/`Delete` −31%
+- `MergeMany` O(n²)→O(n·k) in-memory tree folding; `CleanupNullValues` copy-on-write (unchanged tree: 0 allocs)
+- `JSONLWriter.Write` single-buffer direct write (clean line: 0 allocs); `SafeGet` 0 allocs; time encoding −33%
+- Compiled-path cache O(1) ring eviction; flat-extract skips its discarded first pass (−17% allocs)
+
+### Removed
+
+- The second path-parser pipeline (`NeedsPathPreprocessing`/`PreprocessPath`/`SplitPathIntoSegments` chain) and its string-builder pool
+- Dead internal code: 6 navigation helpers, `NormalizeSlice`, `loadFromFileAsData`/`loadFromReaderAsData`, dormant fast-encoder helpers, and retired benchmark scaffolding
+
+---
+
 ## v1.5.3 - Audit Fixes: Concurrency, Security Scan & Contract Correctness (2026-10-07)
 
 ### Fixed
