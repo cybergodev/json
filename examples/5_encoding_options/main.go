@@ -121,7 +121,8 @@ func demonstrateHTMLEscaping() {
 		Content: "Visit <a href='https://example.com'>here</a>",
 	}
 
-	// With HTML escaping + slash escaping (safe for web embedding)
+	// With HTML escaping + slash escaping (safe for web embedding).
+	// Encode errors are elided below (structs are always encodable).
 	webSafeConfig := json.DefaultConfig()
 	webSafeConfig.EscapeHTML = true
 	webSafeConfig.EscapeSlash = true
@@ -155,6 +156,7 @@ func demonstrateKeySorting() {
 
 	data := Data{Zebra: 1, Alpha: 2, Charlie: 3, Beta: 4}
 
+	// Encode errors are elided below (structs are always encodable).
 	// Without sorting (default insertion order)
 	unsortedJSON, _ := json.EncodePretty(data)
 	fmt.Println("   Without key sorting:")
@@ -183,6 +185,7 @@ func demonstrateFloatPrecision() {
 		Value: 3.141592653589793,
 	}
 
+	// Encode errors are elided below (structs are always encodable).
 	// Default precision
 	defaultJSON, _ := json.EncodePretty(data)
 	fmt.Println("   Default precision (auto):")
@@ -226,6 +229,7 @@ func demonstrateOmitEmpty() {
 		Database string `json:"database"` // No omitempty tag
 	}
 
+	// Encode errors are elided below (structs are always encodable).
 	// Full config - all fields have values
 	fullConfig := Config{
 		Host:     "localhost",
@@ -268,6 +272,7 @@ func demonstrateCustomEscaping() {
 		Text: "Line1\nLine2\tTabbed\r\nBackslash: \\",
 	}
 
+	// Encode errors are elided below (structs are always encodable).
 	// Default escaping (newlines and tabs escaped)
 	cfgDefault := json.PrettyConfig()
 	cfgDefault.EscapeNewlines = true
@@ -315,6 +320,7 @@ func demonstrateUnicodeEscaping() {
 		Symbol:  "© 2024 ★",
 	}
 
+	// Encode errors are elided below (structs are always encodable).
 	// Without Unicode escaping (readable)
 	readableJSON, _ := json.EncodePretty(data)
 	fmt.Println("   Unicode as-is (readable):")

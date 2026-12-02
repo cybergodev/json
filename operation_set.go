@@ -2,7 +2,6 @@ package json
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
@@ -18,9 +17,14 @@ func (p *Processor) setValueAtPathWithOptions(data any, path string, value any, 
 }
 
 func (p *Processor) setValueAdvancedPath(data any, path string, value any, createPaths bool) error {
-	// Handle JSON Pointer format first
-	if strings.HasPrefix(path, "/") {
-		return p.setValueJSONPointerWithCreation(data, path, value)
+	// The built-in JSON Pointer branch assumes
+	// '/' is Pointer syntax. With a processor-level CustomPathParser the
+	// parser owns '/' interpretation, so the branch is skipped and the path
+	// runs the SAME dispatch cascade a non-'/' path takes — the dot-notation
+	// walker for simple shapes, the recursive engine (which reads the parser
+	// through getCachedPathSegments) for complex ones like "/x[*]".
+	if strings.HasPrefix(path, "/") && p.config.CustomPathParser == nil {
+		return p.setValueJSONPointerWithCreation(data, path, value, createPaths)
 	}
 
 	// Check for append syntax [+] - this takes priority
@@ -30,7 +34,7 @@ func (p *Processor) setValueAdvancedPath(data any, path string, value any, creat
 
 	// Check if this is a simple array index access that might need extension.
 	// Custom path parsers route below — their syntax is never "simple" by
-	// the built-in rules (D-002/M33).
+	// the built-in rules.
 	if createPaths && p.config.CustomPathParser == nil && p.isSimpleArrayIndexPath(path) {
 		// Use dot notation handler for simple array index access with extension support
 		return p.setValueDotNotationWithCreation(data, path, value, createPaths)
@@ -40,7 +44,7 @@ func (p *Processor) setValueAdvancedPath(data any, path string, value any, creat
 	// But exclude simple array slice paths that need array extension support
 	if p.isComplexPath(path) && !p.isSimpleArraySlicePath(path) {
 		// Use cached RecursiveProcessor for complex paths like flat extraction
-		_, err := p.recursiveProcessor.ProcessRecursivelyWithOptions(data, path, opSet, value, createPaths)
+		_, err := p.recursiveProcessor.processRecursivelyWithOptions(data, path, opSet, value, createPaths)
 		return err
 	}
 
@@ -136,10 +140,10 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	}
 
 	// Wildcard segments ([*] or a bare *) must go through the RecursiveProcessor,
-	// which distributes the Set across every matching element. The dot-notation
-	// path's splitPath mis-parses [*] as index 0, so routing a wildcard here would
-	// only mutate the first element. See handleWildcardSegmentUnified for the
-	// correct all-elements behavior.
+	// which distributes the Set across every matching element. This is SEMANTIC
+	// dispatch (single-value vs all-elements semantics): splitPath delegates to
+	// the canonical parser and represents [*] correctly as WildcardSegment — but
+	// the dot-notation walker has no wildcard handler, so the route stays.
 	if strings.Contains(path, "*") {
 		return false
 	}
@@ -191,11 +195,9 @@ func (p *Processor) setValueWithSegments(data any, segments []internal.PathSegme
 		return p.setValueForArrayIndexWithExtension(current, finalSegment, value, data, segments)
 	}
 
-	// D-002: the arrayExtensionSignal dispatch that used to live here was
-	// unreachable — every createPaths index/slice final segment is
-	// intercepted by the WithExtension call above, and the signal producers
-	// below only fire when createPaths is true. The signal type and its
-	// three handlers were removed; the producers now return plain errors.
+	// Every createPaths index/slice final segment is intercepted by the
+	// WithExtension call above; without createPaths, index/slice segments
+	// fall through to setValueForSegment below.
 
 	return p.setValueForSegment(current, finalSegment, value, createPaths)
 }
@@ -208,9 +210,7 @@ func (p *Processor) handleAppendOperation(data any, segments []internal.PathSegm
 	}
 
 	// Navigate to the target array, tracking its parent container along the
-	// way. The parent is the container reached after len(segments)-2 steps —
-	// the same value the previous implementation re-navigated from scratch in
-	// a second, duplicate pass.
+	// way. The parent is the container reached after len(segments)-2 steps.
 	current := data
 	parent := data
 	for i := 0; i < len(segments)-1; i++ {
@@ -258,20 +258,40 @@ func (p *Processor) appendAndSetParent(parent any, arraySegment internal.PathSeg
 	case []any:
 		// Parent is an array, so arraySegment should be an index
 		if arraySegment.Type == internal.ArrayIndexSegment {
-			idx := arraySegment.Index
-			if idx >= 0 && idx < len(parent) {
-				parent[idx] = arr
-				return nil
+			// Normalize negative indices via the shared
+			// write-back helper.
+			idx, nerr := resolveParentArrayIndex(arraySegment.Index, len(parent))
+			if nerr != nil {
+				return nerr
 			}
-			return fmt.Errorf("array index %d out of bounds for append operation", idx)
+			parent[idx] = arr
+			return nil
 		}
-		return fmt.Errorf("invalid segment type for array parent in append operation")
+		// This walker branch is the only handler for
+		// {field}[+] paths (the [+] route short-circuits into dot-notation
+		// before the recursive engine), and it supports a single parent
+		// object only — an array-of-objects parent has no distribution here.
+		// Use explicit element paths (a[0]{b}[+]) for per-element appends.
+		return fmt.Errorf("invalid segment type for array parent in append operation (walker {field}[+] append supports a single parent object; use explicit element indexes for array parents)")
 	default:
 		return fmt.Errorf("cannot update array in parent type %T", parent)
 	}
 }
 
 func (p *Processor) setValueDotNotationWithCreation(data any, path string, value any, createPaths bool) error {
+	// A custom parser returns ITS OWN storage — assigning it
+	// into this pooled pointer would make putPathSegments pool the parser's
+	// slice, so a later standard-processor borrower would append into (and
+	// corrupt) storage the parser may still hold. Custom-parser results never
+	// enter the segment pool.
+	if p.config.CustomPathParser != nil {
+		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
+		if err != nil {
+			return err
+		}
+		return p.setValueWithSegments(data, segments, value, createPaths)
+	}
+
 	// Parse path into segments
 	segments := p.getPathSegments()
 	defer p.putPathSegments(segments)
@@ -307,8 +327,11 @@ func (p *Processor) setValueForProperty(current any, property string, value any,
 	}
 	if createPaths {
 		// Cannot convert non-map types to map for property setting
-		// This is a fundamental limitation
-		return fmt.Errorf("cannot convert %T to map for property setting", current)
+		// This is a fundamental limitation.
+		// Get resolves a property on an ARRAY parent with
+		// distributed semantics ("g.a" reads .a from every element); this
+		// walker does not — spell writes element-explicitly.
+		return fmt.Errorf("cannot convert %T to map for property setting (Get distributes property reads across array elements; for writes use explicit element paths like g[0].a or g[*].a)", current)
 	}
 	return fmt.Errorf("cannot set property '%s' on type %T", property, current)
 }
@@ -358,7 +381,17 @@ func (p *Processor) setValueForArraySliceWithAutoExtension(current any, segment 
 	}
 
 	// Get slice parameters
-	start, end, step := p.getSliceParameters(segment, len(arr))
+	start, end, step, err := p.getSliceParameters(segment, len(arr))
+	if err != nil {
+		return err
+	}
+
+	// An empty range must not silently grow the array — reject it with the
+	// same "invalid slice range" error the CreatePaths=false sibling
+	// (assignValueToSlice) uses.
+	if start >= end {
+		return fmt.Errorf("invalid slice range: [%d:%d] for array length %d", start, end, len(arr))
+	}
 
 	// Check if we need to extend the array
 	maxIndex := end - 1
@@ -377,11 +410,22 @@ func (p *Processor) setValueForArraySliceWithAutoExtension(current any, segment 
 	return nil
 }
 
-func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength int) (start, end, step int) {
+func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength int) (start, end, step int, err error) {
 	// Default values
 	start = 0
 	end = arrayLength
 	step = 1
+	// Disclosure: this walker walks slices FORWARD only — a
+	// negative step would be silently read as +1 here. Built-in negative-step
+	// syntax is routed to the recursive engine before this point
+	// (isSimpleArraySlicePath), but a CustomPathParser segment with
+	// Step < 0 that "looks like" a simple slice can still arrive: its reverse
+	// semantics are not honored. Mirror the routing guard if that combination
+	// matters for a custom grammar.
+	// A non-positive step ERRORS instead of silently clamping to
+	// 1 — the CreatePaths=false sibling (assignValueToSlice) rejects the same
+	// segment with "step must be positive", so the two slice-parameter
+	// derivations agree on the identical input.
 
 	// Get start
 	if segment.HasStart() {
@@ -404,9 +448,8 @@ func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength
 		step = segment.Step
 	}
 
-	// Ensure step is positive for extension purposes
 	if step <= 0 {
-		step = 1
+		return 0, 0, 0, fmt.Errorf("step must be positive: %d", step)
 	}
 
 	// Ensure start is non-negative
@@ -414,7 +457,7 @@ func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength
 		start = 0
 	}
 
-	return start, end, step
+	return start, end, step, nil
 }
 
 func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []internal.PathSegment, start, end, step int, value any) error {
@@ -434,12 +477,17 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 		}
 	}
 
-	// D-002/R9 (m12): a single-segment slice path targets the ROOT container
+	// Never grow an array for an empty range — the write loop below
+	// would run zero iterations and report success on a silently-modified
+	// document (e.g. [] became [null,null,null] for a[5:3]).
+	if start >= end {
+		return fmt.Errorf("invalid slice range: [%d:%d]", start, end)
+	}
+
+	// A single-segment slice path targets the ROOT container
 	// itself — there is no parent reference to swap an extended array into.
-	// The previous zero-value arrayContainerSegment silently targeted
-	// root[0] (extending the WRONG array whenever it happened to be []any) or
-	// errored with a misleading "nested array" message. Fail explicitly,
-	// matching handleAppendOperation's root-append rejection.
+	// Fail explicitly, matching handleAppendOperation's root-append
+	// rejection.
 	if len(segments) < 2 {
 		return &JsonsError{
 			Op:      "array_extension",
@@ -458,8 +506,8 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 		current = next
 	}
 
-	// Get the array container segment (the slice access segment has no role
-	// once the single-segment fallback above was removed — D-002/R9 m12)
+	// Get the array container segment (the slice access segment itself has
+	// no role here)
 	arrayContainerSegment := segments[len(segments)-2]
 
 	// Handle different parent types
@@ -493,24 +541,28 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 
 	case []any:
 		// Parent is array - this would be for nested array access
+		// Normalize negative parent indices via the shared
+		// write-back helper.
 		parentIndex := arrayContainerSegment.Index
-		if parentIndex >= 0 && parentIndex < len(v) {
-			if nestedArr, ok := v[parentIndex].([]any); ok {
-				// Create extended nested array
-				extendedArr := make([]any, end)
-				copy(extendedArr, nestedArr)
+		normalized, nerr := resolveParentArrayIndex(parentIndex, len(v))
+		if nerr != nil {
+			return fmt.Errorf("cannot extend nested array: %w", nerr)
+		}
+		if nestedArr, ok := v[normalized].([]any); ok {
+			// Create extended nested array
+			extendedArr := make([]any, end)
+			copy(extendedArr, nestedArr)
 
-				// Set values in the slice range
-				for i := start; i < end; i += step {
-					if i >= 0 && i < len(extendedArr) {
-						extendedArr[i] = value
-					}
+			// Set values in the slice range
+			for i := start; i < end; i += step {
+				if i >= 0 && i < len(extendedArr) {
+					extendedArr[i] = value
 				}
-
-				// Replace the nested array
-				v[parentIndex] = extendedArr
-				return nil
 			}
+
+			// Replace the nested array
+			v[normalized] = extendedArr
+			return nil
 		}
 		return fmt.Errorf("cannot extend nested array at index %d", parentIndex)
 
@@ -545,10 +597,9 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 		current = next
 	}
 
-	// D-002/R9 (m12): single-segment index paths target the ROOT container —
-	// no parent reference to swap an extended array into. Error explicitly
-	// (the previous zero-value arrayContainerSegment silently targeted
-	// root[0]); see extendArrayAndSetSliceValue for the full rationale.
+	// Single-segment index paths target the ROOT container —
+	// no parent reference to swap an extended array into. Error explicitly;
+	// see extendArrayAndSetSliceValue for the full rationale.
 	if len(segments) < 2 {
 		return &JsonsError{
 			Op:      "array_extension",
@@ -557,8 +608,8 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 		}
 	}
 
-	// Get the array container segment (the access segment has no role once the
-	// single-segment fallback above was removed — D-002/R9 m12)
+	// Get the array container segment (the access segment itself has no
+	// role here)
 	arrayContainerSegment := segments[len(segments)-2]
 
 	// Handle different parent types
@@ -587,18 +638,21 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 	case []any:
 		// Parent is array - this would be for nested array access
 		// The arrayContainerSegment.Index should give us the parent array index
+		// Normalize negative parent indices via the shared helper.
 		parentIndex := arrayContainerSegment.Index
-		if parentIndex >= 0 && parentIndex < len(v) {
-			if nestedArr, ok := v[parentIndex].([]any); ok {
-				// Create extended nested array
-				extendedArr := make([]any, targetIndex+1)
-				copy(extendedArr, nestedArr)
-				extendedArr[targetIndex] = value
+		normalized, nerr := resolveParentArrayIndex(parentIndex, len(v))
+		if nerr != nil {
+			return fmt.Errorf("cannot extend nested array: %w", nerr)
+		}
+		if nestedArr, ok := v[normalized].([]any); ok {
+			// Create extended nested array
+			extendedArr := make([]any, targetIndex+1)
+			copy(extendedArr, nestedArr)
+			extendedArr[targetIndex] = value
 
-				// Replace the nested array
-				v[parentIndex] = extendedArr
-				return nil
-			}
+			// Replace the nested array
+			v[normalized] = extendedArr
+			return nil
 		}
 		return fmt.Errorf("cannot extend nested array at index %d", parentIndex)
 
@@ -616,11 +670,9 @@ func (p *Processor) setValueForArrayIndex(current any, index int, value any, _ b
 		}
 
 		if idx >= len(v) {
-			// D-002: the createPaths branch used to return an
-			// arrayExtensionSignal for the parent to handle — unreachable,
-			// because Set intercepts every createPaths index/slice final
-			// segment via setValueForArrayIndexWithExtension before this
-			// runs. A plain error is returned for any residual path.
+			// Extension is intercepted by setValueForArrayIndexWithExtension
+			// before this runs, so a residual out-of-bounds index gets a
+			// plain error.
 			return fmt.Errorf("array index %d out of bounds (length %d)", idx, len(v))
 		}
 
@@ -671,10 +723,9 @@ func (p *Processor) setValueForArraySlice(current any, segment internal.PathSegm
 
 	// Check if we need to extend the array
 	if end > len(arr) {
-		// D-002: the createPaths branch used to return an
-		// arrayExtensionSignal for the parent to handle — unreachable,
-		// because Set intercepts every createPaths index/slice final segment
-		// via setValueForArrayIndexWithExtension before this runs.
+		// Extension is intercepted by setValueForArrayIndexWithExtension
+		// before this runs, so a residual out-of-range end gets a plain
+		// error.
 		return fmt.Errorf("slice end %d out of bounds for array length %d", end, len(arr))
 	}
 
@@ -695,7 +746,7 @@ func (p *Processor) navigateToSegment(current any, segment internal.PathSegment,
 	case internal.ArrayIndexSegment:
 		// Get array index from segment
 		index := segment.Index
-		return p.navigateToArrayIndexWithNegative(current, index, createPaths)
+		return p.navigateToArrayIndexWithNegative(current, index)
 	case internal.ArraySliceSegment:
 		// Check if this is the last segment before an extract operation
 		if currentIndex+1 < len(allSegments) && allSegments[currentIndex+1].Type == internal.ExtractSegment {
@@ -765,7 +816,10 @@ func (p *Processor) navigateToProperty(current any, property string, createPaths
 
 func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSegment, currentIndex int) (any, error) {
 	if currentIndex+1 >= len(allSegments) {
-		// This is the last segment, return nil (will be replaced by the actual value)
+		// Defensive — unreachable via the current callers (both
+		// navigation loops enter with currentIndex <= len-2), but kept so a
+		// future caller cannot silently create for a NON-existent next
+		// segment.
 		return nil, nil
 	}
 
@@ -776,6 +830,11 @@ func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSeg
 	case internal.ArrayIndexSegment:
 		// For array access, create an empty array that can be extended
 		return make([]any, 0), nil
+	case internal.AppendSegment:
+		// [+] past a missing path needs an array container: a map here would
+		// make appendAndSetParent reject the append ("cannot append to
+		// non-array type map"), pointing the error at the wrong cause.
+		return make([]any, 0), nil
 	case internal.ArraySliceSegment:
 		// For slice access, we need to create an array large enough for the slice
 		end := 0
@@ -783,6 +842,17 @@ func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSeg
 			end = nextSegment.End
 		}
 		if end > 0 {
+			// SECURITY: same memory-amplification bound as the two extension
+			// sites (extendArrayAndSetSliceValue / extendArrayAndSetValue),
+			// bounded by maxArrayExtension rather than internal's
+			// maxArrayIndex.
+			if end > maxArrayExtension {
+				return nil, &JsonsError{
+					Op:      "array_extension",
+					Message: fmt.Sprintf("slice end %d exceeds maximum %d", end, maxArrayExtension),
+					Err:     ErrSizeLimit,
+				}
+			}
 			return make([]any, end), nil
 		}
 		return make([]any, 0), nil
@@ -879,7 +949,7 @@ func (p *Processor) setValueForArrayExtractFlat(arr []any, extractKey string, va
 	return nil
 }
 
-func (p *Processor) setValueJSONPointerWithCreation(data any, path string, value any) error {
+func (p *Processor) setValueJSONPointerWithCreation(data any, path string, value any, createPaths bool) error {
 	if path == "/" {
 		return fmt.Errorf("cannot set root value")
 	}
@@ -889,10 +959,10 @@ func (p *Processor) setValueJSONPointerWithCreation(data any, path string, value
 	segments := strings.Split(pathWithoutSlash, "/")
 
 	// Handle array extension for JSON Pointer
-	return p.setValueJSONPointerWithArrayExtension(data, segments, value)
+	return p.setValueJSONPointerWithArrayExtension(data, segments, value, createPaths)
 }
 
-func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []string, value any) error {
+func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []string, value any, createPaths bool) error {
 	if len(segments) == 0 {
 		return fmt.Errorf("no segments provided")
 	}
@@ -907,7 +977,7 @@ func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []s
 			segment = internal.UnescapeJSONPointer(segment)
 		}
 
-		next, err := p.createPathSegmentForJSONPointerWithExtension(current, segment, segments, i)
+		next, err := p.createPathSegmentForJSONPointerWithExtension(current, segment, segments, i, createPaths)
 		if err != nil {
 			return err
 		}
@@ -923,11 +993,19 @@ func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []s
 	return p.setJSONPointerFinalValue(current, finalSegment, value)
 }
 
-func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, segment string, allSegments []string, currentIndex int) (any, error) {
+func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, segment string, allSegments []string, currentIndex int, createPaths bool) (any, error) {
 	switch v := current.(type) {
 	case map[string]any:
 		if val, exists := v[segment]; exists {
 			return val, nil
+		}
+		// Missing intermediates are created only with CreatePaths: with it
+		// unset, refuse here — matching navigateToProperty's contract and
+		// message; a NEW FINAL key on an
+		// existing map stays settable regardless (setJSONPointerFinalValue,
+		// same as the dot walker's setValueForProperty).
+		if !createPaths {
+			return nil, fmt.Errorf("property '%s' not found", segment)
 		}
 		// Create missing property
 		var newContainer any
@@ -945,7 +1023,10 @@ func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, se
 		return newContainer, nil
 
 	case []any:
-		if index, err := strconv.Atoi(segment); err == nil {
+		// Parse via ParseArrayIndex, not strconv.Atoi — Atoi
+		// accepts "+5" (RFC 6901 indices are digits without sign), so a
+		// "+N" segment is a property key everywhere, never an array index.
+		if index, ok := internal.ParseArrayIndex(segment); ok {
 			if index >= 0 && index < len(v) {
 				return v[index], nil
 			}
@@ -985,7 +1066,9 @@ func (p *Processor) setJSONPointerFinalValue(current any, segment string, value 
 		v[segment] = value
 		return nil
 	case []any:
-		if index, err := strconv.Atoi(segment); err == nil {
+		// ParseArrayIndex, not strconv.Atoi — see the navigation
+		// site above ("+5" is a property key, not an RFC 6901 array index).
+		if index, ok := internal.ParseArrayIndex(segment); ok {
 			if index < 0 {
 				return fmt.Errorf("invalid array index: %s", segment)
 			}

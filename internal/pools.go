@@ -1,7 +1,6 @@
 package internal
 
 import (
-	"strings"
 	"sync"
 )
 
@@ -16,39 +15,6 @@ const (
 	// directly instead of from a pool.
 	largeSliceSize = 128
 )
-
-// ----------------------------------------------------------------------------
-// STRING BUILDER POOL - For string building operations
-// PERFORMANCE: Reduces allocations in string concatenation
-// ----------------------------------------------------------------------------
-
-var stringBuilderPool = sync.Pool{
-	New: func() any {
-		sb := &strings.Builder{}
-		sb.Grow(256)
-		return sb
-	},
-}
-
-// GetStringBuilder retrieves a pooled strings.Builder
-func GetStringBuilder() *strings.Builder {
-	sb := stringBuilderPool.Get().(*strings.Builder)
-	sb.Reset()
-	return sb
-}
-
-// PutStringBuilder returns a strings.Builder to the pool
-func PutStringBuilder(sb *strings.Builder) {
-	if sb == nil {
-		return
-	}
-	// Don't pool very large builders
-	if sb.Cap() > 16*1024 {
-		return
-	}
-	sb.Reset()
-	stringBuilderPool.Put(sb)
-}
 
 // ----------------------------------------------------------------------------
 // SORTED KEYS POOL - For SortedEntries' multi-key collect-and-sort path
@@ -69,7 +35,7 @@ const smallKeysBufSize = 8
 const maxPooledKeysCap = 256
 
 // sortedKeysPool pools []string buffers used to collect map keys before
-// sorting (SortedEntries' multi-key path). Profiling (P-001) showed that
+// sorting (SortedEntries' multi-key path). Profiling showed that
 // allocation was ~30% of ALL allocated objects on the Set/Delete path, where
 // every result encode sorts the keys of a multi-key map.
 //
@@ -96,7 +62,7 @@ func GetSortedKeysSlice(hint int) *[]string {
 	if cap(*s) < hint {
 		// The pooled buffer is smaller than needed: appending would regrow it
 		// through several copy rounds, and after every GC pool clear that
-		// churn repeats (P-001: it measurably slowed 100-key map encodes).
+		// churn repeats (it measurably slows 100-key map encodes).
 		// Swap in one exact-sized buffer instead.
 		ns := make([]string, 0, hint)
 		s = &ns
@@ -155,8 +121,8 @@ func GetPathSegmentSlice(hint int) *[]PathSegment {
 	// pooled cap-16 slice would immediately regrow and be dropped at Put
 	// (cap > 32 is not pooled), churning allocations for deep paths. Hints in
 	// (16, largeSliceSize] still take the cap-16 large pool and may regrow by
-	// append; the threshold trades that churn against extra pooling, and the
-	// only production caller today passes 8.
+	// append; the threshold trades that churn against extra pooling (the
+	// Processor-level getPathSegments wrapper passes 8).
 	if hint > largeSliceSize {
 		s := make([]PathSegment, 0, hint)
 		return &s

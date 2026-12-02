@@ -2,6 +2,8 @@ package internal
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -155,24 +157,30 @@ func TestHTMLEscapeBytes(t *testing.T) {
 			if string(got) != tt.want {
 				t.Errorf("HTMLEscapeBytes(%q) = %q, want %q", tt.input, string(got), tt.want)
 			}
-			// Clean up pooled buffer — but only for results HTMLEscapeBytes
-			// actually allocated. On the no-escape fast path (and for empty
-			// input) it returns the CALLER's slice; pooling that would insert
-			// tt.input's backing array into the pool (see PutHTMLEscapeBytes'
-			// contract note).
-			if len(tt.input) > 0 && NeedsHTMLEscapeBytes(tt.input) {
+			// SP-001r2: the internal no-escape early return is gone — every
+			// non-empty result is freshly allocated and safe to pool (empty
+			// input returns the caller's slice unchanged).
+			if len(tt.input) > 0 {
 				PutHTMLEscapeBytes(got)
 			}
 		})
 	}
 }
 
-func TestHTMLEscapeBytes_NoEscapeReturnsOriginal(t *testing.T) {
+// TestHTMLEscapeBytes_NoEscapeReturnsEqualCopy pins the SP-001r2 contract:
+// without the removed internal pre-check, clean data comes back as a
+// content-equal COPY (freshly allocated, never aliasing the input), so
+// pooling the result is always safe.
+func TestHTMLEscapeBytes_NoEscapeReturnsEqualCopy(t *testing.T) {
 	input := []byte("no special chars")
 	result := HTMLEscapeBytes(input)
-	if &result[0] != &input[0] {
-		t.Error("HTMLEscapeBytes should return original slice when no escaping needed")
+	if string(result) != string(input) {
+		t.Fatalf("clean data must round-trip unchanged, got %q", string(result))
 	}
+	if &result[0] == &input[0] {
+		t.Error("non-empty result must be a distinct allocation (poolable), not the caller's slice")
+	}
+	PutHTMLEscapeBytes(result)
 }
 
 func TestPutHTMLEscapeBytes(t *testing.T) {
@@ -199,4 +207,107 @@ func TestPutHTMLEscapeBytes(t *testing.T) {
 		PutHTMLEscapeBytes(nil)
 		PutHTMLEscapeBytes([]byte{})
 	})
+}
+
+// --- SP-001-R2 audit benchmark + SSP-002 regression (consolidated from sp001r2_ab_test.go and ssp002_test.go) ---
+
+// genHTMLDirtyBytes builds a ~4KB HTML-bearing encoded document.
+func genHTMLDirtyBytes() []byte {
+	data := make([]byte, 0, 4096)
+	data = append(data, '{')
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			data = append(data, ',')
+		}
+		data = append(data, fmt.Sprintf(`"key%d":"<b>value & %d</b> &gt; label %d"`, i, i, i)...)
+	}
+	data = append(data, '}')
+	return data
+}
+
+// benchmarkSinkBytes prevents dead-code elimination.
+var benchmarkSinkBytes []byte
+
+// BenchmarkHTMLEscapeDirtyPath_AB: D1 — the pre-SP-001r2 production shape
+// paid NeedsHTMLEscapeBytes twice (caller pre-check + the removed internal
+// re-check); the current shape checks once. The legacy leg's second
+// NeedsHTMLEscapeBytes call IS the removed internal check.
+func BenchmarkHTMLEscapeDirtyPath_AB(b *testing.B) {
+	data := genHTMLDirtyBytes()
+
+	b.Run("legacy-double-check", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var out []byte
+			if NeedsHTMLEscapeBytes(data) {
+				_ = NeedsHTMLEscapeBytes(data) // the removed internal re-check
+				out = HTMLEscapeBytes(data)
+			}
+			benchmarkSinkBytes = out
+		}
+	})
+	b.Run("single-check", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var out []byte
+			if NeedsHTMLEscapeBytes(data) {
+				out = HTMLEscapeBytes(data)
+			}
+			benchmarkSinkBytes = out
+		}
+	})
+}
+
+// TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled pins the len>0 guard on
+// PutHTMLEscapeBytes: HTMLEscapeBytes returns the CALLER's own slice for empty
+// input (the documented alias), so pooling that result would let a later
+// escape on another call site write into caller-owned memory. With the guard,
+// the caller's backing array must stay untouched no matter how much pooling
+// pressure follows.
+func TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled(t *testing.T) {
+	backing := make([]byte, 0, 512)
+	escaped := HTMLEscapeBytes(backing) // empty input → returns backing itself
+	if len(escaped) != 0 {
+		t.Fatalf("empty input escaped to %d bytes, want 0", len(escaped))
+	}
+	PutHTMLEscapeBytes(escaped)
+
+	// If the empty alias had entered the pool, these dirty escapes would very
+	// likely check out and write into backing's array (single P, sequential).
+	for i := 0; i < 16; i++ {
+		out := HTMLEscapeBytes([]byte("<a>&\"x"))
+		PutHTMLEscapeBytes(out)
+	}
+	for i, b := range backing[:cap(backing)] {
+		if b != 0 {
+			t.Fatalf("caller backing array written at offset %d (byte %q) — empty alias was pooled", i, b)
+		}
+	}
+}
+
+// TestHTMLEscapeBytesTo pins the buffer-writing HTML escaper to byte parity
+// with encoding/json.HTMLEscape for the mandatory escapes plus the U+2028 and
+// U+2029 line separators.
+func TestHTMLEscapeBytesTo(t *testing.T) {
+	inputs := []string{
+		``,
+		`plain`,
+		`<div>`,
+		`a&b`,
+		`"<script>&</script>"`,
+		"a\u2028b", // U+2028 line separator
+		"a\u2029b", // U+2029 paragraph separator
+		"mixed <b>&amp;</b>  ",
+	}
+	for _, in := range inputs {
+		var want bytes.Buffer
+		json.HTMLEscape(&want, []byte(in))
+
+		var got bytes.Buffer
+		HTMLEscapeBytesTo(&got, []byte(in))
+
+		if got.String() != want.String() {
+			t.Errorf("HTMLEscapeBytesTo(%q) = %q, want %q (stdlib parity)", in, got.String(), want.String())
+		}
+	}
 }

@@ -1,0 +1,2350 @@
+package json
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cybergodev/json/internal"
+)
+
+// Audit-round regression pins (AD-002 P0–R6, SSP-002, SEC-003).
+// Each test documents the defect it pins; tests are grouped by audit batch,
+// order preserved.
+
+// --- AD-002 P0 ---
+
+// ---------------------------------------------------------------------------
+// AD-002 P0 batch regression tests. Each test pins the exact defect fixed in
+// the P0 round (crash / silent miswrite / wrong rejection) plus the control
+// behavior that must stay intact.
+// ---------------------------------------------------------------------------
+
+// CR1: a self-referencing value encoded through the custom encoder with
+// MaxDepth=0 previously recursed until a fatal, unrecoverable stack overflow —
+// the custom encoder's gate required MaxDepth > 0 while the fast encoder
+// already fell back to the package cap for 0. Both paths now share the
+// fallback, so a cycle yields ErrDepthLimit instead of a dead process.
+func TestAD002_P0_CR1_CycleWithMaxDepthZeroReturnsDepthError(t *testing.T) {
+	m := map[string]any{"name": "x"}
+	m["self"] = m // reference cycle
+
+	cfg := DefaultConfig()
+	cfg.MaxDepth = 0    // previously documented as "no limit"
+	cfg.SortKeys = true // forces the custom encoder path
+
+	_, err := Encode(m, cfg)
+	if err == nil {
+		t.Fatal("expected a depth-limit error for a cyclic value, got nil")
+	}
+	if !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("expected ErrDepthLimit, got: %v", err)
+	}
+
+	// Control: a finite structure must still encode with MaxDepth=0.
+	finite := map[string]any{"a": map[string]any{"b": []any{1, 2, 3}}}
+	out, err := Encode(finite, cfg)
+	if err != nil {
+		t.Fatalf("finite value failed to encode with MaxDepth=0: %v", err)
+	}
+	if !strings.Contains(out, `"b"`) {
+		t.Fatalf("unexpected encode output: %s", out)
+	}
+}
+
+// CR5: beginGovernedOp's failure fallbacks previously did a bare activeOps -1
+// without endGovernedOp's teardown tail, so the last phantom count stranded in
+// CloseTimedOut could permanently skip releaseProcessorResources. The
+// abandonment path now mirrors that tail.
+func TestAD002_P0_CR5_AbandonGovernedOpTriggersDeferredTeardown(t *testing.T) {
+	p, err := New(Config{EnableCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.AddHook(hookNoop{})
+
+	// Simulate the stranded window: one phantom in-flight op and a Close that
+	// already timed out. The old bare -1 fallback never observed the zero
+	// crossing; the new one must run the deferred teardown.
+	atomic.StoreInt64(&p.activeOps, 1)
+	atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+
+	p.abandonGovernedOp()
+
+	if got := atomic.LoadInt64(&p.activeOps); got != 0 {
+		t.Fatalf("activeOps = %d, want 0", got)
+	}
+	if p.hooks != nil {
+		t.Fatal("deferred teardown did not release hook references")
+	}
+	if p.hasHooks.Load() {
+		t.Fatal("hasHooks still true after deferred teardown")
+	}
+
+	// Idempotence: a second abandonment (or a racing endGovernedOp tail) must
+	// not double-run the teardown or panic.
+	p.abandonGovernedOp()
+}
+
+type hookNoop struct{}
+
+func (hookNoop) Before(HookContext) error { return nil }
+func (hookNoop) After(_ HookContext, result any, err error) (any, error) {
+	return result, err
+}
+
+// CR6: normalizeNilContainers was the only recursive walker in the library
+// without a depth/cycle bound — SetMultiple with a self-referencing value
+// crashed the process with an unrecoverable fatal stack overflow. The walker
+// now shares the DeepCopy family's deepCopyMaxDepth bound, so the cycle is
+// stored as-is (fail-open) and the downstream encode reports a depth error.
+func TestAD002_P0_CR6_SetMultipleCyclicValueDoesNotCrash(t *testing.T) {
+	m := map[string]any{"name": "x"}
+	m["self"] = m
+
+	_, err := SetMultiple(`{"a":1}`, map[string]any{"b": m})
+	if err == nil {
+		t.Fatal("expected an error for a cyclic update value, got nil")
+	}
+	// The mutation path reports the depth cap through its marshal funnel (not
+	// the bare ErrDepthLimit the Encode funnel returns) — pin the graceful
+	// failure itself, not the error type.
+	if !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("expected a depth-related error, got: %v", err)
+	}
+
+	// Control: deep-but-finite values still pass normalization and apply.
+	deep := any(1)
+	for range 50 {
+		deep = map[string]any{"n": deep}
+	}
+	out, err := SetMultiple(`{"a":1}`, map[string]any{"b": deep})
+	if err != nil {
+		t.Fatalf("finite deep value rejected: %v", err)
+	}
+	if !strings.Contains(out, `"b"`) {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// CR2: escaped brackets/braces are data per the documented escape table, but
+// the segment parsers scanned raw bytes and treated \[ \] \{ \} as syntax —
+// Get reported not-found for reachable keys and Set silently wrote a garbage
+// key while reporting success. All scans now share the escape model of
+// smartSplitPath/UnescapePathSegment.
+func TestAD002_P0_CR2_EscapedBracketBraceKeysAreAddressable(t *testing.T) {
+	doc := `{"a":"x","a{b}":"orig","x[y]":"v2","a[0]":"v3","user.name":"dotted"}`
+
+	v, err := Get(doc, `a\{b\}`)
+	if err != nil || v != "orig" {
+		t.Fatalf(`Get a\{b\} = (%v, %v), want orig, nil`, v, err)
+	}
+	v, err = Get(doc, `a\[0]`)
+	if err != nil || v != "v3" {
+		t.Fatalf(`Get a\[0] = (%v, %v), want v3, nil`, v, err)
+	}
+	v, err = Get(doc, `x\[y\]`)
+	if err != nil || v != "v2" {
+		t.Fatalf(`Get x\[y\] = (%v, %v), want v2, nil`, v, err)
+	}
+	// Control: the pre-existing escaped-dot contract stays intact.
+	v, err = Get(doc, `user\.name`)
+	if err != nil || v != "dotted" {
+		t.Fatalf(`Get user\.name = (%v, %v), want dotted, nil`, v, err)
+	}
+
+	// Set must write the LITERAL key — previously err=nil landed on a garbage
+	// "a\" key while the target stayed untouched.
+	out, err := Set(`{"a":"x","a{b}":"orig"}`, `a\{b\}`, "NEW")
+	if err != nil {
+		t.Fatalf(`Set a\{b\} failed: %v`, err)
+	}
+	if !strings.Contains(out, `"a{b}":"NEW"`) {
+		t.Fatalf("literal key not written: %s", out)
+	}
+	if strings.Contains(out, `"a\\":`) {
+		t.Fatalf("garbage escaped-backslash key written: %s", out)
+	}
+
+	// Controls: real syntax is untouched, M13 rejection stays.
+	v, err = Get(`{"a":[1,2]}`, "a[0]")
+	if err != nil || v != float64(1) {
+		t.Fatalf("control a[0] = (%v, %v), want 1, nil", v, err)
+	}
+	if _, err := Set(`{"a":1}`, "a]x", 2); err == nil {
+		t.Fatal("control a]x must still be rejected by validation")
+	}
+	if _, err := Set(`{"a":[1]}`, "a[0]b", 2); err == nil {
+		t.Fatal("control a[0]b must still be rejected by the parser")
+	}
+}
+
+// CR3: {extract}[slice] followed by more segments silently DROPPED the tail
+// for Set/Delete and wrote/deleted the slice target instead — e.g.
+// "items{tags}[0:2].x" overwrote tags[0:2] and reported success while .x
+// stayed untouched. The combination is now rejected explicitly; Get keeps its
+// tail recursion.
+func TestAD002_P0_CR3_ExtractSliceTailRejectedForSetDelete(t *testing.T) {
+	doc := `{"items":[{"tags":["a","b","c"],"x":0}]}`
+
+	out, err := Set(doc, "items{tags}[0:2].x", "SET")
+	if err == nil {
+		t.Fatalf("Set must reject segments after {extract}[slice], got out=%s", out)
+	}
+	if strings.Contains(out, `"tags":["SET"`) {
+		t.Fatalf("Set silently wrote the slice target: %s", out)
+	}
+	if _, err := Delete(doc, "items{tags}[0:2].x"); err == nil {
+		t.Fatal("Delete must reject segments after {extract}[slice]")
+	}
+
+	// Controls: tail-less {extract}[slice] Set/Delete keep working, and Get
+	// with a tail keeps its recursion.
+	out, err = Set(doc, "items{tags}[0:2]", "SET")
+	if err != nil {
+		t.Fatalf("tail-less Set failed: %v", err)
+	}
+	if !strings.Contains(out, `"tags":["SET","SET","c"]`) {
+		t.Fatalf("tail-less Set wrote wrong data: %s", out)
+	}
+	if _, err := Get(doc, "items{tags}[0:2].x"); err != nil {
+		t.Fatalf("Get with tail must keep working: %v", err)
+	}
+}
+
+// CR4: the container write-back helpers judged bounds with the RAW segment
+// index while the navigation side normalizes negatives — arr[-1][+] was
+// rejected while arr[1][+] succeeded on the same document. All three write-back
+// sites now normalize first.
+func TestAD002_P0_CR4_NegativeIndexWriteBack(t *testing.T) {
+	out, err := Set(`{"arr":[[1,2],[3,4]]}`, "arr[-1][+]", 5)
+	if err != nil {
+		t.Fatalf("arr[-1][+] rejected: %v", err)
+	}
+	if !strings.Contains(out, `[3,4,5]`) {
+		t.Fatalf("append landed on the wrong sub-array: %s", out)
+	}
+
+	out, err = Set(`{"a":[[1,2],[3,4]]}`, "a.-1.5", "x")
+	if err != nil {
+		t.Fatalf("a.-1.5 rejected: %v", err)
+	}
+	if !strings.Contains(out, `[3,4,null,null,null,"x"]`) {
+		t.Fatalf("extension landed on the wrong sub-array: %s", out)
+	}
+
+	// Controls: positive index unchanged; out-of-range negative still errors.
+	out, err = Set(`{"arr":[[1,2],[3,4]]}`, "arr[1][+]", 5)
+	if err != nil || !strings.Contains(out, `[3,4,5]`) {
+		t.Fatalf("control arr[1][+] = (%s, %v)", out, err)
+	}
+	if _, err := Set(`{"arr":[[1,2],[3,4]]}`, "arr[-5][+]", 5); err == nil {
+		t.Fatal("out-of-range negative index must still be rejected")
+	}
+}
+
+// --- AD-002 P1 ---
+
+// ---------------------------------------------------------------------------
+// AD-002 P1 batch regression tests (Major findings). Each test pins the fixed
+// defect plus the control behavior that must stay intact.
+// ---------------------------------------------------------------------------
+
+// S1: critical patterns (__proto__, constructor[, prototype.) were matched
+// case-sensitively by raw Contains on the large-document path while the
+// window scan context-exempted them — the verdict depended on document size
+// and spelling. Both entry points now run one strict, case-insensitive,
+// no-exemption gate. (Strict side chosen per audit recommendation; flip point
+// documented in changes.log.)
+func TestAD002_P1_S1_CriticalPatternsSizeAndCaseIndependent(t *testing.T) {
+	small := `{"x":"zz__PROTO__zz","y":1}`
+	large := `{"pad":"` + strings.Repeat("lorem ipsum ", 5000) + `","x":"zz__PROTO__zz"}`
+
+	for _, doc := range []string{small, large} {
+		ok, err := ValidWithConfig(doc)
+		if err == nil && ok {
+			t.Fatalf("uppercase word-internal critical pattern passed validation (len=%d)", len(doc))
+		}
+	}
+
+	lowerLarge := `{"pad":"` + strings.Repeat("lorem ipsum ", 5000) + `","x":"abc__proto__def"}`
+	if ok, _ := ValidWithConfig(lowerLarge); ok {
+		t.Fatal("lowercase word-internal critical pattern passed large-document validation")
+	}
+
+	// Control: clean documents still validate.
+	if ok, err := ValidWithConfig(`{"pad":"` + strings.Repeat("clean ", 5000) + `","x":1}`); !ok || err != nil {
+		t.Fatalf("clean large document rejected: ok=%v err=%v", ok, err)
+	}
+}
+
+// S2: duplicate-key detection compared keys as raw bytes, so escape-encoded
+// spellings bypassed the opt-in check while the parse still applied last-wins.
+func TestAD002_P1_S2_DuplicateKeyEscapeEncodingDetected(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DetectDuplicateKeys = true
+
+	if ok, _ := ValidWithConfig(`{"a":1,"a":2}`, cfg); ok {
+		t.Fatal(`{"a":1,"a":2} must be rejected: a normalizes to "a"`)
+	}
+	if ok, _ := ValidWithConfig(`{"abc":1,"abc":2}`, cfg); ok {
+		t.Fatal("normalized collision across spellings not detected")
+	}
+
+	// Controls: distinct keys and escape-free duplicates behave as before.
+	if ok, err := ValidWithConfig(`{"a":1,"b":2}`, cfg); !ok || err != nil {
+		t.Fatalf("distinct keys rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, _ := ValidWithConfig(`{"a":1,"a":2}`, cfg); ok {
+		t.Fatal("plain duplicate key not detected")
+	}
+}
+
+// S3: transient per-call validators claimed "nothing is ever allocated or
+// cached" but the lazy CAS still created a validationCache + entry per call.
+// They now install the disabled sentinel at construction.
+func TestAD002_P1_S3_TransientValidatorCacheDisabled(t *testing.T) {
+	sv := newSecurityValidator(
+		DefaultMaxJSONSize,
+		maxPathLength,
+		DefaultConfig().MaxNestingDepthSecurity,
+		false, false, false,
+		toInternalPatterns(nil),
+		DefaultConfig().MaxObjectKeys,
+		DefaultConfig().MaxArrayElements,
+	)
+	sv.disableValidationCache()
+
+	if err := sv.validateJSONInput(`{"a":1}`); err != nil {
+		t.Fatalf("valid document rejected: %v", err)
+	}
+	if got := sv.cache.Load(); got != disabledValidationCache {
+		t.Fatalf("cache = %v, want the disabled sentinel (caching must never start)", got)
+	}
+}
+
+// F1: Clone shared AllowedFileDirs' backing array with the original — a
+// security field with clone semantics that let callers rewrite the clone's
+// allowlist in place. Reflection now asserts Clone deep-copies EVERY
+// non-nil slice/map field, so a future field addition cannot silently decay
+// into a shallow copy again.
+func TestAD002_P1_F1_CloneDeepCopiesAllReferenceFields(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{"/data", "/tmp"}
+	cfg.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "p", Name: "n"}}
+	cfg.Hooks = []Hook{hookNoop{}}
+
+	clone := cfg.Clone()
+
+	// Behavioral: element writes must not tunnel through.
+	clone.AllowedFileDirs[0] = "/evil"
+	if cfg.AllowedFileDirs[0] != "/data" {
+		t.Fatalf("AllowedFileDirs still shared: original[0]=%q", cfg.AllowedFileDirs[0])
+	}
+
+	// Machine-checked completeness over every slice/map field.
+	original := reflect.ValueOf(&cfg).Elem()
+	cloned := reflect.ValueOf(clone).Elem()
+	typ := original.Type()
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		switch original.Field(i).Kind() {
+		case reflect.Slice, reflect.Map:
+			if original.Field(i).IsNil() {
+				continue
+			}
+			if original.Field(i).Pointer() == cloned.Field(i).Pointer() {
+				t.Errorf("Config.Clone shares backing storage for %s", f.Name)
+			}
+		}
+	}
+}
+
+// F2: the read path mirrored the write path's C3 re-check — the resolved
+// location is re-validated before open when resolution changed the path.
+func TestAD002_P1_F2_ReadPathResolvesWithinAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New(Config{AllowedFileDirs: []string{dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	file := filepath.Join(dir, "f2.json")
+	if err := os.WriteFile(file, []byte(`{"a":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A path whose textual form changes under resolution (unclean separators,
+	// Windows case) exercises the re-validation branch idempotently.
+	messy := filepath.Join(dir, ".", "sub", "..", "f2.json")
+	if data, err := p.LoadFromFile(messy); err != nil || !strings.Contains(string(data), `"a"`) {
+		t.Fatalf("messy-path read = (%q, %v)", data, err)
+	}
+
+	// Control: outside the allowlist still rejected after resolution.
+	outside := filepath.Join(filepath.Dir(dir), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{}`), 0o600); err == nil {
+		defer func() { _ = os.Remove(outside) }()
+		if _, err := p.LoadFromFile(outside); err == nil {
+			t.Fatal("file outside allowlist accepted")
+		}
+	}
+}
+
+// C3: CompilePath honors Config.CustomPathParser — previously it went through
+// the string-keyed global cache (built-in parser) and silently produced
+// standard-syntax segments.
+type fixedKeyParser struct{}
+
+func (f *fixedKeyParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	return []internal.PathSegment{{Type: internal.PropertySegment, Key: "custom"}}, nil
+}
+
+func TestAD002_P1_C3_CompilePathHonorsCustomParser(t *testing.T) {
+	parser := &fixedKeyParser{}
+	p, err := New(Config{CustomPathParser: parser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("custom:syntax")
+	if err != nil {
+		t.Fatalf("CompilePath failed: %v", err)
+	}
+	defer cp.Release()
+
+	segments := cp.Segments()
+	if len(segments) != 1 || segments[0].Key != "custom" {
+		t.Fatalf("CompilePath used the built-in parser: %+v", segments)
+	}
+
+	v, err := p.GetCompiled(`{"custom":42}`, cp)
+	if err != nil || v != float64(42) {
+		t.Fatalf("GetCompiled = (%v, %v), want 42, nil", v, err)
+	}
+}
+
+// P3: JSON Pointer segments bypassed MaxPathParseDepth.
+func TestAD002_P1_P3_JSONPointerDepthLimit(t *testing.T) {
+	deep := "/" + strings.Repeat("k/", 150) + "v"
+	// mustErrText already asserts the call errors; one call suffices.
+	if !strings.Contains(mustErrText(t, func() error {
+		_, err := Get(`{}`, deep)
+		return err
+	}), "too deep") {
+		t.Fatal("expected a depth-limit error")
+	}
+
+	// Control: shallow pointer paths still work.
+	doc := `{"a":{"b":{"c":1}}}`
+	v, err := Get(doc, "/a/b/c")
+	if err != nil || v != float64(1) {
+		t.Fatalf("shallow pointer = (%v, %v)", v, err)
+	}
+}
+
+// MJ-P1/MJ-P2: the validator's path-acceptance window must agree with the
+// parser's — slices the parser rejects, stray braces, and post-bracket
+// garbage fail validation too, and every legal shape below still resolves.
+func TestAD002_P1_MJP_PathRejectionParity(t *testing.T) {
+	tests := []struct {
+		name   string
+		doc    string
+		path   string
+		wantOK bool
+	}{
+		// MJ-P1: acceptance windows now agree ([1:3:0], [1:2:3:4] rejected).
+		{"step-zero slice rejected", `{"a":{"b":[1,2,3,4,5]}}`, "a.b[1:3:0]", false},
+		{"four-part slice rejected", `{"a":{"b":[1,2,3,4,5]}}`, "a.b[1:2:3:4]", false},
+		{"two-part slice ok", `{"a":{"b":[1,2,3,4,5]}}`, "a.b[1:3]", true},
+		{"step-two open slice ok", `{"a":{"b":[1,2,3,4,5]}}`, "a.b[::2]", true},
+		{"empty slice ok", `{"a":{"b":[1,2,3,4,5]}}`, "a.b[::]", true},
+		// MJ-P2: braces and post-bracket garbage rejected at validation,
+		// matching the parser's acceptance window.
+		{"empty braces rejected", `{"obj":{"x":1},"a":[[1]]}`, "obj{}", false},
+		{"unclosed braces rejected", `{"obj":{"x":1},"a":[[1]]}`, "obj{", false},
+		{"post-bracket junk rejected", `{"obj":{"x":1},"a":[[1]]}`, "a[0]b", false},
+		{"double bracket rejected", `{"obj":{"x":1},"a":[[1]]}`, "a[0]]", false},
+		{"extract ok", `{"obj":{"x":1},"a":[[1]]}`, "obj{x}", true},
+		{"nested bracket ok", `{"obj":{"x":1},"a":[[1]]}`, "a[0][0]", true},
+		{"numeric property on array ok", `{"obj":{"x":1},"a":[[1]]}`, "a[0].0", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := Get(tc.doc, tc.path)
+			if !tc.wantOK {
+				if err == nil {
+					t.Fatalf("%q passed validation", tc.path)
+				}
+				return
+			}
+			if err != nil || v == nil {
+				t.Fatalf("%q = (%v, %v)", tc.path, v, err)
+			}
+		})
+	}
+}
+
+// E1: Token() returned a bare io.EOF for literals truncated mid-parse —
+// standard streaming loops treated truncation as a clean end and lost data.
+func TestAD002_P1_E1_TruncatedLiteralReportsUnexpectedEOF(t *testing.T) {
+	for _, input := range []string{`{"a": tru`, `"unterminated`, `[1, nul`} {
+		dec := NewDecoder(strings.NewReader(input))
+		for {
+			_, err := dec.Token()
+			if err == io.EOF {
+				t.Fatalf("%q: Token ended with a clean io.EOF on truncated input", input)
+			}
+			if err != nil {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("%q: err = %v, want io.ErrUnexpectedEOF chain", input, err)
+				}
+				break
+			}
+		}
+	}
+
+	// Control: a complete stream still ends with a clean io.EOF.
+	dec := NewDecoder(strings.NewReader(`{"a":true}`))
+	var tokens int
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("complete stream errored: %v", err)
+		}
+		tokens++
+	}
+	if tokens != 4 {
+		t.Fatalf("complete stream token count = %d, want 4", tokens)
+	}
+}
+
+// E2: the Token number path validated syntax only in float64 mode (via the
+// lenient ParseFloat) and not at all in UseNumber mode.
+func TestAD002_P1_E2_TokenNumberGrammarEnforced(t *testing.T) {
+	for _, input := range []string{"1-2-3", "01", "1.", "1e", "+"} {
+		dec := NewDecoder(strings.NewReader(input))
+		dec.UseNumber()
+		if _, err := dec.Token(); err == nil {
+			t.Fatalf("UseNumber Token accepted invalid number %q", input)
+		}
+		dec2 := NewDecoder(strings.NewReader(input))
+		if _, err := dec2.Token(); err == nil {
+			t.Fatalf("float64 Token accepted invalid number %q", input)
+		}
+	}
+
+	// Controls: valid numbers work in both modes.
+	dec := NewDecoder(strings.NewReader("123"))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != Number("123") {
+		t.Fatalf("UseNumber valid = (%v, %v)", tok, err)
+	}
+	dec2 := NewDecoder(strings.NewReader("123"))
+	tok2, err := dec2.Token()
+	if err != nil {
+		t.Fatalf("float64 valid errored: %v", err)
+	}
+	if f, ok := tok2.(float64); !ok || f != 123 {
+		t.Fatalf("float64 valid = %v (%T)", tok2, tok2)
+	}
+}
+
+// E3: MultipleOf used a fixed absolute epsilon that mis-rejected exact
+// multiples at large magnitudes.
+func TestAD002_P1_E3_MultipleOfScalesWithMagnitude(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	mof := 0.01
+	schema := NewSchema(SchemaConfig{Type: "number", MultipleOf: &mof})
+
+	// The audit's measured false-rejection: an exact multiple whose float64
+	// representation carries ~2e-9 error.
+	if errs, err := p.ValidateSchema("11100000.000000002", schema); err != nil || len(errs) != 0 {
+		t.Fatalf("exact large multiple rejected: %v %v", errs, err)
+	}
+	// Control: a true non-multiple is still caught.
+	if errs, _ := p.ValidateSchema("11100000.005", schema); len(errs) == 0 {
+		t.Fatal("true non-multiple accepted")
+	}
+	// Control: small-magnitude behavior unchanged.
+	if errs, _ := p.ValidateSchema("0.02", schema); len(errs) != 0 {
+		t.Fatalf("0.02 rejected: %v", errs)
+	}
+}
+
+// R2: SetFromParsed dropped the engine's root-replacement semantics — ""/"."
+// were silent no-ops and "/" wrote a "" key.
+func TestAD002_P1_R2_SetFromParsedRootPaths(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	for _, root := range []string{"", ".", "/"} {
+		pj, err := p.PreParse(`{"a":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := p.SetFromParsed(pj, root, 99)
+		if err != nil {
+			t.Fatalf("SetFromParsed(%q) failed: %v", root, err)
+		}
+		v, err := p.GetFromParsed(out, "")
+		if err != nil {
+			t.Fatalf("GetFromParsed root after SetFromParsed(%q): %v", root, err)
+		}
+		if m, ok := v.(map[string]any); ok {
+			t.Fatalf("SetFromParsed(%q) did not replace the root: got %v", root, m)
+		}
+		if v != 99 {
+			t.Fatalf("SetFromParsed(%q) root = %v, want 99", root, v)
+		}
+	}
+
+	// Control: non-root paths keep their semantics.
+	pj, _ := p.PreParse(`{"a":1}`)
+	out, err := p.SetFromParsed(pj, "a", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := p.GetFromParsed(out, "a"); v != 5 {
+		t.Fatalf("non-root set = %v", v)
+	}
+}
+
+// R1: multi-field extraction combined with a slice silently produced empty
+// results (Get) or no-ops (Set) — now rejected explicitly.
+func TestAD002_P1_R1_MultiFieldExtractSliceRejected(t *testing.T) {
+	doc := `{"items":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}`
+	if _, err := Get(doc, "items{id,name}[0:2]"); err == nil {
+		t.Fatal("Get multi-field+slice must be rejected (was a silent empty result)")
+	}
+	if _, err := Set(doc, "items{id,name}[0:2]", map[string]any{"x": 1}); err == nil {
+		t.Fatal("Set multi-field+slice must be rejected (was a silent no-op)")
+	}
+
+	// Controls: each feature alone keeps working.
+	if v, err := Get(doc, "items{id,name}"); err != nil || v == nil {
+		t.Fatalf("multi-field extract alone = (%v, %v)", v, err)
+	}
+	if v, err := Get(doc, "items{id}[0:2]"); err != nil || v == nil {
+		t.Fatalf("single-field extract+slice = (%v, %v)", v, err)
+	}
+}
+
+// O1: [+] past a missing path under the DEFAULT config (CreatePaths=true)
+// built a map container and then failed appending to it.
+func TestAD002_P1_O1_AppendCreatePaths(t *testing.T) {
+	out, err := Set(`{}`, "a[+]", 1)
+	if err != nil {
+		t.Fatalf(`Set("{}", "a[+]") failed: %v`, err)
+	}
+	if out != `{"a":[1]}` {
+		t.Fatalf("out = %s", out)
+	}
+
+	out, err = Set(`{}`, "a.b[+]", 1)
+	if err != nil {
+		t.Fatalf(`Set("{}", "a.b[+]") failed: %v`, err)
+	}
+	if !strings.Contains(out, `"b":[1]`) {
+		t.Fatalf("out = %s", out)
+	}
+
+	// Control: CreatePaths=false still reports the missing target.
+	cfg := DefaultConfig()
+	cfg.CreatePaths = false
+	if _, err := Set(`{}`, "a[+]", 1, cfg); err == nil {
+		t.Fatal("missing target must still fail with CreatePaths=false")
+	}
+}
+
+// R3: property-on-array reads use distributed Get semantics but the
+// Set/Delete walkers reject them — the error now says so instead of
+// reporting the property as a bad index / conversion failure.
+func TestAD002_P1_R3_PropertyOnArrayErrorHint(t *testing.T) {
+	doc := `{"g":[{"a":1},5]}`
+
+	_, err := Set(doc, "g.a", 2)
+	if err == nil || !strings.Contains(err.Error(), "g[*].a") {
+		t.Fatalf("Set error lacks the explicit-element hint: %v", err)
+	}
+
+	_, err = Delete(`[{"a":1},{"a":2}]`, "a")
+	if err == nil || !strings.Contains(err.Error(), "g[*].a") {
+		t.Fatalf("Delete error lacks the explicit-element hint: %v", err)
+	}
+
+	// Control: distributed Get still reads.
+	v, err := Get(doc, "g.a")
+	if err != nil || v == nil {
+		t.Fatalf("distributed Get = (%v, %v)", v, err)
+	}
+}
+
+// R4: the {field}[+] walker branch supports a single parent object only —
+// the array-parent error now explains the routing.
+func TestAD002_P1_R4_AppendArrayParentHint(t *testing.T) {
+	_, err := Set(`{"a":[{"b":[1]},{"b":[2]}]}`, "a{b}[+]", 2)
+	if err == nil || !strings.Contains(err.Error(), "single parent object") {
+		t.Fatalf("array-parent append error lacks routing hint: %v", err)
+	}
+
+	// Control: single-object parent keeps working.
+	if out, err := Set(`{"a":{"b":[1]}}`, "a{b}[+]", 2); err != nil || !strings.Contains(out, `[1,2]`) {
+		t.Fatalf("single-object append = (%s, %v)", out, err)
+	}
+}
+
+// P4: extraction field validation is symmetric — dotted keys reachable via
+// single-field form now also work in multi-field form.
+func TestAD002_P1_P4_MultiFieldAcceptsAnyKeyName(t *testing.T) {
+	doc := `{"obj":{"k.x":1,"y":2}}`
+	v, err := Get(doc, "obj{k.x}")
+	if err != nil || v == nil {
+		t.Fatalf("single-field dotted key = (%v, %v)", v, err)
+	}
+	v, err = Get(doc, "obj{k.x,y}")
+	if err != nil || v == nil {
+		t.Fatalf("multi-field dotted key rejected: (%v, %v)", v, err)
+	}
+
+	// Control: empty fields still rejected.
+	if _, err := Get(doc, "obj{x,}"); err == nil {
+		t.Fatal("empty extraction field accepted")
+	}
+}
+
+// C1: SetMultiple honored the processor's ContinueOnError on no-cfg calls.
+// The failing path must be an APPLICATION-time failure (a valid path onto a
+// scalar) — validation-time failures abort the batch up front by design.
+func TestAD002_P1_C1_SetMultipleHonorsBakedContinueOnError(t *testing.T) {
+	p, err := New(Config{ContinueOnError: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// sortedPaths puts "flag" before "scalar.x": "flag" applies, then
+	// "scalar.x" fails navigating into the scalar 5. Pre-fix the loop read
+	// the singleton's ContinueOnError=false and aborted — returning the
+	// ORIGINAL string despite the earlier successful update.
+	updates := map[string]any{
+		"flag":     1,
+		"scalar.x": 2,
+	}
+	out, err := p.SetMultiple(`{"scalar":5,"flag":0}`, updates)
+	if err == nil {
+		t.Fatal("batch failures must still be reported")
+	}
+	if !strings.Contains(out, `"flag":1`) {
+		t.Fatalf("earlier update not kept under ContinueOnError=true: %s", out)
+	}
+
+	// Control: default processor aborts at the failure — the original string
+	// is returned and the earlier update does not surface.
+	p2, _ := New()
+	defer func() { _ = p2.Close() }()
+	out2, err2 := p2.SetMultiple(`{"scalar":5,"flag":0}`, updates)
+	if err2 == nil {
+		t.Fatal("failure must be reported")
+	}
+	if !strings.Contains(out2, `"flag":0`) {
+		t.Fatalf("ContinueOnError=false must return the original string: %s", out2)
+	}
+}
+
+// C2: SetMultiple's path validation resolved SkipValidation like Set — a
+// SkipValidation processor no longer runs the full security scan on every
+// batch path (and the two operations no longer accept different spellings).
+func TestAD002_P1_C2_SetMultipleSkipValidationAligned(t *testing.T) {
+	p, err := New(Config{SkipValidation: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// This spelling passes syntax validation but hits the security scan's
+	// percent-encoding bypass check — Set (syntax-only under SkipValidation)
+	// accepts it; SetMultiple must too.
+	if _, err := p.SetMultiple(`{"a":1}`, map[string]any{"a%2e%2eb": 2}); err != nil {
+		t.Fatalf("SkipValidation SetMultiple rejected a syntax-valid path: %v", err)
+	}
+
+	// Control: genuinely invalid syntax still rejected on both layers.
+	if _, err := p.SetMultiple(`{"a":1}`, map[string]any{"bad..[": 2}); err == nil {
+		t.Fatal("invalid path syntax accepted under SkipValidation")
+	}
+	if _, err := p.Set(`{"a":1}`, "bad..[", 2); err == nil {
+		t.Fatal("invalid path syntax accepted by Set under SkipValidation")
+	}
+}
+
+// O2: a Break landing while another worker's real error is in-flight no
+// longer swallows the error. The barrier makes the interleaving
+// deterministic: line 2's callback is IN-FLIGHT when line 1 returns Break.
+func TestAD002_P1_O2_ParallelBreakDoesNotSwallowErrors(t *testing.T) {
+	input := strings.Repeat("{\"v\":1}\n", 50)
+	realErr := fmt.Errorf("real failure")
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	err := StreamJSONLParallel(strings.NewReader(input), 2, func(lineNum int, item *IterableValue) error {
+		if lineNum == 2 {
+			close(started) // line 1 may proceed
+			<-release      // stay in-flight until Break has been returned
+			return realErr
+		}
+		if lineNum == 1 {
+			<-started
+			// Give line 2 time to block on release, then Break. Its error is
+			// returned AFTER the stop flag is set — exactly the interleaving
+			// that the old errCount CAS dropped.
+			time.Sleep(20 * time.Millisecond)
+			close(release)
+			return item.Break()
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("real error swallowed by Break (returned nil)")
+	}
+	if !errors.Is(err, realErr) {
+		t.Fatalf("err = %v, want the real failure", err)
+	}
+
+	// Control: break alone is a clean stop.
+	err = StreamJSONLParallel(strings.NewReader(input), 2, func(lineNum int, item *IterableValue) error {
+		if lineNum == 1 {
+			return item.Break()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("clean break returned an error: %v", err)
+	}
+}
+
+// O3: an unbounded explicit workers value no longer allocates O(workers)
+// memory up front (1e8 previously attempted a ~4.8GB channel buffer).
+func TestAD002_P1_O3_WorkersClamped(t *testing.T) {
+	input := "{\"v\":1}\n{\"v\":2}\n"
+	err := StreamJSONLParallel(strings.NewReader(input), 1_000_000, func(_ int, _ *IterableValue) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("huge workers value failed after clamping: %v", err)
+	}
+}
+
+// O4: Config.JSONLWorkers is honored when the explicit workers argument is
+// unset (previously a dead knob — validated and hashed but never read).
+func TestAD002_P1_O4_JSONLWorkersKnob(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.JSONLWorkers = 2
+	err := StreamJSONLParallel(strings.NewReader("{\"v\":1}\n"), 0, func(_ int, _ *IterableValue) error {
+		return nil
+	}, cfg)
+	if err != nil {
+		t.Fatalf("workers=0 with JSONLWorkers=2 failed: %v", err)
+	}
+}
+
+// A1: the stream pins the processor — a concurrent Close must WAIT for the
+// stream instead of tearing it down mid-flight (previously the stream died
+// with ErrProcessorClosed on its next line).
+type delayedReader struct {
+	r     io.Reader
+	delay time.Duration
+	fired bool
+}
+
+func (d *delayedReader) Read(p []byte) (int, error) {
+	if !d.fired {
+		d.fired = true
+		time.Sleep(d.delay)
+	}
+	return d.r.Read(p)
+}
+
+func TestAD002_P1_A1_StreamPinnedAgainstClose(t *testing.T) {
+	p, err := New(Config{EnableCache: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := "{\"v\":1}\n{\"v\":2}\n"
+	streamDone := make(chan error, 1)
+	go func() {
+		r := &delayedReader{r: strings.NewReader(input), delay: 250 * time.Millisecond}
+		results, err := StreamLinesIntoWithProcessor(p, r, func(_ int, _ map[string]any) error {
+			return nil
+		})
+		if err == nil && len(results) != 2 {
+			err = fmt.Errorf("results = %d, want 2", len(results))
+		}
+		streamDone <- err
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	if closeErr := p.Close(); closeErr != nil {
+		t.Fatalf("Close failed (must drain the pinned stream): %v", closeErr)
+	}
+	select {
+	case err := <-streamDone:
+		if err != nil {
+			t.Fatalf("stream failed under concurrent Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream never completed")
+	}
+}
+
+// C4: custom parsers' own slice storage never enters the segment pool.
+type cachingParser struct {
+	cache []internal.PathSegment
+}
+
+func (c *cachingParser) ParsePath(string) ([]internal.PathSegment, error) {
+	if c.cache == nil {
+		c.cache = []internal.PathSegment{{Type: internal.PropertySegment, Key: "x"}}
+	}
+	return c.cache, nil
+}
+
+func TestAD002_P1_C4_CustomParserStorageNotPooled(t *testing.T) {
+	parser := &cachingParser{}
+	p, err := New(Config{CustomPathParser: parser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.Set(`{"x":1}`, "first", 10); err != nil {
+		t.Fatal(err)
+	}
+	// Second Set reuses the parser's cached slice. Pre-fix the first Set's
+	// putPathSegments pooled that slice (truncating it), so this call could
+	// receive it from the pool and corrupt the parser's storage.
+	if _, err := p.Set(`{"x":2}`, "second", 20); err != nil {
+		t.Fatal(err)
+	}
+	if len(parser.cache) != 1 || parser.cache[0].Key != "x" {
+		t.Fatalf("parser storage corrupted by pooling: %+v", parser.cache)
+	}
+	if v, err := p.Get(`{"x":3}`, "third"); err != nil || v != float64(3) {
+		t.Fatalf("custom parser navigation = (%v, %v)", v, err)
+	}
+}
+
+func mustErrText(t *testing.T, fn func() error) string {
+	t.Helper()
+	err := fn()
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	return err.Error()
+}
+
+// --- AD-002 P2 ---
+
+// AD-002 P2: JSON Pointer array-index grammar unified across layers — Set
+// previously parsed "/a/+5" with strconv.Atoi (accepting the RFC-6901-illegal
+// '+') and wrote array slot 5, while Get treated "+5" as a property key and
+// could never read that slot back. Both layers now share ParseArrayIndex.
+func TestAD002_P2_PointerPlusNIndexConsistent(t *testing.T) {
+	doc := `{"a":[1,2,3,4,5,6]}`
+
+	// Set no longer writes what Get cannot read: "+5" is not an index.
+	if out, err := Set(doc, "/a/+5", "x"); err == nil {
+		t.Fatalf("Set accepted the RFC-6901-illegal index '+5': %s", out)
+	}
+
+	// Controls: legal pointer indices behave on both layers.
+	out, err := Set(doc, "/a/5", "x")
+	if err != nil || !strings.Contains(out, `"x"]`) {
+		t.Fatalf("Set /a/5 = (%s, %v)", out, err)
+	}
+	if v, err := Get(out, "/a/5"); err != nil || v != "x" {
+		t.Fatalf("Get /a/5 = (%v, %v)", v, err)
+	}
+	if v, err := Get(doc, "/a/0"); err != nil || v != float64(1) {
+		t.Fatalf("Get /a/0 = (%v, %v)", v, err)
+	}
+}
+
+// AD-002 P2: delegated operations are no longer counted on the delegating
+// processor (the pre-delegate increment double-counted: p counted an op it
+// handed off AND q counted the same op).
+func TestAD002_P2_DelegatedOpNotDoubleCounted(t *testing.T) {
+	parser := &fixedKeyParser{}
+	p, err := New(Config{EnableMetrics: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	before := p.GetStats().OperationCount
+	// Per-call CustomPathParser routes the call through delegateForPerCallParser
+	// onto a temporary processor q; p must not count it.
+	if _, err := p.Get(`{"custom":1}`, "x", Config{CustomPathParser: parser}); err != nil {
+		t.Fatalf("delegated Get failed: %v", err)
+	}
+	after := p.GetStats().OperationCount
+	if after != before {
+		t.Fatalf("delegated op counted on the delegating processor: %d -> %d", before, after)
+	}
+
+	// Control: a normal Get is still counted exactly once.
+	if _, err := p.Get(`{"a":1}`, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.GetStats().OperationCount; got != before+1 {
+		t.Fatalf("normal Get operation count = %d, want %d", got, before+1)
+	}
+}
+
+// --- AD-002 P3 ---
+
+// ---------------------------------------------------------------------------
+// AD-002 P3 batch regression tests (error-contract funnel + functional minors).
+// ---------------------------------------------------------------------------
+
+// P3-A: JSONL line-level failures carry the same documented sentinels as the
+// document path — a UTF-8 BOM line falls through to ErrInvalidJSON (not a
+// bare decode error), depth violations carry ErrDepthLimit (the recorded
+// sentinel-inconsistency observation, resolved), and a scanner ErrTooLong
+// surfaces as ErrSizeLimit instead of "bufio.Scanner: token too long".
+func TestAD002_P3_JSONLLineSentinels(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		maxLineSize  int // 0 = package default
+		wantSentinel error
+	}{
+		// DefaultMaxNestingDepth is 200 — exceed it decisively.
+		{"BOM line", "\xEF\xBB\xBF{\"v\":1}\n{\"v\":2}\n", 0, ErrInvalidJSON},
+		{"over-depth line", "{\"v\":" + strings.Repeat("[", 250) + "1" + strings.Repeat("]", 250) + "}\n", 0, ErrDepthLimit},
+		{"over-long line", `{"v":"` + strings.Repeat("a", 200_000) + `"}` + "\n", 1024, ErrSizeLimit},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfgs []Config
+			if tc.maxLineSize != 0 {
+				cfg := DefaultConfig()
+				cfg.JSONLMaxLineSize = tc.maxLineSize
+				cfgs = append(cfgs, cfg)
+			}
+			err := StreamJSONL(strings.NewReader(tc.input), func(_ int, _ *IterableValue) error {
+				return nil
+			}, cfgs...)
+			if err == nil {
+				t.Fatalf("%s: line accepted", tc.name)
+			}
+			if !errors.Is(err, tc.wantSentinel) {
+				t.Fatalf("%s: err = %v, want %v chain", tc.name, err, tc.wantSentinel)
+			}
+		})
+	}
+
+	// Control: clean input still processes both lines.
+	clean := 0
+	err := StreamJSONL(strings.NewReader("{\"v\":1}\n{\"v\":2}\n"), func(_ int, _ *IterableValue) error {
+		clean++
+		return nil
+	})
+	if err != nil || clean != 2 {
+		t.Fatalf("clean input = (%d lines, %v)", clean, err)
+	}
+}
+
+// P3-A: Get on an append marker no longer leaks the internal enum name.
+func TestAD002_P3_AppendSegmentGetMessage(t *testing.T) {
+	_, err := Get(`{"a":[1]}`, "a[+]")
+	if err == nil {
+		t.Fatal("Get on [+] must fail")
+	}
+	if strings.Contains(err.Error(), "segment type: append") || strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("internal enum leaked: %v", err)
+	}
+	if !strings.Contains(err.Error(), "only supported by Set") {
+		t.Fatalf("error lacks the Set-only hint: %v", err)
+	}
+}
+
+// P3-A: per-character multi-layer percent encodings are now detected
+// (%25%32%65 decodes to "%2e" — the former compact-form check missed it).
+func TestAD002_P3_MultiLayerPercentEncodingDetected(t *testing.T) {
+	cfg := SecurityConfig()
+	// "%25%32%65" decodes to "%2e" (a dot traversal marker).
+	if _, err := Get(`{"a":1}`, `a%25%32%65b`, cfg); err == nil {
+		t.Fatal("per-character double-encoded traversal passed path security")
+	}
+	// Control: with validation skipped, the same spelling is a plain literal
+	// key (the security layer rejects %2e outright under SecurityConfig —
+	// percent spellings are traversal markers there by design).
+	skip := DefaultConfig()
+	skip.SkipValidation = true
+	if v, err := Get(`{"a%2Ex":1}`, `a%2Ex`, skip); err != nil || v == nil {
+		t.Fatalf("literal percent-encoding key lookup broken: (%v, %v)", v, err)
+	}
+}
+
+// P3-A: the navigation negative-index error carries the RAW index the user
+// passed, alongside the normalized value.
+func TestAD002_P3_NegativeIndexErrorCarriesRaw(t *testing.T) {
+	_, err := Set(`{"a":[1,2]}`, "a.-5.0", 1)
+	if err == nil {
+		t.Fatal("out-of-range negative index accepted")
+	}
+	if !strings.Contains(err.Error(), "-5") {
+		t.Fatalf("error lost the raw index: %v", err)
+	}
+}
+
+// P3-A: DisableEscaping still escapes U+2028/U+2029 (well-formedness
+// minimum; previously emitted raw 0xE2 0x80 0xA8/A9 bytes).
+func TestAD002_P3_DisableEscapingStillEscapesLineSeparators(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DisableEscaping = true
+	// The subject: a string CONTAINING U+2028 must escape it under
+	// DisableEscaping (previously emitted raw 0xE2 0x80 0xA8 bytes).
+	out, err := Encode(map[string]any{"s": "a b"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(out, 0x2028) {
+		t.Fatalf("raw U+2028 in output: %q", out)
+	}
+	if !strings.Contains(out, `\u2028`) {
+		t.Fatalf("U+2028 not escaped under DisableEscaping: %q", out)
+	}
+
+	// Control: ordinary non-ASCII passes through raw under DisableEscaping.
+	out, err = Encode(map[string]any{"s": "ä"}, cfg)
+	if err != nil || !strings.Contains(out, "ä") {
+		t.Fatalf("DisableEscaping broke normal passthrough: (%s, %v)", out, err)
+	}
+}
+
+// P3-A: schema format=ipv4 rejects leading-zero octets; format=ipv6 accepts
+// IPv4-mapped literals.
+func TestAD002_P3_SchemaIPFormats(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	tests := []struct {
+		name   string
+		format string
+		value  string
+		wantOK bool
+	}{
+		{"ipv4 leading-zero octet rejected", "ipv4", `"1.2.3.010"`, false},
+		{"valid ipv4 accepted", "ipv4", `"1.2.3.10"`, true},
+		{"ipv6 IPv4-mapped literal accepted", "ipv6", `"::ffff:1.2.3.4"`, true},
+		{"pure ipv4 rejected as ipv6", "ipv6", `"1.2.3.4"`, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := NewSchema(SchemaConfig{Type: "string", Format: tc.format})
+			errs, _ := p.ValidateSchema(tc.value, schema)
+			if tc.wantOK && len(errs) != 0 {
+				t.Fatalf("valid %s value rejected: %v", tc.format, errs)
+			}
+			if !tc.wantOK && len(errs) == 0 {
+				t.Fatalf("%s accepted as %s", tc.value, tc.format)
+			}
+		})
+	}
+}
+
+// P3-A: WarmupCache failures surface in GetStats().ErrorCount like every
+// other operation's.
+func TestAD002_P3_WarmupCacheCountsErrors(t *testing.T) {
+	p, err := New(Config{EnableMetrics: true, EnableCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	before := p.GetStats().ErrorCount
+	result, err := p.WarmupCache(`{"a":1}`, []string{"bad..["})
+	if err == nil {
+		t.Fatal("warmup with an invalid path must fail (all paths failed)")
+	}
+	if result == nil || result.Failed != 1 {
+		t.Fatalf("warmup result = %+v, want Failed=1", result)
+	}
+	if after := p.GetStats().ErrorCount; after != before+1 {
+		t.Fatalf("GetStats().ErrorCount = %d, want %d", after, before+1)
+	}
+}
+
+// P3-A: isEmptyOrZero honors the documented container contract for TYPED
+// slices/maps, not just the JSON-native shapes.
+func TestAD002_P3_IsEmptyOrZeroTypedContainers(t *testing.T) {
+	if !isEmptyOrZero([]string{}) {
+		t.Fatal("empty typed slice reported non-empty")
+	}
+	if !isEmptyOrZero(map[string]int{}) {
+		t.Fatal("empty typed map reported non-empty")
+	}
+	if isEmptyOrZero([]string{"x"}) {
+		t.Fatal("non-empty typed slice reported empty")
+	}
+	// Controls: JSON-native shapes unchanged.
+	if !isEmptyOrZero([]any{}) || !isEmptyOrZero(map[string]any{}) {
+		t.Fatal("JSON-native empty containers broke")
+	}
+	if isEmptyOrZero("x") || isEmptyOrZero(1) {
+		t.Fatal("scalar semantics changed")
+	}
+}
+
+// P3-A: ArrayItemKey's encode-failure fallback uses pointer identity — two
+// DISTINCT unencodable values no longer dedupe to one element.
+func TestAD002_P3_ArrayItemKeyFallbackDistinct(t *testing.T) {
+	m1 := map[string]any{"f": func() {}}
+	m2 := map[string]any{"g": func() {}}
+	k1, k2 := internal.ArrayItemKey(m1), internal.ArrayItemKey(m2)
+	if k1 == k2 {
+		t.Fatalf("distinct unencodable maps share a dedup key: %q", k1)
+	}
+	// Controls: encodable values keep content-based keys.
+	if internal.ArrayItemKey(m1) != k1 {
+		t.Fatal("key not stable for the same value")
+	}
+	if internal.ArrayItemKey(map[string]any{"a": 1}) == internal.ArrayItemKey(map[string]any{"a": 2}) {
+		t.Fatal("distinct encodable maps share a key")
+	}
+}
+
+// --- AD-002 R5 ---
+
+// ---------------------------------------------------------------------------
+// AD-002 R5 batch regression tests: WarmupCache governance balance (Critical),
+// fast-path error accounting, custom-parser "/" parity, SetFromParsed option
+// resolution, AccessResult error sentinels, and error-wrapping minors.
+// ---------------------------------------------------------------------------
+
+// r5GateHook is a Before hook that, while armed, blocks the gated operation
+// inside the hook. Get acquires the governed slot BEFORE running hooks, so a
+// blocked hook means the MaxConcurrency semaphore is held — any second
+// concurrent op must fail with ErrConcurrencyLimit deterministically (no
+// scheduling races: the test observes `entered` before attempting the second
+// op). Used to pin the WarmupCache governance balance end to end.
+type r5GateHook struct {
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *r5GateHook) Before(HookContext) error {
+	if !h.armed.Load() {
+		return nil
+	}
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	<-h.release
+	return nil
+}
+
+func (h *r5GateHook) After(_ HookContext, result any, err error) (any, error) {
+	return result, err
+}
+
+// R5 (Critical): WarmupCache ran endGovernedOp without a matching
+// beginGovernedOp — every call drove activeOps/concurrentOps negative,
+// permanently over-issuing the MaxConcurrency semaphore (proven: on a
+// MaxConcurrency=1 processor two concurrent Gets both succeeded after one
+// warmup) and letting Close() misread in-flight ops as zero. The balance and
+// the still-enforced limit are pinned here.
+func TestAD002_R5_WarmupCacheGovernanceBalance(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = 1
+	cfg.EnableCache = true // WarmupCache requires the cache gate
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	hook := &r5GateHook{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	p.AddHook(hook)
+
+	doc := `{"a":1}`
+
+	// holdSlotAndExpectRejection: a background Get holds the governed slot
+	// inside the armed hook; a second concurrent Get must be rejected.
+	holdSlotAndExpectRejection := func(label string) {
+		t.Helper()
+		hook.armed.Store(true)
+		doneA := make(chan error, 1)
+		go func() {
+			_, err := p.Get(doc, "a")
+			doneA <- err
+		}()
+		select {
+		case <-hook.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: gated Get never entered the hook", label)
+		}
+		if _, err := p.Get(doc, "a"); !errors.Is(err, ErrConcurrencyLimit) {
+			t.Fatalf("%s: second concurrent Get err = %v, want ErrConcurrencyLimit", label, err)
+		}
+		hook.armed.Store(false)
+		close(hook.release)
+		if err := <-doneA; err != nil {
+			t.Fatalf("%s: gated Get failed: %v", label, err)
+		}
+		hook.release = make(chan struct{}) // fresh gate for the next phase
+	}
+
+	holdSlotAndExpectRejection("before-warmup")
+
+	if _, err := p.WarmupCache(doc, []string{"a"}); err != nil {
+		t.Fatalf("WarmupCache: %v", err)
+	}
+
+	// The governance window must be balanced: no drift on either counter.
+	if n := atomic.LoadInt64(&p.activeOps); n != 0 {
+		t.Fatalf("activeOps after WarmupCache = %d, want 0 (governance imbalance)", n)
+	}
+	if n := atomic.LoadInt64(&p.metrics.concurrentOps); n != 0 {
+		t.Fatalf("concurrentOps after WarmupCache = %d, want 0 (semaphore drift)", n)
+	}
+
+	// The limit must still be enforced after warmup.
+	holdSlotAndExpectRejection("after-warmup")
+
+	// The drift accumulated per call before the fix — repeat and re-check.
+	for range 2 {
+		if _, err := p.WarmupCache(doc, []string{"a"}); err != nil {
+			t.Fatalf("WarmupCache: %v", err)
+		}
+	}
+	if n := atomic.LoadInt64(&p.activeOps); n != 0 {
+		t.Fatalf("activeOps after 3 warmups = %d, want 0", n)
+	}
+	if n := atomic.LoadInt64(&p.metrics.concurrentOps); n != 0 {
+		t.Fatalf("concurrentOps after 3 warmups = %d, want 0", n)
+	}
+}
+
+// R5 (M1): Get's simple-property fast path previously returned ErrPathNotFound
+// without incrementErrorCount, undercounting the most common failure in
+// GetStats().ErrorCount while the recursive path counted the same failure.
+func TestAD002_R5_GetFastPathCountsErrors(t *testing.T) {
+	// Fast-path eligibility: EnableCache=false, no cfg, no custom parser,
+	// PreserveNumbers off (see Processor.Get).
+	p, err := New(Config{EnableCache: false, EnableMetrics: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	before := p.GetStats().ErrorCount
+	if _, err := p.Get(`{"a":1}`, "b"); !errors.Is(err, ErrPathNotFound) {
+		t.Fatalf("Get missing simple property err = %v, want ErrPathNotFound", err)
+	}
+	if after := p.GetStats().ErrorCount; after != before+1 {
+		t.Fatalf("GetStats().ErrorCount = %d, want %d (fast-path miss uncounted)", after, before+1)
+	}
+
+	// Control: a successful fast-path Get must not count an error.
+	if v, err := p.Get(`{"a":1}`, "a"); err != nil || v != float64(1) {
+		t.Fatalf("Get hit = (%v, %v), want (1, nil)", v, err)
+	}
+	if after := p.GetStats().ErrorCount; after != before+1 {
+		t.Fatalf("successful Get moved ErrorCount to %d, want %d", after, before+1)
+	}
+}
+
+// r5LiteralSlashParser maps every path to ONE literal property key — a custom
+// grammar in which "/x/y" is a single key, not a JSON Pointer.
+type r5LiteralSlashParser struct{}
+
+func (r5LiteralSlashParser) ParsePath(path string) ([]PathSegment, error) {
+	return []PathSegment{{Type: internal.PropertySegment, Key: path}}, nil
+}
+
+// R5 (M2): Set routed paths starting with "/" into the built-in JSON Pointer
+// branch BEFORE consulting a processor-level CustomPathParser, silently
+// rewriting custom-syntax paths (Delete already routed custom syntax through
+// the parser exclusively — Set now has the same parity).
+func TestAD002_R5_SetCustomParserOwnsSlashPaths(t *testing.T) {
+	p, err := New(Config{CustomPathParser: r5LiteralSlashParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	result, err := p.Set(`{"a":{"b":1},"/x/y":0}`, "/x/y", 7)
+	if err != nil {
+		t.Fatalf("Set with custom parser: %v", err)
+	}
+	var m map[string]any
+	if err := Unmarshal([]byte(result), &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m["/x/y"]; got != float64(7) {
+		t.Fatalf(`Set wrote %v at "/x/y", want 7 (custom parser bypassed by the JSON Pointer branch)`, got)
+	}
+	if inner, ok := m["a"].(map[string]any); !ok || inner["b"] != float64(1) {
+		t.Fatalf("unrelated path mutated by the JSON Pointer branch: %v", m["a"])
+	}
+
+	// Get parity: the same parser reads the same literal key back.
+	v, err := p.Get(`{"a":{"b":1},"/x/y":7}`, "/x/y")
+	if err != nil || v != float64(7) {
+		t.Fatalf("Get with custom parser = (%v, %v), want (7, nil)", v, err)
+	}
+
+	// Control: without a custom parser the JSON Pointer branch is unchanged.
+	p2, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p2.Close() }()
+	result2, err := p2.Set(`{"a":{"b":1}}`, "/a/b", 7)
+	if err != nil {
+		t.Fatalf("built-in JSON Pointer Set: %v", err)
+	}
+	var m2 map[string]any
+	if err := Unmarshal([]byte(result2), &m2); err != nil {
+		t.Fatal(err)
+	}
+	if inner, ok := m2["a"].(map[string]any); !ok || inner["b"] != float64(7) {
+		t.Fatalf("built-in JSON Pointer Set wrote %v, want a.b=7", m2)
+	}
+}
+
+// R5 (M3): SetFromParsed now resolves CreatePaths through resolveBoolOption
+// like every other boolean option read. The observable D-006 semantics are
+// pinned here so the refactor cannot drift: no cfg honors the baked setting,
+// a supplied cfg replaces it.
+func TestAD002_R5_SetFromParsedCreatePathsResolution(t *testing.T) {
+	p, err := New(Config{CreatePaths: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	parsed, err := p.PreParse(`{"a":1}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parsed.Release()
+
+	// No cfg: the baked CreatePaths=false applies — the missing path is NOT
+	// created and the call fails with ErrPathNotFound.
+	if _, err := p.SetFromParsed(parsed, "x.y.z", 2); !errors.Is(err, ErrPathNotFound) {
+		t.Fatalf("SetFromParsed no-cfg on CreatePaths=false processor err = %v, want ErrPathNotFound", err)
+	}
+
+	// Per-call cfg REPLACES the setting: creation succeeds.
+	updated, err := p.SetFromParsed(parsed, "x.y.z", 2, Config{CreatePaths: true})
+	if err != nil {
+		t.Fatalf("SetFromParsed with cfg CreatePaths=true: %v", err)
+	}
+	v, err := p.GetFromParsed(updated, "x.y.z")
+	if err != nil || v != 2 {
+		t.Fatalf("GetFromParsed after create = (%v, %v), want (2, nil)", v, err)
+	}
+}
+
+// R5 (m1): AccessResult.AsInt/AsFloat64/AsBool wrap ErrTypeMismatch like
+// AsString, so errors.Is works uniformly across the conversion methods.
+func TestAD002_R5_AccessResultTypeMismatchSentinel(t *testing.T) {
+	num := AccessResult{Value: 3.14, Exists: true}
+	if _, err := num.AsInt(); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("AsInt(3.14) err = %v, want ErrTypeMismatch", err)
+	}
+	if _, err := num.AsBool(); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("AsBool(3.14) err = %v, want ErrTypeMismatch", err)
+	}
+	badStr := AccessResult{Value: "not-a-bool", Exists: true}
+	if _, err := badStr.AsBool(); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf(`AsBool("not-a-bool") err = %v, want ErrTypeMismatch`, err)
+	}
+	truthy := AccessResult{Value: true, Exists: true}
+	if _, err := truthy.AsFloat64(); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("AsFloat64(true) err = %v, want ErrTypeMismatch", err)
+	}
+
+	// Success controls: well-formed conversions keep working.
+	if n, err := (AccessResult{Value: 3.0, Exists: true}).AsInt(); err != nil || n != 3 {
+		t.Fatalf("AsInt(3.0) = (%d, %v), want (3, nil)", n, err)
+	}
+	if b, err := (AccessResult{Value: "true", Exists: true}).AsBool(); err != nil || !b {
+		t.Fatalf(`AsBool("true") = (%v, %v), want (true, nil)`, b, err)
+	}
+}
+
+// R5 (m4): ForeachReturn wraps its re-encode failure in a JsonsError like
+// every other mutation path, so callers can errors.As the Op.
+func TestAD002_R5_ForeachReturnWrapsEncodeError(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	_, err = p.ForeachReturn(`{"m":{}}`, func(_ any, item *IterableValue) {
+		if m, ok := item.GetData().(map[string]any); ok {
+			m["c"] = make(chan int) // unencodable → marshal failure
+		}
+	})
+	if err == nil {
+		t.Fatal("ForeachReturn with an unencodable mutation must fail")
+	}
+	var jsErr *JsonsError
+	if !errors.As(err, &jsErr) || jsErr.Op != "foreach_return" {
+		t.Fatalf("ForeachReturn encode failure err = %v, want JsonsError{Op: foreach_return}", err)
+	}
+}
+
+// R5 (m2): Parse's nil-target error points at ParseAny (the actual any-result
+// entry point), not at itself.
+func TestAD002_R5_ParseNilTargetMessage(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	err = p.Parse(`{}`, nil)
+	if err == nil || !strings.Contains(err.Error(), "ParseAny") {
+		t.Fatalf("Parse(nil target) err = %v, want message pointing at ParseAny", err)
+	}
+}
+
+// r5SlashWildcardParser maps "/x[*]" to property "x" + wildcard — a custom
+// grammar whose '/'-prefixed COMPLEX paths need the recursive engine (the
+// dot-notation walker cannot dispatch wildcard segments).
+type r5SlashWildcardParser struct{}
+
+func (r5SlashWildcardParser) ParsePath(path string) ([]PathSegment, error) {
+	if path == "/x[*]" {
+		return []PathSegment{
+			{Type: internal.PropertySegment, Key: "x"},
+			{Type: internal.WildcardSegment, Flags: internal.FlagIsWildcard},
+		}, nil
+	}
+	return []PathSegment{{Type: internal.PropertySegment, Key: path}}, nil
+}
+
+// R5回查 (M2 refinement): the parser-owns-'/' guard must not divert complex
+// custom paths into the dot-notation walker — a wildcard segment errors there
+// with "unsupported segment type", while the same non-'/' path reaches the
+// recursive engine. The guard skips ONLY the Pointer branch, so "/x[*]" runs
+// the standard dispatch cascade into the recursive engine.
+func TestAD002_R5_SetCustomParserSlashComplexRoutesRecursive(t *testing.T) {
+	p, err := New(Config{CustomPathParser: r5SlashWildcardParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	result, err := p.Set(`{"x":[1,2]}`, "/x[*]", 9)
+	if err != nil {
+		t.Fatalf("Set '/x[*]' with wildcard-emitting parser: %v", err)
+	}
+	var m map[string]any
+	if err := Unmarshal([]byte(result), &m); err != nil {
+		t.Fatal(err)
+	}
+	arr, ok := m["x"].([]any)
+	if !ok || len(arr) != 2 || arr[0] != float64(9) || arr[1] != float64(9) {
+		t.Fatalf("wildcard Set result = %v, want x=[9 9]", m["x"])
+	}
+
+	// Get parity through the same engine.
+	v, err := p.Get(`{"x":[7,8]}`, "/x[*]")
+	if err != nil {
+		t.Fatalf("Get '/x[*]': %v", err)
+	}
+	arr, ok = v.([]any)
+	if !ok || len(arr) != 2 || arr[0] != float64(7) || arr[1] != float64(8) {
+		t.Fatalf("wildcard Get = %v, want [7 8]", v)
+	}
+}
+
+// R5回查 (M3 sweep): Parse resolves PreserveNumbers through resolveBoolOption
+// like every other boolean option read. The observable D-006 semantics are
+// pinned: no cfg honors the baked setting, a supplied cfg replaces it.
+func TestAD002_R5_ParsePreserveNumbersResolution(t *testing.T) {
+	p, err := New(Config{PreserveNumbers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// No cfg: the baked PreserveNumbers=true applies — literals survive.
+	var data any
+	if err := p.Parse(`{"n":1.50}`, &data); err != nil {
+		t.Fatal(err)
+	}
+	n := data.(map[string]any)["n"]
+	if _, ok := n.(Number); !ok {
+		t.Fatalf("Parse no-cfg on PreserveNumbers processor: n = %T, want Number", n)
+	}
+
+	// Per-call cfg REPLACES the setting: float64 semantics.
+	var data2 any
+	if err := p.Parse(`{"n":1.50}`, &data2, Config{PreserveNumbers: false}); err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := data2.(map[string]any)["n"].(float64); !ok || f != 1.5 {
+		t.Fatalf("Parse cfg{PreserveNumbers:false}: n = %T, want float64", data2.(map[string]any)["n"])
+	}
+}
+
+// --- AD-002 R6 ---
+
+// r6Backslash is the backslash rune, held in a constant to avoid escape
+// sequence literal pitfalls in generated edits.
+const r6Backslash = '\\'
+
+// ============================================================================
+// AD-002 R6 regression tests
+// ============================================================================
+
+// C1: Set/Delete through a distributed slice tail must fail loudly instead of
+// silently dropping the write; Get keeps working on the same path shape.
+func TestAD002_R6_DistributedSliceSetDeleteRejected(t *testing.T) {
+	const doc = `{"matrix":[[{"v":1}],[{"v":2}]]}`
+
+	// Control: Get on the path shape still resolves (reads don't write back).
+	got, err := Get(doc, "matrix[0:2][0]")
+	if err != nil {
+		t.Fatalf("Get matrix[0:2][0]: %v", err)
+	}
+	if len(got.([]any)) != 2 {
+		t.Fatalf("Get matrix[0:2][0] = %v, want 2 elements", got)
+	}
+
+	if _, err := Set(doc, "matrix[0:2][0]", "X"); err == nil {
+		t.Error("Set matrix[0:2][0] must error (write would land on the slice copy)")
+	}
+	if _, err := Set(doc, "matrix[0:2][0:1]", "X"); err == nil {
+		t.Error("Set matrix[0:2][0:1] must error (slice tail on the slice copy)")
+	}
+	if _, err := Delete(doc, "matrix[0:2][0]"); err == nil {
+		t.Error("Delete matrix[0:2][0] must error (delete would land on the slice copy)")
+	}
+
+	// Control: plain last-segment slice Set/Delete on a NON-distributed array
+	// keeps working (the rejection is scoped to distributed tails).
+	if out, err := Set(`{"x":[1,2,3]}`, "x[0:2]", 9); err != nil {
+		t.Fatalf("simple slice Set: %v", err)
+	} else if !strings.Contains(out, "9") {
+		t.Fatalf("simple slice Set output: %s", out)
+	}
+}
+
+// C3: the JSON Pointer Set branch honors CreatePaths like the dot spelling.
+func TestAD002_R6_PointerSetCreatePaths(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.CreatePaths = false
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.Set(`{}`, "/x/y", 1); err == nil {
+		t.Fatal("pointer Set must refuse missing intermediates when CreatePaths=false")
+	}
+	// Same error text as the dot spelling (contract parity).
+	_, dotErr := p.Set(`{}`, "x.y", 1)
+	if dotErr == nil || !strings.Contains(dotErr.Error(), "property 'x' not found") {
+		t.Fatalf("dot spelling error = %v", dotErr)
+	}
+	// A NEW FINAL key on an existing map stays settable with CreatePaths=false
+	// (mirrors the dot walker's setValueForProperty).
+	out, err := p.Set(`{"x":{}}`, "/x/y", 1)
+	if err != nil || !strings.Contains(out, `"y":1`) {
+		t.Fatalf("pointer final-key Set = (%s, %v)", out, err)
+	}
+
+	// Control: CreatePaths=true still creates intermediates via Pointer.
+	p2, _ := New()
+	defer func() { _ = p2.Close() }()
+	out2, err := p2.Set(`{}`, "/x/y", 1)
+	if err != nil || !strings.Contains(out2, `"x":{"y":1}`) {
+		t.Fatalf("pointer Set with creation = (%s, %v)", out2, err)
+	}
+}
+
+// M1: per-call CustomPathParser delegation still fires the processor's own
+// AddHook-registered hooks.
+type r6RecordingHook struct {
+	before, after int32
+}
+
+func (h *r6RecordingHook) Before(_ HookContext) error {
+	atomic.AddInt32(&h.before, 1)
+	return nil
+}
+
+func (h *r6RecordingHook) After(_ HookContext, _ any, _ error) (any, error) {
+	atomic.AddInt32(&h.after, 1)
+	return nil, nil
+}
+
+func TestAD002_R6_DelegatedParserRunsProcessorHooks(t *testing.T) {
+	h := &r6RecordingHook{}
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	p.AddHook(h)
+
+	if _, err := p.Get(`{"custom":1}`, "x", Config{CustomPathParser: &fixedKeyParser{}}); err != nil {
+		t.Fatalf("delegated Get: %v", err)
+	}
+	if h.before == 0 || h.after == 0 {
+		t.Fatalf("processor hooks did not fire on delegated op: before=%d after=%d", h.before, h.after)
+	}
+}
+
+// M2: SetMultiple participates in metrics accounting (RecordOperation /
+// concurrent-op gauge) — a SetMultiple-only workload shows non-zero operations
+// in the health check's metrics message.
+func TestAD002_R6_SetMultipleMetrics(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableMetrics = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.SetMultiple(`{"a":1,"b":2}`, map[string]any{"a": 9, "b": 8}); err != nil {
+		t.Fatalf("SetMultiple: %v", err)
+	}
+	health := p.GetHealthStatus()
+	msg := health.Checks["metrics"].Message
+	if !strings.Contains(msg, "1") || strings.Contains(msg, "0 operations processed") {
+		t.Fatalf("metrics check message = %q, want TotalOperations >= 1 recorded from SetMultiple", msg)
+	}
+}
+
+// M2/M3: json.Encoder honors SortKeys and SetEscapeHTML(false) for values the
+// fast encoder routes through its stdlib fallback (structs).
+type r6SortStruct struct {
+	Zebra int `json:"zebra"`
+	Apple int `json:"apple"`
+}
+
+func TestAD002_R6_EncoderSortKeysAndEscapeHTML(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true
+	var sb1 strings.Builder
+
+	enc1 := NewEncoder(&sb1, cfg)
+	if err := enc1.Encode(r6SortStruct{Zebra: 1, Apple: 2}); err != nil {
+		t.Fatal(err)
+	}
+	got1 := sb1.String()
+	// Sorted: apple must precede zebra (declaration order is zebra first).
+	if strings.Index(got1, "apple") > strings.Index(got1, "zebra") {
+		t.Fatalf("Encoder with SortKeys emitted declaration order: %s", got1)
+	}
+	// Parity with Encode on the same config.
+	want, err := Encode(r6SortStruct{Zebra: 1, Apple: 2}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(got1) != want {
+		t.Fatalf("Encoder(SortKeys)=%s != Encode(SortKeys)=%s", got1, want)
+	}
+
+	// SetEscapeHTML(false) must hold for struct values (stdlib fallback).
+	var sb3 strings.Builder
+	enc2 := NewEncoder(&sb3)
+	enc2.SetEscapeHTML(false)
+	if err := enc2.Encode(struct{ H string }{H: "<a>&b"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := sb3.String(); !strings.Contains(out, "<a>&b") || strings.ContainsRune(out, r6Backslash) {
+		t.Fatalf("SetEscapeHTML(false) violated on struct fallback: %s", out)
+	}
+}
+
+// M4: default-config (EnableMetrics=false) processor is not permanently
+// unhealthy — the metrics-dependent checks report skipped, memory decides.
+func TestAD002_R6_HealthDefaultConfig(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	health := p.GetHealthStatus()
+	if !health.Healthy {
+		t.Fatalf("default-config processor reported unhealthy: %+v", health.Checks)
+	}
+	if c, ok := health.Checks["metrics"]; !ok || !strings.Contains(c.Message, "skipped") {
+		t.Fatalf("metrics check should be reported skipped, got %+v", c)
+	}
+	if c, ok := health.Checks["error_rate"]; !ok || !strings.Contains(c.Message, "skipped") {
+		t.Fatalf("error_rate check should be reported skipped, got %+v", c)
+	}
+
+	// Control: with metrics enabled the internal verdict passes through.
+	cfg := DefaultConfig()
+	cfg.EnableMetrics = true
+	p2, _ := New(cfg)
+	defer func() { _ = p2.Close() }()
+	if h2 := p2.GetHealthStatus(); !h2.Healthy {
+		t.Fatalf("metrics-enabled processor unhealthy: %+v", h2.Checks)
+	}
+}
+
+// M4 (IterableValue): bare numeric dot parts index arrays, matching Get.
+func TestAD002_R6_IterableValueNumericDotPart(t *testing.T) {
+	const doc = `{"items":[{"id":1},{"id":2}]}`
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	var got, existsAny bool
+	p.Foreach(doc, func(key any, item *IterableValue) {
+		if k, _ := key.(string); k == "items" {
+			got = item.Get("0.id") != nil
+			existsAny = item.Exists("0.id")
+		}
+	})
+	if !got || !existsAny {
+		t.Fatal("IterableValue.Get/Exists must resolve numeric dot parts (items.0.id grammar)")
+	}
+
+	// Numeric MAP keys keep key semantics.
+	iv := getIterableValue(map[string]any{"0": "x"})
+	defer putIterableValue(iv)
+	if v := iv.Get("0"); v != "x" {
+		t.Fatalf("numeric map key lookup = %v, want x", v)
+	}
+}
+
+// m4 (*json.Number): pointer-to-Number encodes as a raw literal on every path.
+func TestAD002_R6_PointerJSONNumber(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true // forces the custom encoder
+	n := json.Number("1.5")
+	fast, err := Encode(&n)
+	if err != nil || fast != "1.5" {
+		t.Fatalf("fast path Encode(&json.Number) = (%s, %v)", fast, err)
+	}
+	custom, err := Encode(&n, cfg)
+	if err != nil || custom != "1.5" {
+		t.Fatalf("custom path Encode(&json.Number) = (%s, %v), want raw literal", custom, err)
+	}
+}
+
+// m8: degenerate I/O calls surface as errors, not panics.
+func TestAD002_R6_NilReaderWriterGuards(t *testing.T) {
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	w := NewJSONLWriter(nil)
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{"LoadFromReader(nil)", func() error { _, err := p.LoadFromReader(nil); return err }},
+		{"SaveToWriter(nil)", func() error { return p.SaveToWriter(nil, map[string]any{"a": 1}) }},
+		{"JSONLWriter.Write", func() error { return w.Write(map[string]any{"a": 1}) }},
+		{"JSONLWriter.WriteRaw", func() error { return w.WriteRaw([]byte(`{}`)) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call(); err == nil {
+				t.Errorf("%s must return an error", tc.name)
+			}
+		})
+	}
+}
+
+// m4 (streams): the stream family counts one operation per call.
+func TestAD002_R6_StreamCountsOperation(t *testing.T) {
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	before := p.GetStats().OperationCount
+	err := p.StreamJSONL(strings.NewReader("{\"a\":1}\n{\"a\":2}\n"), func(_ int, _ *IterableValue) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamJSONL: %v", err)
+	}
+	if after := p.GetStats().OperationCount; after != before+1 {
+		t.Fatalf("OperationCount %d -> %d, want +1 per stream call", before, after)
+	}
+}
+
+// m5: GetWithContext's pre-op cancellation is a lifecycle rejection, not an
+// operation error (matching the post-op branch, which never counted).
+func TestAD002_R6_GetWithContextCancelNotCounted(t *testing.T) {
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := p.GetStats().ErrorCount
+	if _, err := p.GetWithContext(ctx, `{"a":1}`, "a"); err == nil {
+		t.Fatal("cancelled context must surface ctx.Err()")
+	}
+	if after := p.GetStats().ErrorCount; after != before {
+		t.Fatalf("ErrorCount %d -> %d: pre-op cancel must not count as operation error", before, after)
+	}
+}
+
+// m7: batch-level ProcessBatch rejections count toward ErrorCount.
+func TestAD002_R6_ProcessBatchRejectionsCounted(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxBatchSize = 2
+	p, _ := New(cfg)
+	defer func() { _ = p.Close() }()
+
+	tests := []struct {
+		name        string
+		ops         []BatchOperation
+		wantCallErr bool
+	}{
+		{"oversized batch", []BatchOperation{
+			{Type: "get", JSONStr: `{"a":1}`, Path: "a", ID: "1"},
+			{Type: "get", JSONStr: `{"a":1}`, Path: "a", ID: "2"},
+			{Type: "get", JSONStr: `{"a":1}`, Path: "a", ID: "3"},
+		}, true},
+		// Unknown type: results carry the per-op error; the call itself succeeds.
+		{"unknown op type", []BatchOperation{{Type: "teleport", JSONStr: `{}`, ID: "x"}}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			before := p.GetStats().ErrorCount
+			_, err := p.ProcessBatch(tc.ops)
+			if tc.wantCallErr && err == nil {
+				t.Fatal("oversized batch must fail")
+			}
+			if after := p.GetStats().ErrorCount; after != before+1 {
+				t.Fatalf("ErrorCount %d -> %d, want +1 for %s", before, after, tc.name)
+			}
+		})
+	}
+}
+
+// C2: a validation-cache entry stamped with a pre-registration generation
+// must MISS after the registration (the stamp is the scan-time snapshot).
+func TestAD002_R6_ValidationCacheGenerationStamp(t *testing.T) {
+	sv := newSecurityValidator(DefaultMaxJSONSize, maxPathLength, 200, false, false, false, nil, 100000, 100000)
+	defer sv.Close()
+
+	const input = `{"zz_r6_gen_probe":true}`
+	gen := globalPatternGeneration.Load()
+
+	// Register AFTER the snapshot: current generation moves past gen.
+	RegisterDangerousPattern(DangerousPattern{Pattern: "zz-r6-gen-probe-needle", Name: "r6 gen stamp"})
+	defer UnregisterDangerousPattern("zz-r6-gen-probe-needle")
+
+	key := validationCacheKeyFor(input)
+	sv.cacheForStore().store(key, input, gen) // scan-time snapshot, pre-registration
+	if sv.cache.Load().lookup(input, key) {
+		t.Fatal("entry stamped with pre-registration generation must miss (rescan required)")
+	}
+
+	// Control: an entry stamped with the CURRENT generation hits.
+	key2 := validationCacheKeyFor(`{"control":2}`)
+	sv.cacheForStore().store(key2, `{"control":2}`, globalPatternGeneration.Load())
+	if !sv.cache.Load().lookup(`{"control":2}`, key2) {
+		t.Fatal("entry stamped with current generation must hit")
+	}
+}
+
+// --- SSP-002 ---
+
+// SSP-002 concurrency-safety regressions (root package).
+//
+// R1 findings pinned here:
+//   - forEachParallel: close(jobs)/wg.Wait() were straight-line code, so a
+//     feed-loop panic stranded every worker; a nil ctx panicked at the first
+//     ctx.Done() evaluation before any job was sent, making it the reachable
+//     trigger via the public ForEachWithContext(nil, …).
+//   - Processor.Indent: the cfg path released its governance slot with a
+//     manual endGovernedOp() instead of a defer.
+//   - ShutdownGlobalProcessor: the sweep could miss processors stored
+//     concurrently with its Range (now re-swept once, bounded).
+
+// TestSSP002_ForEachWithContextNilCtx pins the nil-ctx normalization: the call
+// must complete like an untracked ForEach instead of panicking at the feed's
+// first ctx.Done() evaluation, and must not leak workers (the join defer keeps
+// close(jobs)/wg.Wait() on every exit path).
+func TestSSP002_ForEachWithContextNilCtx(t *testing.T) {
+	initial := countGoroutines()
+
+	data := make([]any, 200)
+	for i := range data {
+		data[i] = i
+	}
+	var calls int32
+	it := NewParallelIterator(data)
+	if err := it.ForEachWithContext(nil, func(idx int, val any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
+		atomic.AddInt32(&calls, 1)
+		return nil
+	}); err != nil {
+		t.Fatalf("ForEachWithContext(nil, …) = %v, want nil", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != int32(len(data)) {
+		t.Fatalf("callback ran %d times, want %d", got, len(data))
+	}
+	it.Close()
+
+	if got := countGoroutines(); got > initial+2 {
+		t.Fatalf("goroutines after nil-ctx ForEach: %d (initial %d) — worker leak", got, initial)
+	}
+}
+
+// TestSSP002_ForEachBatchWithContextNilCtx is the batch-engine twin of the
+// nil-ctx pin above (same shared forEachParallel skeleton).
+func TestSSP002_ForEachBatchWithContextNilCtx(t *testing.T) {
+	data := make([]any, 120)
+	for i := range data {
+		data[i] = i
+	}
+	var calls int32
+	it := NewParallelIterator(data)
+	defer it.Close()
+	if err := it.ForEachBatchWithContext(nil, 10, func(batch int, items []any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
+		atomic.AddInt32(&calls, int32(len(items)))
+		return nil
+	}); err != nil {
+		t.Fatalf("ForEachBatchWithContext(nil, …) = %v, want nil", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != int32(len(data)) {
+		t.Fatalf("batch callback covered %d items, want %d", got, len(data))
+	}
+}
+
+// TestSSP002_IndentReleasesGovernanceSlotOnError pins the deferred slot
+// release on Indent's cfg path: after a governed Indent fails validation on a
+// MaxConcurrency=1 processor, the slot must be free — the next governed call
+// acquires immediately instead of ErrConcurrencyLimit, and Close does not
+// inherit a stranded activeOps count.
+func TestSSP002_IndentReleasesGovernanceSlotOnError(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = 1
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	src := []byte(`{"name":"ssp002","values":[1,2,3,4,5],"nested":{"a":1,"b":2,"c":3}}`)
+	badCfg := DefaultConfig()
+	badCfg.MaxJSONSize = 16 // input far exceeds the cap → validation error inside the governed block
+	var dst bytes.Buffer
+	if err := p.Indent(&dst, src, "", "  ", badCfg); err == nil {
+		t.Fatal("expected size-limit error from governed Indent")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		var b bytes.Buffer
+		done <- p.Indent(&b, src, "", "  ", DefaultConfig())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second governed Indent after failed one: %v (slot not released?)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("governance slot not released after failed Indent")
+	}
+
+	// Close on the drained processor must not burn the 5s closeOperationTimeout.
+	closed := make(chan struct{})
+	go func() {
+		_ = p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close stalled — activeOps count was stranded by the failed Indent")
+	}
+}
+
+// TestSSP002_ShutdownDuringConfigCacheChurn is a smoke pin for the bounded
+// re-sweep: package-level Get churn with distinct configs racing
+// ShutdownGlobalProcessor must not deadlock or panic, and the package must
+// remain usable afterwards (getDefaultProcessor re-creates on demand).
+func TestSSP002_ShutdownDuringConfigCacheChurn(t *testing.T) {
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for id := 0; id < 4; id++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			cfg := DefaultConfig()
+			cfg.MaxConcurrency = 4 + id // distinct config hash per worker → distinct cache slots
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := Get(`{"a":1}`, "a", cfg); err != nil {
+					return
+				}
+			}
+		}(id)
+	}
+	ShutdownGlobalProcessor()
+	ShutdownGlobalProcessor()
+	close(stop)
+	wg.Wait()
+
+	if v, err := Get(`{"a":1}`, "a"); err != nil || v == nil {
+		t.Fatalf("package-level Get after Shutdown churn: value=%v err=%v", v, err)
+	}
+}
+
+// --- SEC-003 ---
+
+// SEC-003: the customEncoder funnel invokes user MarshalJSON/MarshalText
+// implementations directly. A panicking implementation must surface as a
+// MarshalerError, never crash the caller. (The default no-config path routes
+// complex values through stdlib json.Marshal, which already recovers explicit
+// panics; these tests pin the guarded customEncoder path.)
+
+// panicJSONValue implements json.Marshaler with a value receiver that panics.
+type panicJSONValue struct{ v string }
+
+func (p panicJSONValue) MarshalJSON() ([]byte, error) {
+	panic("marshaljson exploded: " + p.v)
+}
+
+// panicPtrJSONValue implements json.Marshaler with a pointer receiver only,
+// exercising the addressablePointer branch in encodeValue.
+type panicPtrJSONValue struct{ v string }
+
+func (p *panicPtrJSONValue) MarshalJSON() ([]byte, error) {
+	panic("ptr marshaljson exploded")
+}
+
+// panicTextValue implements encoding.TextMarshaler with a value receiver.
+type panicTextValue struct{ v string }
+
+func (p panicTextValue) MarshalText() ([]byte, error) {
+	panic("marshaltext exploded: " + p.v)
+}
+
+// panicPtrTextValue implements encoding.TextMarshaler with a pointer receiver.
+type panicPtrTextValue struct{ v string }
+
+func (p *panicPtrTextValue) MarshalText() ([]byte, error) {
+	panic("ptr marshaltext exploded")
+}
+
+// okJSONValue is a well-behaved marshaler used to prove the guard does not
+// change the success path.
+type okJSONValue struct{ v string }
+
+func (o okJSONValue) MarshalJSON() ([]byte, error) { return []byte(`{"v":"` + o.v + `"}`), nil }
+
+// customEncodeCfg returns a config that routes encoding through the custom
+// encoder (needsCustomEncodingOpts true) without touching the value's shape.
+func customEncodeCfg() Config {
+	cfg := DefaultConfig()
+	cfg.EscapeSlash = true // any non-default encoding option selects customEncoder
+	return cfg
+}
+
+// assertMarshalerError checks that err is a *MarshalerError mentioning the
+// recovered panic, and fails with the raw error otherwise.
+func assertMarshalerError(t *testing.T, name string, err error, wantSubstring string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected MarshalerError from panicking marshaler, got nil", name)
+	}
+	var me *MarshalerError
+	if !errors.As(err, &me) {
+		t.Fatalf("%s: expected *MarshalerError, got %T: %v", name, err, err)
+	}
+	if !strings.Contains(err.Error(), wantSubstring) {
+		t.Fatalf("%s: error %q does not mention the panic value %q", name, err.Error(), wantSubstring)
+	}
+}
+
+// SEC-003: panicking MarshalJSON/MarshalText implementations surface as a
+// MarshalerError for BOTH receiver shapes — the value-receiver path and the
+// pointer-receiver path (the addressablePointer branch in encodeValue).
+func TestSEC003_PanicMarshalerReceiverMatrix(t *testing.T) {
+	cfg := customEncodeCfg()
+	tests := []struct {
+		name     string
+		value    any
+		wantText string
+	}{
+		{"json value receiver", panicJSONValue{v: "a"}, "marshaljson exploded"},
+		{"json pointer receiver", &panicPtrJSONValue{v: "b"}, "ptr marshaljson exploded"},
+		{"text value receiver", panicTextValue{v: "c"}, "marshaltext exploded"},
+		{"text pointer receiver", &panicPtrTextValue{v: "d"}, "ptr marshaltext exploded"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Marshal(map[string]any{"k": tc.value}, cfg)
+			assertMarshalerError(t, tc.name, err, tc.wantText)
+		})
+	}
+}
+
+func TestSEC003_PanicThroughEncodeEntries(t *testing.T) {
+	cfg := customEncodeCfg()
+	val := map[string]any{"k": panicJSONValue{v: "e"}}
+
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.Encode(val, cfg); err == nil {
+		t.Fatal("Processor.Encode: expected error from panicking marshaler")
+	}
+	if _, err := p.EncodeWithConfig(val, cfg); err == nil {
+		t.Fatal("Processor.EncodeWithConfig: expected error from panicking marshaler")
+	}
+	_, err = Marshal(val, cfg)
+	assertMarshalerError(t, "Marshal", err, "marshaljson exploded")
+}
+
+func TestSEC003_PanicFormatMapKey(t *testing.T) {
+	// A non-string-keyed map routes keys through formatMapKey, which invokes
+	// MarshalText on custom key types.
+	cfg := customEncodeCfg()
+	m := map[panicTextValue]int{{v: "key"}: 1}
+	out, err := Marshal(m, cfg)
+	if err != nil {
+		t.Fatalf("formatMapKey path swallows marshaler errors (and now panics): got %v", err)
+	}
+	// The panic inside MarshalText is recovered AND its error swallowed by the
+	// existing err == nil fallback (same as before; the key degrades to
+	// k.String()). Assert no panic escaped and some key text was emitted: the
+	// output must be a single-entry object whose degraded key is non-empty
+	// and whose value survived.
+	var decoded map[string]any
+	if err := Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("degraded output is not a JSON object (no key text emitted?): %v (out=%s)", err, out)
+	}
+	if len(decoded) != 1 {
+		t.Fatalf("expected exactly one degraded key entry, got %d: %s", len(decoded), out)
+	}
+	for k, v := range decoded {
+		if k == "" {
+			t.Fatal("empty key text emitted after marshaler panic")
+		}
+		if v != float64(1) {
+			t.Fatalf("value lost under the degraded key %q: %s", k, out)
+		}
+	}
+}
+
+func TestSEC003_GoodMarshalerUnaffected(t *testing.T) {
+	cfg := customEncodeCfg()
+	b, err := Marshal(map[string]any{"k": okJSONValue{v: "x"}}, cfg)
+	if err != nil {
+		t.Fatalf("well-behaved marshaler must keep working: %v", err)
+	}
+	if !strings.Contains(string(b), `"v":"x"`) {
+		t.Fatalf("unexpected output: %s", b)
+	}
+}
+
+func TestSEC003_DefaultPathStdlibParity(t *testing.T) {
+	// Default Marshal (no encoding-altering config) routes complex values
+	// through the fast encoder's stdlib fallback. On json/v2-backed toolchains
+	// stdlib RE-PANICS marshaler panics, so the encodeSlow call is guarded:
+	// the panic must surface as an error, never crash.
+	_, err := Marshal(map[string]any{"k": panicJSONValue{v: "std"}})
+	if err == nil {
+		t.Fatal("default path: expected error from panicking marshaler")
+	}
+	if !strings.Contains(err.Error(), "marshaljson exploded") {
+		t.Fatalf("default path error %q does not mention the panic value", err.Error())
+	}
+}
+
+// panicUnmarshalTarget implements json.Unmarshaler with a panicking method,
+// exercising the decode-side guards.
+type panicUnmarshalTarget struct{ V string }
+
+func (p *panicUnmarshalTarget) UnmarshalJSON(data []byte) error {
+	panic("unmarshaljson exploded")
+}
+
+func TestSEC003_PanicUnmarshalJSON(t *testing.T) {
+	// Processor.Unmarshal fast path (no cfg).
+	var target panicUnmarshalTarget
+	err := Unmarshal([]byte(`{"V":"x"}`), &target)
+	if err == nil {
+		t.Fatal("Unmarshal: expected error from panicking UnmarshalJSON")
+	}
+	if !strings.Contains(err.Error(), "unmarshaljson exploded") {
+		t.Fatalf("Unmarshal error %q does not mention the panic value", err.Error())
+	}
+
+	// Typed-conversion fallback (convertToTypedCore via GetTyped).
+	doc := `{"k": {"V":"y"}}`
+	got := GetTyped[panicUnmarshalTarget](doc, "k")
+	_ = got // zero value on error; the assertion is that no panic escaped
+
+	// Processor Parse into a typed target (decodeStdSafe path).
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	var into panicUnmarshalTarget
+	if err := p.Parse(doc, &into); err == nil {
+		t.Fatal("Parse into UnmarshalJSON type: expected error from panicking method")
+	}
+}
+
+// compile-time check the marshaler types satisfy their interfaces.
+var _ interface {
+	MarshalJSON() ([]byte, error)
+} = panicJSONValue{}

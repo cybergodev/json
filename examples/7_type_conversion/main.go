@@ -82,6 +82,19 @@ func demonstrateTypeSafeGenerics() {
 	// Get as object
 	user := json.GetTyped[map[string]any](testJSON, "", nil)
 	fmt.Printf("   Full user (map): %v\n", user)
+
+	// GetTypedWithProcessor is the Processor-layer form of GetTyped (Go methods
+	// cannot declare type parameters, so the processor is an explicit first
+	// argument). It reuses the processor's cache for repeated reads.
+	processor, err := json.New(json.DefaultConfig())
+	if err != nil {
+		fmt.Printf("   New error: %v\n", err)
+		return
+	}
+	defer processor.Close()
+
+	cachedScore := json.GetTypedWithProcessor(processor, testJSON, "score", 0.0)
+	fmt.Printf("   Score via processor: %.1f\n", cachedScore)
 }
 
 func demonstrateAutomaticConversion() {
@@ -168,7 +181,7 @@ func demonstrateNumberHandling() {
 	floatVal := json.GetFloat(numberJSON, "float", 0.0)
 	fmt.Printf("   Float value: %.5f\n", floatVal)
 
-	// Get as any for generic handling
+	// Get as any for generic handling (error elided; demo input is valid)
 	anyVal, _ := json.Get(numberJSON, "integer")
 	fmt.Printf("   As any: %v (type: %T)\n", anyVal, anyVal)
 

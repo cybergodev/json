@@ -5,33 +5,6 @@ import (
 	"testing"
 )
 
-func TestStringBuilderPool(t *testing.T) {
-	t.Run("get put round trip", func(t *testing.T) {
-		sb := GetStringBuilder()
-		if sb == nil {
-			t.Fatal("GetStringBuilder returned nil")
-		}
-		sb.WriteString("test")
-		PutStringBuilder(sb)
-
-		sb2 := GetStringBuilder()
-		if sb2.Len() != 0 {
-			t.Error("reused builder should be reset")
-		}
-		PutStringBuilder(sb2)
-	})
-
-	t.Run("nil input", func(t *testing.T) {
-		PutStringBuilder(nil) // should not panic
-	})
-
-	t.Run("oversized builder discarded", func(t *testing.T) {
-		sb := GetStringBuilder()
-		sb.Grow(16*1024 + 1)
-		PutStringBuilder(sb) // should not be returned to pool
-	})
-}
-
 func TestPathSegmentSlicePool(t *testing.T) {
 	tests := []struct {
 		name string
@@ -69,10 +42,8 @@ func TestPoolsConcurrent(t *testing.T) {
 	for i := 0; i < goroutines; i++ {
 		go func() {
 			defer wg.Done()
-			sb := GetStringBuilder()
-			sb.WriteString("concurrent")
-			PutStringBuilder(sb)
-
+			seg := GetPathSegmentSlice(4)
+			PutPathSegmentSlice(seg)
 		}()
 	}
 	wg.Wait()

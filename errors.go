@@ -39,6 +39,13 @@ var (
 	// Internal: not actionable by callers; always wrapped in JsonsError.
 	errInternalError = errors.New("internal error")
 
+	// errInternalPanic marks an error produced by the public-entry recover
+	// net (SEC-003): an unexpected panic inside library internals was
+	// converted to an error instead of crashing the caller's process.
+	// Callers can classify it via errors.Is; the panic value itself stays in
+	// the message text only.
+	errInternalPanic = errors.New("internal panic")
+
 	// errBreak is an internal signal to stop iteration.
 	// Use item.Break() to stop iteration from callback functions.
 	errBreak = errors.New("iteration break")
@@ -68,7 +75,7 @@ var (
 	// ErrUnsupportedPath indicates that the path operation is not supported.
 	// This may occur with invalid path segments or operations.
 	//
-	// Deprecated: not currently returned by any operation (D-002 audit);
+	// Deprecated: not currently returned by any operation;
 	// unsupported segments surface as ErrInvalidPath or ErrTypeMismatch.
 	// Reserved for future use.
 	ErrUnsupportedPath = errors.New("unsupported path operation")
@@ -90,25 +97,39 @@ var (
 	ErrResourceExhausted = errors.New("system resources exhausted")
 )
 
+// errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a
+// multi-megabyte duplicate key or a maximal-length path cannot bloat logs or
+// create a log-injection surface. Only the rendered text is capped: the
+// structured fields keep the full values, so errors.Is matching and JSON
+// serialization are unaffected.
+const errDisplayMaxLen = 256
+
 // JsonsError represents a JSON processing error with essential context
 type JsonsError struct {
-	Op      string `json:"op"`      // Operation that failed
-	Path    string `json:"path"`    // JSON path where error occurred
-	Message string `json:"message"` // Human-readable error message
-	Err     error  `json:"err"`     // Underlying error
+	// Op is the operation that failed.
+	Op string `json:"op"`
+	// Path is the JSON path where the error occurred (may be empty).
+	Path string `json:"path"`
+	// Message is the human-readable error message.
+	Message string `json:"message"`
+	// Err is the underlying error, if any.
+	Err error `json:"err"`
 }
 
 // Error returns a human-readable description of the JSON processing failure,
 // including the operation, path, message, and underlying cause when present.
+// Caller-supplied data in the output (Path, Message) is display-truncated to
+// errDisplayMaxLen; the struct fields keep the full values.
 func (e *JsonsError) Error() string {
 	if e == nil {
 		return "json: nil error"
 	}
 	var baseMsg string
 	if e.Path != "" {
-		baseMsg = fmt.Sprintf("JSON %s failed at path '%s': %s", e.Op, e.Path, e.Message)
+		baseMsg = fmt.Sprintf("JSON %s failed at path '%s': %s",
+			e.Op, truncateString(e.Path, errDisplayMaxLen), truncateString(e.Message, errDisplayMaxLen))
 	} else {
-		baseMsg = fmt.Sprintf("JSON %s failed: %s", e.Op, e.Message)
+		baseMsg = fmt.Sprintf("JSON %s failed: %s", e.Op, truncateString(e.Message, errDisplayMaxLen))
 	}
 
 	// Include underlying error for complete error chain information
@@ -127,7 +148,9 @@ func (e *JsonsError) Unwrap() error {
 }
 
 // Is implements error matching for Go 1.13+ error handling
-// Compares Op, Path, and Err fields for complete equality.
+// Compares the Op and Path fields, and the Err fields via errors.Is (a
+// plain == on interface values panics when both hold the same uncomparable
+// dynamic type; chain matching subsumes equality for comparable values).
 // Note: Message is intentionally excluded as it's derived from other fields.
 func (e *JsonsError) Is(target error) bool {
 	if e == nil {
@@ -139,7 +162,7 @@ func (e *JsonsError) Is(target error) bool {
 
 	// Check if target is the same type using direct type assertion
 	if targetErr, ok := target.(*JsonsError); ok {
-		return e.Op == targetErr.Op && e.Path == targetErr.Path && e.Err == targetErr.Err
+		return e.Op == targetErr.Op && e.Path == targetErr.Path && errors.Is(e.Err, targetErr.Err)
 	}
 
 	// Check underlying error
@@ -205,9 +228,7 @@ func newSecurityError(operation, message string) error {
 // SECURITY: Prevents path content from leaking into logs or error responses.
 //
 // Every non-empty path is fully masked to "***" so no segment — including the
-// boundary characters of long paths — can leak. A previous implementation exposed
-// the first and last 8 bytes of paths longer than 32, which leaked more from long
-// paths than from short ones: the opposite of the security intent.
+// boundary characters of long paths — can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

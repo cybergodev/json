@@ -44,8 +44,16 @@ var (
 //   - ErrInvalidJSON: jsonStr is not valid JSON
 //   - ErrSizeLimit: jsonStr exceeds MaxJSONSize
 //   - a JsonsError (errOperationFailed) when schema is nil
-func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) ([]ValidationError, error) {
-	// D-002/R9 (m3): governance — validator + parseJSON (ungoverned callee),
+func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) (violations []ValidationError, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			violations = nil
+			err = recoverInternalPanic("ValidateSchema", r)
+		}
+	}()
+
+	// Governance — validator + parseJSON (ungoverned callee),
 	// so no nesting.
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
@@ -58,7 +66,7 @@ func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config
 	}
 	defer releaseConfig(options)
 
-	// GEN-001 P1 review: honor SkipValidation like the other input funnels.
+	// Honor SkipValidation like the other input funnels.
 	if p.effectiveSkipValidation(options) {
 		if err := p.validateInputEssential(jsonStr); err != nil {
 			return nil, err
@@ -77,7 +85,7 @@ func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config
 
 	// Parse JSON. parseJSON (not p.Parse): the input was validated above, so
 	// the sentinel-dereferencing p.Parse call would re-validate through a
-	// transient securityValidator on every schema check (P-001).
+	// transient securityValidator on every schema check.
 	data, err := p.parseJSON(jsonStr, "validate_schema", "", options)
 	if err != nil {
 		return nil, err
@@ -186,9 +194,10 @@ func (p *Processor) validateType(value any, expectedType string) bool {
 			uint, uint8, uint16, uint32, uint64,
 			float32, float64,
 			Number, json.Number:
-			// Number/json.Number appear when the document was parsed with
-			// PreserveNumbers; without them EVERY number failed type checks
-			// ("expected type number, got json.Number") under that config.
+			// Number/json.Number appear when the document is parsed with
+			// PreserveNumbers; without these cases every number under that
+			// config fails type checks ("expected type number, got
+			// json.Number").
 			return true
 		}
 		return false
@@ -197,8 +206,6 @@ func (p *Processor) validateType(value any, expectedType string) bool {
 		// (1, 1.0, and 1e2 are all valid integers), so floats are accepted when
 		// they carry no fractional part. Number literals are checked by value
 		// via Float64, mirroring validateNumber's PreserveNumbers handling.
-		// Previously this case was missing and "integer" schemas rejected
-		// every input, including valid integers (D-002).
 		switch v := value.(type) {
 		case int, int8, int16, int32, int64,
 			uint, uint8, uint16, uint32, uint64:
@@ -239,7 +246,7 @@ func (p *Processor) validateObject(obj map[string]any, schema *Schema, path stri
 
 	// Valid properties — in sorted key order so the reported error list is
 	// deterministic (map iteration order is randomized per call, which
-	// shuffled the order of "additional property" and nested errors).
+	// would shuffle the order of "additional property" and nested errors).
 	for _, key := range slices.Sorted(maps.Keys(obj)) {
 		val := obj[key]
 		if propSchema, exists := schema.Properties[key]; exists {
@@ -343,12 +350,7 @@ func (p *Processor) validateString(str string, schema *Schema, path string, erro
 
 	// Format validation
 	if schema.Format != "" {
-		if err := p.validateStringFormat(str, schema.Format, path, errors); err != nil {
-			*errors = append(*errors, ValidationError{
-				Path:    path,
-				Message: fmt.Sprintf("format validation failed: %v", err),
-			})
-		}
+		p.validateStringFormat(str, schema.Format, path, errors)
 	}
 }
 
@@ -384,8 +386,9 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 		num = v
 	case Number:
 		// PreserveNumbers parses yield the library's Number; without these
-		// cases validateNumber hit `default: return` and silently skipped
-		// minimum/maximum/multipleOf for every number in the document.
+		// cases validateNumber falls through to `default: return` and
+		// silently skips minimum/maximum/multipleOf for every number in the
+		// document.
 		f, err := v.Float64()
 		if err != nil {
 			return
@@ -442,12 +445,17 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	if schema.MultipleOf > 0 {
 		// Use tolerance-based comparison to handle IEEE 754 floating-point imprecision.
 		// math.Round (not int(q+0.5)) avoids the implementation-defined int(±Inf)
-		// conversion — e.g. num=1e300, MultipleOf=1e-300 produced garbage results —
+		// conversion — e.g. num=1e300, MultipleOf=1e-300 produces garbage results —
 		// and rounds negative quotients symmetrically.
 		quotient := num / schema.MultipleOf
 		roundedQuotient := math.Round(quotient)
 		remainder := num - schema.MultipleOf*roundedQuotient
-		const epsilon = 1e-9
+		// Scale the tolerance with the operand magnitude — the
+		// fixed 1e-9 absolute epsilon mis-rejects mathematically exact
+		// multiples at |num| ≳ 1e7 (the float64 representation error of
+		// 1.11e7 alone is ~2e-9). 1e-12 relative stays far below any
+		// meaningful step while absorbing representation error at any scale.
+		epsilon := math.Max(1e-9, math.Abs(num)*1e-12)
 		if remainder < -epsilon || remainder > epsilon {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
@@ -457,41 +465,43 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	}
 }
 
-// validateStringFormat validates string format (email, date, etc.)
-func (p *Processor) validateStringFormat(str, format, path string, errors *[]ValidationError) error {
+// validateStringFormat validates string format (email, date, etc.).
+// Void signature — the whole family reports violations by appending to
+// *errors.
+func (p *Processor) validateStringFormat(str, format, path string, errors *[]ValidationError) {
 	switch format {
 	case "email":
-		return p.validateEmailFormat(str, path, errors)
+		p.validateEmailFormat(str, path, errors)
 	case "date":
-		return p.validateDateFormat(str, path, errors)
+		p.validateDateFormat(str, path, errors)
 	case "date-time":
-		return p.validateDateTimeFormat(str, path, errors)
+		p.validateDateTimeFormat(str, path, errors)
 	case "time":
-		return p.validateTimeFormat(str, path, errors)
+		p.validateTimeFormat(str, path, errors)
 	case "uri":
-		return p.validateURIFormat(str, path, errors)
+		p.validateURIFormat(str, path, errors)
 	case "uuid":
-		return p.validateUUIDFormat(str, path, errors)
+		p.validateUUIDFormat(str, path, errors)
 	case "ipv4":
-		return p.validateIPv4Format(str, path, errors)
+		p.validateIPv4Format(str, path, errors)
 	case "ipv6":
-		return p.validateIPv6Format(str, path, errors)
+		p.validateIPv6Format(str, path, errors)
 	default:
-		// Unknown format - log warning but don't fail validation
-		return nil
+		// Unknown format: not validated, not an error — the schema's format
+		// vocabulary is open-ended by JSON Schema spec.
 	}
 }
 
 // validateEmailFormat validates email format with improved security
 // Prevents consecutive dots, limits length, and validates proper structure
-func (p *Processor) validateEmailFormat(email, path string, errors *[]ValidationError) error {
+func (p *Processor) validateEmailFormat(email, path string, errors *[]ValidationError) {
 	// Length validation to prevent DoS
 	if len(email) > 254 { // RFC 5321 limit
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' exceeds maximum email length of 254 characters", email),
 		})
-		return nil
+		return
 	}
 
 	// Split into local and domain parts
@@ -501,7 +511,7 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' is not a valid email format", email),
 		})
-		return nil
+		return
 	}
 
 	localPart := email[:atIndex]
@@ -513,17 +523,18 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid local part in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Check for consecutive dots or invalid characters
-	if strings.Contains(localPart, "..") || strings.Contains(localPart, ".@") ||
+	// (localPart is the text BEFORE the last '@' and cannot contain one).
+	if strings.Contains(localPart, "..") ||
 		strings.HasPrefix(localPart, ".") || strings.HasSuffix(localPart, ".") {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid local part in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Validate domain part
@@ -532,7 +543,7 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid domain in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Check for consecutive dots in domain
@@ -542,7 +553,7 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid domain in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Validate domain has at least one dot and TLD is at least 2 chars
@@ -552,7 +563,7 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid domain in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Check TLD length
@@ -563,7 +574,7 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' has invalid TLD in email address", email),
 		})
-		return nil
+		return
 	}
 
 	// Basic character validation for local and domain parts
@@ -572,14 +583,13 @@ func (p *Processor) validateEmailFormat(email, path string, errors *[]Validation
 			Path:    path,
 			Message: fmt.Sprintf("'%s' contains invalid characters in email address", email),
 		})
-		return nil
+		return
 	}
 
-	return nil
 }
 
 // validateDateFormat validates date format (YYYY-MM-DD)
-func (p *Processor) validateDateFormat(date, path string, errors *[]ValidationError) error {
+func (p *Processor) validateDateFormat(date, path string, errors *[]ValidationError) {
 	_, err := time.Parse("2006-01-02", date)
 	if err != nil {
 		*errors = append(*errors, ValidationError{
@@ -587,11 +597,10 @@ func (p *Processor) validateDateFormat(date, path string, errors *[]ValidationEr
 			Message: fmt.Sprintf("'%s' is not a valid date format (expected YYYY-MM-DD)", date),
 		})
 	}
-	return nil
 }
 
 // validateDateTimeFormat validates date-time format (RFC3339)
-func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]ValidationError) error {
+func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]ValidationError) {
 	_, err := time.Parse(time.RFC3339, datetime)
 	if err != nil {
 		*errors = append(*errors, ValidationError{
@@ -599,11 +608,10 @@ func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]Vali
 			Message: fmt.Sprintf("'%s' is not a valid date-time format (expected RFC3339)", datetime),
 		})
 	}
-	return nil
 }
 
 // validateTimeFormat validates time format (HH:MM:SS)
-func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]ValidationError) error {
+func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]ValidationError) {
 	_, err := time.Parse("15:04:05", timeStr)
 	if err != nil {
 		*errors = append(*errors, ValidationError{
@@ -611,11 +619,10 @@ func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]Validatio
 			Message: fmt.Sprintf("'%s' is not a valid time format (expected HH:MM:SS)", timeStr),
 		})
 	}
-	return nil
 }
 
 // validateURIFormat validates URI format
-func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationError) error {
+func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationError) {
 	// Simple URI validation - check for scheme
 	if !strings.Contains(uri, "://") {
 		*errors = append(*errors, ValidationError{
@@ -623,57 +630,65 @@ func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationErro
 			Message: fmt.Sprintf("'%s' is not a valid URI format", uri),
 		})
 	}
-	return nil
 }
 
 // validateUUIDFormat validates UUID format
-func (p *Processor) validateUUIDFormat(uuid, path string, errors *[]ValidationError) error {
+func (p *Processor) validateUUIDFormat(uuid, path string, errors *[]ValidationError) {
 	if !uuidRegex().MatchString(uuid) {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' is not a valid UUID format", uuid),
 		})
 	}
-	return nil
 }
 
 // validateIPv4Format validates IPv4 format
-func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationError) error {
+func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationError) {
 	parts := strings.Split(ip, ".")
 	if len(parts) != 4 {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
 		})
-		return nil
+		return
 	}
 
 	for _, part := range parts {
+		// Reject leading zeros ("1.2.3.010") — ambiguous with
+		// octal interpretation elsewhere and inconsistent with the IPv6
+		// path's net.ParseIP strictness (Go's parser rejects them too).
+		if len(part) > 1 && part[0] == '0' {
+			*errors = append(*errors, ValidationError{
+				Path:    path,
+				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
+			})
+			return
+		}
 		num, err := parseInt(part)
 		if err != nil || num < 0 || num > 255 {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
 				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
 			})
-			return nil
+			return
 		}
 	}
-	return nil
 }
 
 // validateIPv6Format validates IPv6 format.
 // Delegates to the standard library so every legal form — including zero-compression
 // ("::"), e.g. "fe80::1" or "2001:db8::1" — is accepted, while IPv4 and non-IP
-// strings are rejected.
-func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationError) error {
+// strings are rejected. IPv4-mapped forms ("::ffff:1.2.3.4",
+// RFC 4291 §2.5.5) are accepted too.
+// The colon requirement keeps pure IPv4 strings in the IPv4 format's domain.
+func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationError) {
 	parsed := net.ParseIP(ip)
-	if parsed == nil || parsed.To4() != nil || !strings.Contains(ip, ":") {
+	if parsed == nil || !strings.Contains(ip, ":") {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' is not a valid IPv6 format", ip),
 		})
 	}
-	return nil
 }
 
 // valuesEqual compares two values for equality.
@@ -702,10 +717,9 @@ func (p *Processor) valuesEqual(a, b any) bool {
 		return true
 	}
 
-	// Handle numeric type conversions. The nested switch below only matched
-	// int/float64 as the LEFT operand, so an enum constant held as int64/uint/
-	// float32 never compared equal to the parsed float64 document value.
-	// Normalize both sides to float64 first.
+	// Handle numeric type conversions: an enum constant held as int64/uint/
+	// float32 must compare equal to the parsed float64 document value, so
+	// normalize both sides to float64 first.
 	fa, aok := numericAsFloat(a)
 	fb, bok := numericAsFloat(b)
 	if aok && bok {
@@ -773,9 +787,7 @@ func (p *Processor) joinPath(parent, child string) string {
 
 // parseInt is a simple integer parser for validation.
 // Rejects empty strings, lone signs, non-digit characters, and values that
-// overflow int. (The previous implementation returned 0 for "" and "-",
-// letting "1..2.3" pass as a valid IPv4 address, and silently wrapped
-// out-of-range values.)
+// overflow int.
 func parseInt(s string) (int, error) {
 	if s == "" {
 		return 0, fmt.Errorf("invalid integer: empty string")

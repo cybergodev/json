@@ -3,6 +3,7 @@ package internal
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -10,8 +11,7 @@ import (
 
 // MarshalJSON marshals a value to JSON string with optional pretty printing.
 //
-// NOTE (D-002/R8 M5): no production caller — MarshalJSONToBytes is the live
-// path; retained for tests/future use.
+// Currently test-only: MarshalJSONToBytes is the live path.
 func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) {
 	resultBytes, err := MarshalJSONToBytes(value, pretty, prefix, indent)
 	if err != nil {
@@ -20,13 +20,39 @@ func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 	return string(resultBytes), nil
 }
 
+// MarshalStdSafe wraps a stdlib Marshal call whose value graph can contain
+// user-implemented MarshalJSON/MarshalText methods. On json/v2-backed
+// toolchains stdlib RE-PANICS a panic raised inside such a method, so without
+// this guard a misbehaving implementation crashes the caller through the
+// public API. The root package delegates to this single implementation
+// (encoding.go's marshalStdSafe) — keep them wired together.
+func MarshalStdSafe(v any) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+		}
+	}()
+	return json.Marshal(v)
+}
+
 // MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing.
 // PERFORMANCE: Returns []byte directly to avoid string conversion when caller needs bytes.
+// SECURITY: user marshaler panics are converted to errors (see MarshalStdSafe).
 func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, error) {
 	if pretty {
-		return json.MarshalIndent(value, prefix, indent)
+		return MarshalIndentStdSafe(value, prefix, indent)
 	}
-	return json.Marshal(value)
+	return MarshalStdSafe(value)
+}
+
+// MarshalIndentStdSafe is MarshalStdSafe for the indented form.
+func MarshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+		}
+	}()
+	return json.MarshalIndent(v, prefix, indent)
 }
 
 // IsSpace reports whether the character is a JSON whitespace character
@@ -77,6 +103,17 @@ func PutEncoderBuffer(buf *bytes.Buffer) {
 // modifying a validated JSON string after validation passes — TOCTOU).
 func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
+// BytesToString converts a byte slice to a string without allocation — the
+// mirror of StringToBytes. The returned string shares memory with the input.
+//
+// SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards.
+// Mutating the backing array mutates the "immutable" string and reintroduces
+// the same TOCTOU window StringToBytes documents (validate-then-mutate).
+// Only pass buffers the caller will not write to again.
+func BytesToString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 // ParseIntFast parses a string as an integer without using strconv
@@ -130,9 +167,13 @@ func ParseIntFast(s string) (int, bool) {
 		if result > cutoff || (result == cutoff && digit > maxInt64%10) {
 			// Would overflow int64
 			if negative {
-				// Check if this is exactly MinInt64: only valid on 64-bit platforms
+				// Check if this is exactly MinInt64: only valid on 64-bit
+				// platforms, and only when this digit is the FINAL byte —
+				// returning mid-loop would also accept garbage suffixes
+				// ("-9223372036854775808x") and longer overflows
+				// ("-92233720368547758080") as MinInt64.
 				const minInt64 int64 = -9223372036854775808
-				if result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
+				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
 					return int(minInt64), true
 				}
 			}

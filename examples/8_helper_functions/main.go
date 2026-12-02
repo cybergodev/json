@@ -20,8 +20,8 @@ import (
 // - Prettify, Compact and CompactString for formatting
 // - Encode and EncodePretty for JSON output
 //
-// For JSON validation, see: 6_validation.go
-// For DeepCopy, see: 7_type_conversion.go
+// For JSON validation, see: ./examples/6_validation
+// For DeepCopy, see: ./examples/7_type_conversion
 //
 // Run: go run -tags=example ./examples/8_helper_functions
 

@@ -41,11 +41,11 @@ func getProcessorOrFail() (*Processor, error) {
 //
 // It lets package-level functions that delegate to Processor methods honor an
 // optional trailing Config by selecting the right processor, rather than
-// threading cfg through every method signature. Since D-005 Phase 2 the
-// JSONL/stream Processor methods also accept a per-call Config themselves, but
+// threading cfg through every method signature. The JSONL/stream Processor
+// methods also accept a per-call Config themselves, but
 // the package level keeps the baked-processor route: it reuses the config-keyed
 // processor cache across repeated calls. With no cfg it is identical to
-// getProcessorOrFail (behavior unchanged). This mirrors how CompareJSON applies
+// getProcessorOrFail. This mirrors how CompareJSON applies
 // cfg via getProcessorWithConfig.
 func processorForCfg(cfg ...Config) (*Processor, error) {
 	if len(cfg) == 0 {
@@ -58,9 +58,27 @@ func processorForCfg(cfg ...Config) (*Processor, error) {
 // Generic Processor Helpers - Reduces repetitive error handling patterns
 // =============================================================================
 
+// recoverInternalPanic formats an unexpected panic recovered from library
+// internals as an error wrapping errInternalPanic (errors.Is-classifiable).
+// It MUST be called only from a deferred closure registered in the public
+// entry point's own frame (recover() works nowhere else). op names the entry
+// point for diagnosis.
+func recoverInternalPanic(op string, r any) error {
+	return fmt.Errorf("json: %w in %s: %v", errInternalPanic, op, r)
+}
+
 // withProcessor is a generic helper that handles processor retrieval and error checking.
 // This eliminates repetitive getProcessorOrFail() patterns across API functions.
-func withProcessor[T any](fn func(*Processor) (T, error)) (T, error) {
+func withProcessor[T any](fn func(*Processor) (T, error)) (result T, err error) {
+	// SAFETY: package-level entry boundary — a panic escaping the processor
+	// call chain must surface as an error, never crash the caller's process.
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			result = zero
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		var zero T
@@ -71,7 +89,14 @@ func withProcessor[T any](fn func(*Processor) (T, error)) (T, error) {
 
 // withProcessorStringResult handles operations that return string and should
 // preserve the original jsonStr on error.
-func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr string) (string, error) {
+func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr string) (result string, err error) {
+	// SAFETY: package-level entry boundary — see withProcessor.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		return jsonStr, err
@@ -80,7 +105,13 @@ func withProcessorStringResult(fn func(*Processor) (string, error), jsonStr stri
 }
 
 // withProcessorError handles operations that only return an error.
-func withProcessorError(fn func(*Processor) error) error {
+func withProcessorError(fn func(*Processor) error) (err error) {
+	// SAFETY: package-level entry boundary — see withProcessor.
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic("package-level API", r)
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		return err
@@ -90,7 +121,19 @@ func withProcessorError(fn func(*Processor) error) error {
 
 // withTypedGetter handles the processor-or-default pattern for typed getters.
 // Eliminates boilerplate in GetString, GetInt, GetFloat, GetBool, GetArray, GetObject.
-func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr, path string, defaultValue ...T) T {
+func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr, path string, defaultValue ...T) (result T) {
+	// SAFETY: package-level entry boundary — typed getters have no error
+	// return, so a panic degrades to the documented default value.
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			result = zero
+			if len(defaultValue) > 0 {
+				result = defaultValue[0]
+			}
+			_ = recoverInternalPanic("package-level API", r) // converted to default; no error channel exists
+		}
+	}()
 	p, err := getProcessorOrFail()
 	if err != nil {
 		if len(defaultValue) > 0 {
@@ -378,7 +421,7 @@ var configFieldList = []configFieldAccessor{
 		},
 		func(h uint64, c Config) uint64 {
 			h = internal.HashInt(h, len(c.CustomTypeEncoders))
-			// DETERMINISM FIX: map iteration order is random, so combining per-entry
+			// Map iteration order is random, so combining per-entry
 			// sub-hashes with XOR (commutative & associative) yields a stable key
 			// regardless of iteration order. Each sub-hash incorporates the encoder's
 			// concrete type (not just nil-ness) to reduce collisions between distinct
@@ -538,7 +581,7 @@ func hashCustomEscapes(h uint64, m map[rune]string) uint64 {
 		return h
 	}
 	h = internal.HashInt(h, len(m))
-	// DETERMINISM FIX: Sort keys to ensure consistent hash regardless of map iteration order
+	// Sort keys to ensure consistent hash regardless of map iteration order
 	keys := make([]rune, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -579,7 +622,12 @@ func Get(jsonStr, path string, cfg ...Config) (any, error) {
 // GetWithContext retrieves a value from JSON with boundary-level context checks.
 // Context is checked before and after the operation, NOT during parsing/navigation.
 // For large JSON documents, the operation may not respond to cancellation mid-parse.
-// This is the context-aware version of Get() that supports timeout deadlines.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ctx.Err() (e.g. context.DeadlineExceeded): the context is done before or
+//     after the operation
+//   - the errors of Get: ErrInvalidJSON, ErrPathNotFound
 //
 // Example:
 //
@@ -610,7 +658,7 @@ func GetWithContext(ctx context.Context, jsonStr, path string, cfg ...Config) (a
 //
 //	name := json.GetTyped[string](data, "user.name", "unknown")
 //	age := json.GetTyped[int](data, "user.age", 0)
-//	name := json.GetTyped[string](data, "user.name") // returns "" if not found
+//	fallback := json.GetTyped[string](data, "user.name") // "" when not found
 func GetTyped[T any](jsonStr, path string, defaultValue ...T) T {
 	return withTypedGetter(getTypedWithDefault[T], jsonStr, path, defaultValue...)
 }
@@ -683,7 +731,7 @@ func SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 // Set sets a value in JSON at the specified path.
 // Creates intermediate paths if Config.CreatePaths is true.
 // A root path ("", ".", or the JSON Pointer root "/") replaces the entire
-// document with value (GEN-001).
+// document with value.
 //
 // Returns:
 //   - On success: modified JSON string and nil error
@@ -693,7 +741,8 @@ func SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 //   - ErrInvalidJSON: jsonStr is not valid JSON
 //   - ErrInvalidPath: path syntax is invalid
 //   - ErrPathNotFound: path does not exist and CreatePaths is false
-//   - ErrTypeMismatch: cannot set value at path due to type conflict
+//   - a descriptive (non-sentinel) error when a type conflict prevents
+//     setting, e.g. setting a property on an array
 func Set(jsonStr, path string, value any, cfg ...Config) (string, error) {
 	return withProcessorStringResult(func(p *Processor) (string, error) {
 		return p.Set(jsonStr, path, value, cfg...)
@@ -716,6 +765,15 @@ func SetMultiple(jsonStr string, updates map[string]any, cfg ...Config) (string,
 // SetCreate sets a value in JSON at the specified path, creating intermediate paths as needed.
 // This is equivalent to calling Set with CreatePaths enabled.
 //
+// Errors:
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrInvalidPath: path syntax is invalid
+//   - a descriptive (non-sentinel) error when a type conflict prevents
+//     setting
+//
+// ErrPathNotFound does not occur here: missing paths are created. On failure
+// the original jsonStr is returned unmodified.
+//
 // Example:
 //
 //	result, err := json.SetCreate(data, "users[0].profile.name", "Alice")
@@ -727,6 +785,15 @@ func SetCreate(jsonStr, path string, value any, cfg ...Config) (string, error) {
 
 // SetMultipleCreate sets multiple values, creating intermediate paths as needed.
 // This is equivalent to calling SetMultiple with CreatePaths enabled.
+//
+// Errors:
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrInvalidPath: any path syntax is invalid
+//   - a descriptive (non-sentinel) error when a type conflict prevents
+//     setting
+//
+// ErrPathNotFound does not occur here: missing paths are created. On failure
+// the original jsonStr is returned unmodified.
 //
 // Example:
 //
@@ -752,6 +819,8 @@ func Delete(jsonStr, path string, cfg ...Config) (string, error) {
 // DeleteClean deletes a value from JSON and cleans up null values and empty arrays.
 // This is equivalent to calling Delete with CleanupNulls and CompactArrays enabled.
 //
+// Errors: see Delete.
+//
 // Example:
 //
 //	result, err := json.DeleteClean(data, "users[0].profile")
@@ -763,7 +832,7 @@ func DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 
 // Marshal returns the JSON encoding of v.
 // Signature-compatible with encoding/json.Marshal and byte-compatible for
-// typical values, with one deliberate difference (D-002 doc correction): the
+// typical values, with one deliberate difference: the
 // encoded output is capped at Config.MaxJSONSize (default 100MB) and returns
 // ErrSizeLimit instead of succeeding — stdlib has no such cap.
 //
@@ -787,7 +856,7 @@ func Marshal(value any, cfg ...Config) ([]byte, error) {
 // Unmarshal parses the JSON-encoded data and stores the result in v.
 // Signature-compatible with encoding/json.Unmarshal, but the no-config call
 // applies this library's default security hardening — deliberate differences
-// from the standard library (D-002 doc correction):
+// from the standard library:
 //   - input larger than Config.MaxJSONSize (default 100MB) → ErrSizeLimit
 //   - dangerous-pattern substrings in string values (e.g. "__proto__",
 //     "<script") → security violation; stdlib accepts them as plain data
@@ -813,13 +882,19 @@ func Unmarshal(data []byte, value any, cfg ...Config) error {
 }
 
 // MarshalIndent is like Marshal but applies indentation to format the output.
-// This function is 100% compatible with encoding/json.MarshalIndent: calling
-// it as json.MarshalIndent(v, prefix, indent) behaves identically to the
-// standard library.
+// Calling it as json.MarshalIndent(v, prefix, indent) behaves like the
+// standard library, with the same deliberate difference as Marshal: the
+// encoded output is capped at Config.MaxJSONSize (ErrSizeLimit).
 //
 // For additional configuration options, pass an optional Config. This mirrors
 // Processor.MarshalIndent. The prefix and indent arguments override the
 // corresponding Config fields.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - UnsupportedTypeError / UnsupportedValueError / MarshalerError: value cannot be encoded
+//   - ErrSizeLimit: encoded output exceeds MaxJSONSize
+//   - ErrDepthLimit: encoding exceeds the maximum nesting depth
 //
 // Example:
 //
@@ -835,11 +910,20 @@ func MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error) 
 }
 
 // Compact appends to dst the JSON-encoded src with insignificant space characters elided.
-// This function is 100% compatible with encoding/json.Compact.
-// Accepts optional Config to control compact behavior (e.g., number preservation).
+// Equivalent to encoding/json.Compact: a pure whitespace filter, so key order,
+// number literals, and existing escapes are preserved byte-for-byte. The
+// optional Config governs the validation gates (size/depth/pattern limits);
+// it does not alter the compacted output.
 //
 // This is the buffer form: json.Compact(dst, src) mirrors Processor.CompactBuffer.
 // For a string-in/string-out form, see CompactString, which mirrors Processor.Compact.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: src is not valid JSON
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: src fails the
+//     validation gates
+//   - any error returned while writing to dst
 //
 // Example:
 //
@@ -847,10 +931,8 @@ func MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error) 
 //	var buf bytes.Buffer
 //	err := json.Compact(&buf, []byte(`{"name": "Alice"}`))
 //
-//	// With configuration
-//	cfg := json.DefaultConfig()
-//	cfg.PreserveNumbers = true
-//	err = json.Compact(&buf, []byte(jsonStr), cfg)
+//	// With tightened validation gates (output unchanged)
+//	err = json.Compact(&buf, []byte(jsonStr), json.SecurityConfig())
 func Compact(dst *bytes.Buffer, src []byte, cfg ...Config) error {
 	return withProcessorError(func(p *Processor) error {
 		return p.CompactBuffer(dst, src, cfg...)
@@ -858,14 +940,16 @@ func Compact(dst *bytes.Buffer, src []byte, cfg ...Config) error {
 }
 
 // CompactString removes insignificant whitespace from a JSON string and returns
-// the compacted result. It is the package-level mirror of Processor.Compact
-// (json.CompactString(s, cfg) behaves like p.Compact(s, cfg) on a processor with
-// the matching configuration), symmetric with Prettify mirroring Processor.Prettify.
+// the compacted result. It is the string-in/string-out form:
+// json.CompactString(s) mirrors Processor.Compact, while the
+// encoding/json-compatible buffer form json.Compact(dst, src) mirrors
+// Processor.CompactBuffer.
 //
-// Note: this is distinct from Compact. Compact is the encoding/json-compatible
-// buffer form (json.Compact(dst, src) ↔ Processor.CompactBuffer); CompactString is
-// the string-in/string-out form (json.CompactString(s) ↔ Processor.Compact). The two
-// share a name with their Processor counterparts respectively, preserving the mirror.
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the
+//     validation gates
 //
 // Example:
 //
@@ -886,8 +970,18 @@ func CompactString(jsonStr string, cfg ...Config) (string, error) {
 }
 
 // Indent appends to dst an indented form of the JSON-encoded src.
-// This function is 100% compatible with encoding/json.Indent.
-// Accepts optional Config for controlling indentation behavior.
+// Equivalent to encoding/json.Indent: indentation comes solely from the
+// prefix and indent arguments, and values, key order, number literals, and
+// escapes are preserved byte-for-byte. The optional Config governs the
+// validation gates (size/depth/pattern limits), not the output layout.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: src is not valid JSON
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: src fails the
+//     validation gates (the re-indented output is not size-checked and can
+//     exceed the limit for inputs near it)
+//   - any error returned while writing to dst
 //
 // Example:
 //
@@ -900,8 +994,7 @@ func Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config)
 }
 
 // HTMLEscape appends to dst the JSON-encoded src with <, >, &, U+2028, and U+2029 characters escaped.
-// This function is 100% compatible with encoding/json.HTMLEscape.
-// Accepts optional Config for consistent API pattern.
+// Equivalent to encoding/json.HTMLEscape.
 //
 // Example:
 //
@@ -928,12 +1021,12 @@ func HTMLEscape(dst *bytes.Buffer, src []byte, cfg ...Config) {
 //	result, err := json.Encode(data)
 //
 //	// Pretty output
-//	result, err := json.Encode(data, json.PrettyConfig())
+//	result, err = json.Encode(data, json.PrettyConfig())
 //
 //	// Custom configuration
 //	cfg := json.DefaultConfig()
 //	cfg.SortKeys = true
-//	result, err := json.Encode(data, cfg)
+//	result, err = json.Encode(data, cfg)
 //
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
@@ -949,6 +1042,8 @@ func Encode(value any, cfg ...Config) (string, error) {
 // EncodePretty converts any Go value to pretty-printed JSON string.
 // This is the package-level equivalent of Processor.EncodePretty().
 //
+// Errors: see Encode.
+//
 // Example:
 //
 //	result, err := json.EncodePretty(data)
@@ -956,7 +1051,9 @@ func Encode(value any, cfg ...Config) (string, error) {
 //	// With custom configuration
 //	cfg := json.DefaultConfig()
 //	cfg.Indent = "    "
-//	result, err := json.EncodePretty(data, cfg)
+//	cfg.Pretty = true // EncodePretty does NOT force Pretty when a cfg is
+//	                  // supplied — set it explicitly.
+//	result, err = json.EncodePretty(data, cfg)
 func EncodePretty(value any, cfg ...Config) (string, error) {
 	return withProcessor(func(p *Processor) (string, error) {
 		return p.EncodePretty(value, cfg...)
@@ -965,10 +1062,9 @@ func EncodePretty(value any, cfg ...Config) (string, error) {
 
 // EncodeWithConfig converts any Go value to JSON string using the unified Config.
 //
-// Deprecated: EncodeWithConfig is functionally identical to Encode — the name
-// predates Encode accepting an optional trailing Config. Use Encode(value, cfg)
-// (or PrettyConfig()/SecurityConfig() presets). EncodeWithConfig will not be
-// removed within v1 (per D-005 the module stays on v1.x).
+// Deprecated: EncodeWithConfig is functionally identical to Encode; use
+// Encode(value, cfg) (or the PrettyConfig()/SecurityConfig() presets). It will
+// not be removed within v1.
 //
 // Errors: see Encode.
 func EncodeWithConfig(value any, cfg ...Config) (string, error) {
@@ -978,7 +1074,13 @@ func EncodeWithConfig(value any, cfg ...Config) (string, error) {
 }
 
 // Prettify formats JSON string with pretty indentation.
-// This is the recommended function for formatting JSON strings.
+// See CompactString for the inverse operation.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the
+//     validation gates
 //
 // Example:
 //
@@ -997,7 +1099,7 @@ func Prettify(jsonStr string, cfg ...Config) (string, error) {
 // Valid reports whether data is valid JSON.
 // Signature-compatible with encoding/json.Valid and returns a plain bool.
 //
-// NOTE (D-002 doc correction): the no-config call is NOT purely syntactic
+// NOTE: the no-config call is NOT purely syntactic
 // like the standard library — it routes through the default processor's
 // security validation, so input that is syntactically valid JSON can still
 // return false when it exceeds MaxJSONSize, contains invalid UTF-8, or
@@ -1020,24 +1122,26 @@ func Valid(data []byte, cfg ...Config) bool {
 	p := getDefaultProcessor()
 	if p == nil {
 		// Fallback: use simple validation when processor is unavailable
-		return isValidJSON(string(data))
+		return isValidJSON(internal.BytesToString(data)) // read-only view, no copy
 	}
 	if len(cfg) == 0 {
 		return p.ValidBytes(data)
 	}
 	// Config-aware path: forward to Processor.Valid and collapse error to false.
-	ok, err := p.Valid(string(data), cfg...)
+	// Zero-copy []byte→string view — the sibling no-cfg branch already
+	// validates bytes without a copy (ValidBytes), and Valid treats its string
+	// as read-only, so a MaxJSONSize input does not pay a full copy solely
+	// because a cfg is attached.
+	ok, err := p.Valid(internal.BytesToString(data), cfg...)
 	return err == nil && ok
 }
 
 // ValidWithConfig reports whether jsonStr is valid JSON, returning the parse
 // error when it is not.
 //
-// Note: the name predates Valid accepting an optional Config — both functions
-// now take cfg. The actual difference from Valid is the return type: Valid
-// collapses any error to a single bool (encoding/json drop-in), whereas
-// ValidWithConfig returns (bool, error) so callers can inspect why validation
-// failed. The cfg argument governs security limits and number handling in both.
+// Note: unlike Valid, ValidWithConfig returns (bool, error) so callers can
+// inspect why validation failed. Both take cfg; in both functions the cfg
+// governs security limits and number handling.
 //
 // Example:
 //
@@ -1052,15 +1156,29 @@ func ValidWithConfig(jsonStr string, cfg ...Config) (bool, error) {
 	})
 }
 
-// ValidateSchema validates JSON data against a schema
+// ValidateSchema validates JSON data against a schema.
+// Schema violations are reported as the returned []ValidationError slice;
+// the error return value is non-nil only for parse or setup failures.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrSizeLimit: jsonStr exceeds MaxJSONSize
+//   - JsonsError: schema is nil
 func ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) ([]ValidationError, error) {
 	return withProcessor(func(p *Processor) ([]ValidationError, error) {
 		return p.ValidateSchema(jsonStr, schema, cfg...)
 	})
 }
 
-// LoadFromFile loads JSON data from a file with optional configuration
-// Uses the default processor with support for Config such as security validation
+// LoadFromFile loads JSON data from a file with optional configuration.
+// Uses the default processor; the path is validated before reading.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrSecurityViolation: filePath fails file-path security checks
+//   - ErrSizeLimit: file exceeds MaxJSONSize
+//   - JsonsError: file system errors (wrapped)
 func LoadFromFile(filePath string, cfg ...Config) (string, error) {
 	return withProcessor(func(p *Processor) (string, error) {
 		return p.LoadFromFile(filePath, cfg...)
@@ -1069,6 +1187,12 @@ func LoadFromFile(filePath string, cfg ...Config) (string, error) {
 
 // LoadFromReader loads JSON data from an io.Reader with size limiting.
 // The reader is limited to MaxJSONSize to prevent excessive memory usage.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - JsonsError: reader is nil
+//   - ErrSizeLimit: content exceeds MaxJSONSize
+//   - JsonsError: read failures (wrapped)
 //
 // Example:
 //
@@ -1099,6 +1223,13 @@ func UnmarshalFromFile(filePath string, v any, cfg ...Config) error {
 
 // ProcessBatch processes multiple JSON operations in a single batch.
 // This is more efficient than processing each operation individually.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrSizeLimit: len(operations) exceeds Config.MaxBatchSize
+//
+// Per-operation failures are reported in the corresponding BatchResult.Error,
+// not in the returned error.
 func ProcessBatch(operations []BatchOperation, cfg ...Config) ([]BatchResult, error) {
 	return withProcessor(func(p *Processor) ([]BatchResult, error) {
 		return p.ProcessBatch(operations, cfg...)
@@ -1107,6 +1238,13 @@ func ProcessBatch(operations []BatchOperation, cfg ...Config) ([]BatchResult, er
 
 // WarmupCache pre-warms the cache for frequently accessed paths.
 // This can improve performance for subsequent operations on the same JSON.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - JsonsError: caching is disabled (Config.EnableCache is false)
+//
+// Per-path failures are recorded in WarmupResult.FailedPaths, not returned
+// as an error.
 func WarmupCache(jsonStr string, paths []string, cfg ...Config) (*WarmupResult, error) {
 	return withProcessor(func(p *Processor) (*WarmupResult, error) {
 		return p.WarmupCache(jsonStr, paths, cfg...)
@@ -1155,7 +1293,13 @@ func GetHealthStatus() HealthStatus {
 //
 //	// With configuration (uses config-cached processor)
 //	cfg := json.SecurityConfig()
-//	data, err := json.ParseAny(jsonStr, cfg)
+//	data, err = json.ParseAny(jsonStr, cfg)
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON for the target
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the
+//     validation gates
 func ParseAny(jsonStr string, cfg ...Config) (any, error) {
 	return withProcessor(func(p *Processor) (any, error) {
 		return p.ParseAny(jsonStr, cfg...)
@@ -1180,7 +1324,14 @@ func ParseAny(jsonStr string, cfg ...Config) (any, error) {
 //	// With configuration
 //	cfg := json.DefaultConfig()
 //	cfg.PreserveNumbers = true
-//	err := json.Parse(jsonStr, &data, cfg)
+//	err = json.Parse(jsonStr, &data, cfg)
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON, or does not match target
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the
+//     validation gates
+//   - JsonsError: target is nil (use ParseAny for an any result)
 func Parse(jsonStr string, target any, cfg ...Config) error {
 	return withProcessorError(func(p *Processor) error {
 		return p.Parse(jsonStr, target, cfg...)
@@ -1188,7 +1339,13 @@ func Parse(jsonStr string, target any, cfg ...Config) error {
 }
 
 // SaveToFile saves JSON data to a file with optional configuration.
-// This is the unified API that replaces SaveToFileWithOpts.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrSecurityViolation: filePath fails file-path security checks
+//   - the encoding errors of Encode: UnsupportedTypeError /
+//     UnsupportedValueError / MarshalerError, ErrSizeLimit, ErrDepthLimit
+//   - JsonsError: directory creation or file write failures (wrapped)
 //
 // Example:
 //
@@ -1197,7 +1354,7 @@ func Parse(jsonStr string, target any, cfg ...Config) error {
 //
 //	// With pretty printing
 //	cfg := json.PrettyConfig()
-//	err := json.SaveToFile("data.json", data, cfg)
+//	err = json.SaveToFile("data.json", data, cfg)
 func SaveToFile(filePath string, data any, cfg ...Config) error {
 	return withProcessorError(func(p *Processor) error {
 		return p.SaveToFile(filePath, data, cfg...)
@@ -1205,7 +1362,8 @@ func SaveToFile(filePath string, data any, cfg ...Config) error {
 }
 
 // MarshalToFile marshals data to JSON and writes to a file.
-// This is the unified API that replaces MarshalToFileWithOpts.
+//
+// Errors: see SaveToFile.
 //
 // Example:
 //
@@ -1217,7 +1375,13 @@ func MarshalToFile(filePath string, data any, cfg ...Config) error {
 }
 
 // SaveToWriter writes JSON data to an io.Writer.
-// This is the unified API that replaces SaveToWriterWithOpts.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - JsonsError: writer is nil
+//   - the encoding errors of Encode: UnsupportedTypeError /
+//     UnsupportedValueError / MarshalerError, ErrSizeLimit, ErrDepthLimit
+//   - JsonsError: write failures (wrapped)
 //
 // Example:
 //
@@ -1230,7 +1394,8 @@ func SaveToWriter(writer io.Writer, data any, cfg ...Config) error {
 }
 
 // EncodeBatch encodes multiple key-value pairs as a JSON object.
-// This is the unified API that replaces EncodeBatchWithOpts.
+//
+// Errors: see Encode.
 //
 // Example:
 //
@@ -1242,7 +1407,13 @@ func EncodeBatch(pairs map[string]any, cfg ...Config) (string, error) {
 }
 
 // EncodeFields encodes specific fields from a struct or map.
-// This is the unified API that replaces EncodeFieldsWithOpts.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: value cannot be parsed into an object
+//   - ErrTypeMismatch: value is not a JSON object, so its fields cannot be filtered
+//   - UnsupportedTypeError / UnsupportedValueError / MarshalerError: value cannot be encoded
+//   - ErrSizeLimit: encoded output exceeds MaxJSONSize
 //
 // Example:
 //
@@ -1254,7 +1425,8 @@ func EncodeFields(value any, fields []string, cfg ...Config) (string, error) {
 }
 
 // EncodeStream encodes multiple values as a JSON array.
-// This is the unified API that replaces EncodeStreamWithOpts.
+//
+// Errors: see Encode.
 //
 // Example:
 //
@@ -1265,23 +1437,108 @@ func EncodeStream(values any, cfg ...Config) (string, error) {
 	})
 }
 
+// =============================================================================
+// PreParse / CompiledPath - Unified API mirrors
+// =============================================================================
+
+// PreParse parses a JSON document once and returns a reusable ParsedJSON.
+// This is the package-level mirror of Processor.PreParse:
+// json.PreParse(s, cfg) behaves like p.PreParse(s, cfg) on the matching
+// processor. Repeated GetFromParsed calls on the result avoid re-parsing.
+//
+// Example:
+//
+//	parsed, err := json.PreParse(jsonStr)
+//	if err != nil {
+//	    // Handle error
+//	}
+//	v, err := json.GetFromParsed(parsed, "user.name")
+func PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
+	return withProcessor(func(p *Processor) (*ParsedJSON, error) {
+		return p.PreParse(jsonStr, cfg...)
+	})
+}
+
+// GetFromParsed retrieves a value from a pre-parsed document at the specified
+// path. This is the package-level mirror of Processor.GetFromParsed.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrPathNotFound: path does not exist in the parsed tree
+//   - JsonsError: parsed is nil
+//
+// CONTRACT: the parsed tree is shared with the processor's parse cache
+// and must not be mutated (see ParsedJSON.Data). The optional cfg is
+// validation-only (see the Processor method's note).
+func GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
+	return withProcessor(func(p *Processor) (any, error) {
+		return p.GetFromParsed(parsed, path, cfg...)
+	})
+}
+
+// SetFromParsed sets a value in a pre-parsed document at the specified path,
+// returning the updated ParsedJSON. This is the package-level mirror of
+// Processor.SetFromParsed.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidPath: path syntax is invalid
+//   - ErrPathNotFound: path does not exist and CreatePaths is false
+//   - a descriptive (non-sentinel) error when a type conflict prevents
+//     setting
+//   - JsonsError: parsed is nil
+func SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (*ParsedJSON, error) {
+	return withProcessor(func(p *Processor) (*ParsedJSON, error) {
+		return p.SetFromParsed(parsed, path, value, cfg...)
+	})
+}
+
+// CompilePath compiles a path string for reuse with GetCompiled.
+// This is the package-level mirror of Processor.CompilePath;
+// the compiled-path cache is process-global, so both layers share entries.
+// Call Release() on the result when done.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidPath: path syntax is invalid
+func CompilePath(path string) (*CompiledPath, error) {
+	return withProcessor(func(p *Processor) (*CompiledPath, error) {
+		return p.CompilePath(path)
+	})
+}
+
+// GetCompiled retrieves a value from JSON using a pre-compiled path.
+// This is the package-level mirror of Processor.GetCompiled.
+// Validation follows the processor's own configuration — the method takes no
+// per-call Config, so construct json.New(cfg) for Config-controlled validation.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: jsonStr is not valid JSON, or fails the validation
+//     gates (ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation)
+//   - ErrPathNotFound / ErrTypeMismatch: navigation fails on the compiled
+//     path
+//   - JsonsError: cp is nil
+func GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
+	return withProcessor(func(p *Processor) (any, error) {
+		return p.GetCompiled(jsonStr, cp)
+	})
+}
+
 // asyncCloseSem limits concurrent async close goroutines to prevent unbounded
 // goroutine growth when many stale processors are replaced simultaneously.
 var asyncCloseSem = make(chan struct{}, maxConcurrentCloses)
 
-// asyncCloseProcessor closes a processor asynchronously with bounded concurrency.
+// asyncCloseProcessor closes a processor asynchronously (in a detached
+// goroutine) with soft-bounded concurrency.
 //
-// Close() is internally bounded by waitForActiveOps(closeOperationTimeout), so a
-// synchronous call here cannot hang indefinitely. The previous design spawned a
-// second goroutine to run Close() and raced it against an inner time.After: when
-// the timeout fired, the outer goroutine released the semaphore and exited while
-// the inner Close() goroutine was orphaned with no one to join it — an unbounded
-// goroutine leak under cache-churn eviction (maybeEvictConfigCache calls this on
-// every pressure event). Collapsing to a single synchronous Close() removes the
-// leak and the redundant double-timeout.
+// Close() is internally bounded by waitForActiveOps(closeOperationTimeout), so
+// the goroutine cannot hang indefinitely. maybeEvictConfigCache calls this on
+// every pressure event; the goroutine performs exactly one Close() with no
+// nested timeout, and the semaphore is soft (see below).
 func asyncCloseProcessor(p *Processor) {
 	go func() {
-		// SAFETY (SEC-003): this goroutine runs library cleanup as a side effect of
+		// SAFETY: this goroutine runs library cleanup as a side effect of
 		// public cache-eviction calls; a panic in Close() must not crash the caller.
 		// Registered first so the semaphore-release defer still runs on panic (LIFO).
 		defer func() {
@@ -1396,17 +1653,22 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 // goroutine could retrieve a processor being closed. Closes asynchronously to avoid
 // blocking eviction on Close() timeout (5s). Any goroutine that retrieves a processor
 // between our delete and their new creation will get a fresh processor, which is safe.
-// GOROUTINE FIX: Uses buffered channel as semaphore to limit concurrent close goroutines
-// and prevent unbounded goroutine growth.
-// DETERMINISM FIX: Uses hash-based eviction order instead of random map iteration
-// to ensure consistent behavior across runs.
+// ACCEPTED RESIDUAL WINDOW: the fast path in getProcessorWithConfig
+// Loads a LIVE processor and returns it with no lease — a concurrent eviction
+// (needs ≥64 concurrent distinct configs) can asyncClose that exact processor
+// after the Load but before the caller's beginGovernedOp registers, producing
+// one spurious ErrProcessorClosed. Closing only waits for REGISTERED in-flight
+// ops, so no close-side ordering can cover this gap; a full fix needs reference
+// counting or generational eviction. Accepted under churn.
+// Eviction order is hash-based instead of random map iteration,
+// so behavior is consistent across runs.
 //
 // protect is the cache key the CALLER is about to return a processor for: it
 // is excluded from eviction candidates. Without this, the freshly stored key
 // ranked among all entries and, with the cache at its limit, had a
 // ~evictCount/limit chance of being evicted-and-closed by its own store —
 // handing the caller a processor that asyncCloseProcessor was concurrently
-// tearing down, producing spurious ErrProcessorClosed failures (D-002).
+// tearing down, producing spurious ErrProcessorClosed failures.
 func maybeEvictConfigCache(protect uint64) {
 	configProcessorCacheMu.Lock()
 

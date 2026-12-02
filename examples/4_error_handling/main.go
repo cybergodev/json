@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/cybergodev/json"
 )
@@ -86,28 +87,74 @@ func demonstrateErrorClassification() {
 	fmt.Println("\n2. Error Classification")
 	fmt.Println("-------------------------")
 
-	testCases := []struct {
+	// Build the table from REAL operation errors — not bare sentinels — so the
+	// classification shows exactly what callers see in production. Each entry
+	// triggers one failure mode and records which sentinel the library wraps.
+	good := `{"user": {"name": "Alice"}}`
+
+	type op struct {
 		name string
-		err  error
-	}{
-		{"Invalid JSON", json.ErrInvalidJSON},
-		{"Path not found", json.ErrPathNotFound},
-		{"Type mismatch", json.ErrTypeMismatch},
-		{"Security violation", json.ErrSecurityViolation},
-		{"Size limit", json.ErrSizeLimit},
+		run  func() error
+	}
+	ops := []op{
+		{"Invalid JSON", func() error {
+			_, err := json.Get(`{"broken":`, "user")
+			return err
+		}},
+		{"Path not found", func() error {
+			_, err := json.Get(good, "user.email")
+			return err
+		}},
+		{"Invalid path syntax", func() error {
+			_, err := json.Get(good, "user[")
+			return err
+		}},
+		{"Type mismatch", func() error {
+			// EncodeFields requires an object; a scalar surfaces as ErrTypeMismatch.
+			_, err := json.EncodeFields(42, []string{"name"})
+			return err
+		}},
+		{"Size limit", func() error {
+			tight := json.DefaultConfig()
+			tight.MaxJSONSize = 16
+			_, err := json.Get(good, "user.name", tight)
+			return err
+		}},
+		{"Depth limit", func() error {
+			deep := strings.Repeat(`{"a":`, 40) + "1" + strings.Repeat(`}`, 40)
+			tight := json.DefaultConfig()
+			tight.MaxNestingDepthSecurity = 10
+			_, err := json.Get(deep, "a", tight)
+			return err
+		}},
+		{"Security violation", func() error {
+			pat := json.DefaultConfig()
+			pat.AddDangerousPattern(json.DangerousPattern{
+				Pattern: "eval(",
+				Name:    "JavaScript eval injection",
+				Level:   json.PatternLevelCritical,
+			})
+			_, err := json.Get(`{"code": "eval(alert(1))"}`, "code", pat)
+			return err
+		}},
 	}
 
 	fmt.Println("   Error classification results:")
-	for _, tc := range testCases {
-		isSecurity := errors.Is(tc.err, json.ErrSecurityViolation)
-		isUser := errors.Is(tc.err, json.ErrInvalidJSON) || errors.Is(tc.err, json.ErrPathNotFound) ||
-			errors.Is(tc.err, json.ErrTypeMismatch) || errors.Is(tc.err, json.ErrInvalidPath) ||
-			errors.Is(tc.err, json.ErrUnsupportedPath)
+	for _, o := range ops {
+		err := o.run()
+		if err == nil {
+			fmt.Printf("   [%s]\n     (no error — probe input needs updating)\n", o.name)
+			continue
+		}
+
+		isSecurity := errors.Is(err, json.ErrSecurityViolation)
+		isUser := errors.Is(err, json.ErrInvalidJSON) || errors.Is(err, json.ErrPathNotFound) ||
+			errors.Is(err, json.ErrTypeMismatch) || errors.Is(err, json.ErrInvalidPath)
 		// Retryable: the caller can raise a Config limit (MaxJSONSize /
 		// MaxNestingDepthSecurity) and retry the same input successfully.
-		isRetryable := errors.Is(tc.err, json.ErrSizeLimit) || errors.Is(tc.err, json.ErrDepthLimit)
+		isRetryable := errors.Is(err, json.ErrSizeLimit) || errors.Is(err, json.ErrDepthLimit)
 
-		fmt.Printf("   [%s]\n", tc.name)
+		fmt.Printf("   [%s] %v\n", o.name, json.SafeError(err))
 		fmt.Printf("     Security-related: %t\n", isSecurity)
 		fmt.Printf("     User error: %t\n", isUser)
 		fmt.Printf("     Retryable: %t\n", isRetryable)

@@ -206,6 +206,48 @@ func TestHashBytesFNV1a(t *testing.T) {
 	}
 }
 
+// TestHashBytesFNV1a_StringBytesParity pins the AD-002 M6 invariant:
+// HashBytesFNV1a and HashStringFNV1a must agree byte-for-byte at every
+// length — the fast path (<16) and the 8-byte batch loop (>=16) included —
+// because both feed the same shard selection for one intern table.
+func TestHashBytesFNV1a_StringBytesParity(t *testing.T) {
+	base := []byte("parity-check-across-the-16-byte-boundary!!")
+	for n := 0; n <= len(base); n++ {
+		b := base[:n]
+		want := HashStringFNV1a(string(b))
+		if got := HashBytesFNV1a(b); got != want {
+			t.Errorf("length %d: HashBytesFNV1a = %#x, HashStringFNV1a = %#x (must match)", n, got, want)
+		}
+	}
+}
+
+// TestHashBytesFNV1a_LengthClasses groups the inputs by the branch they
+// exercise (small fast path, one full 8-byte word, batch loop plus remainder)
+// and asserts distinct inputs stay distinct across the branch boundary.
+func TestHashBytesFNV1a_LengthClasses(t *testing.T) {
+	cases := []struct {
+		name string
+		b    []byte
+	}{
+		{"empty", []byte{}},
+		{"single byte", []byte{0x41}},
+		{"binary data", []byte{0x00, 0x01, 0x02, 0xFF, 0xFE}},
+		{"fifteen bytes", []byte("0123456789abcde")},
+		{"sixteen bytes", []byte("0123456789abcdef")},
+		{"seventeen bytes", []byte("0123456789abcdefg")},
+		{"one full word", []byte("12345678")},
+		{"word plus remainder", []byte("123456789")},
+	}
+	seen := make(map[uint64]string, len(cases))
+	for _, tt := range cases {
+		h := HashBytesFNV1a(tt.b)
+		if other, dup := seen[h]; dup {
+			t.Errorf("hash collision between %q and %q (%#x)", tt.name, other, h)
+		}
+		seen[h] = tt.name
+	}
+}
+
 // Benchmark tests
 func BenchmarkHashUint64(b *testing.B) {
 	h := FNVOffsetBasis

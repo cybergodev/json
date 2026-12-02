@@ -21,41 +21,18 @@ func init() {
 // Byte-level, like encoding/json.HTMLEscape: ranging over the string would
 // decode invalid UTF-8 bytes to U+FFFD and re-encode them as EF BF BD,
 // silently rewriting bytes that are not part of any escape rule.
+// Delegates to HTMLEscapeBytesTo over a zero-copy view — the escape loop only
+// READS the slice, per StringToBytes' contract — so the byte-level semantics
+// live in exactly one implementation.
 func HTMLEscapeTo(dst *bytes.Buffer, s string) {
-	n := len(s)
-	for i := 0; i < n; i++ {
-		c := s[i]
-		switch c {
-		case '<':
-			dst.WriteString("\\u003c")
-		case '>':
-			dst.WriteString("\\u003e")
-		case '&':
-			dst.WriteString("\\u0026")
-		case 0xE2:
-			// U+2028 (E2 80 A8) / U+2029 (E2 80 A9)
-			if i+2 < n && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9) {
-				if s[i+2] == 0xA8 {
-					dst.WriteString("\\u2028")
-				} else {
-					dst.WriteString("\\u2029")
-				}
-				i += 2
-				continue
-			}
-			dst.WriteByte(c)
-		default:
-			dst.WriteByte(c)
-		}
-	}
+	HTMLEscapeBytesTo(dst, StringToBytes(s))
 }
 
 // HTMLEscapeBytesTo writes HTML-escaped data to the destination buffer.
-// It is the []byte-input counterpart of HTMLEscapeTo (same byte-level
-// semantics, see that function's comment) for callers that already hold
-// encoder output as bytes: the JSONL batch encoder appends per-item encodings
-// straight into the shared output buffer, with no intermediate string or
-// pooled-slice copy (P-001).
+// It is the byte-level implementation behind both entry points (string
+// callers go through HTMLEscapeTo): the JSONL batch encoder appends per-item
+// encodings straight into the shared output buffer, with no intermediate
+// string or pooled-slice copy.
 func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 	n := len(data)
 	for i := 0; i < n; i++ {
@@ -121,24 +98,23 @@ var htmlEscapeBytesPool = sync.Pool{
 }
 
 // HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result.
-// PERFORMANCE: Works directly on byte slices to avoid string conversion.
-// This is the most efficient path for encoder output.
+// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as
+// \u00XX. PERFORMANCE: works directly on byte slices to avoid string
+// conversion.
+//
+// CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call
+// on clean data. Without a pre-check, clean data still produces correct
+// (content-equal) output, just through a wasted copy.
+// The result is always a freshly allocated buffer (or the input itself when
+// empty), so it is always safe to pass to PutHTMLEscapeBytes.
 func HTMLEscapeBytes(data []byte) []byte {
 	n := len(data)
 	if n == 0 {
 		return data
 	}
 
-	// Fast path: no escapable bytes — return the input unchanged.
-	// NOTE: the returned slice aliases the caller's memory on this path, so it
-	// must NOT be passed to PutHTMLEscapeBytes (which pools the backing array).
-	// Production callers pre-check NeedsHTMLEscapeBytes and never reach here.
-	if !NeedsHTMLEscapeBytes(data) {
-		return data
-	}
-
-	// Slow path: perform escaping
-	// Estimate: worst case each char becomes 6 chars (\u003c)
+	// Perform escaping
+	// Estimate: worst case each char becomes 6 chars (<)
 	result := htmlEscapeBytesPool.Get().(*[]byte)
 	*result = (*result)[:0]
 	if cap(*result) < n*2 {
@@ -189,13 +165,15 @@ func HTMLEscapeBytes(data []byte) []byte {
 // PutHTMLEscapeBytes returns a byte slice obtained from HTMLEscapeBytes to the pool.
 // Call this after using the result if you don't need it anymore.
 //
-// CONTRACT: only pass slices that HTMLEscapeBytes actually allocated — i.e.
-// results of calls whose input contained escapable bytes (checked via
-// NeedsHTMLEscapeBytes). HTMLEscapeBytes returns its INPUT unchanged on the
-// no-escape fast path; pooling that slice would insert caller-owned memory
-// into the pool and the next escape would write into it (data corruption).
+// CONTRACT: pass only slices HTMLEscapeBytes returned. Every non-empty
+// result is a freshly allocated buffer and safe to pool; do not pass
+// caller-owned slices that never went through HTMLEscapeBytes.
 func PutHTMLEscapeBytes(b []byte) {
-	if cap(b) <= MaxPoolBufferSize/4 && cap(b) > 0 {
+	// len == 0 rejects the empty-input alias — HTMLEscapeBytes returns the
+	// caller's own slice for empty input, and pooling it would let a later
+	// escape on another goroutine write into caller-owned memory. Every
+	// non-empty result has len > 0, so correct callers are unaffected.
+	if len(b) > 0 && cap(b) <= MaxPoolBufferSize/4 {
 		// Only pool reasonably sized buffers
 		htmlEscapeBytesPool.Put(&b)
 	}

@@ -25,7 +25,11 @@ type HealthCheckerConfig struct {
 	MaxErrorRatePercent float64
 }
 
-// NewHealthChecker creates a new health checker with optional custom thresholds
+// NewHealthChecker creates a new health checker with optional custom thresholds.
+// Invalid thresholds are silently replaced by the defaults — MaxMemoryBytes
+// <= 0 falls back to defaultMaxMemoryBytes, and MaxErrorRatePercent outside
+// (0, 100] falls back to defaultMaxErrorRatePercent. The caller cannot
+// distinguish "configured" from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
 	maxMemory := uint64(defaultMaxMemoryBytes)
 	maxErrorRate := defaultMaxErrorRatePercent
@@ -48,10 +52,18 @@ func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *H
 
 // CheckHealth performs health checks and returns overall status
 func (hc *HealthChecker) CheckHealth() HealthStatus {
+	// One shared snapshot: all three checks read the same GetMetrics result
+	// and cannot disagree within a single verdict. Each independent snapshot
+	// would allocate a fresh errorsByType map + copy a full runtime.MemStats.
+	var snapshot Metrics
+	if hc.metrics != nil {
+		snapshot = hc.metrics.GetMetrics()
+	}
+
 	checks := map[string]CheckResult{
-		"metrics":    hc.checkMetrics(),
-		"memory":     hc.checkMemoryUsage(),
-		"error_rate": hc.checkErrorRates(),
+		"metrics":    hc.checkMetrics(snapshot),
+		"memory":     hc.checkMemoryUsage(snapshot),
+		"error_rate": hc.checkErrorRates(snapshot),
 	}
 
 	// Calculate overall health
@@ -71,7 +83,7 @@ func (hc *HealthChecker) CheckHealth() HealthStatus {
 }
 
 // checkMetrics verifies metrics collection is working
-func (hc *HealthChecker) checkMetrics() CheckResult {
+func (hc *HealthChecker) checkMetrics(snapshot Metrics) CheckResult {
 	if hc.metrics == nil {
 		return CheckResult{
 			Healthy: false,
@@ -79,8 +91,7 @@ func (hc *HealthChecker) checkMetrics() CheckResult {
 		}
 	}
 
-	metrics := hc.metrics.GetMetrics()
-	if metrics.TotalOperations < 0 {
+	if snapshot.TotalOperations < 0 {
 		return CheckResult{
 			Healthy: false,
 			Message: "Invalid metrics data detected",
@@ -89,17 +100,17 @@ func (hc *HealthChecker) checkMetrics() CheckResult {
 
 	return CheckResult{
 		Healthy: true,
-		Message: fmt.Sprintf("Metrics healthy: %d operations processed", metrics.TotalOperations),
+		Message: fmt.Sprintf("Metrics healthy: %d operations processed", snapshot.TotalOperations),
 	}
 }
 
 // checkMemoryUsage checks if memory usage is within acceptable limits
-func (hc *HealthChecker) checkMemoryUsage() CheckResult {
+func (hc *HealthChecker) checkMemoryUsage(snapshot Metrics) CheckResult {
 	// Use cached memory stats from MetricsCollector to avoid STW pause.
 	// Stats are refreshed lazily at most once every 5 seconds.
 	var alloc uint64
 	if hc.metrics != nil {
-		alloc = hc.metrics.GetMetrics().RuntimeMemStats.Alloc
+		alloc = snapshot.RuntimeMemStats.Alloc
 	}
 	if alloc == 0 {
 		// Fallback: direct read when no metrics collector is available, or
@@ -129,7 +140,7 @@ func (hc *HealthChecker) checkMemoryUsage() CheckResult {
 }
 
 // checkErrorRates checks if error rates are within acceptable limits
-func (hc *HealthChecker) checkErrorRates() CheckResult {
+func (hc *HealthChecker) checkErrorRates(snapshot Metrics) CheckResult {
 	if hc.metrics == nil {
 		return CheckResult{
 			Healthy: false,
@@ -137,9 +148,8 @@ func (hc *HealthChecker) checkErrorRates() CheckResult {
 		}
 	}
 
-	metrics := hc.metrics.GetMetrics()
-	total := metrics.TotalOperations
-	failed := metrics.FailedOps
+	total := snapshot.TotalOperations
+	failed := snapshot.FailedOps
 
 	if total == 0 {
 		return CheckResult{
@@ -178,8 +188,8 @@ type CheckResult struct {
 
 // GetSummary returns a formatted summary of the health status
 //
-// NOTE (D-002/R8 M5): no production caller — the root package converts
-// internal.HealthStatus to its own type; retained for tests/future use.
+// Currently test-only: the root package converts internal.HealthStatus to
+// its own type.
 func (hs *HealthStatus) GetSummary() string {
 	status := "HEALTHY"
 	if !hs.Healthy {
@@ -214,7 +224,7 @@ func (hs *HealthStatus) GetSummary() string {
 
 // GetFailedChecks returns a list of failed health check names
 //
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
+// Currently test-only.
 func (hs *HealthStatus) GetFailedChecks() []string {
 	var failed []string
 	for name, result := range hs.Checks {

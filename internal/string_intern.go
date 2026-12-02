@@ -9,12 +9,11 @@ import (
 // STRING INTERNING
 // Reduces memory allocations for frequently used strings (JSON keys, paths)
 // PERFORMANCE: Significant memory reduction for JSON with repeated keys
-// SECURITY: Fixed memory exhaustion issues with proactive eviction
+// SECURITY: proactive eviction bounds memory.
 //
-// STATUS (D-002/R8 M5): this module is currently NOT wired into any production
-// path — no parser or encoder calls Intern/InternBytes (iterator.go
-// deliberately skips interning for its transient keys, see initKeysOnce). It
-// is retained, with its tests, for potential future use; treat it as
+// STATUS: this module is currently NOT wired into any production path — no
+// parser or encoder calls Intern/InternBytes (iterator.go deliberately skips
+// interning for its transient keys, see initKeysOnce). Treat it as
 // test-covered but dormant until a caller is added.
 // ============================================================================
 
@@ -61,10 +60,14 @@ func NewStringIntern(maxSize int64) *StringIntern {
 }
 
 // Intern returns an interned version of the string
-// If the string is already interned, returns the existing copy
-// Otherwise, stores and returns a copy of the string
-// SECURITY: Fixed race condition and memory exhaustion with proactive eviction at 80%
-// PERFORMANCE: Uses pooled buffers for string copying
+// If the string is already interned, returns the existing entry.
+// The stored value is the CALLER's string, not a copy — every internable
+// length (<=256) is far below maxStringCopyThreshold, so the copyString path
+// is unreachable from here and the intern table pins the caller's backing
+// storage. This is safe for normal Go strings (immutable); a string carved
+// from a reused/pooled buffer would alias that buffer's lifetime. Contrast
+// KeyIntern.Intern, which always copies.
+// SECURITY: proactive eviction at 80% bounds memory.
 func (si *StringIntern) Intern(s string) string {
 	if len(s) == 0 {
 		return ""
@@ -94,7 +97,7 @@ func (si *StringIntern) Intern(s string) string {
 		return interned
 	}
 
-	// SECURITY FIX: Proactive eviction at 80% to prevent sudden memory spikes
+	// SECURITY: proactive eviction at 80% prevents sudden memory spikes.
 	// This gives more headroom before hitting the hard limit
 	highWatermark := int64(float64(si.maxSize) * 0.8)
 	for si.size+int64(len(s)) > highWatermark {
@@ -106,7 +109,7 @@ func (si *StringIntern) Intern(s string) string {
 		atomic.AddInt64(&si.evictions, 1)
 	}
 
-	// PERFORMANCE: Use pooled buffer for string copying
+	// PERFORMANCE: direct allocation (see Intern comment — no pool by design)
 	copied := copyString(s)
 	si.strings[copied] = copied
 	si.size += int64(len(s))
@@ -207,8 +210,8 @@ func (si *StringIntern) Clear() {
 
 // ============================================================================
 // KEY INTERN - Specialized for JSON keys
-// PERFORMANCE: Increased shards to 64, added hot key cache with sync.Map
-// SECURITY FIX: Added memory-based eviction and size limit for hot key cache
+// PERFORMANCE: 64 shards plus a sync.Map-backed hot-key cache.
+// SECURITY: memory-based eviction bounds shards; the hot key cache has a size limit.
 // ============================================================================
 
 // maxShardSize is the maximum size per shard before eviction (256KB)
@@ -229,10 +232,11 @@ type KeyIntern struct {
 }
 
 type keyInternShard struct {
-	mu        sync.RWMutex
-	strings   map[string]string
-	size      int64 // Track memory usage for eviction
-	evictions int64 // SECURITY: Track eviction count for monitoring
+	mu      sync.RWMutex
+	strings map[string]string
+	size    int64 // Track memory usage for eviction
+	// No evictions counter here: nothing reads one (unlike
+	// StringIntern.evictions, which GetStats exposes).
 }
 
 // GlobalKeyIntern is the global key interner
@@ -240,7 +244,7 @@ var GlobalKeyIntern = NewKeyIntern()
 
 // NewKeyIntern creates a new sharded key interner with 64 shards
 func NewKeyIntern() *KeyIntern {
-	const shardCount = 64 // Increased from 16 for better concurrency
+	const shardCount = 64
 	shards := make([]*keyInternShard, shardCount)
 	for i := range shards {
 		shards[i] = &keyInternShard{
@@ -255,7 +259,7 @@ func NewKeyIntern() *KeyIntern {
 
 // Intern returns an interned version of the key
 // PERFORMANCE: First checks hot key cache (lock-free), then falls back to sharded lookup
-// SECURITY FIX: Added memory-based eviction and hot key cache size limit
+// SECURITY: memory-based eviction bounds each shard; the hot key cache has a size limit.
 func (ki *KeyIntern) Intern(key string) string {
 	if len(key) == 0 {
 		return ""
@@ -294,14 +298,14 @@ func (ki *KeyIntern) Intern(key string) string {
 		return interned
 	}
 
-	// SECURITY FIX: Check if we need to evict before adding
+	// SECURITY: check whether eviction is needed before adding.
 	// Use 80% watermark for proactive eviction (256KB * 80% = 204.8KB)
 	const highWatermark = (maxShardSize * 80) / 100
 	if shard.size+int64(len(key)) > highWatermark {
 		ki.evictShardLocked(shard)
 	}
 
-	// SECURITY FIX: Use safe string copy instead of unsafe
+	// SECURITY: store an owned copy of the key, independent of the caller's buffer.
 	copied := string([]byte(key))
 	shard.strings[copied] = copied
 	shard.size += int64(len(copied))
@@ -313,6 +317,16 @@ func (ki *KeyIntern) Intern(key string) string {
 
 // promoteToHotCache adds a key to the hot cache with size limiting
 // SECURITY: Prevents unbounded growth of the hot key cache
+//
+// ORDERING NOTE: called from Intern's shard-write critical section, so a
+// triggered trimHotCache sweep (~maxHotKeys/4 sync.Map ops) runs under
+// shard.mu and briefly stalls concurrent Interns on that shard. Moving the
+// promotion outside the lock is NOT free: a delayed promotion re-adding a
+// key that evictShardLocked already cleared (hot-first-then-shard order)
+// would reintroduce exactly the hot-serves-evicted window that eviction
+// order exists to prevent. If this module is ever wired into a production
+// path, split promotion into the lock-free LoadOrStore (safe under the
+// lock) and a post-unlock trim.
 func (ki *KeyIntern) promoteToHotCache(key, interned string) {
 	// Use LoadOrStore for atomic check-and-set to prevent counter overcounting
 	if _, loaded := ki.hotKeys.LoadOrStore(key, interned); loaded {
@@ -344,8 +358,14 @@ func (ki *KeyIntern) trimHotCache() {
 		if deleted >= int64(toDelete) {
 			return false
 		}
-		ki.hotKeys.Delete(key)
-		deleted++
+		// Count only keys this sweep actually removed. A plain Delete is a
+		// no-op when evictShardLocked's LoadAndDelete won the same key
+		// concurrently (and already decremented for it); counting it anyway
+		// would double-decrement hotKeyCount and permanently shrink the
+		// maxHotKeys bound.
+		if _, existed := ki.hotKeys.LoadAndDelete(key); existed {
+			deleted++
+		}
 		return true
 	})
 
@@ -368,7 +388,7 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 	target := len(shard.strings) / 2
 	target = max(target, 1)
 
-	// SECURITY FIX: Collect keys to delete first
+	// SECURITY: collect keys to delete first, before any deletion.
 	keysToDelete := make([]string, 0, target)
 	count := 0
 	for k := range shard.strings {
@@ -379,15 +399,28 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 		count++
 	}
 
-	// SECURITY FIX: Delete from hot key cache FIRST, then from shard
-	// This prevents a race where a lookup finds the key in hot cache
-	// but the shard no longer has it, causing inconsistent behavior.
+	// SECURITY: delete from the hot key cache FIRST, then from the shard —
+	// deleting in the other order lets a lookup find the key in hot cache
+	// after the shard already dropped it, causing inconsistent behavior.
 	// The correct order is:
 	// 1. Remove from hot cache (fast path lookup will fail)
 	// 2. Remove from shard (slow path lookup will also fail)
-	// sync.Map.Delete is safe for concurrent use
+	// sync.Map.Delete is safe for concurrent use.
+	// Also decrement hotKeyCount for entries that WERE hot; otherwise the
+	// counter drifts monotonically upward on every shard eviction,
+	// permanently shrinking the maxHotKeys bound until every promotion runs a
+	// full trimHotCache sweep that deletes almost nothing.
+	hotDeleted := int64(0)
 	for _, k := range keysToDelete {
-		ki.hotKeys.Delete(k)
+		if _, wasHot := ki.hotKeys.LoadAndDelete(k); wasHot {
+			hotDeleted++
+		}
+	}
+	if hotDeleted > 0 {
+		newCount := atomic.AddInt64(&ki.hotKeyCount, -hotDeleted)
+		if newCount < 0 {
+			atomic.StoreInt64(&ki.hotKeyCount, 0)
+		}
 	}
 
 	// Now delete from shard
@@ -396,7 +429,6 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 		delete(shard.strings, k)
 	}
 
-	shard.evictions += int64(count)
 	return count > 0
 }
 
@@ -404,9 +436,9 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 //
 // SECURITY: The returned string NEVER references the caller's byte buffer.
 // On a cache hit we return the canonical interned copy; on a miss we convert
-// the bytes to an owned string once and intern that copy. This preserves the
-// original safe-conversion guarantee (no aliasing of pooled buffers) while
-// removing the per-call string(b) allocation on the hot cache-hit path.
+// the bytes to an owned string once and intern that copy. This keeps the
+// safe-conversion guarantee (no aliasing of pooled buffers) and avoids a
+// per-call string(b) allocation on the hot cache-hit path.
 //
 // PERFORMANCE: The cache-hit path is allocation-free. Go's compiler treats a
 // map index of the form m[string(byteSlice)] specially and avoids materializing

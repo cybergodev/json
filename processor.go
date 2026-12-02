@@ -26,7 +26,6 @@ type Processor struct {
 	activeOps            int64 // atomic: in-flight op count, lets Close() drain gracefully
 	cleanupOnce          sync.Once
 	deferredTeardownOnce sync.Once // one-shot post-CloseTimedOut resource release
-	resources            *processorResources
 	metrics              *processorMetrics
 	logger               atomic.Value // *slog.Logger - thread-safe logger storage
 	securityValidator    *securityValidator
@@ -38,7 +37,7 @@ type Processor struct {
 	// hasHooks is a lock-free fast-path gate for snapshotHooks: when false (the
 	// overwhelmingly common case — a processor with no hooks registered), the
 	// per-operation snapshotHooks call returns nil without touching hooksMu.
-	// Profiling (P-001) showed that acquiring hooksMu on every Get/Set/Delete
+	// Profiling showed that acquiring hooksMu on every Get/Set/Delete
 	// dominated CPU under concurrent load (~50% on BenchmarkConcurrent_Get),
 	// even though the mutex protected nothing in the no-hook case. AddHook/Close
 	// update this flag under hooksMu, so any reader that observes true also
@@ -48,18 +47,12 @@ type Processor struct {
 	processorID string
 }
 
-type processorResources struct {
-	lastPoolReset   int64
-	lastMemoryCheck int64
-	memoryPressure  int32
-}
-
 type processorMetrics struct {
 	operationCount    int64
 	errorCount        int64
 	lastOperationTime int64
 	// operationWindow is the ops-per-second rate cap from
-	// Config.MaxOperationsPerSecond (D-002/R8 M3 wiring); 0 = disabled.
+	// Config.MaxOperationsPerSecond; 0 = disabled.
 	operationWindow int64
 	// concurrencyLimit/concurrentOps form an atomic counting semaphore that
 	// caps in-flight operations at MaxConcurrency. Replacing the previous
@@ -92,10 +85,10 @@ type processorMetrics struct {
 //	cfg := json.DefaultConfig()
 //	cfg.CreatePaths = true
 //	cfg.EnableCache = true
-//	processor, err := json.New(cfg)
+//	processor, err = json.New(cfg)
 //
 //	// Using preset configuration
-//	processor, err := json.New(json.SecurityConfig())
+//	processor, err = json.New(json.SecurityConfig())
 func New(cfg ...Config) (*Processor, error) {
 	var config Config
 	if len(cfg) > 0 {
@@ -123,13 +116,8 @@ func New(cfg ...Config) (*Processor, error) {
 			config.MaxObjectKeys,
 			config.MaxArrayElements,
 		),
-		resources: &processorResources{
-			lastPoolReset:   0,
-			lastMemoryCheck: 0,
-			memoryPressure:  0,
-		},
 		metrics: &processorMetrics{
-			operationWindow:  int64(config.MaxOperationsPerSecond), // 0 = disabled (D-002/R8 M3)
+			operationWindow:  int64(config.MaxOperationsPerSecond), // 0 = disabled
 			concurrencyLimit: int64(config.MaxConcurrency),
 			enabled:          config.EnableMetrics,
 		},
@@ -164,8 +152,9 @@ func New(cfg ...Config) (*Processor, error) {
 	return p, nil
 }
 
-// configPool pools Config objects to reduce allocations in hot paths
-// PERFORMANCE: Reduces ~6GB allocations from prepareOptions calls
+// configPool reuses Config objects across prepareOptions/releaseConfig
+// cycles; releaseConfig must clear every reference field before Put so a
+// pooled Config never leaks prior-call data.
 var configPool = sync.Pool{
 	New: func() any {
 		return new(Config)
@@ -239,13 +228,24 @@ func (p *Processor) mergeOptionsWithOverride(opts []Config, override func(*Confi
 	return result
 }
 
+// resolveBoolOption applies the field-resolution rule to a boolean
+// config switch: a per-call Config REPLACES the setting; with no cfg the
+// processor's baked value applies. Every boolean option read must go
+// through this helper.
+func resolveBoolOption(hasCfg bool, perCall, baked bool) bool {
+	if hasCfg {
+		return perCall
+	}
+	return baked
+}
+
 // acquireSemaphore reserves a concurrency slot. Returns nil on success.
 // Returns ErrConcurrencyLimit when MaxConcurrency concurrent operations are running.
 //
 // PERFORMANCE: implemented as an atomic counter rather than a buffered channel.
 // The channel's internal lock contended heavily under parallel load; atomics
-// avoid it. This is a non-blocking (soft) limit — identical semantics to the
-// previous select-with-default: reject immediately when at capacity.
+// avoid it. This is a non-blocking (soft) limit: reject immediately when at
+// capacity.
 func (p *Processor) acquireSemaphore() error {
 	if p == nil || p.metrics == nil {
 		return nil
@@ -303,11 +303,11 @@ func (p *Processor) beginGovernedOp() error {
 	atomic.AddInt64(&p.activeOps, 1)
 	// Re-check after incrementing: back out if Close() has begun in the window.
 	if err := p.checkClosed(); err != nil {
-		atomic.AddInt64(&p.activeOps, -1)
+		p.abandonGovernedOp()
 		return err
 	}
 	if err := p.acquireSemaphore(); err != nil {
-		atomic.AddInt64(&p.activeOps, -1)
+		p.abandonGovernedOp()
 		return err
 	}
 	return nil
@@ -317,13 +317,26 @@ func (p *Processor) beginGovernedOp() error {
 // acquired by beginGovernedOp. Kept small so it inlines and the defer in
 // callers stays open-coded (allocation-free).
 //
-// D-002: when a Close() timed out waiting for this op (state CloseTimedOut)
+// When a Close() timed out waiting for this op (state CloseTimedOut)
 // and this is the LAST in-flight op, run the deferred resource teardown that
-// Close had to skip — previously the processor's cache/validator goroutines
-// stayed alive until process exit. The state check runs only after the
+// Close had to skip. The state check runs only after the
 // decrement reaches zero, so the common path pays one atomic load.
 func (p *Processor) endGovernedOp() {
 	p.releaseSemaphore()
+	if atomic.AddInt64(&p.activeOps, -1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
+		p.finishDeferredTeardown()
+	}
+}
+
+// abandonGovernedOp backs out an in-flight-op registration that failed inside
+// beginGovernedOp before reaching its defer endGovernedOp point. The teardown
+// tail mirrors endGovernedOp: a bare -1 here could strand the LAST
+// phantom count while state is already CloseTimedOut — Close's single
+// post-timeout recheck would then never observe the zero crossing, and
+// releaseProcessorResources (cache cleanup goroutine, validation cache) would
+// stay alive until process exit. deferredTeardownOnce keeps the extra trigger
+// idempotent.
+func (p *Processor) abandonGovernedOp() {
 	if atomic.AddInt64(&p.activeOps, -1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
 		p.finishDeferredTeardown()
 	}
@@ -334,8 +347,8 @@ func (p *Processor) endGovernedOp() {
 // beginGovernedOp), prepares and validates options, then validates input and
 // path via the shared helper (handles SkipValidation).
 //
-// On success it returns the prepared options and the document's FNV-1a hash
-// when the result cache is enabled (P-003: computed ONCE here, shared with
+// On success it returns the prepared options and the document's identity hash
+// when the result cache is enabled (computed ONCE here, shared with
 // the validation prehash — validation skips its internal full-document scan —
 // and reused by the mutation callers for cache invalidation instead of
 // re-hashing there). The hash is 0 when EnableCache is off; callers must not
@@ -356,8 +369,8 @@ func (p *Processor) prepareOperation(jsonStr, path string, cfg ...Config) (*Conf
 		return nil, 0, err
 	}
 
-	// P-003: hash the document once when the result cache is enabled and feed
-	// it to validation (mirrors Get's P-001 pattern). The mutation callers
+	// Hash the document once when the result cache is enabled and feed
+	// it to validation (mirrors Get's pattern). The mutation callers
 	// (Set/Delete) reuse the same hash for invalidateJSONCacheHashed — one
 	// full-document scan per mutation instead of two (validation + invalidation).
 	jsonHash := uint64(0)
@@ -379,10 +392,6 @@ func (p *Processor) prepareOperation(jsonStr, path string, cfg ...Config) (*Conf
 // effectiveSkipValidation reports whether validation should be skipped for an
 // operation running under options: either the per-call cfg asked for it, or
 // no cfg was supplied and the processor's own baked configuration did.
-//
-// GEN-001 P1: New(Config{SkipValidation: true}) was previously dead — every
-// no-cfg call resolved options to the default singleton (SkipValidation=false),
-// so the processor-level setting was never consulted anywhere.
 func (p *Processor) effectiveSkipValidation(options *Config) bool {
 	return options.SkipValidation ||
 		(options == &defaultConfigSingleton && p.config.SkipValidation)
@@ -390,9 +399,9 @@ func (p *Processor) effectiveSkipValidation(options *Config) bool {
 
 // validateOperationInputHashed validates JSON input and path for an operation.
 // Handles the SkipValidation flag: when true, only essential size/depth checks
-// run. It reuses a caller-held document hash (P-001): callers that already
+// run. It reuses a caller-held document hash: callers that already
 // computed hashStringToUint64(jsonStr) for cache keys hand it here so the
-// input is FNV-scanned once instead of twice per operation. hasHash reports
+// input is identity-hashed once instead of twice per operation. hasHash reports
 // whether jsonHash was computed — with false the validation paths hash
 // internally.
 func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *Config, jsonHash uint64, hasHash bool) error {
@@ -435,20 +444,22 @@ func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *
 // per-call config (prepareOptions/prepareOperation return the singleton exactly
 // when len(cfg)==0).
 //
-// D-002/R8 (C1): number preservation follows the D-006 rule — a per-call cfg
+// Number preservation follows the field-resolution rule — a per-call cfg
 // REPLACES the setting, and with no cfg the processor's baked configuration
-// applies. Previously the default singleton's PreserveNumbers=false won on
-// every no-cfg call, so a PreserveNumbers processor returned float64 from
-// Get/ParseAny and rewrote untouched big integers as floats on
-// Set/SetMultiple/Delete. All callers validate input first
+// applies. All callers validate input first
 // (validateOperationInput), so the preserving branch decodes directly instead
 // of re-validating through p.Parse (which would also route every call through
-// a transient securityValidator — see P-001).
+// a transient securityValidator).
 func (p *Processor) parseJSON(jsonStr, op, path string, options *Config) (any, error) {
-	preserveNumbers := p.config.PreserveNumbers
-	if options != nil && options != &defaultConfigSingleton {
-		preserveNumbers = options.PreserveNumbers
+	// Via the shared resolver: a per-call cfg REPLACES the
+	// setting; with no cfg the processor's baked configuration applies. The
+	// default singleton's pointer identity is the has-cfg signal.
+	hasCfg := options != nil && options != &defaultConfigSingleton
+	perCall := false
+	if hasCfg {
+		perCall = options.PreserveNumbers
 	}
+	preserveNumbers := resolveBoolOption(hasCfg, perCall, p.config.PreserveNumbers)
 
 	var data any
 	if !preserveNumbers {
@@ -462,7 +473,7 @@ func (p *Processor) parseJSON(jsonStr, op, path string, options *Config) (any, e
 		}
 		return data, nil
 	}
-	data, err := newNumberPreservingDecoder(true).DecodeToAny(jsonStr)
+	data, err := newNumberPreservingDecoder(true).decodeToAny(jsonStr)
 	if err != nil {
 		return nil, &JsonsError{
 			Op:      op,

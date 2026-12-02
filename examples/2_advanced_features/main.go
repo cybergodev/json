@@ -22,8 +22,8 @@ import (
 // - Working with deeply nested data
 // - Batch modifications
 //
-// For file I/O operations, see: 10_file_operations.go
-// For iterator functions, see: 9_iterator_functions.go
+// For file I/O operations, see: ./examples/10_file_operations
+// For iterator functions, see: ./examples/9_iterator_functions
 //
 // Run: go run -tags=example ./examples/2_advanced_features
 
@@ -97,6 +97,7 @@ func demonstrateComplexPaths(data string) {
 	fmt.Println("1. Complex Path Queries")
 	fmt.Println("-----------------------")
 
+	// Get errors are elided below (demo input is valid); see example 4.
 	// Access first team of first department
 	firstTeam := json.GetString(data, "departments[0].teams[0].name", "")
 	fmt.Printf("   First team: %s\n", firstTeam)
@@ -122,6 +123,7 @@ func demonstrateExtraction(data string) {
 	fmt.Println("\n2. Nested Extraction")
 	fmt.Println("--------------------")
 
+	// Get errors are elided below (demo input is valid); see example 4.
 	// Extract all department names
 	deptNames, _ := json.Get(data, "departments{name}")
 	fmt.Printf("   Department names: %v\n", deptNames)
@@ -171,6 +173,7 @@ func demonstrateFlatExtraction(data string) {
 	fmt.Println("------------------")
 
 	// Flat extraction - flattens all nested arrays into single array
+	// (Get errors are elided below; demo input is valid)
 
 	// Extract all teams (flat) from all departments
 	allTeams, _ := json.Get(data, "departments{flat:teams}")
@@ -193,6 +196,7 @@ func demonstrateDeepModifications(data string) {
 	fmt.Println("\n5. Deep Modifications")
 	fmt.Println("---------------------")
 
+	// Set/Get errors are elided below (demo input is valid); see example 4.
 	// Modify deep nested value
 	updated, _ := json.Set(data, "departments[0].teams[0].members[0].role", "Senior Lead")
 	newRole := json.GetString(updated, "departments[0].teams[0].members[0].role", "")
@@ -222,7 +226,7 @@ func demonstrateBatchOperations(data string) {
 	fmt.Println("\n6. Batch Operations")
 	fmt.Println("-------------------")
 
-	// Batch update multiple deep paths
+	// Batch update multiple deep paths (Set errors elided; demo input is valid)
 	updates := map[string]any{
 		"departments[0].name":                     "Engineering & Innovation",
 		"departments[0].teams[0].members[0].name": "Alice Smith",

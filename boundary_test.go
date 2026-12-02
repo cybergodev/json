@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -19,10 +23,10 @@ import (
 // Each test targets functions that coverage showed at <80%.
 // ============================================================================
 
-// TestValidateJSONInputEssential_Boundaries covers every failure branch of
-// ValidateJSONInputEssential via a validator with tiny limits: size limit,
+// Test_validateJSONInputEssential_Boundaries covers every failure branch of
+// validateJSONInputEssential via a validator with tiny limits: size limit,
 // empty input, nesting depth, and per-container counts.
-func TestValidateJSONInputEssential_Boundaries(t *testing.T) {
+func Test_validateJSONInputEssential_Boundaries(t *testing.T) {
 	sv := newSecurityValidator(32, 100, 5, false, false, false, nil, 3, 3)
 	defer sv.Close()
 
@@ -45,9 +49,9 @@ func TestValidateJSONInputEssential_Boundaries(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := sv.ValidateJSONInputEssential(tt.input)
+			err := sv.validateJSONInputEssential(tt.input)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateJSONInputEssential(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				t.Errorf("validateJSONInputEssential(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 		})
 	}
@@ -230,31 +234,103 @@ func TestValidateStringFormat_Dispatch(t *testing.T) {
 	}
 }
 
-// TestContainsUnicodeLookalike_Table covers every lookalike class used by
-// file-path validation.
-func TestContainsUnicodeLookalike_Table(t *testing.T) {
+// TestPathSecurityDetectors is the single host table for the six
+// path-security detector helpers. FIX-001 consolidation: it unions (dedup)
+// the rows of the former TestContainsPathTraversal, TestContainsConsecutiveDots,
+// TestContainsPercentEncodingBypassTable and the zero-width half of
+// TestContainsZeroWidthAndOverlong (security_test.go), plus
+// TestContainsUnicodeLookalike_Table and TestContainsOverlongEncoding_Boundary
+// (this file). containsConsecutiveDots is a test-only helper
+// (test_helpers_test.go); its rows pin minCount=3. Zero-width inputs are built
+// from runes because those characters cannot appear literally in Go source.
+func TestPathSecurityDetectors(t *testing.T) {
+	dots3 := func(s string) bool { return containsConsecutiveDots(s, 3) }
+
 	tests := []struct {
-		name  string
-		input string
-		want  bool
+		name string
+		fn   func(string) bool
+		in   string
+		want bool
 	}{
-		{"ascii clean", "normal.txt", false},
-		{"empty", "", false},
-		{"fullwidth dot", "file．txt", true},
-		{"one dot leader", "file․txt", true},
-		{"ellipsis", "file…txt", true},
-		{"fullwidth slash", "dir／file", true},
-		{"fullwidth backslash", "dir＼file", true},
-		{"fraction slash", "dir⁄file", true},
-		{"BOM", "file" + string(rune(0xFEFF)) + ".txt", true},
-		{"zero width space", "file\u200b.txt", true},
-		{"soft hyphen", "file\u00ad.txt", true},
-		{"ideographic space", "file　.txt", true},
+		// --- containsPathTraversal (file.go) ---
+		{"traversal/double dot", containsPathTraversal, "../file.txt", true},
+		{"traversal/URL encoded", containsPathTraversal, "%2e%2e/file.txt", true},
+		{"traversal/normal path", containsPathTraversal, "data/file.txt", false},
+		{"traversal/single dot", containsPathTraversal, "./file.txt", false},
+		{"traversal/partial encoding", containsPathTraversal, "%2e%2%2e", true},
+
+		// --- containsConsecutiveDots (test_helpers_test.go, minCount=3) ---
+		{"dots/three dots", dots3, "...", true},
+		{"dots/four dots", dots3, "....", true},
+		{"dots/two dots", dots3, "..", false},
+		{"dots/separated dots", dots3, ".a.b", false},
+
+		// --- containsPercentEncodingBypass (security.go) ---
+		{"percent/empty", containsPercentEncodingBypass, "", false},
+		{"percent/plain path", containsPercentEncodingBypass, "plain/path", false},
+		{"percent/trailing percent no hex", containsPercentEncodingBypass, "50%", false},
+		{"percent/space encoding legal", containsPercentEncodingBypass, "%20", false},
+		{"percent/invalid hex", containsPercentEncodingBypass, "%2g", false},
+		{"percent/double-encoded invalid hex", containsPercentEncodingBypass, "%252g", false},
+		{"percent/truncated", containsPercentEncodingBypass, "a%2", false},
+		{"percent/encoded dot", containsPercentEncodingBypass, "%2e", true},
+		{"percent/uppercase encoded dot-slash", containsPercentEncodingBypass, "x%2E/File", true},
+		{"percent/encoded slashes", containsPercentEncodingBypass, "%2fetc%2fpasswd", true},
+		{"percent/encoded backslash upper", containsPercentEncodingBypass, "%5Cwindows", true},
+		{"percent/encoded backslash lower", containsPercentEncodingBypass, "%5cwin", true},
+		{"percent/null byte", containsPercentEncodingBypass, "%00", true},
+		{"percent/double-encoded dot", containsPercentEncodingBypass, "%252e%252e", true},
+		{"percent/double-encoded slash upper", containsPercentEncodingBypass, "%252F", true},
+		{"percent/double-encoded slash lower", containsPercentEncodingBypass, "prefix%252finject", true},
+
+		// --- containsZeroWidthChars (security.go) ---
+		{"zerowidth/ZWSP embedded", containsZeroWidthChars, "a" + string(rune(0x200B)) + "b", true},
+		{"zerowidth/ZWJ embedded", containsZeroWidthChars, "a" + string(rune(0x200D)) + "b", true},
+		{"zerowidth/BOM embedded", containsZeroWidthChars, "a" + string(rune(0xFEFF)) + "b", true},
+		{"zerowidth/soft hyphen embedded", containsZeroWidthChars, "a" + string(rune(0x00AD)) + "b", true},
+		{"zerowidth/word joiner prefix", containsZeroWidthChars, string(rune(0x2060)) + "join", true},
+		{"zerowidth/empty", containsZeroWidthChars, "", false},
+		{"zerowidth/plain", containsZeroWidthChars, "plain", false},
+		{"zerowidth/ascii", containsZeroWidthChars, "abc", false},
+
+		// --- containsUnicodeLookalike (file.go) ---
+		{"lookalike/ascii clean", containsUnicodeLookalike, "normal.txt", false},
+		{"lookalike/empty", containsUnicodeLookalike, "", false},
+		{"lookalike/fullwidth dot", containsUnicodeLookalike, "file．txt", true},
+		{"lookalike/one dot leader", containsUnicodeLookalike, "file․txt", true},
+		{"lookalike/ellipsis", containsUnicodeLookalike, "file…txt", true},
+		{"lookalike/fullwidth slash", containsUnicodeLookalike, "dir／file", true},
+		{"lookalike/fullwidth backslash", containsUnicodeLookalike, "dir＼file", true},
+		{"lookalike/fraction slash", containsUnicodeLookalike, "dir⁄file", true},
+		{"lookalike/BOM", containsUnicodeLookalike, "file" + string(rune(0xFEFF)) + ".txt", true},
+		{"lookalike/zero width space", containsUnicodeLookalike, "file\u200b.txt", true},
+		{"lookalike/soft hyphen", containsUnicodeLookalike, "file\u00ad.txt", true},
+		{"lookalike/ideographic space", containsUnicodeLookalike, "file　.txt", true},
+
+		// --- containsOverlongEncoding (security.go) ---
+		{"overlong/empty", containsOverlongEncoding, "", false},
+		{"overlong/no percent sign", containsOverlongEncoding, "normal text", false},
+		{"overlong/valid encoded ascii", containsOverlongEncoding, "%41", false},
+		{"overlong/valid 2-byte utf8", containsOverlongEncoding, "%c3%A9", false},
+		{"overlong/truncated sequence", containsOverlongEncoding, "%c0", false},
+		{"overlong/truncated after percent", containsOverlongEncoding, "%c0%", false},
+		{"overlong/percent at end", containsOverlongEncoding, "path%", false},
+		{"overlong/untargeted C1BF", containsOverlongEncoding, "%C1%BF", false},
+		{"overlong/invalid second pair", containsOverlongEncoding, "%c0%ag", false},
+		{"overlong/three-byte form passes", containsOverlongEncoding, "%e0%80%80", false},
+		{"overlong/two-byte form passes", containsOverlongEncoding, "%c2%80", false},
+		{"overlong/overlong slash lower", containsOverlongEncoding, "%c0%af", true},
+		{"overlong/overlong slash upper", containsOverlongEncoding, "%C0%AF", true},
+		{"overlong/overlong backslash lower", containsOverlongEncoding, "%c1%9c", true},
+		{"overlong/overlong backslash upper", containsOverlongEncoding, "%C1%9C", true},
+		{"overlong/embedded between letters", containsOverlongEncoding, "x%c0%afy", true},
+		{"overlong/embedded in path", containsOverlongEncoding, "safe%c0%afpath", true},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := containsUnicodeLookalike(tt.input); got != tt.want {
-				t.Errorf("containsUnicodeLookalike(%q) = %v, want %v", tt.input, got, tt.want)
+			if got := tt.fn(tt.in); got != tt.want {
+				t.Errorf("detector(%q) = %v, want %v", tt.in, got, tt.want)
 			}
 		})
 	}
@@ -302,7 +378,7 @@ func TestValidatePathSymlinks_Boundaries(t *testing.T) {
 type fix001Parser struct{}
 
 func (fix001Parser) ParsePath(path string) ([]PathSegment, error) {
-	return []PathSegment{newPropertySegment(path)}, nil
+	return []PathSegment{{Type: internal.PropertySegment, Key: path}}, nil
 }
 
 // TestGetProcessorWithConfig_Branches covers the CustomPathParser bypass (two
@@ -406,8 +482,11 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 		t.Errorf("custom-path encoding diverged:\n got %s\nwant %s", gotCustom, want)
 	}
 
-	// IncludeNulls=false drops nil pointers (but a typed nil map is not
-	// interface-nil, so it survives); omitempty drops empty strings.
+	// IncludeNulls=false drops every JSON-null carrier uniformly — nil
+	// pointers, nil maps, nil slices, nil interfaces (AD-002 M13: a typed nil
+	// map used to survive as "null" while the nil pointer in the same struct
+	// was dropped, so "no nulls" output depended on which Go type held the
+	// nil); omitempty drops empty strings.
 	noNulls := DefaultConfig()
 	noNulls.FloatPrecision = 6
 	noNulls.IncludeNulls = false
@@ -415,7 +494,7 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeWithConfig(noNulls): %v", err)
 	}
-	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7,"nilMap":null}`
+	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7}`
 	if gotNoNulls != wantNoNulls {
 		t.Errorf("IncludeNulls=false:\n got %s\nwant %s", gotNoNulls, wantNoNulls)
 	}
@@ -457,9 +536,20 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 		// any U+2028 rune and were no-ops).
 		{"U+2028 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2028b", `"a\u2028b"`},
 		{"U+2029 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2029b", `"a\u2029b"`},
-		{"custom escape overrides control char", func(c *Config) {
+		// AD-002 M19: the custom-escape map may not override the well-formedness
+		// floor — a control rune must always emit its \uXXXX escape (a raw
+		// <01> inside a quoted string is invalid JSON), exactly like '"' and
+		// '\' can never be remapped. The old row here pinned the override.
+		{"control char ignores custom escape (well-formedness floor)", func(c *Config) {
 			c.CustomEscapes = map[rune]string{'\x01': `<01>`}
-		}, "a\x01b", `"a<01>b"`},
+		}, "a\x01b", `"a\u0001b"`},
+		// EscapeHTML rows (received from coverage_test.go TestCustomEncoderEscapeRune
+		// in the FIX-001 consolidation): <, >, & become \uXXXX sequences when
+		// EscapeHTML is on and pass through raw when it is off.
+		{"& escaped when EscapeHTML=true", func(c *Config) { c.EscapeHTML = true }, "a&b", `"a\u0026b"`},
+		{"< escaped when EscapeHTML=true", func(c *Config) { c.EscapeHTML = true }, "<tag>", `"\u003ctag\u003e"`},
+		{"> escaped when EscapeHTML=true", func(c *Config) { c.EscapeHTML = true }, "a>b", `"a\u003eb"`},
+		{"< raw when EscapeHTML=false", func(c *Config) { c.EscapeHTML = false }, "<tag>", `"<tag>"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -475,75 +565,6 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 				t.Errorf("EncodeWithConfig(%q) = %s, want %s", tt.in, got, tt.want)
 			}
 		})
-	}
-}
-
-// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the
-// marshal/unmarshal fallback, including its error branch.
-func TestDeepCopyValueWithDepth_Types(t *testing.T) {
-	tests := []struct {
-		name  string
-		value any
-	}{
-		{"nil", nil},
-		{"json.Number", json.Number("1.5")},
-		{"Number alias", Number("2.5")},
-		{"map[string]string", map[string]string{"k": "v"}},
-		{"[]string", []string{"a"}},
-		{"[]int", []int{1}},
-		{"[]float64", []float64{1.5}},
-		{"[]bool", []bool{true}},
-		{"struct via fallback", struct{ X int }{7}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := deepCopyValueWithDepth(tt.value, 0)
-			if err != nil {
-				t.Fatalf("deepCopyValueWithDepth(%v): %v", tt.value, err)
-			}
-			if tt.value == nil && got != nil {
-				t.Errorf("nil should copy to nil, got %v", got)
-			}
-		})
-	}
-
-	// Unmarshalable values must surface the marshal error, not panic.
-	if _, err := deepCopyValueWithDepth(make(chan int), 0); err == nil {
-		t.Error("channel should fail to deep-copy via the marshal fallback")
-	}
-
-	// The depth limit must trigger instead of recursing to stack overflow.
-	deep := any(map[string]any{})
-	for range deepCopyMaxDepth + 5 {
-		deep = map[string]any{"child": deep}
-	}
-	if _, err := deepCopyValueWithDepth(deep, 0); err == nil {
-		t.Error("deeply nested value should exceed the copy depth limit")
-	} else if !strings.Contains(err.Error(), "depth limit") {
-		t.Errorf("unexpected depth error: %v", err)
-	}
-}
-
-// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the
-// JSON-specialized fast path and its fallback for non-JSON types.
-func TestDeepCopy_FastPathAndFallback(t *testing.T) {
-	fast := map[string]any{"list": []any{1, "two", false}, "nested": map[string]any{"x": 1.5}}
-	got, err := deepCopy(fast)
-	if err != nil {
-		t.Fatalf("deepCopy(fast): %v", err)
-	}
-	gotMap := got.(map[string]any)
-	gotMap["mutated"] = true
-	if _, exists := fast["mutated"]; exists {
-		t.Error("deepCopy result shares state with the source map")
-	}
-
-	slow, err := deepCopy(struct{ A []int }{A: []int{1, 2}})
-	if err != nil {
-		t.Fatalf("deepCopy(fallback): %v", err)
-	}
-	if b, err := json.Marshal(slow); err != nil || string(b) != `{"A":[1,2]}` {
-		t.Errorf("fallback copy marshaled to %s (err %v), want {\"A\":[1,2]}", b, err)
 	}
 }
 
@@ -991,7 +1012,7 @@ func TestErrorTypes_Branches_Boundary(t *testing.T) {
 			t.Error("base: empty Error()")
 		}
 		withField := &UnmarshalTypeError{Value: "number", Type: reflect.TypeOf(0), Struct: "Foo", Field: "Bar"}
-		if got := withField.Error(); !contains(got, "Foo.Bar") {
+		if got := withField.Error(); !strings.Contains(got, "Foo.Bar") {
 			t.Errorf("withField: Error() = %q, want struct.field path", got)
 		}
 	})
@@ -1003,40 +1024,27 @@ func TestErrorTypes_Branches_Boundary(t *testing.T) {
 	})
 
 	t.Run("UnsupportedType/Value with payload", func(t *testing.T) {
-		if got := (&UnsupportedTypeError{Type: reflect.TypeOf(0)}).Error(); !contains(got, "int") {
+		if got := (&UnsupportedTypeError{Type: reflect.TypeOf(0)}).Error(); !strings.Contains(got, "int") {
 			t.Errorf("UnsupportedTypeError = %q", got)
 		}
-		if got := (&UnsupportedValueError{Str: "NaN"}).Error(); !contains(got, "NaN") {
+		if got := (&UnsupportedValueError{Str: "NaN"}).Error(); !strings.Contains(got, "NaN") {
 			t.Errorf("UnsupportedValueError = %q", got)
 		}
 	})
 
 	t.Run("MarshalerError default and explicit sourceFunc", func(t *testing.T) {
 		blank := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom")}
-		if got := blank.Error(); !contains(got, "MarshalJSON") {
+		if got := blank.Error(); !strings.Contains(got, "MarshalJSON") {
 			t.Errorf("blank sourceFunc: Error() = %q, want default MarshalJSON", got)
 		}
 		named := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom"), sourceFunc: "MarshalText"}
-		if got := named.Error(); !contains(got, "MarshalText") {
+		if got := named.Error(); !strings.Contains(got, "MarshalText") {
 			t.Errorf("explicit sourceFunc: Error() = %q, want MarshalText", got)
 		}
 		if u := named.Unwrap(); u == nil || u.Error() != "boom" {
 			t.Errorf("MarshalerError.Unwrap = %v, want boom", u)
 		}
 	})
-}
-
-// contains is a tiny strings.Contains shim to avoid adding a "strings" import.
-func contains(haystack, needle string) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return true
-		}
-	}
-	return false
 }
 
 // ----------------------------------------------------------------------------
@@ -1102,77 +1110,6 @@ func TestProcessor_Semaphore_Boundary(t *testing.T) {
 
 // Boundary condition tests targeting low-coverage functions.
 // Coverage targets: core >= 90%, utils >= 80%, overall >= 70%.
-
-// --- GetWithContext (api.go:541, 0% coverage) ---
-
-func TestGetWithContext_Boundary(t *testing.T) {
-	t.Run("cancelled context returns error", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // cancel immediately
-
-		_, err := GetWithContext(ctx, `{"key":"value"}`, "key")
-		if err == nil {
-			t.Error("expected error with cancelled context")
-		}
-	})
-
-	t.Run("valid context succeeds", func(t *testing.T) {
-		ctx := context.Background()
-		val, err := GetWithContext(ctx, `{"key":"value"}`, "key")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if val != "value" {
-			t.Errorf("val = %v, want value", val)
-		}
-	})
-
-	t.Run("timeout context with valid JSON", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		val, err := GetWithContext(ctx, `{"a":1,"b":"two"}`, "b")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if val != "two" {
-			t.Errorf("val = %v, want two", val)
-		}
-	})
-}
-
-// --- containsOverlongEncoding (security.go:1006) ---
-// Detects URL-encoded overlong UTF-8 sequences used in path-traversal attacks
-// (%c0%af -> overlong '/', %c1%9c -> overlong '\'). The detector scans for the
-// percent-encoded form, not raw bytes.
-
-func TestContainsOverlongEncoding_Boundary(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want bool
-	}{
-		{"empty", "", false},
-		{"no percent sign", "normal text", false},
-		{"valid URL-encoded char", "%41", false},        // 'A'
-		{"valid 2-byte UTF-8 encoded", "%c3%A9", false}, // 'é' — not overlong
-		{"overlong slash lowercase", "%c0%af", true},
-		{"overlong slash uppercase", "%C0%AF", true},
-		{"overlong backslash lowercase", "%c1%9c", true},
-		{"overlong backslash uppercase", "%C1%9C", true},
-		{"embedded overlong", "safe%c0%afpath", true},
-		{"truncated sequence", "%c0", false},
-		{"truncated after percent", "%c0%", false},
-		{"percent at end", "path%", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := containsOverlongEncoding(tt.in); got != tt.want {
-				t.Errorf("containsOverlongEncoding(%q) = %v, want %v", tt.in, got, tt.want)
-			}
-		})
-	}
-}
 
 // --- Integer overflow edge cases ---
 
@@ -1338,19 +1275,24 @@ func TestPathEdgeCases_Boundary(t *testing.T) {
 // --- Encoding edge cases ---
 
 func TestEncodingEdgeCases_Boundary(t *testing.T) {
-	t.Run("encode NaN float", func(t *testing.T) {
-		// NaN is not representable in JSON: it must surface as an error or "null".
-		result, err := Encode(map[string]any{"val": math.NaN()}, DefaultConfig())
-		if err == nil && !strings.Contains(result, "null") {
-			t.Errorf("NaN must surface as an error or null, got %q", result)
+	t.Run("non-finite floats", func(t *testing.T) {
+		// NaN and +/-Inf are not representable in JSON: each must surface as
+		// an error or "null".
+		tests := []struct {
+			name string
+			val  float64
+		}{
+			{"NaN", math.NaN()},
+			{"+Inf", math.Inf(1)},
+			{"-Inf", math.Inf(-1)},
 		}
-	})
-
-	t.Run("encode Infinity float", func(t *testing.T) {
-		// +/-Inf is not representable in JSON: it must surface as an error or "null".
-		result, err := Encode(map[string]any{"val": math.Inf(1)}, DefaultConfig())
-		if err == nil && !strings.Contains(result, "null") {
-			t.Errorf("Infinity must surface as an error or null, got %q", result)
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				result, err := Encode(map[string]any{"val": tt.val}, DefaultConfig())
+				if err == nil && !strings.Contains(result, "null") {
+					t.Errorf("%v must surface as an error or null, got %q", tt.val, result)
+				}
+			})
 		}
 	})
 
@@ -1373,8 +1315,14 @@ func TestEncodingEdgeCases_Boundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(result, "3.") {
-			t.Errorf("expected float in result: %s", result)
+		// Truncation (not rounding) at the default precision of 6: the digits
+		// beyond the cut point must be gone without a carry into digit 6
+		// (rounding would produce ...415927, truncation ...415926).
+		if !strings.Contains(result, "3.141592") {
+			t.Errorf("FloatTruncate output must carry 6 truncated digits, got: %s", result)
+		}
+		if strings.Contains(result, "3.141593") {
+			t.Errorf("FloatTruncate rounded instead of truncating, got: %s", result)
 		}
 	})
 }
@@ -1395,15 +1343,28 @@ func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
 		}
 		defer parsed.Release()
 
-		// Read from parsed data concurrently
+		// Read from parsed data concurrently (the former version of this
+		// subtest ran a serial loop despite its name).
+		var wg sync.WaitGroup
+		errs := make(chan error, 10)
 		for i := 0; i < 10; i++ {
-			val, err := p.GetFromParsed(parsed, "x")
-			if err != nil {
-				t.Errorf("GetFromParsed failed: %v", err)
-			}
-			if val != float64(1) {
-				t.Errorf("val = %v, want 1", val)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				val, err := p.GetFromParsed(parsed, "x")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if val != float64(1) {
+					errs <- fmt.Errorf("val = %v, want 1", val)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
 		}
 	})
 
@@ -1413,26 +1374,38 @@ func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New() failed: %v", err)
 			}
-			p.Get(`{"test": "value"}`, "test")
-			p.Close()
+			if _, err := p.Get(`{"test": "value"}`, "test"); err != nil {
+				t.Fatalf("cycle %d: Get failed: %v", i, err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatalf("cycle %d: Close failed: %v", i, err)
+			}
 		}
 	})
 }
 
-// --- validateFilePathStandalone (file.go:608, 0% coverage) ---
+// --- validateFilePathStandalone (file.go:822) ---
 
+// TestValidateFilePath_Boundary keeps only the rows that exercise the
+// standalone (Processor-free) entry point distinctly: the former traversal and
+// null-byte rows duplicated TestValidateFilePath_Matrix inputs and moved into
+// its coverage. The triple-encoded form is absent from the Matrix and only
+// decodes through the standalone pipeline's recursiveURLDecode.
 func TestValidateFilePath_Boundary(t *testing.T) {
-	t.Run("path traversal attempt", func(t *testing.T) {
-		err := validateFilePathStandalone("../../../etc/passwd")
+	t.Run("triple-encoded traversal without a Processor", func(t *testing.T) {
+		// %2525 = double-encoded '%', so %25252e decodes twice to "%2e" —
+		// three decode layers, deeper than any Matrix row.
+		err := validateFilePathStandalone("%25252e%25252e%252fetc/passwd")
 		if err == nil {
-			t.Error("expected error for path traversal")
+			t.Error("expected error for triple-encoded traversal")
 		}
 	})
 
-	t.Run("null byte in path", func(t *testing.T) {
-		err := validateFilePathStandalone("file\x00.txt")
-		if err == nil {
-			t.Error("expected error for null byte in path")
+	t.Run("benign relative path accepted", func(t *testing.T) {
+		// Positive control through the same Processor-free entry point: the
+		// pipeline must not degenerate into reject-all.
+		if err := validateFilePathStandalone("data/config.json"); err != nil {
+			t.Errorf("benign path should pass the standalone pipeline, got %v", err)
 		}
 	})
 }
@@ -1495,6 +1468,1277 @@ func TestConfigEdgeCases_Boundary(t *testing.T) {
 		cfg.EnableCache = true
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate failed: %v", err)
+		}
+	})
+}
+
+// ============================================================================
+// FIX-001 Phase-2 boundary pins: internal helpers with <60% branch coverage.
+// ============================================================================
+
+// panickyUnmarshaler gives decodeStdSafe (path.go) a real recovery subject:
+// a user UnmarshalJSON that panics must surface as an error, never crash the
+// process (SEC-003), including on the number-preserving strict-decode path
+// (PreserveNumbers + DisallowUnknown → the decoder.Decode branch).
+type panickyUnmarshaler struct{ V int }
+
+func (p *panickyUnmarshaler) UnmarshalJSON([]byte) error { panic("boom") }
+
+func TestDecodePanicConvertedToError(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	cfg.DisallowUnknown = true
+
+	var bad panickyUnmarshaler
+	err := Unmarshal([]byte(`{"v":1}`), &bad, cfg)
+	if err == nil {
+		t.Fatal("panicking UnmarshalJSON must surface as an error")
+	}
+	if !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("error should mention the recovered panic: %v", err)
+	}
+
+	// Control: a well-behaved target decodes fine on the same strict,
+	// number-preserving path.
+	type good struct {
+		V int `json:"v"`
+	}
+	var okTarget good
+	if err := Unmarshal([]byte(`{"v":1}`), &okTarget, cfg); err != nil {
+		t.Fatalf("control decode failed: %v", err)
+	}
+	if okTarget.V != 1 {
+		t.Fatalf("control decode = %d, want 1", okTarget.V)
+	}
+}
+
+// TestNormalizeMergedNumbers pins the merge-time number normalization:
+// Number literals round-trip through float64 shortest-repr, non-numeric
+// literals are kept verbatim, non-numbers pass through, containers recurse.
+func TestNormalizeMergedNumbers(t *testing.T) {
+	tests := []struct {
+		name string
+		in   any
+		want any
+	}{
+		{"number_roundtrip", Number("1.50"), Number("1.5")},
+		{"stdlib_number", json.Number("42"), Number("42")},
+		{"float64", float64(3.14), Number("3.14")},
+		{"negative_float", float64(-0.5), Number("-0.5")},
+		{"invalid_number_kept", Number("abc"), Number("abc")},
+		{"string_passthrough", "x", "x"},
+		{"nested_map", map[string]any{"a": float64(1.5)}, map[string]any{"a": Number("1.5")}},
+		{"nested_slice", []any{json.Number("2.50"), "s"}, []any{Number("2.5"), "s"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeMergedNumbers(tt.in)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("normalizeMergedNumbers(%v) = %v (%T), want %v (%T)", tt.in, got, got, tt.want, tt.want)
+			}
+		})
+	}
+}
+
+// TestContainerSetProperty pins the typed-nil container guards: a nil map is
+// JSON null — writing into it must be refused, not panic (AD-002 C6 family).
+func TestContainerSetProperty(t *testing.T) {
+	m := map[string]any{}
+	if !containerSetProperty(m, "k", 1) || m["k"] != 1 {
+		t.Fatal("map[string]any set failed")
+	}
+	var nilMap map[string]any
+	if containerSetProperty(nilMap, "k", 1) {
+		t.Fatal("nil map[string]any must be refused")
+	}
+	am := map[any]any{}
+	if !containerSetProperty(am, "k", 1) || am["k"] != 1 {
+		t.Fatal("map[any]any set failed")
+	}
+	var nilAny map[any]any
+	if containerSetProperty(nilAny, "k", 1) {
+		t.Fatal("nil map[any]any must be refused")
+	}
+	if containerSetProperty("scalar", "k", 1) {
+		t.Fatal("non-container must be refused")
+	}
+}
+
+// TestNormalizeNilContainers pins the COW nil-container walk: typed-nil
+// containers normalize to untyped nil in a copied tree, the original stays
+// untouched, unchanged trees return as-is, and past deepCopyMaxDepth the
+// walker fails open (returns the input unchanged).
+func TestNormalizeNilContainers(t *testing.T) {
+	src := map[string]any{"a": map[string]any(nil), "b": 1}
+	out, changed := normalizeNilContainers(src)
+	if !changed {
+		t.Fatal("nil container not detected")
+	}
+	outMap, ok := out.(map[string]any)
+	if !ok {
+		t.Fatalf("normalized tree type = %T, want map[string]any", out)
+	}
+	if outMap["a"] != nil {
+		t.Fatalf("typed-nil map not normalized to nil: %T", outMap["a"])
+	}
+	if _, stillTyped := src["a"].(map[string]any); !stillTyped {
+		t.Fatal("original map was mutated (COW violated)")
+	}
+	if outMap["b"] != 1 {
+		t.Fatalf("sibling values lost: %v", outMap)
+	}
+
+	out2, changed2 := normalizeNilContainers([]any{nil, []any(nil)})
+	if !changed2 {
+		t.Fatal("nil slice in array not detected")
+	}
+	if out2.([]any)[1] != nil {
+		t.Fatalf("typed-nil slice not normalized: %T", out2.([]any)[1])
+	}
+
+	keep := map[string]any{"a": 1}
+	got, changed3 := normalizeNilContainers(keep)
+	if changed3 || !reflect.DeepEqual(got, keep) {
+		t.Fatalf("unchanged tree must return as-is: (%v, %v)", got, changed3)
+	}
+
+	// Depth bound: 250-deep exceeds deepCopyMaxDepth (200) → fail-open.
+	deep := any(1)
+	for range 250 {
+		deep = map[string]any{"n": deep}
+	}
+	got4, changed4 := normalizeNilContainers(deep)
+	if changed4 || !reflect.DeepEqual(got4, deep) {
+		t.Fatal("over-depth tree must fail open (input returned, changed=false)")
+	}
+}
+
+// TestHexVal and TestJSONLMemLimit pin every branch of two scalar helpers.
+func TestHexVal(t *testing.T) {
+	cases := map[byte]int{
+		'0': 0, '9': 9,
+		'a': 10, 'f': 15,
+		'A': 10, 'F': 15,
+		'g': -1, 'z': -1, '/': -1,
+	}
+	for c, want := range cases {
+		if got := hexVal(c); got != want {
+			t.Fatalf("hexVal(%q) = %d, want %d", c, got, want)
+		}
+	}
+}
+
+func TestJSONLMemLimit(t *testing.T) {
+	if got := jsonlMemLimit(&Config{JSONLMaxMemory: 5, MaxMemory: 7}); got != 5 {
+		t.Fatalf("JSONLMaxMemory override = %d, want 5", got)
+	}
+	if got := jsonlMemLimit(&Config{MaxMemory: 7}); got != 7 {
+		t.Fatalf("MaxMemory fallback = %d, want 7", got)
+	}
+	if got := jsonlMemLimit(&Config{}); got != 0 {
+		t.Fatalf("zero config = %d, want 0 (defensive branch)", got)
+	}
+}
+
+// ============================================================================
+// GAP-003 coverage batch: helpers.go conversion/copy arms, config warning
+// clamps, processor governance/logging internals, path.go number conversion,
+// and the schema/email/number validation arms. White-box calls are used for
+// unexported pure helpers; everything else goes through the public API.
+// ============================================================================
+
+// TestHelpers_Conversions pins the type-arm branches of the conversion
+// helpers (helpers.go convertToUint64/convertToFloat64/convertToBool).
+func TestHelpers_Conversions(t *testing.T) {
+	t.Run("convertToUint64Arms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			in    any
+			want  uint64
+			valid bool
+		}{
+			{name: "float32Exact", in: float32(7), want: 7, valid: true},
+			{name: "float32Fraction", in: float32(7.5), valid: false},
+			{name: "float64Exact", in: float64(9), want: 9, valid: true},
+			{name: "float64Fraction", in: 9.5, valid: false},
+			{name: "float64Overflow", in: 1e30, valid: false},
+			{name: "stringDecimal", in: "12", want: 12, valid: true},
+			{name: "stringJunk", in: "abc", valid: false},
+			{name: "boolTrue", in: true, want: 1, valid: true},
+			{name: "boolFalse", in: false, valid: true},
+			{name: "jsonNumber", in: json.Number("42"), want: 42, valid: true},
+			{name: "jsonNumberMaxUint64", in: json.Number("18446744073709551615"), want: ^uint64(0), valid: true},
+			{name: "jsonNumberNegative", in: json.Number("-1"), valid: false},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := convertToUint64(tc.in)
+				if ok != tc.valid {
+					t.Fatalf("ok = %v, want %v (got %d)", ok, tc.valid, got)
+				}
+				if ok && got != tc.want {
+					t.Fatalf("value = %d, want %d", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("convertToFloat64Arms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			in    any
+			want  float64
+			valid bool
+		}{
+			{name: "uint64", in: uint64(7), want: 7, valid: true},
+			{name: "uint", in: uint(8), want: 8, valid: true},
+			{name: "stringFloat", in: "2.5", want: 2.5, valid: true},
+			{name: "stringNaN", in: "NaN", valid: false},
+			{name: "stringInf", in: "Inf", valid: false},
+			{name: "stringJunk", in: "abc", valid: false},
+			{name: "boolTrue", in: true, want: 1, valid: true},
+			{name: "boolFalse", in: false, valid: true},
+			{name: "jsonNumber", in: json.Number("3.5"), want: 3.5, valid: true},
+			{name: "libraryNumber", in: Number("4.5"), want: 4.5, valid: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := convertToFloat64(tc.in)
+				if ok != tc.valid {
+					t.Fatalf("ok = %v, want %v (got %v)", ok, tc.valid, got)
+				}
+				if ok && got != tc.want {
+					t.Fatalf("value = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("convertToBoolArms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			in    any
+			want  bool
+			valid bool
+		}{
+			{name: "boolPassthrough", in: true, want: true, valid: true},
+			{name: "float32NonZero", in: float32(0.5), want: true, valid: true},
+			{name: "float32Zero", in: float32(0), valid: true},
+			{name: "float64NonZero", in: 2.5, want: true, valid: true},
+			{name: "stringTrue", in: "true", want: true, valid: true},
+			{name: "stringOne", in: "1", want: true, valid: true},
+			{name: "stringJunk", in: "abc", valid: false},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := convertToBool(tc.in)
+				if ok != tc.valid {
+					t.Fatalf("ok = %v, want %v (got %v)", ok, tc.valid, got)
+				}
+				if ok && got != tc.want {
+					t.Fatalf("value = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+// TestHelpers_CopyAndNormalize pins the deep-copy and nil-container
+// normalization arms (helpers.go deepCopyValueWithDepth, deepCopySubtreeWithDepth,
+// convertLibraryNumbersWithDepth, normalizeNilContainersAtDepth).
+func TestHelpers_CopyAndNormalize(t *testing.T) {
+	t.Run("deepCopyValueArms", func(t *testing.T) {
+		// helpers.go deepCopyValueWithDepth: depth cap, scalars returned as-is.
+		if _, err := deepCopyValueWithDepth([]any{}, deepCopyMaxDepth+1); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+		for _, scalar := range []any{
+			nil, true, int(1), int8(2), int16(3), int32(4), int64(5),
+			uint(6), uint8(7), uint16(8), uint32(9), uint64(10),
+			float32(1.5), 2.5, "s", json.Number("7"), Number("8"),
+		} {
+			out, err := deepCopyValueWithDepth(scalar, 0)
+			if err != nil || out != scalar {
+				t.Fatalf("deepCopyValueWithDepth(%#v) = %#v, %v", scalar, out, err)
+			}
+		}
+	})
+
+	t.Run("deepCopySubtreeArms", func(t *testing.T) {
+		// helpers.go deepCopySubtreeWithDepth: depth cap and nested containers.
+		if _, err := deepCopySubtreeWithDepth(map[string]any{}, deepCopyMaxDepth+1); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+		nested := map[string]any{"a": []any{1, "x", map[string]any{"b": 2.5}}}
+		out, err := deepCopySubtreeWithDepth(nested, 0)
+		if err != nil {
+			t.Fatalf("deepCopySubtreeWithDepth: %v", err)
+		}
+		if !reflect.DeepEqual(out, nested) {
+			t.Fatalf("copy = %#v, want %#v", out, nested)
+		}
+	})
+
+	t.Run("convertLibraryNumbersArms", func(t *testing.T) {
+		// helpers.go convertLibraryNumbersWithDepth: Number -> float64,
+		// non-numeric Number kept as-is, containers walked, depth cap errors.
+		out, err := convertLibraryNumbersWithDepth(
+			map[string]any{"a": Number("1.5"), "b": []any{Number("bad"), 2}}, 0)
+		if err != nil {
+			t.Fatalf("convertLibraryNumbersWithDepth: %v", err)
+		}
+		m := out.(map[string]any)
+		if m["a"] != 1.5 {
+			t.Fatalf("a = %#v, want 1.5", m["a"])
+		}
+		if _, ok := m["b"].([]any)[0].(Number); !ok {
+			t.Fatalf("bad Number must stay Number, got %#v", m["b"].([]any)[0])
+		}
+		if _, err := convertLibraryNumbersWithDepth(1, deepCopyMaxDepth+1); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+	})
+
+	t.Run("normalizeNilContainersArms", func(t *testing.T) {
+		// helpers.go normalizeNilContainersAtDepth: typed-nil maps/slices are
+		// rewritten to JSON null; clean containers are returned unchanged.
+		out, changed := normalizeNilContainersAtDepth(
+			map[string]any{"a": map[string]any(nil), "b": []any(nil), "c": 1}, 0)
+		if !changed {
+			t.Fatal("expected changed=true for typed-nil containers")
+		}
+		m := out.(map[string]any)
+		if m["a"] != nil || m["b"] != nil || m["c"] != 1 {
+			t.Fatalf("normalized = %#v", m)
+		}
+
+		out, changed = normalizeNilContainersAtDepth(
+			map[any]any{"k": map[any]any(nil)}, 0)
+		if !changed {
+			t.Fatal("expected changed=true for map[any]any nil value")
+		}
+		if v := out.(map[any]any)["k"]; v != nil {
+			t.Fatalf("map[any]any value = %#v, want nil", v)
+		}
+
+		if _, changed := normalizeNilContainersAtDepth(map[string]any{"a": 1}, 0); changed {
+			t.Fatal("clean container must report changed=false")
+		}
+	})
+
+	t.Run("containerDeletePropertyArms", func(t *testing.T) {
+		// helpers.go containerDeleteProperty: map[any]any hit arm and non-map.
+		m := map[any]any{"k": 1}
+		if !containerDeleteProperty(m, "k") {
+			t.Fatal("expected hit on map[any]any")
+		}
+		if containerDeleteProperty(m, "k") {
+			t.Fatal("expected miss after delete")
+		}
+		if containerDeleteProperty("scalar", "k") {
+			t.Fatal("non-container must report false")
+		}
+	})
+
+	t.Run("isEmptyOrZeroArms", func(t *testing.T) {
+		// helpers.go isEmptyOrZero: zero-valued scalars, empty containers,
+		// numeric-zero Number literals, and the default arm.
+		zeroCases := []any{
+			nil, "", 0, int8(0), int16(0), int32(0), int64(0),
+			uint(0), uint8(0), uint16(0), uint32(0), uint64(0),
+			float32(0), 0.0, false,
+			json.Number("0"), Number("0"), Number("0.0"),
+			[]any{}, map[string]any{}, map[any]any{},
+		}
+		for _, v := range zeroCases {
+			if !isEmptyOrZero(v) {
+				t.Fatalf("isEmptyOrZero(%#v) = false, want true", v)
+			}
+		}
+		for _, v := range []any{"x", 1, true, []any{1}, json.Number("junk"), struct{}{}} {
+			if isEmptyOrZero(v) {
+				t.Fatalf("isEmptyOrZero(%#v) = true, want false", v)
+			}
+		}
+	})
+}
+
+// TestConfig_Warnings pins ValidateWithWarnings arms (config.go): nil
+// receiver, range clamps, and CustomEscapes sanitization.
+func TestConfig_Warnings(t *testing.T) {
+	t.Run("nilReceiver", func(t *testing.T) {
+		// config.go ValidateWithWarnings: nil receiver returns a synthetic warning.
+		var c *Config
+		warnings := c.ValidateWithWarnings()
+		if len(warnings) != 1 || warnings[0].Field != "Config" {
+			t.Fatalf("warnings = %#v", warnings)
+		}
+	})
+
+	t.Run("rangeClamps", func(t *testing.T) {
+		// config.go ValidateWithWarnings: out-of-range values are clamped and
+		// reported (MaxOperationsPerSecond, MaxDepth, FloatPrecision).
+		cfg := DefaultConfig()
+		cfg.MaxOperationsPerSecond = -5
+		cfg.MaxDepth = -3
+		cfg.FloatPrecision = 30
+		warnings := cfg.ValidateWithWarnings()
+		fields := map[string]bool{}
+		for _, w := range warnings {
+			fields[w.Field] = true
+		}
+		for _, want := range []string{"MaxOperationsPerSecond", "MaxDepth", "FloatPrecision"} {
+			if !fields[want] {
+				t.Fatalf("missing warning for %s in %#v", want, warnings)
+			}
+		}
+		if cfg.MaxOperationsPerSecond != 0 || cfg.MaxDepth != DefaultMaxDepth || cfg.FloatPrecision != -1 {
+			t.Fatalf("clamps not applied: %d %d %d", cfg.MaxOperationsPerSecond, cfg.MaxDepth, cfg.FloatPrecision)
+		}
+
+		cfg2 := DefaultConfig()
+		cfg2.MaxOperationsPerSecond = 2000000
+		cfg2.FloatPrecision = -5
+		_ = cfg2.ValidateWithWarnings()
+		if cfg2.MaxOperationsPerSecond != 1000000 {
+			t.Fatalf("MaxOperationsPerSecond = %d, want 1000000", cfg2.MaxOperationsPerSecond)
+		}
+	})
+
+	t.Run("customEscapesSanitized", func(t *testing.T) {
+		// config.go ValidateWithWarnings: control/quote/backslash runes and
+		// quote-bearing replacements are dropped with warnings.
+		cfg := DefaultConfig()
+		cfg.CustomEscapes = map[rune]string{
+			'\n': "x",   // control rune: dropped
+			'a':  `q"q`, // replacement contains a quote: dropped
+			'b':  "<b>", // kept
+		}
+		warnings := cfg.ValidateWithWarnings()
+		if len(warnings) < 2 {
+			t.Fatalf("expected at least 2 CustomEscapes warnings, got %#v", warnings)
+		}
+		if _, ok := cfg.CustomEscapes['\n']; ok {
+			t.Fatal("control rune entry must be dropped")
+		}
+		if _, ok := cfg.CustomEscapes['a']; ok {
+			t.Fatal("quote-bearing entry must be dropped")
+		}
+		if cfg.CustomEscapes['b'] != "<b>" {
+			t.Fatalf("kept entry = %q", cfg.CustomEscapes['b'])
+		}
+	})
+}
+
+// TestPath_ConvertJSONNumber pins the number-conversion branches of
+// numberPreservingDecoder.convertJSONNumber (path.go) — a pure function, so
+// the overflow and odd-literal arms are exercised directly.
+func TestPath_ConvertJSONNumber(t *testing.T) {
+	tests := []struct {
+		name  string
+		in    string
+		check func(t *testing.T, got any)
+	}{
+		{name: "scientific", in: "1e3", check: func(t *testing.T, got any) {
+			if f, _ := got.(float64); f != 1000 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "negativeSmallInt", in: "-42", check: func(t *testing.T, got any) {
+			if n, _ := got.(int); n != -42 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "manualParseAboveInt32", in: "3000000000", check: func(t *testing.T, got any) {
+			if n, _ := got.(int64); n != 3000000000 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "longParseInt32", in: "0000000005", check: func(t *testing.T, got any) {
+			if n, _ := got.(int); n != 5 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "longParseInt64", in: "10000000000", check: func(t *testing.T, got any) {
+			if n, _ := got.(int64); n != 10000000000 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "beyondInt64StaysNumber", in: "99999999999999999999999", check: func(t *testing.T, got any) {
+			if _, ok := got.(Number); !ok {
+				t.Fatalf("got %#v, want Number", got)
+			}
+		}},
+		{name: "cleanFloatInt32", in: "42.0", check: func(t *testing.T, got any) {
+			if n, _ := got.(int); n != 42 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "cleanFloatInt64", in: "3000000000.0", check: func(t *testing.T, got any) {
+			if n, _ := got.(int64); n != 3000000000 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "cleanFloatHugeFallsToFloat", in: "99999999999999999999999.0", check: func(t *testing.T, got any) {
+			if f, _ := got.(float64); f <= 0 {
+				t.Fatalf("got %#v", got)
+			}
+		}},
+		{name: "cleanFloatUnparseable", in: "1.0.0", check: func(t *testing.T, got any) {
+			if _, ok := got.(Number); !ok {
+				t.Fatalf("got %#v, want Number", got)
+			}
+		}},
+		{name: "decimalUnparseable", in: "1.2.3", check: func(t *testing.T, got any) {
+			if _, ok := got.(Number); !ok {
+				t.Fatalf("got %#v, want Number", got)
+			}
+		}},
+		{name: "scientificOverflow", in: "1e999999999999", check: func(t *testing.T, got any) {
+			if _, ok := got.(Number); !ok {
+				t.Fatalf("got %#v, want Number", got)
+			}
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decoderPreserve.convertJSONNumber(json.Number(tc.in))
+			tc.check(t, got)
+		})
+	}
+
+	t.Run("singleDigitArms", func(t *testing.T) {
+		// path.go convertJSONNumber: single-digit fast path and non-digit
+		// single-character literals keep Number identity.
+		if got := decoderPreserve.convertJSONNumber(json.Number("7")); got != 7 {
+			t.Fatalf("single digit = %#v", got)
+		}
+		if _, ok := decoderPreserve.convertJSONNumber(json.Number("-")).(Number); !ok {
+			t.Fatal("lone minus must stay Number")
+		}
+	})
+}
+
+// TestProcessor_GovernanceAndLogging pins the processor governance,
+// logging, and stats internals (processor.go, processor_lifecycle.go,
+// processor_stats.go) that only fire under specific option combinations.
+func TestProcessor_GovernanceAndLogging(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("newInvalidConfig", func(t *testing.T) {
+		// NOTE: Config.Validate never returns an error today, so New's
+		// invalid-configuration arm is defensive; this subtest pins that
+		// New(Config{}) constructions still succeed for edge inputs.
+		p, err := New(Config{})
+		if err != nil {
+			t.Fatalf("New(Config{}): %v", err)
+		}
+		p.Close()
+	})
+
+	t.Run("acquireSemaphoreUnlimited", func(t *testing.T) {
+		// processor.go acquireSemaphore: a non-positive limit is unlimited.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		p.metrics.concurrencyLimit = 0
+		if err := p.acquireSemaphore(); err != nil {
+			t.Fatalf("acquireSemaphore: %v", err)
+		}
+	})
+
+	t.Run("governedOpExhaustionAndMisuse", func(t *testing.T) {
+		// processor.go beginGovernedOp: a saturated semaphore rejects and
+		// backs out via abandonGovernedOp; endGovernedOp without begin is a
+		// tolerated no-op shape.
+		p, err := New(Config{MaxConcurrency: 1})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.acquireSemaphore(); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if err := p.beginGovernedOp(); err == nil {
+			t.Fatal("expected concurrency rejection")
+		}
+		p.releaseSemaphore()
+	})
+
+	t.Run("logArms", func(t *testing.T) {
+		// processor_stats.go logError/logOperation: RecordError, sensitive-path
+		// sanitization, truncation, and the slow-operation warning arm.
+		p, err := New(Config{EnableMetrics: true})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		p.logError(ctx, "get", "users.password.x", &JsonsError{Err: ErrPathNotFound})
+		p.logOperation(ctx, "get", strings.Repeat("a", 150), slowOperationThreshold+time.Hour)
+		p.logOperation(ctx, "get", "a", time.Millisecond)
+		p.putPathSegments(nil)
+
+		if got := sanitizePath(strings.Repeat("a", 150)); len(got) > 100 {
+			t.Fatalf("sanitizePath len = %d", len(got))
+		}
+		if got := sanitizeError(errors.New(strings.Repeat("x", 250))); len(got) > 210 {
+			t.Fatalf("sanitizeError len = %d", len(got))
+		}
+		masked := maskQuotedSpans(`'` + strings.Repeat("s", 80) + `'`)
+		if strings.Contains(masked, strings.Repeat("s", 80)) {
+			t.Fatalf("maskQuotedSpans did not mask the long span: %q", masked)
+		}
+		if !strings.Contains(masked, "[REDACTED") && masked == `'`+strings.Repeat("s", 80)+`'` {
+			t.Fatalf("maskQuotedSpans output unchanged: %q", masked)
+		}
+	})
+
+	t.Run("processBatchArms", func(t *testing.T) {
+		// processor_stats.go ProcessBatch: closed-processor rejection and the
+		// delete dispatch arm.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ProcessBatch(nil); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		results, err := p2.ProcessBatch([]BatchOperation{
+			{Type: opNameDelete, JSONStr: `{"a":1}`, Path: "a"},
+		})
+		if err != nil {
+			t.Fatalf("ProcessBatch: %v", err)
+		}
+		if len(results) != 1 || results[0].Error != nil {
+			t.Fatalf("results = %#v", results)
+		}
+	})
+
+	t.Run("warmupCacheArms", func(t *testing.T) {
+		// processor_stats.go WarmupCache: closed processor, invalid JSON input,
+		// invalid path accounting, and the cfg-forwarding Get call.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.WarmupCache(`{}`, []string{"a"}); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.WarmupCache("notjson", []string{"a"}); err == nil {
+			t.Fatal("expected invalid-JSON error")
+		}
+		res, err := p2.WarmupCache(`{"a":1}`, []string{"a", strings.Repeat("b", 5000)}, Config{})
+		if err != nil {
+			t.Fatalf("WarmupCache: %v", err)
+		}
+		if res.Failed != 1 || res.Successful != 1 {
+			t.Fatalf("warmup result = %#v", res)
+		}
+	})
+
+	t.Run("checkRateLimitDisabled", func(t *testing.T) {
+		// processor_stats.go checkRateLimit: disabled window returns nil.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.checkRateLimit(); err != nil {
+			t.Fatalf("checkRateLimit: %v", err)
+		}
+	})
+
+	t.Run("getLoggerFallback", func(t *testing.T) {
+		// processor_lifecycle.go getLogger: nil logger falls back to the
+		// package default with the component attribute.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		p.SetLogger(nil)
+		if p.getLogger() == nil {
+			t.Fatal("getLogger must never return nil")
+		}
+	})
+
+	t.Run("validCacheTypeMismatch", func(t *testing.T) {
+		// path.go Valid: a corrupted cache entry is evicted and recomputed.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		opts, err := p.prepareOptions()
+		if err != nil {
+			t.Fatalf("prepareOptions: %v", err)
+		}
+		defer releaseConfig(opts)
+		key, err := p.validateAndCacheKey("validate", `{"a":1}`, opts)
+		if err != nil {
+			t.Fatalf("validateAndCacheKey: %v", err)
+		}
+		p.setCachedResultInternal(key, "not-a-bool")
+		valid, err := p.Valid(`{"a":1}`)
+		if err != nil || !valid {
+			t.Fatalf("Valid after eviction = %v, %v", valid, err)
+		}
+	})
+
+	t.Run("parseAnyOnClosed", func(t *testing.T) {
+		// path.go ParseAny: closed-processor rejection.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ParseAny(`{}`); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("validPrepareOptionsAndInvalidJSON", func(t *testing.T) {
+		// path.go Valid: invalid JSON surfaces an ErrInvalidJSON wrapper.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.Valid("notjson"); err == nil {
+			t.Fatal("expected invalid-JSON error")
+		}
+	})
+
+	t.Run("parseArms", func(t *testing.T) {
+		// path.go Parse: essential-validation error under SkipValidation (both
+		// no-cfg and cfg paths) and the nil-target guard.
+		p, err := New(Config{SkipValidation: true, MaxJSONSize: 10})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		var target any
+		if err := p.Parse(strings.Repeat("a", 64), &target); err == nil {
+			t.Fatal("expected size error on no-cfg Parse")
+		}
+		if err := p.Parse(strings.Repeat("a", 64), &target, Config{SkipValidation: true, MaxJSONSize: 10}); err == nil {
+			t.Fatal("expected size error on cfg Parse")
+		}
+
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if err := p2.Parse(`{"a":1}`, nil, Config{}); err == nil {
+			t.Fatal("expected nil-target error")
+		}
+	})
+
+	t.Run("getWithContextArms", func(t *testing.T) {
+		// processor_get.go GetWithContext: the underlying Get failing and the
+		// post-operation cancellation check (cancellation injected by a hook).
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.GetWithContext(ctx, `{}`, "x.y"); err == nil {
+			t.Fatal("expected Get error")
+		}
+
+		hookCtx, cancel := context.WithCancel(context.Background())
+		p.AddHook(&HookFunc{BeforeFn: func(HookContext) error {
+			cancel()
+			return nil
+		}})
+		if _, err := p.GetWithContext(hookCtx, `{"a":1}`, "a"); err == nil {
+			t.Fatal("expected context-cancelled error after operation")
+		}
+	})
+
+	t.Run("preParseArms", func(t *testing.T) {
+		// processor_get.go PreParse: invalid JSON and the parse-failure arm
+		// under SkipValidation.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.PreParse("notjson"); err == nil {
+			t.Fatal("expected invalid-JSON error")
+		}
+
+		p2, err := New(Config{SkipValidation: true})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.PreParse("notjson"); err == nil {
+			t.Fatal("expected parse error")
+		}
+	})
+
+	t.Run("parsedArms", func(t *testing.T) {
+		// processor_get.go GetFromParsed/SetFromParsed: path validation,
+		// navigation failure, nil-parsed guard, and root replacement.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		parsed, err := p.PreParse(`{"a":1}`)
+		if err != nil {
+			t.Fatalf("PreParse: %v", err)
+		}
+		defer parsed.Release()
+
+		longPath := strings.Repeat("a.", 4000) + "a"
+		if _, err := p.GetFromParsed(parsed, longPath); err == nil {
+			t.Fatal("expected path-length error")
+		}
+		if _, err := p.GetFromParsed(parsed, "x.y"); err == nil {
+			t.Fatal("expected navigation error")
+		}
+		if _, err := p.SetFromParsed(nil, "a", 1); err == nil {
+			t.Fatal("expected nil-parsed error")
+		}
+		if _, err := p.SetFromParsed(parsed, longPath, 1); err == nil {
+			t.Fatal("expected path-length error")
+		}
+		np, err := p.SetFromParsed(parsed, "", 7)
+		if err != nil {
+			t.Fatalf("SetFromParsed root: %v", err)
+		}
+		if v, err := p.GetFromParsed(np, ""); err != nil || v != 7 {
+			t.Fatalf("root replacement read-back = %v, %v", v, err)
+		}
+	})
+
+	t.Run("getMultipleArms", func(t *testing.T) {
+		// processor_get.go GetMultiple: rate limiting, invalid JSON, per-path
+		// validation failure, and per-call parser delegation.
+		p, err := New(Config{MaxOperationsPerSecond: 1})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.GetMultiple(`{"a":1}`, []string{"a"}); err != nil {
+			t.Fatalf("first GetMultiple: %v", err)
+		}
+		if _, err := p.GetMultiple(`{"a":1}`, []string{"a"}); err == nil {
+			t.Fatal("expected rate-limit rejection on the immediate second call")
+		}
+
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.GetMultiple("notjson", []string{"a"}); err == nil {
+			t.Fatal("expected invalid-JSON error")
+		}
+		if _, err := p2.GetMultiple(`{"a":1}`, []string{strings.Repeat("b", 5000)}); err == nil {
+			t.Fatal("expected path validation error")
+		}
+		if _, err := p2.GetMultiple(`{"a":1}`, []string{"a"}, Config{CustomPathParser: passthroughPathParser{}}); err != nil {
+			t.Fatalf("delegated GetMultiple: %v", err)
+		}
+
+		p3, err := New(Config{SkipValidation: true})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p3.Close()
+		if _, err := p3.GetMultiple("notjson", []string{"a"}); err == nil {
+			t.Fatal("expected parse error under SkipValidation")
+		}
+	})
+}
+
+// TestSchema pins the schema validation arms (encoding_schema.go):
+// integer/boolean/null type checks, numeric bounds via Number forms, and the
+// email-format validation branches.
+func TestSchema(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("typeArms", func(t *testing.T) {
+		// encoding_schema.go validateType: integer forms across Go numeric
+		// types, boolean and null checks.
+		if !p.validateType(float64(3), "integer") || p.validateType(float64(3.5), "integer") {
+			t.Fatal("float64 integer check failed")
+		}
+		if !p.validateType(float32(3), "integer") || p.validateType(float32(3.5), "integer") {
+			t.Fatal("float32 integer check failed")
+		}
+		if !p.validateType(Number("3"), "integer") {
+			t.Fatal("Number integer check failed")
+		}
+		if !p.validateType(json.Number("3"), "integer") {
+			t.Fatal("json.Number integer check failed")
+		}
+		if !p.validateType(true, "boolean") || p.validateType(1, "boolean") {
+			t.Fatal("boolean check failed")
+		}
+		if !p.validateType(nil, "null") || p.validateType(0, "null") {
+			t.Fatal("null check failed")
+		}
+	})
+
+	t.Run("numberValidationArms", func(t *testing.T) {
+		// encoding_schema.go validateNumber: Number and json.Number values with
+		// minimum/maximum bounds.
+		lo, hi := 1.0, 10.0
+		schema := NewSchema(SchemaConfig{Type: "number", Minimum: &lo, Maximum: &hi})
+		errs := []ValidationError{}
+		p.validateNumber(Number("50"), schema, "n", &errs)
+		p.validateNumber(json.Number("50"), schema, "n", &errs)
+		p.validateNumber(json.Number("junk"), schema, "n", &errs)
+		p.validateNumber("not-a-number", schema, "n", &errs)
+		if len(errs) < 2 {
+			t.Fatalf("errs = %#v, want at least 2 violations", errs)
+		}
+	})
+
+	t.Run("validateValueNilSchema", func(t *testing.T) {
+		// encoding_schema.go validateValue: nil schema is a no-op.
+		errs := []ValidationError{}
+		p.validateValue(1, nil, "n", &errs, 0)
+		if len(errs) != 0 {
+			t.Fatalf("errs = %#v", errs)
+		}
+	})
+
+	t.Run("emailArms", func(t *testing.T) {
+		// encoding_schema.go validateEmailFormat: long local/domain, consecutive
+		// dots, dotless domain, short TLD, and invalid characters.
+		bad := []string{
+			strings.Repeat("a", 70) + "@example.com", // local part too long
+			"a@" + strings.Repeat("b", 300) + ".com", // domain too long
+			"a@b..com",                               // consecutive dots
+			"a@b",                                    // dotless domain
+			"a@b.c",                                  // TLD too short
+			"a b@example.com",                        // space in local part
+		}
+		for _, email := range bad {
+			errs := []ValidationError{}
+			p.validateEmailFormat(email, "email", &errs)
+			if len(errs) == 0 {
+				t.Fatalf("email %q: expected a validation error", email)
+			}
+		}
+		errs := []ValidationError{}
+		p.validateEmailFormat("user.name+tag@sub.example-co.org", "email", &errs)
+		if len(errs) != 0 {
+			t.Fatalf("valid email rejected: %#v", errs)
+		}
+	})
+
+	t.Run("validateSchemaSkipValidation", func(t *testing.T) {
+		// encoding_schema.go ValidateSchema: the SkipValidation essential arm.
+		schema := &Schema{Type: "object"}
+		p2, err := New(Config{SkipValidation: true, MaxJSONSize: 10})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.ValidateSchema(strings.Repeat("a", 64), schema); err == nil {
+			t.Fatal("expected size error")
+		}
+	})
+}
+
+// TestFormat pins Prettify/Compact/Indent branches (encoding_format.go):
+// empty-container inlining, cache-type-mismatch eviction, invalid-input
+// rejection, and the Indent validation arms.
+func TestFormat(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("emptyContainersInline", func(t *testing.T) {
+		// encoding_format.go appendIndentJSON: empty containers render inline.
+		got, err := p.Prettify(`{"a":{},"b":[]}`)
+		if err != nil {
+			t.Fatalf("Prettify: %v", err)
+		}
+		if !strings.Contains(got, `"a": {}`) || !strings.Contains(got, `"b": []`) {
+			t.Fatalf("Prettify = %q", got)
+		}
+	})
+
+	t.Run("cacheTypeMismatchEviction", func(t *testing.T) {
+		// encoding_format.go Prettify/Compact: corrupted cache entries are
+		// evicted and the value recomputed.
+		doc := `{"k":1}`
+		opts, err := p.prepareOptions()
+		if err != nil {
+			t.Fatalf("prepareOptions: %v", err)
+		}
+		defer releaseConfig(opts)
+		for _, op := range []string{"pretty", "compact"} {
+			key, err := p.validateAndCacheKey(op, doc, opts)
+			if err != nil {
+				t.Fatalf("validateAndCacheKey(%s): %v", op, err)
+			}
+			p.setCachedResultInternal(key, 12345)
+		}
+		if _, err := p.Prettify(doc); err != nil {
+			t.Fatalf("Prettify: %v", err)
+		}
+		if _, err := p.Compact(doc); err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+	})
+
+	t.Run("invalidJSONRejected", func(t *testing.T) {
+		// encoding_format.go Prettify/Compact: malformed input is rejected.
+		if _, err := p.Prettify("notjson"); err == nil {
+			t.Fatal("expected Prettify error")
+		}
+		if _, err := p.Compact("notjson"); err == nil {
+			t.Fatal("expected Compact error")
+		}
+		if _, err := p.CompactString("notjson"); err == nil {
+			t.Fatal("expected CompactString error")
+		}
+	})
+
+	t.Run("indentArms", func(t *testing.T) {
+		// encoding_format.go Indent: SkipValidation essential size check and
+		// malformed input rejection.
+		var buf bytes.Buffer
+		if err := p.Indent(&buf, []byte("notjson"), "", "  "); err == nil {
+			t.Fatal("expected Indent error for invalid JSON")
+		}
+
+		p2, err := New(Config{SkipValidation: true, MaxJSONSize: 10})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if err := p2.Indent(&buf, []byte(strings.Repeat("a", 64)), "", "  "); err == nil {
+			t.Fatal("expected size error under SkipValidation")
+		}
+	})
+}
+
+// TestSecurity pins the security scanner arms (security.go): sampling
+// density checks across string regions, the rolling-window scan on large
+// documents, sensitive-data recursion, and the structure-limit gates.
+func TestSecurity(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("densityRegions", func(t *testing.T) {
+		// security.go hasSuspiciousCharacterDensity: the beginning, middle,
+		// end, and distributed-density true arms, plus the clean false arm.
+		fill := strings.Repeat("x", 400)
+		begin := `{"a":"<<<<>>>>()();===="}` + strings.Repeat(fill, 8)
+		if !p.securityValidator.hasSuspiciousCharacterDensity(begin) {
+			t.Fatal("dense beginning must be flagged")
+		}
+		mid := `{"` + fill + `":"` + fill + `","` + strings.Repeat("y", 1500) + `<<<<>>>>()()` + `":"` + fill + `"}` + fill
+		if !p.securityValidator.hasSuspiciousCharacterDensity(mid) {
+			t.Fatal("dense middle must be flagged")
+		}
+		end := fill + `{"a":"` + fill + `<<<<>>>>()();===="`
+		if !p.securityValidator.hasSuspiciousCharacterDensity(end) {
+			t.Fatal("dense end must be flagged")
+		}
+		if p.securityValidator.hasSuspiciousCharacterDensity(`{"a":1,"b":[1,2,3]}`) {
+			t.Fatal("clean JSON must not be flagged")
+		}
+		if p.securityValidator.hasSuspiciousCharacterDensity("") {
+			t.Fatal("empty input must not be flagged")
+		}
+	})
+
+	t.Run("rollingWindowLargeDoc", func(t *testing.T) {
+		// security.go scanWithRollingWindow: a document well beyond twice the
+		// scan window forces multiple overlapping windows; the dangerous
+		// pattern straddles a boundary region but sits inside one window.
+		big := `{"k":"` + strings.Repeat("x", securityScanWindowSize*3) + `};};--;;("`
+		if err := p.securityValidator.scanWithRollingWindow(big); err != nil {
+			t.Fatalf("benign large doc must scan clean: %v", err)
+		}
+		// The dangerous payload sits OUTSIDE any JSON string: matches inside
+		// quoted strings are context-exempt, so it must trail the document.
+		hostile := `{"k":"` + strings.Repeat("x", securityScanWindowSize*3) + `"} eval(function(){})`
+		if err := p.securityValidator.scanWithRollingWindow(hostile); err == nil {
+			t.Fatal("dangerous pattern in a late window must be caught")
+		}
+	})
+
+	t.Run("sensitiveDataRecursive", func(t *testing.T) {
+		// security.go containsSensitiveDataRecursive: map[any]any walk and
+		// the depth cap arm.
+		if p.securityValidator.containsSensitiveDataRecursive(map[string]any{"a": 1}, 0, 8) {
+			t.Fatal("clean data must not be flagged")
+		}
+		if p.securityValidator.containsSensitiveDataRecursive(map[string]any{"password": "x"}, 99, 8) {
+			t.Fatal("beyond the depth cap the walk must report false")
+		}
+		// Large arrays (>500 elements) use head/tail/sampling: a sensitive
+		// element in the TAIL window is still detected.
+		bigArr := make([]any, 600)
+		for i := range bigArr {
+			bigArr[i] = i
+		}
+		if p.securityValidator.containsSensitiveDataRecursive(bigArr, 0, 16) {
+			t.Fatal("numeric array must be clean")
+		}
+		bigArr[590] = "password"
+		if !p.securityValidator.containsSensitiveDataRecursive(bigArr, 0, 16) {
+			t.Fatal("sensitive element in the tail window must be detected")
+		}
+	})
+
+	t.Run("structureLimits", func(t *testing.T) {
+		// security.go structure limits: object-key and array-element caps are
+		// enforced during validation.
+		pSmall, err := New(Config{MaxObjectKeys: 2, MaxArrayElements: 2})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer pSmall.Close()
+		if _, err := pSmall.Get(`{"a":1,"b":2,"c":3}`, "a"); err == nil {
+			t.Fatal("expected object-key limit error")
+		}
+		if _, err := pSmall.Get(`{"a":[1,2,3]}`, "a"); err == nil {
+			t.Fatal("expected array-element limit error")
+		}
+	})
+}
+
+// TestAPI_PackageLevel pins the package-level delegation arms (api.go)
+// that the processor-level tables skip.
+func TestAPI_PackageLevel(t *testing.T) {
+	doc := `{"a":1}`
+
+	t.Run("statsAndHealth", func(t *testing.T) {
+		// api.go GetStats/GetHealthStatus: package-level accessors run against
+		// the default processor.
+		_ = GetStats()
+		hs := GetHealthStatus()
+		if hs.Checks == nil {
+			t.Fatal("health status must carry the checks map")
+		}
+	})
+
+	t.Run("errorDelegations", func(t *testing.T) {
+		// api.go withProcessor/withProcessorStringResult/withTypedGetter error
+		// arms via malformed input.
+		if _, err := Get("notjson", "a"); err == nil {
+			t.Fatal("expected Get error")
+		}
+		if _, err := CompactString("notjson"); err == nil {
+			t.Fatal("expected CompactString error")
+		}
+		if GetInt("notjson", "a") != 0 {
+			t.Fatal("GetInt on invalid JSON must return the zero value")
+		}
+		if GetString("notjson", "a") != "" {
+			t.Fatal("GetString on invalid JSON must return the zero value")
+		}
+	})
+
+	t.Run("specialForms", func(t *testing.T) {
+		// api.go SafeGet / SetMultipleCreate / HTMLEscape / Valid.
+		res := SafeGet(doc, "a")
+		if !res.Ok() || res.Value != float64(1) {
+			t.Fatalf("SafeGet = %#v", res)
+		}
+		if _, err := SetMultipleCreate(`{}`, map[string]any{"x.y": 5}); err != nil {
+			t.Fatalf("SetMultipleCreate: %v", err)
+		}
+		var buf bytes.Buffer
+		HTMLEscape(&buf, []byte(`<a>&`))
+		if !strings.Contains(buf.String(), "\\u003c") {
+			t.Fatalf("HTMLEscape output = %q", buf.String())
+		}
+		if !Valid([]byte(doc)) {
+			t.Fatal("Valid must accept well-formed JSON")
+		}
+	})
+
+	t.Run("customEscapesEqualArms", func(t *testing.T) {
+		// api.go customEscapesEqual: nil, equal, and mismatched maps.
+		if !customEscapesEqual(nil, nil) {
+			t.Fatal("nil maps must compare equal")
+		}
+		m1 := map[rune]string{'a': "<"}
+		m2 := map[rune]string{'a': "<"}
+		if !customEscapesEqual(m1, m2) {
+			t.Fatal("equal maps must compare equal")
+		}
+		if customEscapesEqual(m1, nil) || customEscapesEqual(nil, m1) {
+			t.Fatal("nil vs non-nil must not compare equal")
+		}
+		if customEscapesEqual(m1, map[rune]string{'b': "<"}) {
+			t.Fatal("different keys must not compare equal")
+		}
+		if customEscapesEqual(m1, map[rune]string{'a': ">"}) {
+			t.Fatal("different values must not compare equal")
+		}
+	})
+}
+
+// TestJsonsErrorDisplayCap pins the GEN-001 must-fix: Error() display-
+// truncates caller-supplied data (Path, Message); the structured fields keep
+// the full values so errors.Is matching and JSON serialization are unaffected.
+func TestJsonsErrorDisplayCap(t *testing.T) {
+	t.Run("LongValuesCapped", func(t *testing.T) {
+		longPath := strings.Repeat("p", 5000)
+		longMsg := strings.Repeat("m", 5000)
+		err := &JsonsError{Op: "get", Path: longPath, Message: longMsg, Err: ErrPathNotFound}
+
+		text := err.Error()
+		// Op + framing + both capped spans (truncateString appends "...").
+		if len(text) > 2*errDisplayMaxLen+120 {
+			t.Errorf("Error() = %d bytes, want bounded display output", len(text))
+		}
+		if err.Path != longPath || err.Message != longMsg {
+			t.Errorf("structured fields mutated: Path=%d bytes, Message=%d bytes, want untouched",
+				len(err.Path), len(err.Message))
+		}
+		if !errors.Is(err, ErrPathNotFound) {
+			t.Errorf("errors.Is broken by the display cap")
+		}
+	})
+
+	t.Run("ShortValuesUnchanged", func(t *testing.T) {
+		err := &JsonsError{Op: "op", Path: "a.b", Message: "boom"}
+		want := "JSON op failed at path 'a.b': boom"
+		if got := err.Error(); got != want {
+			t.Errorf("Error() = %q, want %q", got, want)
 		}
 	})
 }

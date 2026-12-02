@@ -82,6 +82,8 @@ func demonstrateGet(data string) {
 	fmt.Println("1. Basic Get Operations")
 	fmt.Println("-----------------------")
 
+	// The demo input is valid, so Get errors are elided with `_` below;
+	// see ./examples/4_error_handling for full error handling.
 	// Simple field access
 	name, _ := json.Get(data, "user.name")
 	fmt.Printf("   Name: %v\n", name)
@@ -135,6 +137,7 @@ func demonstrateSet(data string) {
 	fmt.Println("\n3. Set Operations")
 	fmt.Println("-----------------")
 
+	// Set errors are elided below (demo input is valid); see example 4.
 	// Set simple field
 	updated, _ := json.Set(data, "user.age", 29)
 	newAge := json.GetInt(updated, "user.age", 0)
@@ -166,6 +169,7 @@ func demonstrateArrays(data string) {
 	fmt.Println("\n4. Array Operations")
 	fmt.Println("-------------------")
 
+	// Get errors are elided below (demo input is valid); see example 4.
 	// Array slicing
 	firstTwo, _ := json.Get(data, "user.tags[0:2]")
 	fmt.Printf("   First two tags: %v\n", firstTwo)
@@ -192,7 +196,7 @@ func demonstrateBatch(data string) {
 	}
 	fmt.Printf("   Batch get results: %v\n", results)
 
-	// Batch set multiple values
+	// Batch set multiple values (Set errors elided; demo input is valid)
 	updates := map[string]any{
 		"user.age":       30,
 		"settings.theme": "auto",

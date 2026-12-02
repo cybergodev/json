@@ -153,6 +153,31 @@ func TestStringToBytes(t *testing.T) {
 	}
 }
 
+// TestBytesToString tests the zero-copy BytesToString conversion and its
+// round-trip with StringToBytes. Value equality is the contract; the shared
+// memory is a documented caller obligation (no mutation after conversion).
+func TestBytesToString(t *testing.T) {
+	tests := []string{
+		"",
+		"hello",
+		"test with spaces",
+		"unicode: 你好世界",
+		"emoji: \U0001F600",
+	}
+
+	for _, tt := range tests {
+		t.Run(tt, func(t *testing.T) {
+			if got := BytesToString([]byte(tt)); got != tt {
+				t.Errorf("BytesToString(%q) = %q, want %q", tt, got, tt)
+			}
+			// Round-trip through the mirror conversion preserves the value.
+			if got := BytesToString(StringToBytes(tt)); got != tt {
+				t.Errorf("BytesToString(StringToBytes(%q)) = %q, want %q", tt, got, tt)
+			}
+		})
+	}
+}
+
 // TestParseIntFast tests fast integer parsing
 func TestParseIntFast(t *testing.T) {
 	tests := []struct {

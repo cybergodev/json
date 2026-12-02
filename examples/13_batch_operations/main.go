@@ -316,7 +316,7 @@ func demonstrateBatchPerformance() {
 	// Without cache optimization
 	configNoCache := json.DefaultConfig()
 	configNoCache.EnableCache = false
-	procNoCache, _ := json.New(configNoCache) // OK: config validated above
+	procNoCache, _ := json.New(configNoCache) // OK: DefaultConfig-derived, always valid
 	defer procNoCache.Close()
 
 	start := time.Now()
@@ -330,7 +330,7 @@ func demonstrateBatchPerformance() {
 	configCache.EnableCache = true
 	configCache.MaxCacheSize = 1000
 	configCache.CacheTTL = 10 * time.Minute
-	procCache, _ := json.New(configCache) // OK: config validated above
+	procCache, _ := json.New(configCache) // OK: DefaultConfig-derived, always valid
 	defer procCache.Close()
 
 	start = time.Now()

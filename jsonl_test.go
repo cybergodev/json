@@ -3,8 +3,11 @@ package json
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,32 +134,9 @@ func TestProcessor_StreamJSONL(t *testing.T) {
 	}
 }
 
-func TestProcessor_StreamJSONL_RejectsDeepNesting(t *testing.T) {
-	processor, err := New()
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer processor.Close()
-
-	// A single JSONL line nested deeper than the default MaxNestingDepthSecurity
-	// (200). Without the per-line nesting guard this would be handed straight to
-	// json.Unmarshal — a stack-overflow / DoS vector. The guard must reject it.
-	depth := 300
-	deep := strings.Repeat("[", depth) + strings.Repeat("]", depth)
-	input := `{"ok":1}` + "\n" + deep
-
-	var count int
-	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-		count++
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected nesting-depth error for deeply nested JSONL line, got nil")
-	}
-	if count != 1 {
-		t.Errorf("expected exactly 1 successful line before the rejected line, got %d", count)
-	}
-}
+// TestProcessor_StreamJSONL_RejectsDeepNesting was removed in the FIX-001
+// consolidation: TestProcessor_StreamJSONL_NestingLimit below is the
+// configurable superset of the same per-line nesting guard.
 
 func TestProcessor_StreamJSONL_EarlyStop(t *testing.T) {
 	processor, err := New()
@@ -417,59 +397,55 @@ func TestProcessor_FirstJSONL(t *testing.T) {
 // (boundary_test.go).
 
 func TestJSONLWriter_Write(t *testing.T) {
+	// All rows use single-key containers, so each wire form is deterministic
+	// and pinned exactly (JSONL lines are compact JSON + "\n").
 	tests := []struct {
 		name     string
 		data     any
-		wantErr  bool
 		checkOut func(t *testing.T, output string)
 	}{
 		{
-			name:    "simple_map",
-			data:    map[string]any{"key": "value"},
-			wantErr: false,
+			name: "simple_map",
+			data: map[string]any{"key": "value"},
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, `"key"`) || !strings.Contains(output, `"value"`) {
-					t.Errorf("Output should contain key and value, got: %s", output)
+				if output != "{\"key\":\"value\"}\n" {
+					t.Errorf("Output = %q, want exactly one compact line", output)
 				}
 			},
 		},
 		{
-			name:    "simple_array",
-			data:    []any{1, 2, 3},
-			wantErr: false,
+			name: "simple_array",
+			data: []any{1, 2, 3},
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "[") {
-					t.Errorf("Output should be an array, got: %s", output)
+				if output != "[1,2,3]\n" {
+					t.Errorf("Output = %q, want exactly [1,2,3] + newline", output)
 				}
 			},
 		},
 		{
-			name:    "nested_object",
-			data:    map[string]any{"inner": map[string]any{"deep": "value"}},
-			wantErr: false,
+			name: "nested_object",
+			data: map[string]any{"inner": map[string]any{"deep": "value"}},
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "inner") || !strings.Contains(output, "deep") {
-					t.Errorf("Output should contain nested keys, got: %s", output)
+				if output != "{\"inner\":{\"deep\":\"value\"}}\n" {
+					t.Errorf("Output = %q, want compact nested object line", output)
 				}
 			},
 		},
 		{
-			name:    "primitive_string",
-			data:    "hello",
-			wantErr: false,
+			name: "primitive_string",
+			data: "hello",
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "hello") {
-					t.Errorf("Output should contain string, got: %s", output)
+				if output != "\"hello\"\n" {
+					t.Errorf("Output = %q, want quoted string + newline", output)
 				}
 			},
 		},
 		{
-			name:    "primitive_number",
-			data:    42,
-			wantErr: false,
+			name: "primitive_number",
+			data: 42,
 			checkOut: func(t *testing.T, output string) {
-				if !strings.Contains(output, "42") {
-					t.Errorf("Output should contain number, got: %s", output)
+				if output != "42\n" {
+					t.Errorf("Output = %q, want 42 + newline", output)
 				}
 			},
 		},
@@ -480,17 +456,10 @@ func TestJSONLWriter_Write(t *testing.T) {
 			var buf bytes.Buffer
 			writer := NewJSONLWriter(&buf)
 
-			err := writer.Write(tt.data)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("Expected error, got nil")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-				tt.checkOut(t, buf.String())
+			if err := writer.Write(tt.data); err != nil {
+				t.Errorf("Unexpected error: %v", err)
 			}
+			tt.checkOut(t, buf.String())
 		})
 	}
 }
@@ -640,25 +609,21 @@ func TestToJSONL(t *testing.T) {
 		name          string
 		data          []any
 		expectedLines int
-		wantErr       bool
 	}{
 		{
 			name:          "basic",
 			data:          []any{map[string]any{"a": 1}, map[string]any{"b": 2}},
 			expectedLines: 2,
-			wantErr:       false,
 		},
 		{
 			name:          "empty",
 			data:          []any{},
 			expectedLines: 0,
-			wantErr:       false,
 		},
 		{
 			name:          "with_primitives",
 			data:          []any{"hello", 42, true},
 			expectedLines: 3,
-			wantErr:       false,
 		},
 	}
 
@@ -666,24 +631,17 @@ func TestToJSONL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := ToJSONL(tt.data)
 
-			if tt.wantErr {
-				if err == nil {
-					t.Error("Expected error, got nil")
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
+			if tt.expectedLines == 0 {
+				if len(result) != 0 {
+					t.Errorf("Expected empty result, got %d bytes", len(result))
 				}
 			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-
-				if tt.expectedLines == 0 {
-					if len(result) != 0 {
-						t.Errorf("Expected empty result, got %d bytes", len(result))
-					}
-				} else {
-					lines := strings.Count(string(result), "\n")
-					if lines != tt.expectedLines {
-						t.Errorf("Expected %d lines, got %d", tt.expectedLines, lines)
-					}
+				lines := strings.Count(string(result), "\n")
+				if lines != tt.expectedLines {
+					t.Errorf("Expected %d lines, got %d", tt.expectedLines, lines)
 				}
 			}
 		})
@@ -809,33 +767,14 @@ func TestStreamJSONL_IterableValueMethods(t *testing.T) {
 	}
 }
 
-// TestProcessor_FirstJSONL_NotFound tests FirstJSONL when no match exists
-func TestProcessor_FirstJSONL_NotFound(t *testing.T) {
-	processor, err := New()
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer processor.Close()
+// TestProcessor_FirstJSONL_NotFound was removed in the FIX-001 consolidation:
+// the "FirstJSONL not found" row of TestPackageLevel_JSONLDelegation below
+// covers the no-match path.
 
-	input := `{"name":"Alice"}
-{"name":"Bob"}`
-
-	item, found, err := processor.FirstJSONL(strings.NewReader(input), func(item *IterableValue) bool {
-		return false // never match
-	})
-
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if found {
-		t.Error("Expected found=false when no match")
-	}
-	if item != nil {
-		t.Errorf("Expected nil item, got %v", item)
-	}
-}
-
-// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods
+// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods. The
+// "malformed JSON returns error" subtest was removed in the FIX-001
+// consolidation: TestProcessor_StreamJSONL_InvalidLine below pins the same
+// parse-error path plus the line-number annotation.
 func TestProcessor_JSONLEdgeCases(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -868,26 +807,6 @@ func TestProcessor_JSONLEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed JSON returns error", func(t *testing.T) {
-		input := "{\"valid\":1}\n{bad json}"
-		err := processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-			return nil
-		})
-		if err == nil {
-			t.Error("Expected error for malformed JSON")
-		}
-	})
-
-	t.Run("ForeachJSONL error propagation", func(t *testing.T) {
-		input := "{\"a\":1}\n{\"a\":2}"
-		err := processor.ForeachJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
-			return fmt.Errorf("stop at line %d", lineNum)
-		})
-		if err == nil || !strings.Contains(err.Error(), "stop at line") {
-			t.Errorf("Expected propagated error, got %v", err)
-		}
-	})
-
 	t.Run("CollectJSONL empty", func(t *testing.T) {
 		items, err := processor.CollectJSONL(strings.NewReader(""))
 		if err != nil {
@@ -898,13 +817,43 @@ func TestProcessor_JSONLEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("MapJSONL error", func(t *testing.T) {
-		input := "{\"a\":1}"
-		_, err := processor.MapJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) (any, error) {
-			return nil, fmt.Errorf("map error")
-		})
-		if err == nil || !strings.Contains(err.Error(), "map error") {
-			t.Errorf("Expected map error, got %v", err)
+	// Callback errors must propagate out of the JSONL combinators verbatim.
+	t.Run("callback error propagation", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			run          func() error
+			wantContains string
+		}{
+			{
+				name: "ForeachJSONL",
+				run: func() error {
+					input := "{\"a\":1}\n{\"a\":2}"
+					return processor.ForeachJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+						return fmt.Errorf("stop at line %d", lineNum)
+					})
+				},
+				wantContains: "stop at line",
+			},
+			{
+				name: "MapJSONL",
+				run: func() error {
+					input := "{\"a\":1}"
+					_, err := processor.MapJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) (any, error) {
+						return nil, fmt.Errorf("map error")
+					})
+					return err
+				},
+				wantContains: "map error",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := tt.run()
+				if err == nil || !strings.Contains(err.Error(), tt.wantContains) {
+					t.Errorf("Expected propagated %q error, got %v", tt.wantContains, err)
+				}
+			})
 		}
 	})
 }
@@ -1164,4 +1113,711 @@ func TestStreamJSONLParallelWithContext_Cancel(t *testing.T) {
 	if processed != 0 {
 		t.Errorf("pre-cancelled context must not process items, processed %d", processed)
 	}
+}
+
+// ============================================================================
+// Decoder streaming (folded from production_readiness_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestDecoderStreamingSizeLimit covers the Decoder byte-size limit (new feature).
+func TestDecoderStreamingSizeLimit(t *testing.T) {
+	t.Run("exceeds MaxJSONSize", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 5
+		dec := NewDecoder(strings.NewReader(`{"key": "value"}`), cfg)
+		var result any
+		if err := dec.Decode(&result); err == nil {
+			t.Fatal("expected size limit error")
+		}
+	})
+
+	t.Run("within MaxJSONSize", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1024
+		dec := NewDecoder(strings.NewReader(`{"a":1}`), cfg)
+		var result map[string]any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result["a"] != float64(1) {
+			t.Fatalf("expected a=1, got %v", result["a"])
+		}
+	})
+
+	t.Run("no limit accepts large", func(t *testing.T) {
+		obj := make(map[string]any)
+		for i := range 100 {
+			obj[fmt.Sprintf("k_%d", i)] = strings.Repeat("x", 50)
+		}
+		data, _ := json.Marshal(obj)
+		dec := NewDecoder(strings.NewReader(string(data)))
+		var result map[string]any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result) != 100 {
+			t.Fatalf("expected 100 keys, got %d", len(result))
+		}
+	})
+}
+
+// ============================================================================
+// Stream size-limit boundaries (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// flakyReader returns (0, nil) up to flakeCount times before delegating,
+// exercising the sizeLimitedReader probe retry loop (io.Reader contract
+// permits (0, nil)).
+type flakyReader struct {
+	r          bytes.Reader
+	flakeCount int32
+}
+
+func (f *flakyReader) Read(p []byte) (int, error) {
+	if atomic.AddInt32(&f.flakeCount, -1) >= 0 {
+		return 0, nil
+	}
+	return f.r.Read(p)
+}
+
+// errReader always fails with a fixed error, exercising the non-EOF probe
+// error branch.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func smallStreamCfg(max int64) Config {
+	cfg := DefaultConfig()
+	cfg.MaxJSONSize = max
+	return cfg
+}
+
+// collectStream drains a StreamIterator, returning the error it terminated
+// with.
+func collectStream(si *StreamIterator) error {
+	for si.Next() {
+	}
+	return si.Err()
+}
+
+func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
+	const doc = `[1,2,3,4,5]` // 15 bytes
+
+	t.Run("exactly at limit with clean EOF is legal", func(t *testing.T) {
+		si := NewStreamIterator(strings.NewReader(doc), smallStreamCfg(int64(len(doc))))
+		if err := collectStream(si); err != nil {
+			t.Fatalf("exactly-at-limit stream failed: %v", err)
+		}
+	})
+
+	t.Run("content beyond the limit is rejected", func(t *testing.T) {
+		longer := `[1,2,3,4,5,6]` // 18 bytes: the decoder must read past byte 15
+		si := NewStreamIterator(strings.NewReader(longer), smallStreamCfg(int64(len(doc))))
+		err := collectStream(si)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("over-limit stream: got %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("probe retries on zero-length reads", func(t *testing.T) {
+		fr := &flakyReader{r: *bytes.NewReader([]byte(doc)), flakeCount: 3}
+		si := NewStreamIterator(fr, smallStreamCfg(int64(len(doc))))
+		if err := collectStream(si); err != nil {
+			t.Fatalf("flaky exactly-at-limit stream failed: %v", err)
+		}
+	})
+
+	t.Run("underlying non-EOF error propagates", func(t *testing.T) {
+		custom := errors.New("boom")
+		si := NewStreamIterator(errReader{custom}, smallStreamCfg(1024))
+		if err := collectStream(si); !errors.Is(err, custom) {
+			t.Fatalf("got %v, want underlying boom", err)
+		}
+	})
+
+	t.Run("streamMaxSize defaults and overrides", func(t *testing.T) {
+		if got := streamMaxSize(); got != int64(DefaultMaxJSONSize) {
+			t.Errorf("streamMaxSize() = %d, want DefaultMaxJSONSize=%d", got, DefaultMaxJSONSize)
+		}
+		if got := streamMaxSize(smallStreamCfg(42)); got != 42 {
+			t.Errorf("streamMaxSize(cfg{42}) = %d, want 42", got)
+		}
+	})
+}
+
+// TestStreamObjectIteratorEmptyInput covers the first-Token error path: an
+// empty document surfaces io.EOF through Err() instead of a silent clean end.
+func TestStreamObjectIteratorEmptyInput(t *testing.T) {
+	soi := NewStreamObjectIterator(strings.NewReader(""))
+	if soi.Next() {
+		t.Fatal("Next on empty input returned true")
+	}
+	if soi.Err() == nil {
+		t.Error("empty input must surface an error (D-002), got nil")
+	}
+}
+
+// TestStreamObjectIterator_NextBranches covers StreamObjectIterator.Next's
+// error branches through the public constructor: non-object documents,
+// non-string keys, truncated and empty-object input, size-limit enforcement,
+// clean drains, and the done-state short circuit.
+func TestStreamObjectIterator_NextBranches(t *testing.T) {
+	t.Run("nonObjectDocument", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`[1,2,3]`))
+		if it.Next() {
+			t.Fatal("Next on an array must return false")
+		}
+		if it.Err() == nil || !strings.Contains(it.Err().Error(), "expects a JSON object") {
+			t.Errorf("Err = %v, want the expects-a-JSON-object error", it.Err())
+		}
+	})
+
+	t.Run("nonStringKey", func(t *testing.T) {
+		// Disclosed: encoding/json's decoder rejects non-string member names at
+		// the Token level ("object member name must be a string"), so the
+		// iterator's own non-string-key branch (iterator_stream.go) is
+		// unreachable through the public constructor — reported as suspected
+		// dead code in the FIX-001 report.
+		it := NewStreamObjectIterator(strings.NewReader(`{{}:1}`))
+		if it.Next() {
+			t.Fatal("Next on a non-string key must return false")
+		}
+		if it.Err() == nil || !strings.Contains(it.Err().Error(), "member name") {
+			t.Errorf("Err = %v, want the decoder's member-name error", it.Err())
+		}
+	})
+
+	t.Run("unclosedObject", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
+		count := 0
+		for it.Next() {
+			count++
+		}
+		if count != 1 {
+			t.Errorf("drained %d pairs, want 1", count)
+		}
+		if it.Err() == nil {
+			t.Error("unclosed object must surface a decode error, got nil")
+		}
+	})
+
+	t.Run("emptyObject", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{}`))
+		if it.Next() {
+			t.Fatal("empty object must not yield pairs")
+		}
+		if it.Err() != nil {
+			t.Errorf("Err = %v, want nil for a clean empty object", it.Err())
+		}
+	})
+
+	t.Run("sizeLimit", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 4
+		it := NewStreamObjectIterator(strings.NewReader(`{"key":"value"}`), cfg)
+		if it.Next() {
+			t.Fatal("Next past the size limit must return false")
+		}
+		if it.Err() == nil {
+			t.Error("size-limit breach must surface an error")
+		}
+	})
+
+	t.Run("cleanDrainThenDone", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{"a":1,"b":2}`))
+		keys := map[string]bool{}
+		for it.Next() {
+			keys[it.Key()] = true
+			if it.Value() == nil {
+				t.Errorf("key %q yielded nil value", it.Key())
+			}
+		}
+		if !keys["a"] || !keys["b"] || len(keys) != 2 {
+			t.Errorf("drained keys = %v, want exactly a and b", keys)
+		}
+		if it.Err() != nil {
+			t.Errorf("Err = %v, want nil after clean drain", it.Err())
+		}
+		if it.Next() {
+			t.Error("Next after done must stay false")
+		}
+	})
+}
+
+// TestForeachFile_WrapperErrors covers the package-level ForeachFile* wrapper
+// error paths: missing files, invalid (security-rejected) paths, and
+// non-positive chunk sizes.
+func TestForeachFile_WrapperErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.json")
+	itemFn := func(key any, item *IterableValue) error { return nil }
+
+	t.Run("missingFile", func(t *testing.T) {
+		if err := ForeachFile(missing, itemFn); err == nil {
+			t.Error("ForeachFile on a missing file must error")
+		}
+		if err := ForeachFileWithPath(missing, ".", itemFn); err == nil {
+			t.Error("ForeachFileWithPath on a missing file must error")
+		}
+		if err := ForeachFileNested(missing, itemFn); err == nil {
+			t.Error("ForeachFileNested on a missing file must error")
+		}
+	})
+
+	t.Run("securityRejectedPath", func(t *testing.T) {
+		if err := ForeachFile("CON.json", itemFn); err == nil {
+			t.Error("ForeachFile must reject reserved device names")
+		}
+	})
+
+	t.Run("nonPositiveChunkSizeClamped", func(t *testing.T) {
+		// Disclosed contract: non-positive chunk sizes are silently clamped to
+		// 100 (file.go ForeachFileChunked), not rejected.
+		f := filepath.Join(t.TempDir(), "ok.json")
+		if err := os.WriteFile(f, []byte(`[1,2,3]`), 0o644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		total := 0
+		for _, size := range []int{0, -1, 2} {
+			total = 0
+			if err := ForeachFileChunked(f, size, func(chunk []*IterableValue) error {
+				total += len(chunk)
+				return nil
+			}); err != nil {
+				t.Errorf("ForeachFileChunked(chunkSize=%d) must succeed (clamped): %v", size, err)
+			}
+			if total != 3 {
+				t.Errorf("chunkSize=%d visited %d elements, want 3", size, total)
+			}
+		}
+	})
+}
+
+// ============================================================================
+// GAP-004 coverage batch: JSONL stream arms (json.go / processor_streamjsonl.go
+// / file.go stream wrappers) the happy-path tables skip.
+// ============================================================================
+
+// gapWriteFailsAfter counts writes and fails once the budget is exhausted.
+type gapWriteFailsAfter struct {
+	remaining int
+	wrote     *int
+}
+
+func (w *gapWriteFailsAfter) Write(p []byte) (int, error) {
+	*w.wrote++
+	if w.remaining <= 0 {
+		return 0, errors.New("gap injected write failure")
+	}
+	w.remaining--
+	return len(p), nil
+}
+
+// TestJSONL_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
+// error and tolerance branches (json.go).
+func TestJSONL_StreamLineArms(t *testing.T) {
+	reader := strings.NewReader("{\"a\":1}\n{\"b\":2}\n")
+
+	t.Run("nilProcessor", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: nil processor guard.
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](nil, reader, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-processor error")
+		}
+	})
+
+	t.Run("nilReader", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, nil, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("closedProcessor", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: governance rejects after Close.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, reader, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("continueOnErrSkipsBadLines", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: JSONLContinueOnErr tolerates
+		// per-line unmarshal failures.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		results, err := StreamLinesInto[map[string]any](
+			strings.NewReader("notjson\n{\"a\":1}\n"),
+			func(lineNum int, data map[string]any) error { return nil },
+			Config{JSONLContinueOnErr: true})
+		if err != nil {
+			t.Fatalf("StreamLinesInto: %v", err)
+		}
+		if len(results) != 1 {
+			t.Fatalf("results = %#v, want the single good line", results)
+		}
+	})
+
+	t.Run("scannerLineTooLong", func(t *testing.T) {
+		// json.go StreamLinesIntoWithProcessor: bufio.ErrTooLong is wrapped with
+		// the stream op name.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		long := strings.Repeat("a", 4096)
+		_, err = StreamLinesInto[map[string]any](
+			strings.NewReader("\""+long+"\"\n"),
+			func(lineNum int, data map[string]any) error { return nil },
+			Config{JSONLMaxLineSize: 64})
+		if err == nil {
+			t.Fatal("expected too-long error")
+		}
+	})
+}
+
+// TestJSONL_StreamEngines pins StreamJSONL/StreamJSONLChunked/
+// StreamJSONLParallelWithContext guards and callback-error arms
+// (processor_streamjsonl.go).
+func TestJSONL_StreamEngines(t *testing.T) {
+	good := "{\"a\":1}\n{\"a\":2}\n"
+
+	t.Run("streamJSONLNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONL: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONL(nil, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("chunkedNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: nil reader guard.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONLChunked(nil, 2, func([]*IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("chunkedCallbackBreak", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: errBreak from a chunk
+		// callback is a clean stop.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		calls := 0
+		err = p.StreamJSONLChunked(strings.NewReader(good), 1, func(chunk []*IterableValue) error {
+			calls++
+			return errBreak
+		})
+		if err != nil {
+			t.Fatalf("StreamJSONLChunked with break: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("chunk callback ran %d times, want 1", calls)
+		}
+	})
+
+	t.Run("chunkedCallbackError", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLChunked: plain callback errors
+		// propagate.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		boom := errors.New("gap chunk failure")
+		if err := p.StreamJSONLChunked(strings.NewReader(good), 1, func([]*IterableValue) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+	})
+
+	t.Run("parallelNilReader", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLParallelWithContext: nil reader.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.StreamJSONLParallelWithContext(context.Background(), nil, 2, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected nil-reader error")
+		}
+	})
+
+	t.Run("parallelCallbackError", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLParallelWithContext: worker
+		// callback errors propagate.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		boom := errors.New("gap parallel failure")
+		err = p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(good), 2,
+			func(int, *IterableValue) error { return boom })
+		if err == nil {
+			t.Fatal("expected callback error")
+		}
+	})
+}
+
+// TestJSONL_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches
+// (json.go).
+func TestJSONL_ToJSONLArms(t *testing.T) {
+	t.Run("parseJSONLClosed", func(t *testing.T) {
+		// json.go Processor.ParseJSONL: closed-processor rejection.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ParseJSONL([]byte("{\"a\":1}\n")); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("toJSONLClosed", func(t *testing.T) {
+		// json.go Processor.ToJSONL: closed-processor rejection.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p.Close()
+		if _, err := p.ToJSONL([]any{1}); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("toJSONLGovernanceExhausted", func(t *testing.T) {
+		// json.go Processor.ToJSONL: beginGovernedOp rejection when the
+		// concurrency slot is already held.
+		p, err := New(Config{MaxConcurrency: 1})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.acquireSemaphore(); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if _, err := p.ToJSONL([]any{1}); err == nil {
+			t.Fatal("expected concurrency rejection")
+		}
+		p.releaseSemaphore()
+	})
+
+	t.Run("toJSONLUnencodableItem", func(t *testing.T) {
+		// json.go Processor.ToJSONL: per-item encode failure propagates.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.ToJSONL([]any{make(chan int)}); err == nil {
+			t.Fatal("expected encode error")
+		}
+		if _, err := ToJSONLString([]any{make(chan int)}); err == nil {
+			t.Fatal("expected ToJSONLString error")
+		}
+		p2, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p2.Close()
+		if _, err := p2.ToJSONLString([]any{make(chan int)}); err == nil {
+			t.Fatal("expected processor ToJSONLString error")
+		}
+	})
+
+	t.Run("writeRawArms", func(t *testing.T) {
+		// json.go JSONLWriter.WriteRaw: nil underlying writer and write
+		// failure arms; successful raw writes gain a newline.
+		var count int
+		w := NewJSONLWriter(&gapWriteFailsAfter{remaining: 0, wrote: &count})
+		if err := w.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected write error")
+		}
+		if err := w.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected cached error on second call")
+		}
+
+		nilWriter := NewJSONLWriter(nil)
+		if err := nilWriter.WriteRaw([]byte("{\"a\":1}")); err == nil {
+			t.Fatal("expected nil-writer error")
+		}
+
+		var sb strings.Builder
+		okw := NewJSONLWriter(&sb)
+		if err := okw.WriteRaw([]byte("{\"a\":1}")); err != nil {
+			t.Fatalf("WriteRaw: %v", err)
+		}
+		if !strings.HasSuffix(sb.String(), "\n") {
+			t.Fatalf("output = %q, want trailing newline", sb.String())
+		}
+	})
+
+	t.Run("ndjsonProcessFileArms", func(t *testing.T) {
+		// file.go NDJSONProcessor.ProcessFile: nil receiver, parse errors, and
+		// callback errors on a real temp file.
+		var nilNP *NDJSONProcessor
+		if err := nilNP.ProcessFile("", func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected nil-processor error")
+		}
+
+		np := NewNDJSONProcessor()
+		bad := filepath.Join(t.TempDir(), "bad.jsonl")
+		if err := os.WriteFile(bad, []byte("notjson\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := np.ProcessFile(bad, func(int, map[string]any) error { return nil }); err == nil {
+			t.Fatal("expected parse error")
+		}
+
+		good := filepath.Join(t.TempDir(), "good.jsonl")
+		if err := os.WriteFile(good, []byte("{\"a\":1}\n{\"a\":2}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		boom := errors.New("gap ndjson callback")
+		if err := np.ProcessFile(good, func(int, map[string]any) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+		seen := 0
+		if err := np.ProcessFile(good, func(int, map[string]any) error { seen++; return nil }); err != nil {
+			t.Fatalf("ProcessFile good: %v", err)
+		}
+		if seen != 2 {
+			t.Fatalf("saw %d lines, want 2", seen)
+		}
+	})
+
+	t.Run("foreachFileChunkedArms", func(t *testing.T) {
+		// file.go ForeachFileChunked: missing file and callback error arms.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		missing := filepath.Join(t.TempDir(), "missing.jsonl")
+		if err := p.ForeachFileChunked(missing, 2, func([]*IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected missing-file error")
+		}
+
+		// ForeachFileChunked treats the file as ONE JSON array document and
+		// walks it in chunks, so the fixture is an array, not JSONL.
+		good := filepath.Join(t.TempDir(), "good.json")
+		if err := os.WriteFile(good, []byte("[{\"a\":1},{\"a\":2}]"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		chunks := 0
+		if err := p.ForeachFileChunked(good, 1, func(chunk []*IterableValue) error {
+			chunks++
+			return nil
+		}); err != nil {
+			t.Fatalf("ForeachFileChunked: %v", err)
+		}
+		if chunks != 2 {
+			t.Fatalf("chunks = %d, want 2", chunks)
+		}
+		if err := p.ForeachFileChunked(good, 1, func([]*IterableValue) error {
+			return errors.New("gap foreach failure")
+		}); err == nil {
+			t.Fatal("expected callback error")
+		}
+	})
+
+	t.Run("streamJSONLFileArms", func(t *testing.T) {
+		// processor_streamjsonl.go StreamJSONLFile: missing file and callback
+		// error arms.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		missing := filepath.Join(t.TempDir(), "missing.jsonl")
+		if err := p.StreamJSONLFile(missing, func(int, *IterableValue) error { return nil }); err == nil {
+			t.Fatal("expected missing-file error")
+		}
+
+		good := filepath.Join(t.TempDir(), "good.jsonl")
+		if err := os.WriteFile(good, []byte("{\"a\":1}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := p.StreamJSONLFile(good, func(int, *IterableValue) error {
+			return errors.New("gap stream file failure")
+		}); err == nil {
+			t.Fatal("expected callback error")
+		}
+	})
+}
+
+// TestJSONL_ScanLimitDefaults pins the JSONL limit fallbacks: a non-positive
+// JSONLBufferSize / JSONLMaxLineSize resolves to the engine defaults, the
+// scanner-buf clamp still enforces a smaller line cap, and the per-line
+// nesting cap defaults to DefaultMaxNestingDepth when the config does not
+// set one.
+func TestJSONL_ScanLimitDefaults(t *testing.T) {
+	t.Run("non-positive limits resolve to engine defaults", func(t *testing.T) {
+		bufCap, maxToken := jsonlScanLimits(&Config{JSONLBufferSize: -1, JSONLMaxLineSize: -1})
+		if bufCap != defaultScannerBufSize {
+			t.Errorf("bufCap = %d, want defaultScannerBufSize %d", bufCap, defaultScannerBufSize)
+		}
+		if maxToken != defaultMaxLineSize+1 {
+			t.Errorf("maxToken = %d, want defaultMaxLineSize+1 %d", maxToken, defaultMaxLineSize+1)
+		}
+	})
+
+	t.Run("scanner buffer clamps to a smaller line cap", func(t *testing.T) {
+		bufCap, maxToken := jsonlScanLimits(&Config{JSONLBufferSize: 64 * 1024, JSONLMaxLineSize: 128})
+		if bufCap != 129 || maxToken != 129 {
+			t.Errorf("bufCap/maxToken = %d/%d, want 129/129 (maxLine+1 clamp)", bufCap, maxToken)
+		}
+	})
+
+	t.Run("unset depth resolves to DefaultMaxNestingDepth", func(t *testing.T) {
+		if got := jsonlMaxDepth(&Config{}); got != DefaultMaxNestingDepth {
+			t.Errorf("jsonlMaxDepth = %d, want DefaultMaxNestingDepth %d", got, DefaultMaxNestingDepth)
+		}
+	})
+
+	t.Run("degenerate limits still stream normal lines", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		cfg := DefaultConfig()
+		cfg.JSONLBufferSize = -1
+		cfg.JSONLMaxLineSize = -1
+		var lineNums []int
+		err = p.StreamJSONL(strings.NewReader("{\"a\":1}\n{\"b\":[2,3]}"), func(lineNum int, item *IterableValue) error {
+			lineNums = append(lineNums, lineNum)
+			return nil
+		}, cfg)
+		if err != nil {
+			t.Fatalf("StreamJSONL with degenerate limits: %v", err)
+		}
+		if len(lineNums) != 2 {
+			t.Errorf("processed %v, want both lines", lineNums)
+		}
+	})
 }

@@ -1,13 +1,16 @@
 package json
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // TestFloatEncoding_MatchesStdlib is a golden test for [D-002] C1: this package's
@@ -149,7 +152,8 @@ func TestEncodingAdvanced(t *testing.T) {
 
 				result, err := processor.EncodeWithConfig(data, config)
 				helper.AssertNoError(err)
-				helper.AssertTrue(strings.Contains(result, "3.14"))
+				// 3.141592653589793 rounds to 3.14 at precision 2.
+				helper.AssertEqual(`{"value":3.14}`, result)
 			})
 
 			t.Run("Precision4", func(t *testing.T) {
@@ -158,8 +162,10 @@ func TestEncodingAdvanced(t *testing.T) {
 
 				result, err := processor.EncodeWithConfig(data, config)
 				helper.AssertNoError(err)
-				// Check that result contains some form of the number
-				helper.AssertTrue(strings.Contains(result, "3.1"))
+				// 3.141592653589793 rounds to 3.1416 at precision 4 — pinned
+				// exactly so a regression to truncation ("3.1415") or to a
+				// full-precision pass-through cannot slip through a substring check.
+				helper.AssertEqual(`{"value":3.1416}`, result)
 			})
 		})
 
@@ -308,99 +314,24 @@ func TestEncodingAdvanced(t *testing.T) {
 	})
 }
 
-// TestEncodingTypes tests encoding of various Go types
-func TestEncodingTypes(t *testing.T) {
+// TestEncodeTime_RFC3339 pins time.Time encoding as an RFC3339 JSON string
+// (the former TestEncodingTypes "Time" subtest; the BasicTypes and
+// ComplexTypes rows moved into the merged TestEncodeValueTypes table).
+func TestEncodeTime_RFC3339(t *testing.T) {
 	helper := newTestHelper(t)
 
 	processor, _ := New(DefaultConfig())
 	defer processor.Close()
 
-	t.Run("BasicTypes", func(t *testing.T) {
-		// Scalar encoding is byte-exact; assert the full output, not substrings
-		// (the former "42" substring check would pass for "42x" or "142").
-		tests := []struct {
-			name  string
-			value interface{}
-			want  string
-		}{
-			{"String", "hello", `"hello"`},
-			{"Int", 42, `42`},
-			{"Float", 3.14, `3.14`},
-			{"Bool", true, `true`},
-			{"Nil", nil, `null`},
-		}
+	now := time.Now()
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result, err := processor.EncodeWithConfig(tt.value, DefaultConfig())
-				helper.AssertNoError(err)
-				helper.AssertEqual(tt.want, result)
-			})
-		}
-	})
+	result, err := processor.EncodeWithConfig(now, DefaultConfig())
+	helper.AssertNoError(err)
 
-	t.Run("ComplexTypes", func(t *testing.T) {
-		t.Run("Map", func(t *testing.T) {
-			data := map[string]interface{}{
-				"name":  "Alice",
-				"age":   30,
-				"admin": true,
-			}
-
-			result, err := processor.EncodeWithConfig(data, DefaultConfig())
-			helper.AssertNoError(err)
-			helper.AssertTrue(strings.Contains(result, "\"name\""))
-			helper.AssertTrue(strings.Contains(result, "\"age\""))
-			helper.AssertTrue(strings.Contains(result, "\"admin\""))
-		})
-
-		t.Run("Slice", func(t *testing.T) {
-			data := []interface{}{1, "two", 3.0, true}
-
-			result, err := processor.EncodeWithConfig(data, DefaultConfig())
-			helper.AssertNoError(err)
-			helper.AssertTrue(strings.HasPrefix(result, "["))
-			helper.AssertTrue(strings.HasSuffix(result, "]"))
-		})
-
-		t.Run("NestedStruct", func(t *testing.T) {
-			type Address struct {
-				City    string `json:"city"`
-				Country string `json:"country"`
-			}
-
-			type User struct {
-				Name    string  `json:"name"`
-				Address Address `json:"address"`
-			}
-
-			user := User{
-				Name: "Bob",
-				Address: Address{
-					City:    "London",
-					Country: "UK",
-				},
-			}
-
-			result, err := processor.EncodeWithConfig(user, DefaultConfig())
-			helper.AssertNoError(err)
-			helper.AssertTrue(strings.Contains(result, "\"name\""))
-			helper.AssertTrue(strings.Contains(result, "\"address\""))
-			helper.AssertTrue(strings.Contains(result, "\"city\""))
-		})
-	})
-
-	t.Run("Time", func(t *testing.T) {
-		now := time.Now()
-
-		result, err := processor.EncodeWithConfig(now, DefaultConfig())
-		helper.AssertNoError(err)
-
-		// Should be RFC3339 format
-		parsed := &time.Time{}
-		err = json.Unmarshal([]byte(result), parsed)
-		helper.AssertNoError(err)
-	})
+	// Should be RFC3339 format
+	parsed := &time.Time{}
+	err = json.Unmarshal([]byte(result), parsed)
+	helper.AssertNoError(err)
 }
 
 // TestEncodingStreams tests stream encoding
@@ -431,6 +362,9 @@ func TestEncodingStreams(t *testing.T) {
 			result, err := processor.EncodeStream(data, cfg)
 			helper.AssertNoError(err)
 			helper.AssertFalse(strings.Contains(result, "\n"))
+			// The stream wrapper is a JSON array around the values.
+			helper.AssertTrue(strings.HasPrefix(result, "[") && strings.HasSuffix(result, "]"),
+				"expected array wrapper, got %q", result)
 		})
 	})
 
@@ -483,104 +417,92 @@ func TestEncodingStreams(t *testing.T) {
 	})
 }
 
-// TestEncodingCompatibility tests compatibility with encoding/json
-func TestEncodingCompatibility(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("MarshalUnmarshal", func(t *testing.T) {
-		type User struct {
-			Name string `json:"name"`
-			Age  int    `json:"age"`
-		}
-
-		original := User{Name: "Alice", Age: 30}
-
-		// Marshal with our processor
-		processor, _ := New(DefaultConfig())
-		defer processor.Close()
-
-		jsonBytes, err := processor.Marshal(original)
-		helper.AssertNoError(err)
-
-		// Unmarshal with standard json
-		var decoded User
-		err = json.Unmarshal(jsonBytes, &decoded)
-		helper.AssertNoError(err)
-
-		helper.AssertEqual(original.Name, decoded.Name)
-		helper.AssertEqual(original.Age, decoded.Age)
-	})
-
-	t.Run("RoundTrip", func(t *testing.T) {
-		data := map[string]interface{}{
-			"string": "value",
-			"number": 42,
-			"float":  3.14,
-			"bool":   true,
-			"null":   nil,
-			"array":  []interface{}{1, 2, 3},
-			"object": map[string]interface{}{"nested": "value"},
-		}
-
-		processor, _ := New(DefaultConfig())
-		defer processor.Close()
-
-		// Encode
-		encoded, err := processor.EncodeWithConfig(data, DefaultConfig())
-		helper.AssertNoError(err)
-
-		// Decode
-		var decoded map[string]interface{}
-		err = processor.Unmarshal([]byte(encoded), &decoded)
-		helper.AssertNoError(err)
-
-		// Verify
-		helper.AssertEqual(data["string"], decoded["string"])
-		helper.AssertEqual(data["bool"], decoded["bool"])
-		helper.AssertNil(decoded["null"])
-	})
-}
-
-// TestEncodingErrors tests encoding error conditions
+// TestEncodingErrors pins encoding error conditions as table rows: each row
+// builds its own processor so the closed-processor row cannot poison the
+// others with ErrProcessorClosed.
 func TestEncodingErrors(t *testing.T) {
-	helper := newTestHelper(t)
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "ClosedProcessor",
+			run: func(t *testing.T) {
+				p, err := New(DefaultConfig())
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				p.Close()
 
-	processor, _ := New(DefaultConfig())
-	defer processor.Close()
-
-	t.Run("ClosedProcessor", func(t *testing.T) {
-		processor.Close()
-
-		data := map[string]string{"key": "value"}
-		_, err := processor.EncodeWithConfig(data, DefaultConfig())
-		helper.AssertError(err)
-	})
-
-	t.Run("DepthLimit", func(t *testing.T) {
-		config := DefaultConfig()
-		config.MaxDepth = 2
-
-		// Create deeply nested structure
-		deepData := map[string]interface{}{
-			"level1": map[string]interface{}{
-				"level2": map[string]interface{}{
-					"level3": "too deep",
-				},
+				if _, err = p.EncodeWithConfig(map[string]string{"key": "value"}, DefaultConfig()); err == nil {
+					t.Error("EncodeWithConfig on a closed processor must fail")
+				}
 			},
-		}
+		},
+		{
+			name: "DepthLimit",
+			run: func(t *testing.T) {
+				p, err := New(DefaultConfig())
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				defer p.Close()
 
-		_, err := processor.EncodeWithConfig(deepData, config)
-		helper.AssertError(err)
-	})
+				cfg := DefaultConfig()
+				cfg.MaxDepth = 2
 
-	t.Run("InvalidType", func(t *testing.T) {
-		// Try to encode a channel (unsupported)
-		ch := make(chan int)
-		defer close(ch)
+				deepData := map[string]interface{}{
+					"level1": map[string]interface{}{
+						"level2": map[string]interface{}{
+							"level3": "too deep",
+						},
+					},
+				}
 
-		_, err := processor.EncodeWithConfig(ch, DefaultConfig())
-		helper.AssertError(err)
-	})
+				if _, err = p.EncodeWithConfig(deepData, cfg); err == nil {
+					t.Error("EncodeWithConfig beyond MaxDepth must fail")
+				}
+			},
+		},
+		{
+			name: "InvalidType",
+			run: func(t *testing.T) {
+				p, err := New(DefaultConfig())
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				defer p.Close()
+
+				// A channel is not a JSON-representable type.
+				ch := make(chan int)
+				defer close(ch)
+
+				if _, err = p.EncodeWithConfig(ch, DefaultConfig()); err == nil {
+					t.Error("EncodeWithConfig of a channel must fail")
+				}
+			},
+		},
+		{
+			name: "DecodeIntoNonPointer",
+			run: func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(`{"key": "value"}`))
+				var target map[string]any
+				// Decode requires a non-nil pointer target; passing the value
+				// itself must surface InvalidUnmarshalError, not corrupt memory.
+				err := dec.Decode(target)
+				if err == nil {
+					t.Fatal("Decode into a non-pointer must fail")
+				}
+				if !strings.Contains(err.Error(), "non-pointer") {
+					t.Errorf("expected InvalidUnmarshalError non-pointer message, got %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
 }
 
 // TestEncodeDecodeIntegration tests encode/decode integration
@@ -627,6 +549,41 @@ func TestEncodeDecodeIntegration(t *testing.T) {
 		helper.AssertEqual(original.Active, decoded.Active)
 		helper.AssertEqual(original.Balance, decoded.Balance)
 		helper.AssertEqual(len(original.Tags), len(decoded.Tags))
+
+		// Compatibility cross-check (folded from TestEncodingCompatibility
+		// MarshalUnmarshal): stdlib json.Unmarshal must decode our output
+		// into an equivalent value.
+		var stdlibDecoded User
+		if err := json.Unmarshal([]byte(encoded), &stdlibDecoded); err != nil {
+			t.Fatalf("stdlib Unmarshal of our output: %v", err)
+		}
+		helper.AssertEqual(original.Name, stdlibDecoded.Name)
+		helper.AssertEqual(original.Email, stdlibDecoded.Email)
+		helper.AssertEqual(original.Active, stdlibDecoded.Active)
+	})
+
+	t.Run("MapRoundTrip", func(t *testing.T) {
+		// Folded from TestEncodingCompatibility RoundTrip.
+		data := map[string]interface{}{
+			"string": "value",
+			"number": 42,
+			"float":  3.14,
+			"bool":   true,
+			"null":   nil,
+			"array":  []interface{}{1, 2, 3},
+			"object": map[string]interface{}{"nested": "value"},
+		}
+
+		encoded, err := processor.EncodeWithConfig(data, DefaultConfig())
+		helper.AssertNoError(err)
+
+		var decoded map[string]interface{}
+		err = processor.Unmarshal([]byte(encoded), &decoded)
+		helper.AssertNoError(err)
+
+		helper.AssertEqual(data["string"], decoded["string"])
+		helper.AssertEqual(data["bool"], decoded["bool"])
+		helper.AssertNil(decoded["null"])
 	})
 
 	t.Run("BufferOperations", func(t *testing.T) {
@@ -663,405 +620,214 @@ func TestProcessorValidateSchema(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
 
-	t.Run("valid object with schema", func(t *testing.T) {
-		jsonStr := `{"name": "Alice", "age": 30}`
-		schema := &Schema{
-			Type:     "object",
-			Required: []string{"name"},
-			Properties: map[string]*Schema{
-				"name": {Type: "string"},
-				"age":  {Type: "number"},
+	tests := []struct {
+		name        string
+		jsonStr     string
+		schema      *Schema
+		wantCallErr bool // ValidateSchema itself must return a non-nil error (nil schema / invalid JSON)
+		wantErrs    bool // validation must report at least one violation
+	}{
+		{
+			name:    "valid object with schema",
+			jsonStr: `{"name": "Alice", "age": 30}`,
+			schema: &Schema{
+				Type:     "object",
+				Required: []string{"name"},
+				Properties: map[string]*Schema{
+					"name": {Type: "string"},
+					"age":  {Type: "number"},
+				},
 			},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("missing required field", func(t *testing.T) {
-		jsonStr := `{"age": 30}`
-		schema := &Schema{
-			Type:     "object",
-			Required: []string{"name"},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report missing required field")
-		}
-	})
-
-	t.Run("type mismatch", func(t *testing.T) {
-		jsonStr := `{"name": 123}`
-		schema := &Schema{
-			Type: "object",
-			Properties: map[string]*Schema{
-				"name": {Type: "string"},
+		},
+		{
+			name:     "missing required field",
+			jsonStr:  `{"age": 30}`,
+			schema:   &Schema{Type: "object", Required: []string{"name"}},
+			wantErrs: true,
+		},
+		{
+			name:    "type mismatch",
+			jsonStr: `{"name": 123}`,
+			schema: &Schema{
+				Type:       "object",
+				Properties: map[string]*Schema{"name": {Type: "string"}},
 			},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report type mismatch")
-		}
-	})
-
-	t.Run("nil schema returns error", func(t *testing.T) {
-		jsonStr := `{"name": "Alice"}`
-		_, err := processor.ValidateSchema(jsonStr, nil)
-		if err == nil {
-			t.Error("ValidateSchema should return error for nil schema")
-		}
-	})
-
-	t.Run("invalid JSON returns error", func(t *testing.T) {
-		jsonStr := `{invalid}`
-		schema := &Schema{Type: "object"}
-
-		_, err := processor.ValidateSchema(jsonStr, schema)
-		if err == nil {
-			t.Error("ValidateSchema should return error for invalid JSON")
-		}
-	})
-
-	t.Run("array validation", func(t *testing.T) {
-		jsonStr := `[1, 2, 3]`
-		schema := &Schema{
-			Type:     "array",
-			MinItems: 2,
-			MaxItems: 5,
-			Items:    &Schema{Type: "number"},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("array min items violation", func(t *testing.T) {
-		jsonStr := `[1]`
-		schema := &Schema{
-			Type:     "array",
-			MinItems: 2,
-		}
-		schema.hasMinItems = true
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report min items violation")
-		}
-	})
-
-	t.Run("array max items violation", func(t *testing.T) {
-		jsonStr := `[1, 2, 3, 4, 5]`
-		schema := &Schema{
-			Type:     "array",
-			MaxItems: 3,
-		}
-		schema.hasMaxItems = true
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report max items violation")
-		}
-	})
-
-	t.Run("string validation", func(t *testing.T) {
-		jsonStr := `"hello"`
-		schema := &Schema{
-			Type:      "string",
-			MinLength: 1,
-			MaxLength: 10,
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("string pattern validation", func(t *testing.T) {
-		jsonStr := `"test@example.com"`
-		schema := &Schema{
-			Type:    "string",
-			Pattern: `^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`,
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("number validation", func(t *testing.T) {
-		jsonStr := `50`
-		schema := &Schema{
-			Type:    "number",
-			Minimum: 0,
-			Maximum: 100,
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("enum validation", func(t *testing.T) {
-		jsonStr := `"red"`
-		schema := &Schema{
-			Type: "string",
-			Enum: []any{"red", "green", "blue"},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("enum validation failure", func(t *testing.T) {
-		jsonStr := `"yellow"`
-		schema := &Schema{
-			Type: "string",
-			Enum: []any{"red", "green", "blue"},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report enum violation")
-		}
-	})
-
-	t.Run("const validation", func(t *testing.T) {
-		jsonStr := `"fixed"`
-		schema := &Schema{
-			Type:  "string",
-			Const: "fixed",
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("const validation failure", func(t *testing.T) {
-		jsonStr := `"other"`
-		schema := &Schema{
-			Type:  "string",
-			Const: "fixed",
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report const violation")
-		}
-	})
-
-	t.Run("boolean type validation", func(t *testing.T) {
-		jsonStr := `true`
-		schema := &Schema{
-			Type: "boolean",
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("null type validation", func(t *testing.T) {
-		jsonStr := `null`
-		schema := &Schema{
-			Type: "null",
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("unique items validation", func(t *testing.T) {
-		jsonStr := `[1, 2, 3, 4, 5]`
-		schema := &Schema{
-			Type:        "array",
-			UniqueItems: true,
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
-
-	t.Run("unique items validation failure", func(t *testing.T) {
-		jsonStr := `[1, 2, 3, 2, 5]`
-		schema := &Schema{
-			Type:        "array",
-			UniqueItems: true,
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report duplicate items")
-		}
-	})
-
-	t.Run("additional properties not allowed", func(t *testing.T) {
-		jsonStr := `{"name": "Alice", "extra": "value"}`
-		schema := &Schema{
-			Type:                 "object",
-			AdditionalProperties: false,
-			Properties: map[string]*Schema{
-				"name": {Type: "string"},
+			wantErrs: true,
+		},
+		{
+			name:        "nil schema returns error",
+			jsonStr:     `{"name": "Alice"}`,
+			schema:      nil,
+			wantCallErr: true,
+		},
+		{
+			name:        "invalid JSON returns error",
+			jsonStr:     `{invalid}`,
+			schema:      &Schema{Type: "object"},
+			wantCallErr: true,
+		},
+		{
+			name:    "array validation",
+			jsonStr: `[1, 2, 3]`,
+			schema: &Schema{
+				Type:     "array",
+				MinItems: 2,
+				MaxItems: 5,
+				Items:    &Schema{Type: "number"},
 			},
-		}
-
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) == 0 {
-			t.Error("ValidateSchema should report additional property")
-		}
-	})
-
-	t.Run("nested object validation", func(t *testing.T) {
-		jsonStr := `{"user": {"name": "Alice", "age": 30}}`
-		schema := &Schema{
-			Type: "object",
-			Properties: map[string]*Schema{
-				"user": {
-					Type: "object",
-					Properties: map[string]*Schema{
-						"name": {Type: "string"},
-						"age":  {Type: "number"},
+		},
+		{
+			name:     "array min items violation",
+			jsonStr:  `[1]`,
+			schema:   &Schema{Type: "array", MinItems: 2, hasMinItems: true},
+			wantErrs: true,
+		},
+		{
+			name:     "array max items violation",
+			jsonStr:  `[1, 2, 3, 4, 5]`,
+			schema:   &Schema{Type: "array", MaxItems: 3, hasMaxItems: true},
+			wantErrs: true,
+		},
+		{
+			name:    "string validation",
+			jsonStr: `"hello"`,
+			schema: &Schema{
+				Type:      "string",
+				MinLength: 1,
+				MaxLength: 10,
+			},
+		},
+		{
+			name:    "string pattern validation",
+			jsonStr: `"test@example.com"`,
+			schema: &Schema{
+				Type:    "string",
+				Pattern: `^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`,
+			},
+		},
+		{
+			name:    "number validation",
+			jsonStr: `50`,
+			schema: &Schema{
+				Type:    "number",
+				Minimum: 0,
+				Maximum: 100,
+			},
+		},
+		{
+			name:    "enum validation",
+			jsonStr: `"red"`,
+			schema: &Schema{
+				Type: "string",
+				Enum: []any{"red", "green", "blue"},
+			},
+		},
+		{
+			name:    "enum validation failure",
+			jsonStr: `"yellow"`,
+			schema: &Schema{
+				Type: "string",
+				Enum: []any{"red", "green", "blue"},
+			},
+			wantErrs: true,
+		},
+		{
+			name:    "const validation",
+			jsonStr: `"fixed"`,
+			schema: &Schema{
+				Type:  "string",
+				Const: "fixed",
+			},
+		},
+		{
+			name:    "const validation failure",
+			jsonStr: `"other"`,
+			schema: &Schema{
+				Type:  "string",
+				Const: "fixed",
+			},
+			wantErrs: true,
+		},
+		{
+			name:    "boolean type validation",
+			jsonStr: `true`,
+			schema:  &Schema{Type: "boolean"},
+		},
+		{
+			name:    "null type validation",
+			jsonStr: `null`,
+			schema:  &Schema{Type: "null"},
+		},
+		{
+			name:    "unique items validation",
+			jsonStr: `[1, 2, 3, 4, 5]`,
+			schema:  &Schema{Type: "array", UniqueItems: true},
+		},
+		{
+			name:     "unique items validation failure",
+			jsonStr:  `[1, 2, 3, 2, 5]`,
+			schema:   &Schema{Type: "array", UniqueItems: true},
+			wantErrs: true,
+		},
+		{
+			name:    "additional properties not allowed",
+			jsonStr: `{"name": "Alice", "extra": "value"}`,
+			schema: &Schema{
+				Type:                 "object",
+				AdditionalProperties: false,
+				Properties: map[string]*Schema{
+					"name": {Type: "string"},
+				},
+			},
+			wantErrs: true,
+		},
+		{
+			name:    "nested object validation",
+			jsonStr: `{"user": {"name": "Alice", "age": 30}}`,
+			schema: &Schema{
+				Type: "object",
+				Properties: map[string]*Schema{
+					"user": {
+						Type: "object",
+						Properties: map[string]*Schema{
+							"name": {Type: "string"},
+							"age":  {Type: "number"},
+						},
 					},
 				},
 			},
-		}
+		},
+	}
 
-		errors, err := processor.ValidateSchema(jsonStr, schema)
-		if err != nil {
-			t.Fatalf("ValidateSchema error: %v", err)
-		}
-		if len(errors) != 0 {
-			t.Errorf("ValidateSchema should have no errors, got: %v", errors)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errors, err := processor.ValidateSchema(tt.jsonStr, tt.schema)
+			if tt.wantCallErr {
+				if err == nil {
+					t.Error("ValidateSchema should return an error for this input")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateSchema error: %v", err)
+			}
+			if tt.wantErrs && len(errors) == 0 {
+				t.Error("ValidateSchema should report violations, got none")
+			}
+			if !tt.wantErrs && len(errors) != 0 {
+				t.Errorf("ValidateSchema should have no errors, got: %v", errors)
+			}
+		})
+	}
 }
 
 // ============================================================================
 // Additional encoding coverage tests
 // ============================================================================
 
-// TestEncoding_ParseBooleanAndNull tests Decoder parseBoolean/parseNull paths
-func TestEncoding_ParseBooleanAndNull(t *testing.T) {
-	t.Run("boolean true", func(t *testing.T) {
-		dec := NewDecoder(strings.NewReader("true"))
-		tok, err := dec.Token()
-		if err != nil {
-			t.Fatalf("Token() error: %v", err)
-		}
-		if tok != true {
-			t.Errorf("Token() = %v, want true", tok)
-		}
-	})
-
-	t.Run("boolean false", func(t *testing.T) {
-		dec := NewDecoder(strings.NewReader("false"))
-		tok, err := dec.Token()
-		if err != nil {
-			t.Fatalf("Token() error: %v", err)
-		}
-		if tok != false {
-			t.Errorf("Token() = %v, want false", tok)
-		}
-	})
-
-	t.Run("null", func(t *testing.T) {
-		dec := NewDecoder(strings.NewReader("null"))
-		tok, err := dec.Token()
-		if err != nil {
-			t.Fatalf("Token() error: %v", err)
-		}
-		if tok != nil {
-			t.Errorf("Token() = %v, want nil", tok)
-		}
-	})
-
-	t.Run("invalid boolean", func(t *testing.T) {
-		dec := NewDecoder(strings.NewReader("trx"))
-		_, err := dec.Token()
-		if err == nil {
-			t.Error("expected error for invalid boolean")
-		}
-	})
-
-	t.Run("invalid null", func(t *testing.T) {
-		dec := NewDecoder(strings.NewReader("nulx"))
-		_, err := dec.Token()
-		if err == nil {
-			t.Error("expected error for invalid null")
-		}
-	})
-}
+// TestEncoding_ParseBooleanAndNull was removed in the FIX-001 consolidation:
+// its boolean/null Token() rows (including the trx/nulx error rows) are folded
+// into the merged decoder-literal table kept in coverage_test.go.
 
 // TestEncoding_ParseStringEscapes tests parseString escape sequence handling
 func TestEncoding_ParseStringEscapes(t *testing.T) {
@@ -1105,18 +871,8 @@ func TestEncodeStructConfigVariants(t *testing.T) {
 		Active bool    `json:"active"`
 	}
 
-	t.Run("escape unicode", func(t *testing.T) {
-		s := dataStruct{URL: "hello世界", Score: 1.0, Active: true}
-		cfg := DefaultConfig()
-		cfg.EscapeUnicode = true
-		result, err := Encode(s, cfg)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !strings.Contains(result, "\\u") {
-			t.Errorf("expected unicode escaping in result: %s", result)
-		}
-	})
+	// The "escape unicode" row was removed in the FIX-001 consolidation:
+	// boundary_test.go keeps the CJK EscapeUnicode coverage.
 
 	t.Run("escape slash", func(t *testing.T) {
 		s := dataStruct{URL: "http://example.com/path", Score: 1.0, Active: true}
@@ -1177,6 +933,10 @@ func TestEncodeStructCustomAllFlags(t *testing.T) {
 	}
 }
 
+// TestEncodeValueTypes is the merged scalar/composite value table (FIX-001):
+// the former TestEncodingTypes BasicTypes and ComplexTypes subtests fold in
+// here as exact-output rows. SortKeys forces the custom encoder so the object
+// rows take the deterministic sorted route (encodeMap sorts keys regardless).
 func TestEncodeValueTypes(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SortKeys = true
@@ -1191,6 +951,13 @@ func TestEncodeValueTypes(t *testing.T) {
 		{name: "bool false", val: false, want: "false"},
 		{name: "int value", val: 42, want: "42"},
 		{name: "float value", val: 3.14, want: "3.14"},
+		{name: "string value", val: "hello", want: `"hello"`},
+		{name: "map with mixed values", val: map[string]any{"name": "Alice", "age": 30, "admin": true},
+			want: `{"admin":true,"age":30,"name":"Alice"}`},
+		{name: "slice with mixed types", val: []any{1, "two", 3.0, true},
+			want: `[1,"two",3,true]`},
+		{name: "nested object", val: map[string]any{"user": map[string]any{"name": "Alice", "age": 30}},
+			want: `{"user":{"age":30,"name":"Alice"}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1233,13 +1000,22 @@ func TestEncoding_ParseStringErrors(t *testing.T) {
 	})
 }
 
-// TestEncoding_NewEncoder tests NewEncoder with various configs
+// TestEncoding_NewEncoder tests NewEncoder with various configs. The
+// constructor subtests absorb the former core_test.go TestEncoderDecoder rows
+// (FIX-001 consolidation): non-nil constructor + Encode, SetEscapeHTML, and
+// SetIndent are all explicit here.
 func TestEncoding_NewEncoder(t *testing.T) {
 	t.Run("default config", func(t *testing.T) {
 		var buf bytes.Buffer
 		enc := NewEncoder(&buf)
 		if enc == nil {
 			t.Fatal("NewEncoder returned nil")
+		}
+		if err := enc.Encode(map[string]any{"key": "value"}); err != nil {
+			t.Fatalf("Encode error: %v", err)
+		}
+		if !bytes.Contains(buf.Bytes(), []byte(`"key"`)) {
+			t.Errorf("encoded output missing key: %q", buf.String())
 		}
 	})
 
@@ -1257,84 +1033,60 @@ func TestEncoding_NewEncoder(t *testing.T) {
 		}
 	})
 
-	t.Run("no escape HTML", func(t *testing.T) {
+	t.Run("SetEscapeHTML false", func(t *testing.T) {
 		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.EscapeHTML = false
-		enc := NewEncoder(&buf, cfg)
-		err := enc.Encode(map[string]any{"html": "<script>"})
-		if err != nil {
+		enc := NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(map[string]any{"html": "<script>"}); err != nil {
 			t.Fatalf("Encode error: %v", err)
 		}
-		if bytes.Contains(buf.Bytes(), []byte(`\u003c`)) {
-			t.Error("should not escape HTML when EscapeHTML=false")
+		// Raw markup must survive; a u003c escape means HTML was still escaped.
+		if !strings.Contains(buf.String(), "<script>") {
+			t.Errorf("raw markup should survive with SetEscapeHTML(false): %q", buf.String())
+		}
+		if strings.Contains(buf.String(), "u003c") {
+			t.Errorf("HTML must not be escaped with SetEscapeHTML(false): %q", buf.String())
+		}
+	})
+
+	t.Run("SetEscapeHTML true", func(t *testing.T) {
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		enc.SetEscapeHTML(true)
+		if err := enc.Encode(map[string]any{"html": "<script>"}); err != nil {
+			t.Fatalf("Encode error: %v", err)
+		}
+		// Escaped output must not carry raw markup.
+		if strings.Contains(buf.String(), "<script>") {
+			t.Errorf("HTML should be escaped with SetEscapeHTML(true): %q", buf.String())
+		}
+	})
+
+	t.Run("SetIndent", func(t *testing.T) {
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(map[string]any{"key": "value"}); err != nil {
+			t.Fatalf("Encode error: %v", err)
+		}
+		// Indentation must add continuation lines with leading spaces.
+		out := buf.String()
+		indentLines := 0
+		for _, ln := range strings.Split(out, string(rune(10))) {
+			if strings.HasPrefix(ln, "  ") {
+				indentLines++
+			}
+		}
+		if indentLines == 0 {
+			t.Errorf("SetIndent output should be indented: %q", out)
 		}
 	})
 }
 
-// TestEncoding_EncodeStruct tests encodeStruct code paths
-func TestEncoding_EncodeStruct(t *testing.T) {
-	type testStruct struct {
-		Name   string `json:"name"`
-		Value  int    `json:"value"`
-		NilVal any    `json:"nil_val,omitempty"`
-	}
-
-	t.Run("default config", func(t *testing.T) {
-		p, _ := New()
-		defer p.Close()
-		result, err := p.EncodeWithConfig(testStruct{Name: "test", Value: 42}, DefaultConfig())
-		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
-		}
-		if !strings.Contains(result, `"name":"test"`) || !strings.Contains(result, `"value":42`) {
-			t.Errorf("unexpected encode output: %s", result)
-		}
-	})
-
-	t.Run("include nulls false", func(t *testing.T) {
-		p, _ := New()
-		defer p.Close()
-		cfg := DefaultConfig()
-		cfg.IncludeNulls = false
-		result, err := p.EncodeWithConfig(testStruct{Name: "test", Value: 42}, cfg)
-		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
-		}
-		if !strings.Contains(result, `"name":"test"`) {
-			t.Errorf("missing name field in output: %s", result)
-		}
-	})
-
-	t.Run("sort keys", func(t *testing.T) {
-		p, _ := New()
-		defer p.Close()
-		cfg := DefaultConfig()
-		cfg.SortKeys = true
-		result, err := p.EncodeWithConfig(map[string]any{"z": 1, "a": 2}, cfg)
-		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
-		}
-		// Sorted output must place "a" before "z".
-		if strings.Index(result, `"a"`) > strings.Index(result, `"z"`) {
-			t.Errorf("keys not sorted in output: %s", result)
-		}
-	})
-
-	t.Run("pretty", func(t *testing.T) {
-		p, _ := New()
-		defer p.Close()
-		cfg := DefaultConfig()
-		cfg.Pretty = true
-		result, err := p.EncodeWithConfig(testStruct{Name: "test", Value: 42}, cfg)
-		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
-		}
-		if !strings.Contains(result, "\n") {
-			t.Errorf("pretty output should be multi-line: %s", result)
-		}
-	})
-}
+// TestEncoding_EncodeStruct was removed in the FIX-001 consolidation: its
+// default/pretty/include-nulls rows duplicate TestEncodeStruct_StdlibFallback
+// and TestEncodeStructFields; the unique sort-keys row moved into
+// TestEncodeStruct_StdlibFallback below.
 
 // ---------------------------------------------------------------------------
 // FIX-001: encoding boundary & error-path coverage
@@ -1381,13 +1133,16 @@ func TestEncode_DeepStructNesting_ErrDepthLimit(t *testing.T) {
 	}
 }
 
-// TestEncodeJSONNumber_NonPreserve covers encodeJSONNumber's conversion branches
-// (encoding.go:1419) used when PreserveNumbers is false: integer, float, and
-// scientific-notation inputs must be normalized through Int64/Float64.
-func TestEncodeJSONNumber_NonPreserve(t *testing.T) {
-	cfg := DefaultConfig() // PreserveNumbers == false
-	cfg.SortKeys = true    // force custom encoder -> encodeValue -> encodeJSONNumber
-	cases := []struct {
+// TestEncodeJSONNumber covers encodeJSONNumber's branches in both modes
+// (FIX-001: absorbs coverage_test.go's PreserveNumbers rows). With
+// PreserveNumbers=false the literal is normalized through Int64/Float64, and
+// literals outside the float64 range fall back to the verbatim literal. With
+// PreserveNumbers=true the literal is emitted byte-for-byte.
+func TestEncodeJSONNumber(t *testing.T) {
+	nonPreserve := DefaultConfig() // PreserveNumbers == false
+	nonPreserve.SortKeys = true    // force custom encoder -> encodeValue -> encodeJSONNumber
+
+	nonPreserveCases := []struct {
 		name string
 		in   json.Number
 		want string
@@ -1396,15 +1151,88 @@ func TestEncodeJSONNumber_NonPreserve(t *testing.T) {
 		{"negative int", json.Number("-7"), "-7"},
 		{"float", json.Number("3.14"), "3.14"},
 		{"scientific", json.Number("1e3"), "1000"},
+		// Out of float64 range: Int64/Float64 conversions fail (ErrRange), so
+		// encodeJSONNumber's fallback branch writes the literal verbatim.
+		{"overflow stays verbatim", json.Number("1e400"), "1e400"},
+		{"negative overflow stays verbatim", json.Number("-1e309"), "-1e309"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := Encode(tc.in, cfg)
+	for _, tc := range nonPreserveCases {
+		t.Run("non-preserve/"+tc.name, func(t *testing.T) {
+			got, err := Encode(tc.in, nonPreserve)
 			if err != nil {
 				t.Fatalf("Encode(%s): %v", tc.in, err)
 			}
 			if got != tc.want {
 				t.Errorf("Encode(%s) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	preserve := DefaultConfig()
+	preserve.PreserveNumbers = true
+	preserve.SortKeys = true
+
+	preserveCases := []struct {
+		name string
+		in   json.Number
+		want string
+	}{
+		{"integer verbatim", json.Number("42"), "42"},
+		{"float verbatim", json.Number("3.14"), "3.14"},
+		{"scientific verbatim", json.Number("1e3"), "1e3"},
+	}
+	for _, tc := range preserveCases {
+		t.Run("preserve/"+tc.name, func(t *testing.T) {
+			got, err := Encode(tc.in, preserve)
+			if err != nil {
+				t.Fatalf("Encode(%s): %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("Encode(%s) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNumberMethods_Direct pins Number.String and Number.MarshalJSON directly:
+// String returns the literal verbatim even when invalid; MarshalJSON emits the
+// literal unquoted when valid and rejects invalid literals instead of writing
+// corrupt JSON.
+func TestNumberMethods_Direct(t *testing.T) {
+	tests := []struct {
+		name        string
+		n           Number
+		wantLiteral string
+		wantValid   bool
+	}{
+		{"integer", Number("42"), "42", true},
+		{"negative", Number("-7"), "-7", true},
+		{"float", Number("3.14"), "3.14", true},
+		{"scientific", Number("1e3"), "1e3", true},
+		{"invalid letters", Number("abc"), "abc", false},
+		{"invalid underscore", Number("1_0"), "1_0", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.n.String(); got != tt.wantLiteral {
+				t.Errorf("String() = %q, want %q", got, tt.wantLiteral)
+			}
+
+			b, err := tt.n.MarshalJSON()
+			if !tt.wantValid {
+				if err == nil {
+					t.Fatalf("MarshalJSON(%s) = %q, want error for invalid literal", tt.n, b)
+				}
+				if !strings.Contains(err.Error(), "invalid number literal") {
+					t.Errorf("MarshalJSON error = %v, want invalid-number-literal message", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MarshalJSON(%s): %v", tt.n, err)
+			}
+			if string(b) != tt.wantLiteral {
+				t.Errorf("MarshalJSON(%s) = %q, want unquoted %q", tt.n, b, tt.wantLiteral)
 			}
 		})
 	}
@@ -1440,13 +1268,13 @@ func TestEncodeStruct_OmitEmpty_ZeroFields(t *testing.T) {
 	}
 }
 
-// TestEncodeStructFields_Coverage exercises the field-iteration branches of
+// TestEncodeStructFields exercises the field-iteration branches of
 // encodeStructCustom (encoding.go:1747) that no other test reaches:
 //   - json:"-" excludes the field entirely
 //   - unexported fields are never emitted
 //   - a json tag renames the field, and SortKeys orders by the renamed key
 //   - a nil pointer is dropped when IncludeNulls=false and emitted as null when true
-func TestEncodeStructFields_Coverage(t *testing.T) {
+func TestEncodeStructFields(t *testing.T) {
 	type fields struct {
 		Public   string  `json:"public"`
 		Renamed  string  `json:"custom_name"`
@@ -1525,4 +1353,3031 @@ func TestEncodeStructFields_Coverage(t *testing.T) {
 			t.Errorf("nil pointer should render as null with IncludeNulls=true: %q", got)
 		}
 	})
+}
+
+// ============================================================================
+// EncodeStruct fallback paths (folded from production_readiness_test.go in the FIX-001 consolidation)
+// ============================================================================
+// TestEncodeStruct_StdlibFallback covers encodeStruct's stdlib paths (15.4% coverage).
+func TestEncodeStruct_StdlibFallback(t *testing.T) {
+	type simple struct {
+		Name  string `json:"name"`
+		Value int    `json:"value"`
+	}
+
+	t.Run("default encoding", func(t *testing.T) {
+		result, err := Encode(simple{Name: "test", Value: 42})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":"test","value":42}`, result)
+	})
+
+	t.Run("pretty encoding", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Pretty = true
+		result, err := EncodeWithConfig(simple{Name: "test", Value: 42}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig() failed: %v", err)
+		}
+		if !strings.Contains(result, "\n") {
+			t.Fatal("expected newlines in pretty output")
+		}
+		assertJSONEqual(t, `{"name":"test","value":42}`, result)
+	})
+
+	// Moved from the deleted TestEncoding_EncodeStruct: sorted output must
+	// place "a" before "z".
+	t.Run("sort keys", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SortKeys = true
+		result, err := Encode(map[string]any{"z": 1, "a": 2}, cfg)
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		if strings.Index(result, `"a"`) > strings.Index(result, `"z"`) {
+			t.Errorf("keys not sorted in output: %s", result)
+		}
+	})
+}
+
+// TestEncodeStruct_NilPointers covers encoding structs with nil pointer fields.
+func TestEncodeStruct_NilPointers(t *testing.T) {
+	type ptr struct {
+		Name  *string `json:"name"`
+		Value *int    `json:"value"`
+	}
+
+	t.Run("nil pointers", func(t *testing.T) {
+		result, err := Encode(ptr{Name: nil, Value: nil})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":null,"value":null}`, result)
+	})
+
+	t.Run("non-nil pointers", func(t *testing.T) {
+		name := "hello"
+		val := 99
+		result, err := Encode(ptr{Name: &name, Value: &val})
+		if err != nil {
+			t.Fatalf("Encode() failed: %v", err)
+		}
+		assertJSONEqual(t, `{"name":"hello","value":99}`, result)
+	})
+}
+
+// TestEncodeStruct_Nested covers encoding nested structs.
+func TestEncodeStruct_Nested(t *testing.T) {
+	type inner struct {
+		Val int `json:"val"`
+	}
+	type outer struct {
+		Inner inner `json:"inner"`
+	}
+
+	result, err := Encode(outer{Inner: inner{Val: 42}})
+	if err != nil {
+		t.Fatalf("Encode() failed: %v", err)
+	}
+	assertJSONEqual(t, `{"inner":{"val":42}}`, result)
+}
+
+// ============================================================================
+// Decoder/encoder/schema gaps (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+func TestUnicodeEscapeDecoding(t *testing.T) {
+	bs := string(rune(92)) // backslash
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"plain passthrough", "aAb", "aAb"},
+		{"bmp escape", bs + "u0041", "A"},
+		{"escape inside text", "z" + bs + "u0041", "zA"},
+		{"surrogate pair", bs + "ud83d" + bs + "ude00", string(rune(0x1F600))},
+		{"lone high surrogate", bs + "ud800x", string(utf8.RuneError) + "x"},
+		{"invalid hex kept verbatim", bs + "uzzzz", bs + "uzzzz"},
+		{"truncated escape kept verbatim", "a" + bs + "u12", "a" + bs + "u12"},
+		{"backslash without u", bs + "n", bs + "n"},
+		// P-003 block-copy path: greedy left-to-right discipline must survive
+		// segment-wise copying. AD-002 M12: an escaped backslash is ONE
+		// literal backslash — the pair is consumed together, so the following
+		// "u0041" is literal TEXT and stays verbatim (the old greedy walk
+		// decoded it, rejecting legal JSON like {"h":"\\u003cscript\\u003e"}).
+		{"escaped backslash then u-hex stays literal", bs + bs + "u0041", bs + bs + "u0041"},
+		// Odd runs: '\\' + real escape — the third backslash starts a genuine
+		// escape, so u0041 IS decoded. The pair itself stays as two raw
+		// backslashes (consistent with how every non-\u escape is preserved
+		// verbatim); the decoded character is what pattern scanning needs.
+		{"three backslashes then u-hex decodes", bs + bs + bs + "u0041", bs + bs + "A"},
+		// Even runs: two literal backslashes, then literal text.
+		{"four backslashes then u-hex stays literal", bs + bs + bs + bs + "u0041", bs + bs + bs + bs + "u0041"},
+		// Escaped backslash followed by a non-u escape: pair consumed, rest copied.
+		{"escaped backslash then n", bs + bs + "n", bs + bs + "n"},
+		{"segments between escapes", "aaa" + bs + "u0041" + "bbb" + bs + "u0042" + "ccc", "aaaAbbbBccc"},
+		{"long escape-free tail", strings.Repeat("x", 1000) + bs + "u0041" + strings.Repeat("y", 1000),
+			strings.Repeat("x", 1000) + "A" + strings.Repeat("y", 1000)},
+		{"trailing backslash", "abc" + bs, "abc" + bs},
+		{"only a backslash", bs, bs},
+		{"escaped-backslash pair at end", "ab" + bs + bs, "ab" + bs + bs},
+	}
+	for _, tc := range cases {
+		if got := normalizeJSONEscapes(tc.input); got != tc.want {
+			t.Errorf("%s: normalizeJSONEscapes(%q) = %q, want %q", tc.name, tc.input, got, tc.want)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// encodeStruct stdlib branches + formatMapKey (encoding.go)
+// -----------------------------------------------------------------------------
+
+type gapStdlibStruct struct {
+	Name string  `json:"name"`
+	N    int     `json:"n"`
+	F    float64 `json:"f"`
+	Ptr  *int    `json:"ptr"`
+}
+
+// TestEncodeStructStdlibBranches reaches customEncoder.encodeStruct's stdlib
+// delegation: PreserveNumbers forces the custom encoder (needsCustomEncodingOpts)
+// but is NOT one of encodeStruct's own routing conditions, so the struct falls
+// through to json.Marshal / MarshalIndent — pinned to byte parity with stdlib.
+func TestEncodeStructStdlibBranches(t *testing.T) {
+	v := gapStdlibStruct{Name: "x", N: 1, F: 2.5}
+	seven := 7
+	v.Ptr = &seven
+
+	compactCfg := DefaultConfig()
+	compactCfg.PreserveNumbers = true // custom encoder, stdlib struct branch
+	pc, err := New(compactCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	wantC, stdErr := json.Marshal(v)
+	gotC, err := pc.Encode(v)
+	if err != nil || stdErr != nil {
+		t.Fatalf("compact encode: %v (stdlib: %v)", err, stdErr)
+	}
+	if gotC != string(wantC) {
+		t.Errorf("compact: got %s want %s", gotC, wantC)
+	}
+
+	prettyCfg := PrettyConfig()
+	prettyCfg.PreserveNumbers = true // custom encoder, stdlib MarshalIndent branch
+	pp, err := New(prettyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pp.Close()
+
+	wantP, _ := json.MarshalIndent(v, prettyCfg.Prefix, prettyCfg.Indent)
+	gotP, err := pp.Encode(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotP != string(wantP) {
+		t.Errorf("pretty:\ngot  %s\nwant %s", gotP, wantP)
+	}
+
+	// Marshal-error branch: a channel field is unmarshalable by encoding/json.
+	type badStruct struct {
+		C chan int `json:"c"`
+	}
+	_, err = pc.Encode(badStruct{C: make(chan int)})
+	if err == nil {
+		t.Error("channel field: expected marshal error to propagate")
+	}
+}
+
+// gapTextKey implements encoding.TextMarshaler for map-key formatting.
+type gapTextKey struct{ V string }
+
+func (k gapTextKey) MarshalText() ([]byte, error) { return []byte(k.V), nil }
+
+// TestFormatMapKey covers the map-key formatter: string, signed, unsigned,
+// bool, interface-wrapped, and TextMarshaler keys. Non-string keys are a
+// library extension over encoding/json (which rejects them); they are only
+// reachable through the custom encoder, so SortKeys pins that route.
+func TestFormatMapKey(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"int keys", map[int]string{1: "a"}, `{"1":"a"}`},
+		{"negative int keys", map[int8]string{-2: "b"}, `{"-2":"b"}`},
+		{"uint keys", map[uint]string{3: "c"}, `{"3":"c"}`},
+		{"bool keys", map[bool]string{true: "t", false: "f"}, `{"false":"f","true":"t"}`},
+		{"text marshaler keys", map[gapTextKey]string{{V: "k1"}: "v"}, `{"k1":"v"}`},
+		{"interface-wrapped int key", map[any]string{1: "x"}, `{"1":"x"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := p.Encode(tc.value)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Encode = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Schema validation: integer semantics + numeric enum matching (encoding_schema.go)
+// -----------------------------------------------------------------------------
+
+// TestSchemaIntegerSemantics pins JSON-Schema integer semantics: 1.0 and 1e2
+// are integers, 1.5 is not, and Number literals are judged by value.
+func TestSchemaIntegerSemantics(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	schema := NewSchema(SchemaConfig{Type: "integer"})
+
+	cases := []struct {
+		json    string
+		wantErr bool
+	}{
+		{`1`, false},
+		{`1.0`, false},
+		{`1e2`, false},
+		{`-3`, false},
+		{`1.5`, true},
+		{`"1"`, true},
+		{`true`, true},
+		{`null`, true},
+		{`[]`, true},
+	}
+	for _, tc := range cases {
+		errs, err := p.ValidateSchema(tc.json, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", tc.json, err)
+		}
+		if got := len(errs) > 0; got != tc.wantErr {
+			t.Errorf("ValidateSchema(%s) errors=%v, wantErr=%v (%v)", tc.json, errs, tc.wantErr, errs)
+		}
+	}
+
+	// PreserveNumbers: the same literals arrive as Number and must be judged
+	// by numeric value, not by literal shape.
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	pn, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pn.Close()
+
+	for _, tc := range []struct {
+		json    string
+		wantErr bool
+	}{
+		{`2.0`, false},
+		{`2e1`, false},
+		{`2.5`, true},
+	} {
+		errs, err := pn.ValidateSchema(tc.json, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", tc.json, err)
+		}
+		if got := len(errs) > 0; got != tc.wantErr {
+			t.Errorf("PreserveNumbers ValidateSchema(%s) errors=%v, wantErr=%v", tc.json, errs, tc.wantErr)
+		}
+	}
+}
+
+// TestSchemaEnumNumericMatching covers valuesEqual/numericAsFloat with
+// Go-native enum members (int/uint/float32) matched against JSON numbers.
+func TestSchemaEnumNumericMatching(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	schema := NewSchema(SchemaConfig{Enum: []any{
+		7, uint(9), float32(2.5), "text", nil, true,
+		// Wider Go-native numeric kinds exercise numericAsFloat's full switch.
+		int8(1), int16(2), int32(3), int64(4),
+		uint8(5), uint16(6), uint32(7), uint64(8),
+	}})
+
+	valid := []string{`7`, `9`, `2.5`, `"text"`, `null`, `true`,
+		`1`, `2`, `3`, `4`, `5`, `6`, `8`}
+	for _, in := range valid {
+		errs, err := p.ValidateSchema(in, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", in, err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("ValidateSchema(%s) = %v, want match", in, errs)
+		}
+	}
+
+	invalid := []string{`2.6`, `"other"`, `false`, `[]`, `{}`}
+	for _, in := range invalid {
+		errs, err := p.ValidateSchema(in, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema(%s): %v", in, err)
+		}
+		if len(errs) == 0 {
+			t.Errorf("ValidateSchema(%s) matched, want mismatch", in)
+		}
+	}
+}
+
+// TestFormatOps_Branches pins Prettify/Compact/Indent/HTMLEscape error and
+// cache branches that the round-trip tests skip.
+func TestFormatOps_Branches(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	t.Run("prettifyInvalidAndCache", func(t *testing.T) {
+		if _, err := p.Prettify(`{invalid}`); err == nil {
+			t.Error("Prettify on invalid JSON must error")
+		}
+		pretty1, err := p.Prettify(`{"a":1}`)
+		if err != nil {
+			t.Fatalf("Prettify: %v", err)
+		}
+		pretty2, err := p.Prettify(`{"a":1}`) // second call: result-cache hit
+		if err != nil {
+			t.Fatalf("Prettify (cached): %v", err)
+		}
+		if pretty1 != pretty2 {
+			t.Errorf("cached Prettify drifted:\n%s\n%s", pretty1, pretty2)
+		}
+	})
+
+	t.Run("compactVariants", func(t *testing.T) {
+		if _, err := p.CompactString("{\n  \"a\": 1\n}"); err != nil {
+			t.Errorf("CompactString on pretty input: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := p.CompactBuffer(&buf, []byte("{\n  \"a\": 1\n}")); err != nil {
+			t.Errorf("CompactBuffer on valid input: %v", err)
+		}
+		if buf.String() != `{"a":1}` {
+			t.Errorf("CompactBuffer = %q, want compact", buf.String())
+		}
+		buf.Reset()
+		if err := p.CompactBuffer(&buf, []byte(`{invalid}`)); err == nil {
+			t.Error("CompactBuffer on invalid JSON must error")
+		}
+	})
+
+	t.Run("indentBranches", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := p.Indent(&buf, []byte(`{"a":1}`), ">>", "  "); err != nil {
+			t.Fatalf("Indent: %v", err)
+		}
+		// Observed contract: the prefix is emitted on continuation lines, not
+		// before the first line.
+		if !strings.Contains(buf.String(), "\n>>") {
+			t.Errorf("Indent prefix missing from output: %q", buf.String())
+		}
+		buf.Reset()
+		if err := p.Indent(&buf, []byte(`{invalid}`), "", "  "); err == nil {
+			t.Error("Indent on invalid JSON must error")
+		}
+	})
+
+	t.Run("htmlEscapeProcessorMethod", func(t *testing.T) {
+		var buf bytes.Buffer
+		p.HTMLEscape(&buf, []byte(`<b>&"'"`))
+		out := buf.String()
+		if strings.Contains(out, "<b>") {
+			t.Errorf("HTMLEscape left raw markup: %q", out)
+		}
+		// Observed contract: the processor method escapes <, >, & via \uXXXX
+		// (quote escaping is left to the encoder's SetEscapeHTML path).
+		if !strings.Contains(out, "\\u003c") || !strings.Contains(out, "\\u0026") {
+			t.Errorf("HTMLEscape output missing \\u escapes: %q", out)
+		}
+	})
+}
+
+// ============================================================================
+// GAP-002 coverage batch: decoder/encoder branches in encoding.go. All JSON
+// escape sequences are built via concatenation, never raw \uXXXX literals.
+// ============================================================================
+
+// gapFailingReader returns the prefix bytes then a permanent error, letting
+// the decoder's mid-value error returns be exercised deterministically.
+type gapFailingReader struct {
+	data string
+	err  error
+}
+
+func (r *gapFailingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestDecoder_TokenLiterals pins the Token() literal/number error branches:
+// truncated true/false/null, wrong characters in literals, number overflow,
+// and mid-number reader failure (encoding.go parseBoolean/parseNull/parseNumber).
+func TestDecoder_TokenLiterals(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{name: "trueWrongChar", input: "trx", wantErr: "in literal true"},
+		{name: "trueTruncated", input: "tru", wantErr: "unexpected EOF in literal"},
+		{name: "falseWrongChar", input: "fxse", wantErr: "in literal false"},
+		{name: "falseTruncated", input: "fals", wantErr: "unexpected EOF in literal"},
+		{name: "nullTruncated", input: "nul", wantErr: "unexpected EOF in literal"},
+		{name: "numberOverflow", input: "1e999", wantErr: "invalid number"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader(tc.input))
+			_, err := dec.Token()
+			if err == nil {
+				t.Fatalf("expected error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("numberReaderFailure", func(t *testing.T) {
+		// encoding.go parseNumber: Peek error that is not io.EOF propagates.
+		dec := NewDecoder(&gapFailingReader{data: "1", err: errors.New("gap injected")})
+		if _, err := dec.Token(); err == nil {
+			t.Fatal("expected reader error")
+		}
+	})
+}
+
+// TestDecoder_StringEscapes pins parseString/parseSurrogatePair branches:
+// invalid escapes, truncated unicode escapes, and every surrogate-pair arm.
+func TestDecoder_StringEscapes(t *testing.T) {
+	bs := func(s string) string { return `"` + s + `"` }
+
+	tests := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{name: "invalidEscape", input: bs(`\` + "x"), wantErr: "invalid escape sequence"},
+		{name: "invalidHexEscape", input: bs(`\` + "uZZZZ"), wantErr: "invalid \\u escape"},
+		{name: "truncatedHexEscape", input: `"` + `\` + "u12", wantErr: "EOF"},
+		{name: "highSurrogateThenEOF", input: `"` + `\` + "ud800", wantErr: "expected \\u low surrogate"},
+		{name: "highSurrogateThenChar", input: bs(`\` + "ud800" + "x"), wantErr: ""},
+		{name: "highSurrogateBackslashEOF", input: `"` + `\` + "ud800" + `\`, wantErr: "expected \\u low surrogate after backslash"},
+		{name: "highSurrogateBackslashNotU", input: bs(`\` + "ud800" + `\` + "x"), wantErr: ""},
+		{name: "highSurrogateBadHex", input: bs(`\` + "ud800" + `\` + "uZZZZ"), wantErr: "invalid hex in surrogate pair"},
+		{name: "highSurrogateNotLow", input: bs(`\` + "ud800" + `\` + "u0041"), wantErr: "invalid low surrogate"},
+		{name: "highSurrogateTruncatedHex", input: `"` + `\` + "ud83d" + `\` + "uD", wantErr: "unexpected EOF in JSON escape"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader(tc.input))
+			tok, err := dec.Token()
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got token %v", tc.wantErr, tok)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Token: %v", err)
+			}
+			if s, ok := tok.(string); !ok || !strings.ContainsRune(s, 0xFFFD) {
+				t.Fatalf("expected replacement char in token %#v", tok)
+			}
+		})
+	}
+
+	t.Run("loneLowSurrogate", func(t *testing.T) {
+		// encoding.go parseSurrogatePair: unpaired low surrogate substitutes
+		// the replacement rune without error.
+		dec := NewDecoder(strings.NewReader(bs(`\` + "udc00")))
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("Token: %v", err)
+		}
+		if s, ok := tok.(string); !ok || !strings.ContainsRune(s, 0xFFFD) {
+			t.Fatalf("expected replacement char, got %#v", tok)
+		}
+	})
+
+	t.Run("validSurrogatePair", func(t *testing.T) {
+		// encoding.go parseSurrogatePair success arm decodes U+1F600.
+		dec := NewDecoder(strings.NewReader(bs(`\` + "ud83d" + `\` + "ude00")))
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("Token: %v", err)
+		}
+		if s, _ := tok.(string); s != "\U0001F600" {
+			t.Fatalf("pair decoded to %q", s)
+		}
+	})
+
+	t.Run("stringReaderFailure", func(t *testing.T) {
+		// encoding.go parseString: non-EOF read error mid-string propagates.
+		dec := NewDecoder(&gapFailingReader{data: `"ab`, err: errors.New("gap injected")})
+		if _, err := dec.Token(); err == nil {
+			t.Fatal("expected reader error")
+		}
+	})
+}
+
+// TestDecoder_ContainerAndPrimitives pins readValue/readContainerValue/
+// readPrimitiveValue/More branches: truncated containers, mismatched
+// delimiters, nesting-depth rejection, per-byte size limits, and whitespace
+// handling in More().
+func TestDecoder_ContainerAndPrimitives(t *testing.T) {
+	t.Run("truncatedContainer", func(t *testing.T) {
+		// encoding.go readContainerValue: EOF mid-container is truncation.
+		dec := NewDecoder(strings.NewReader(`{"a":[1`))
+		var v any
+		err := dec.Decode(&v)
+		if err == nil || !strings.Contains(err.Error(), "unexpected EOF in JSON container") {
+			t.Fatalf("err = %v, want truncation error", err)
+		}
+	})
+
+	t.Run("containerReaderFailure", func(t *testing.T) {
+		// encoding.go readContainerValue: non-EOF read error propagates.
+		dec := NewDecoder(&gapFailingReader{data: `{"a":`, err: errors.New("gap injected")})
+		var v any
+		if err := dec.Decode(&v); err == nil || strings.Contains(err.Error(), "EOF") {
+			t.Fatalf("err = %v, want injected error", err)
+		}
+	})
+
+	t.Run("mismatchedDelimiter", func(t *testing.T) {
+		// encoding.go readContainerValue: per-level delimiter matching.
+		dec := NewDecoder(strings.NewReader(`{"a":1]`))
+		var v any
+		if err := dec.Decode(&v); err == nil || !strings.Contains(err.Error(), "mismatched JSON delimiters") {
+			t.Fatalf("err = %v, want mismatch error", err)
+		}
+	})
+
+	t.Run("nestingDepthExceeded", func(t *testing.T) {
+		// encoding.go readContainerValue: depth bound is enforced per open.
+		dec := NewDecoder(strings.NewReader(`{"a":[[1]]}`), Config{MaxNestingDepthSecurity: 2})
+		var v any
+		if err := dec.Decode(&v); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+			t.Fatalf("err = %v, want depth error", err)
+		}
+	})
+
+	t.Run("escapedQuoteInsideContainer", func(t *testing.T) {
+		// encoding.go readContainerValue: escaped-quote state machine.
+		dec := NewDecoder(strings.NewReader(`{"a\"b":[1,"x` + `\"` + `y"]}`))
+		var v map[string]any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if _, ok := v[`a"b`]; !ok {
+			t.Fatalf("decoded = %#v", v)
+		}
+	})
+
+	t.Run("primitiveReaderFailure", func(t *testing.T) {
+		// encoding.go readPrimitiveValue: non-EOF read error propagates.
+		dec := NewDecoder(&gapFailingReader{data: `123`, err: errors.New("gap injected")})
+		var v any
+		if err := dec.Decode(&v); err == nil {
+			t.Fatal("expected reader error")
+		}
+	})
+
+	t.Run("primitiveSizeLimit", func(t *testing.T) {
+		// encoding.go readPrimitiveValue: per-byte size bound.
+		dec := NewDecoder(strings.NewReader(`12345678901234`), Config{MaxJSONSize: 8})
+		var v any
+		if err := dec.Decode(&v); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("err = %v, want size error", err)
+		}
+	})
+
+	t.Run("emptyStreamEOF", func(t *testing.T) {
+		// encoding.go readValue: EOF before any value propagates.
+		dec := NewDecoder(strings.NewReader(``))
+		var v any
+		if err := dec.Decode(&v); err == nil {
+			t.Fatal("expected EOF error")
+		}
+	})
+
+	t.Run("moreWhitespaceAndEOF", func(t *testing.T) {
+		// encoding.go More(): whitespace skipping advances the offset bookkeeping
+		// and exhausted input reports false.
+		dec := NewDecoder(strings.NewReader("   "))
+		if dec.More() {
+			t.Fatal("More on whitespace-only input must be false")
+		}
+		dec = NewDecoder(strings.NewReader(""))
+		if dec.More() {
+			t.Fatal("More on empty input must be false")
+		}
+	})
+
+	t.Run("zeroMaxNestingDepthFallsBack", func(t *testing.T) {
+		// encoding.go readContainerValue: a Decoder literal without a configured
+		// depth falls back to the package default.
+		dec := &Decoder{r: strings.NewReader(`{"a":1}`), buf: bufio.NewReader(strings.NewReader(`{"a":1}`))}
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("Decode with unset depth: %v", err)
+		}
+	})
+
+	t.Run("oversizedBufferNotPooled", func(t *testing.T) {
+		// decoding a value well beyond the buffer-pool working set exercises
+		// the putEncoderBuffer path for a large buffer.
+		big := strings.Repeat("x", 300*1024)
+		dec := NewDecoder(strings.NewReader(`"` + big + `"`))
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+	})
+}
+
+// gapSmallStruct is a concrete struct target for the UseNumber decode arms.
+type gapSmallStruct struct {
+	A int `json:"a"`
+}
+
+// TestDecoder_DecodeTargets pins the Decoder.Decode UseNumber arms: null
+// into containers, number into mismatched targets, struct targets, and the
+// DisallowUnknownFields combinations.
+func TestDecoder_DecodeTargets(t *testing.T) {
+	t.Run("useNumberNullIntoMap", func(t *testing.T) {
+		// encoding.go Decode: null decodes to the target's zero value.
+		dec := NewDecoder(strings.NewReader(`null`))
+		dec.UseNumber()
+		m := map[string]any{"stale": 1}
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if len(m) != 0 {
+			t.Fatalf("map = %#v, want zeroed", m)
+		}
+	})
+
+	t.Run("useNumberScalarIntoMapTarget", func(t *testing.T) {
+		// encoding.go Decode: a scalar into map[string]any must fall through to
+		// the stdlib path and surface a type error instead of panicking.
+		dec := NewDecoder(strings.NewReader(`5`))
+		dec.UseNumber()
+		var m map[string]any
+		if err := dec.Decode(&m); err == nil {
+			t.Fatal("expected type error decoding number into map")
+		}
+	})
+
+	t.Run("useNumberStructTarget", func(t *testing.T) {
+		// encoding.go Decode default arm: concrete struct with UseNumber.
+		dec := NewDecoder(strings.NewReader(`{"a":7}`))
+		dec.UseNumber()
+		var s gapSmallStruct
+		if err := dec.Decode(&s); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if s.A != 7 {
+			t.Fatalf("s = %+v", s)
+		}
+	})
+
+	t.Run("useNumberStructDisallowUnknown", func(t *testing.T) {
+		// encoding.go Decode default arm with DisallowUnknownFields.
+		dec := NewDecoder(strings.NewReader(`{"a":1,"zzz":2}`))
+		dec.UseNumber()
+		dec.DisallowUnknownFields()
+		var s gapSmallStruct
+		if err := dec.Decode(&s); err == nil {
+			t.Fatal("expected unknown-field error")
+		}
+	})
+
+	t.Run("useNumberInterfaceDisallowUnknown", func(t *testing.T) {
+		// encoding.go Decode: UseNumber + DisallowUnknownFields on an interface
+		// target takes the inner-decoder branch.
+		dec := NewDecoder(strings.NewReader(`{"a":1}`))
+		dec.UseNumber()
+		dec.DisallowUnknownFields()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+	})
+}
+
+// TestEncoder pins Encoder.Encode/NewEncoder branches: config
+// normalization, fast-path size rejection, encode-failure fall-through,
+// write failure, and the Number.Float64 error arm.
+func TestEncoder(t *testing.T) {
+	t.Run("cfgNormalization", func(t *testing.T) {
+		// encoding.go NewEncoder: empty Pretty indent defaults to two spaces;
+		// MaxJSONSize<=0 resolves to the default; oversized MaxJSONSize is
+		// capped; MaxDepth<=0 resolves to the default.
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf, Config{Pretty: true, Indent: "", Prefix: ""})
+		if err := enc.Encode(map[string]int{"a": 1}); err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if !strings.Contains(buf.String(), "\n  \"a\"") {
+			t.Fatalf("default indent not applied: %q", buf.String())
+		}
+
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 0
+		cfg.MaxDepth = 0
+		enc = NewEncoder(&buf, cfg)
+		if err := enc.Encode(map[string]int{"b": 2}); err != nil {
+			t.Fatalf("Encode with zero limits: %v", err)
+		}
+
+		cfg.MaxJSONSize = 1 << 30 // above the package cap
+		enc = NewEncoder(&buf, cfg)
+		if err := enc.Encode(map[string]int{"c": 3}); err != nil {
+			t.Fatalf("Encode with oversized limit: %v", err)
+		}
+
+		cfg.EscapeHTML = false
+		enc = NewEncoder(&buf, cfg)
+		if err := enc.Encode(map[string]int{"d": 4}); err != nil {
+			t.Fatalf("Encode with EscapeHTML=false: %v", err)
+		}
+	})
+
+	t.Run("fastPathSizeReject", func(t *testing.T) {
+		// encoding.go Encode fast path: output beyond the constructor
+		// MaxJSONSize is rejected with a size error.
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf, Config{MaxJSONSize: 10})
+		if err := enc.Encode(map[string]int{"aaa": 123456789}); err == nil {
+			t.Fatal("expected size-limit error")
+		}
+	})
+
+	t.Run("unsupportedValueFallsThrough", func(t *testing.T) {
+		// encoding.go Encode: the fast encoder rejects channels, so Encode falls
+		// through to the full path which reports the unsupported type.
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		if err := enc.Encode(make(chan int)); err == nil {
+			t.Fatal("expected unsupported-type error")
+		}
+	})
+
+	t.Run("writeFailure", func(t *testing.T) {
+		// encoding.go Encode full path: underlying writer failure propagates.
+		enc := NewEncoder(errWriter{})
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(gapSmallStruct{A: 1}); err == nil {
+			t.Fatal("expected write error")
+		}
+	})
+
+	t.Run("numberFloat64Error", func(t *testing.T) {
+		// types.go Number.Float64: non-numeric text surfaces strconv's error.
+		if _, err := Number("abc").Float64(); err == nil {
+			t.Fatal("expected Float64 error")
+		}
+	})
+}
+
+// gapBadMarshaler returns invalid JSON from MarshalJSON.
+type gapBadMarshaler struct{}
+
+func (gapBadMarshaler) MarshalJSON() ([]byte, error) { return []byte(`{"a":`), nil }
+
+// gapHTMLMarshaler emits HTML characters from MarshalJSON.
+type gapHTMLMarshaler struct{}
+
+func (gapHTMLMarshaler) MarshalJSON() ([]byte, error) { return []byte(`"<a>"`), nil }
+
+// gapTextPtr has a pointer-receiver MarshalText; the customEncoder materializes
+// a pointer for the method call when the value itself is not addressable.
+type gapTextPtr struct{ V string }
+
+func (g *gapTextPtr) MarshalText() ([]byte, error) { return []byte("ptr:" + g.V), nil }
+
+// gapErrText returns an error from MarshalText.
+type gapErrText struct{}
+
+func (gapErrText) MarshalText() ([]byte, error) { return nil, errors.New("gap text marshal failure") }
+
+// gapStrTagStruct pins the json:",string" tag arm of encodeStructCustom.
+type gapStrTagStruct struct {
+	// SA5008 is intentional: `string` on a chan field is exactly the invalid
+	// combination this arm must reject (see TestCustomEncoder).
+	C chan int `json:"c,string"` //nolint:staticcheck // SA5008: invalid tag pinned on purpose
+}
+
+type gapPlainChan struct {
+	C chan int `json:"c"`
+}
+
+// TestCustomEncoder drives the customEncoder directly so its reflection
+// and escape branches (which only run for custom encoding options) are pinned
+// deterministically.
+func TestCustomEncoder(t *testing.T) {
+	encode := func(t *testing.T, cfg Config, v any) (string, error) {
+		t.Helper()
+		e := newCustomEncoder(cfg)
+		defer e.close()
+		return e.encode(v)
+	}
+
+	t.Run("marshalerInvalidJSON", func(t *testing.T) {
+		// encoding.go writeMarshalerJSON: MarshalJSON output that is not valid
+		// JSON surfaces a MarshalerError.
+		if _, err := encode(t, DefaultConfig(), gapBadMarshaler{}); err == nil {
+			t.Fatal("expected MarshalerError")
+		}
+	})
+
+	t.Run("marshalerHTMLEscaped", func(t *testing.T) {
+		// encoding.go writeMarshalerJSON: HTML-escaping applies to marshaler
+		// output under EscapeHTML.
+		out, err := encode(t, DefaultConfig(), gapHTMLMarshaler{})
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if !strings.Contains(out, "\\u003c") {
+			t.Fatalf("output %q missing escaped <", out)
+		}
+	})
+
+	t.Run("textMarshalerError", func(t *testing.T) {
+		// encoding.go encodeValue: MarshalText failure surfaces a MarshalerError.
+		if _, err := encode(t, DefaultConfig(), gapErrText{}); err == nil {
+			t.Fatal("expected MarshalerError")
+		}
+	})
+
+	t.Run("pointerReceiverTextInSlice", func(t *testing.T) {
+		// encoding.go encodeValue: pointer-receiver MarshalText arm.
+		out, err := encode(t, DefaultConfig(), []gapTextPtr{{V: "a"}, {V: "b"}})
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if !strings.Contains(out, "ptr:a") {
+			t.Fatalf("output %q missing pointer-receiver text", out)
+		}
+	})
+
+	t.Run("jsonNumberAndNumberRoots", func(t *testing.T) {
+		// encoding.go encodeValue: json.Number and Number roots take the
+		// number-preservation arms.
+		pc := DefaultConfig()
+		pc.PreserveNumbers = true
+		out, err := encode(t, pc, json.Number("12.5"))
+		if err != nil {
+			t.Fatalf("encode json.Number: %v", err)
+		}
+		if strings.TrimSpace(out) != "12.5" {
+			t.Fatalf("json.Number encoded to %q", out)
+		}
+		out, err = encode(t, pc, Number("42"))
+		if err != nil {
+			t.Fatalf("encode Number: %v", err)
+		}
+		if strings.TrimSpace(out) != "42" {
+			t.Fatalf("Number encoded to %q", out)
+		}
+	})
+
+	t.Run("containerAndTypedRoots", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.PreserveNumbers = true
+
+		// []any (slice of interface elements). NOTE: fixed-size arrays are NOT
+		// exercised here — encodeArray calls IsNil unconditionally and panics
+		// on array kinds (production defect, reported separately).
+		out, err := encode(t, cfg, []any{1, "x"})
+		if err != nil {
+			t.Fatalf("encode []any: %v", err)
+		}
+		if strings.TrimSpace(out) != "[1,\"x\"]" {
+			t.Fatalf("[]any encoded to %q", out)
+		}
+
+		// Map with a non-string key exercises formatMapKey's integer arm.
+		if _, err := encode(t, cfg, map[int]string{7: "x"}); err != nil {
+			t.Fatalf("encode map[int]string: %v", err)
+		}
+
+		// []byte encodes base64 like encoding/json.
+		out, err = encode(t, cfg, []byte("hi"))
+		if err != nil {
+			t.Fatalf("encode []byte: %v", err)
+		}
+		if !strings.Contains(out, "aGk=") {
+			t.Fatalf("[]byte encoded to %q, want base64", out)
+		}
+	})
+
+	t.Run("stringTagMarshalFailure", func(t *testing.T) {
+		// encoding.go encodeStructCustom: a json:",string" field whose value
+		// cannot be marshalled surfaces the error.
+		if _, err := encode(t, DefaultConfig(), gapStrTagStruct{C: make(chan int)}); err == nil {
+			t.Fatal("expected marshal error for string-tagged channel")
+		}
+	})
+
+	t.Run("plainFieldMarshalFailure", func(t *testing.T) {
+		// encoding.go encodeStructCustom: a plain field whose value cannot be
+		// marshalled surfaces the error.
+		if _, err := encode(t, DefaultConfig(), gapPlainChan{C: make(chan int)}); err == nil {
+			t.Fatal("expected marshal error for channel field")
+		}
+	})
+
+	t.Run("escapeStringArms", func(t *testing.T) {
+		cfg := DefaultConfig()
+		noEscape := cfg
+		noEscape.DisableEscaping = true
+		ls := string([]rune{0x2028})
+		ps := string([]rune{0x2029})
+
+		cases := []struct {
+			name string
+			cfg  Config
+			in   string
+			want string
+		}{
+			// encoding.go encodeString DisableEscaping arms: quote stays
+			// escaped, control chars stay escaped, invalid UTF-8 becomes the
+			// 6-character escape text, U+2028/U+2029 stay escaped.
+			{name: "disableEscapeQuote", cfg: noEscape, in: `a"b`, want: `"a\"b"`},
+			{name: "disableEscapeControl", cfg: noEscape, in: "a\x01b", want: "\"a\\u0001b\""},
+			{name: "disableEscapeBadUTF8", cfg: noEscape, in: "a\xffb", want: "\"a\\ufffdb\""},
+			{name: "disableEscapeLS", cfg: noEscape, in: "a" + ls, want: "\"a\\u2028\""},
+			{name: "disableEscapePS", cfg: noEscape, in: "a" + ps, want: "\"a\\u2029\""},
+			// encoding.go encodeString escaping branch: invalid UTF-8 becomes
+			// the 6-character escape text (not the raw U+FFFD bytes).
+			{name: "escapeBadUTF8", cfg: cfg, in: "a\xffb", want: "\"a\\ufffdb\""},
+			// encoding.go escapeRune arms: backslash, bell, form feed, and
+			// carriage return.
+			{name: "escapeBackslash", cfg: cfg, in: `a\b`, want: `"a\\b"`},
+			{name: "escapeBell", cfg: cfg, in: "a\bb", want: `"a\bb"`},
+			{name: "escapeFormFeed", cfg: cfg, in: "a\fb", want: `"a\fb"`},
+			{name: "escapeCR", cfg: cfg, in: "a\rb", want: `"a\rb"`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newCustomEncoder(tc.cfg)
+				defer e.close()
+				if err := e.encodeString(tc.in); err != nil {
+					t.Fatalf("encodeString: %v", err)
+				}
+				if got := e.buffer.String(); got != tc.want {
+					t.Fatalf("encodeString = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		t.Run("escapeUnicode", func(t *testing.T) {
+			// encoding.go escapeRune: EscapeUnicode escapes every non-ASCII rune.
+			eu := DefaultConfig()
+			eu.EscapeUnicode = true
+			e := newCustomEncoder(eu)
+			defer e.close()
+			if err := e.encodeString("a" + string([]rune{0xE9}) + "b"); err != nil {
+				t.Fatalf("encodeString: %v", err)
+			}
+			if got := e.buffer.String(); !strings.Contains(got, "\\u00e9") {
+				t.Fatalf("escapeUnicode output = %q", got)
+			}
+		})
+	})
+
+	t.Run("truncateFloatPrecision", func(t *testing.T) {
+		// encoding.go truncateFloat: precision below the formatted width
+		// truncates the decimal digits.
+		e := newCustomEncoder(DefaultConfig())
+		defer e.close()
+		if got := e.truncateFloat(3.14159, 2, 64); got != "3.14" {
+			t.Fatalf("truncateFloat = %q, want 3.14", got)
+		}
+	})
+
+	t.Run("depthLimit", func(t *testing.T) {
+		// encoding.go encodeValue: depth beyond the configured limit errors.
+		cfg := DefaultConfig()
+		cfg.MaxDepth = 2
+		deep := any([]any{[]any{[]any{1}}})
+		if _, err := encode(t, cfg, deep); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+	})
+}
+
+// gapDeepNode builds a deeply nested struct chain for depth-limit tests.
+type gapDeepNode struct {
+	Name  string       `json:"name"`
+	Child *gapDeepNode `json:"child,omitempty"`
+}
+
+func gapDeepChain(n int) *gapDeepNode {
+	root := &gapDeepNode{Name: "n0"}
+	cur := root
+	for i := 1; i < n; i++ {
+		cur.Child = &gapDeepNode{Name: fmt.Sprintf("n%d", i)}
+		cur = cur.Child
+	}
+	return root
+}
+
+// TestProcessor_EncodeDepthAndFields pins processor-level encode branches:
+// typed-value depth rejection on Marshal and ToJSONL, EncodeFields filtering,
+// and Unmarshal's validation arms.
+func TestProcessor_EncodeDepthAndFields(t *testing.T) {
+	t.Run("marshalDepthLimit", func(t *testing.T) {
+		// encoding.go fastEncodeSimpleToBytes: a typed value deeper than
+		// MaxDepth falls back to the full encoder, which reports the depth error.
+		cfg := DefaultConfig()
+		cfg.MaxDepth = 2
+		if _, err := Marshal(gapDeepChain(6), cfg); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+	})
+
+	t.Run("toJSONLDepthLimit", func(t *testing.T) {
+		// encoding.go fastEncodeSimpleToBuffer: same depth rejection per item.
+		cfg := DefaultConfig()
+		cfg.MaxDepth = 2
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.ToJSONL([]any{gapDeepChain(6)}, cfg); err == nil {
+			t.Fatal("expected depth-limit error")
+		}
+	})
+
+	t.Run("encodeFieldsNonObject", func(t *testing.T) {
+		// encoding.go EncodeFields: non-object values cannot be field-filtered.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.EncodeFields(42, []string{"a"}); err == nil {
+			t.Fatal("expected type-mismatch error")
+		}
+	})
+
+	t.Run("encodeFieldsMissingField", func(t *testing.T) {
+		// encoding.go EncodeFields: requested fields absent from the object are
+		// simply not present in the output.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		out, err := p.EncodeFields(map[string]any{"a": 1, "b": 2}, []string{"a", "zz"})
+		if err != nil {
+			t.Fatalf("EncodeFields: %v", err)
+		}
+		if !strings.Contains(out, `"a":1`) || strings.Contains(out, `"zz"`) {
+			t.Fatalf("EncodeFields = %s", out)
+		}
+	})
+
+	t.Run("unmarshalInvalidJSON", func(t *testing.T) {
+		// encoding.go Unmarshal: input validation runs before the stdlib call.
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.Unmarshal([]byte("notjson"), &map[string]any{}); err == nil {
+			t.Fatal("expected invalid-JSON error")
+		}
+	})
+
+	t.Run("unmarshalSkipValidationSize", func(t *testing.T) {
+		// encoding.go Unmarshal: SkipValidation keeps the essential size check.
+		p, err := New(Config{SkipValidation: true, MaxJSONSize: 10})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if err := p.Unmarshal(bytes.Repeat([]byte("a"), 64), &map[string]any{}); err == nil {
+			t.Fatal("expected size error")
+		}
+	})
+}
+
+// ============================================================================
+// Absorbed from coverage_test.go (FIX-001 dissolution)
+// ============================================================================
+
+// TestDecoderLiteralParsing is the survivor for Decoder literal parsing
+// (parseBoolean / parseNull): valid literals decode at the top level and
+// nested inside arrays/objects, truncated literals must be rejected.
+func TestDecoderLiteralParsing(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+		want    any // expected decoded literal; checked on all non-error rows
+	}{
+		{"True", `true`, false, true},
+		{"False", `false`, false, false},
+		{"Null", `null`, false, nil},
+		{"InvalidTrue", `trx`, true, nil},
+		{"InvalidFalse", `fals`, true, nil},
+		{"InvalidNull", `nul`, true, nil},
+		{"TrueInArray", `[true]`, false, true},
+		{"FalseInObject", `{"val":false}`, false, false},
+		{"NullInArray", `[null]`, false, nil},
+		{"NullInObject", `{"val":null}`, false, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader(tt.input))
+			var result any
+			err := dec.Decode(&result)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Error("expected error, got nil")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+
+			// Extract the literal: top-level values decode directly, nested
+			// ones are pulled out of the container.
+			var got any
+			switch v := result.(type) {
+			case bool:
+				got = v
+			case nil:
+				got = nil
+			case []any:
+				if len(v) != 1 {
+					t.Fatalf("expected single-element array, got %v", v)
+				}
+				got = v[0]
+			case map[string]any:
+				val, ok := v["val"]
+				if !ok {
+					t.Fatalf("expected 'val' key, got %v", v)
+				}
+				got = val
+			default:
+				t.Fatalf("unexpected decoded type %T", result)
+			}
+
+			if got != tt.want {
+				t.Errorf("decoded %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestValidateDepth tests the depth validation
+func TestValidateDepth(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer processor.Close()
+
+	t.Run("WithinLimit", func(t *testing.T) {
+		data := map[string]any{"a": map[string]any{"b": "value"}}
+		err := processor.validateDepth(data, 10, 0)
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ExceedsLimit", func(t *testing.T) {
+		// Create deeply nested structure
+		deepData := map[string]any{"a": "value"}
+		for i := 0; i < 20; i++ {
+			deepData = map[string]any{"nested": deepData}
+		}
+
+		err := processor.validateDepth(deepData, 5, 0)
+		if err == nil {
+			t.Error("expected error for exceeding depth limit")
+		}
+	})
+
+	t.Run("WithArray", func(t *testing.T) {
+		data := []any{[]any{[]any{"deep"}}}
+		err := processor.validateDepth(data, 10, 0)
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("WithMapAnyKey", func(t *testing.T) {
+		data := map[any]any{"key": "value"}
+		err := processor.validateDepth(data, 10, 0)
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestEncodeStructCustom tests custom struct encoding paths
+func TestEncodeStructCustom(t *testing.T) {
+	type TestStruct struct {
+		Name   string  `json:"name"`
+		Value  int     `json:"value"`
+		Hidden string  `json:"-"`
+		Empty  *string `json:"empty,omitempty"`
+	}
+
+	tests := []struct {
+		name     string
+		config   Config
+		input    TestStruct
+		contains string
+		omit     string
+	}{
+		{
+			name:     "Default",
+			config:   DefaultConfig(),
+			input:    TestStruct{Name: "test", Value: 42, Hidden: "secret"},
+			contains: `"name"`,
+		},
+		{
+			name:     "SortKeys",
+			config:   func() Config { c := DefaultConfig(); c.SortKeys = true; return c }(),
+			input:    TestStruct{Name: "test", Value: 42},
+			contains: `"name"`,
+		},
+		{
+			name:     "NoEscapeHTML",
+			config:   func() Config { c := DefaultConfig(); c.EscapeHTML = false; return c }(),
+			input:    TestStruct{Name: "<script>", Value: 1},
+			contains: `"name"`,
+		},
+		{
+			name:   "IncludeNullsFalse",
+			config: func() Config { c := DefaultConfig(); c.IncludeNulls = false; return c }(),
+			input:  TestStruct{Name: "test", Value: 42, Empty: nil},
+			omit:   `"empty"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Encode(tt.input, tt.config)
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+
+			if tt.contains != "" && !strings.Contains(result, tt.contains) {
+				t.Errorf("result %q should contain %q", result, tt.contains)
+			}
+
+			if tt.omit != "" && strings.Contains(result, tt.omit) {
+				t.Errorf("result %q should not contain %q", result, tt.omit)
+			}
+
+			// Hidden field should never appear
+			if strings.Contains(result, "secret") {
+				t.Error("result should not contain hidden field value")
+			}
+		})
+	}
+}
+
+// TestValidateFormats tests all format validation functions via table-driven subtests.
+func TestValidateFormats(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer processor.Close()
+
+	// AD-002 P3: the format-validator family is void — violations are
+	// reported via the *errors accumulator (the harness below already
+	// inspects only errs).
+	type validateFunc func(string, string, *[]ValidationError)
+
+	tests := []struct {
+		name    string
+		fn      validateFunc
+		input   string
+		wantErr bool
+	}{
+		// Time
+		{"Time/Valid", processor.validateTimeFormat, "12:30:45", false},
+		{"Time/InvalidHour", processor.validateTimeFormat, "25:00:00", true},
+		{"Time/InvalidFormat", processor.validateTimeFormat, "12-30-45", true},
+		{"Time/Partial", processor.validateTimeFormat, "12:30", true},
+		// Date (YYYY-MM-DD)
+		{"Date/Valid", processor.validateDateFormat, "2024-01-15", false},
+		{"Date/ValidLeapDay", processor.validateDateFormat, "2024-02-29", false},
+		{"Date/InvalidLeapDay", processor.validateDateFormat, "2023-02-29", true},
+		{"Date/InvalidSeparators", processor.validateDateFormat, "2024/01/15", true},
+		{"Date/InvalidMonth", processor.validateDateFormat, "2024-13-01", true},
+		{"Date/Empty", processor.validateDateFormat, "", true},
+		// DateTime
+		{"DateTime/Valid", processor.validateDateTimeFormat, "2024-01-15T10:30:00Z", false},
+		{"DateTime/WithOffset", processor.validateDateTimeFormat, "2024-01-15T10:30:00+07:00", false},
+		{"DateTime/Invalid", processor.validateDateTimeFormat, "2024-13-45T99:99:99Z", true},
+		{"DateTime/InvalidFormat", processor.validateDateTimeFormat, "2024/01/15 10:30:00", true},
+		// Email
+		{"Email/Valid", processor.validateEmailFormat, "test@example.com", false},
+		{"Email/Invalid", processor.validateEmailFormat, "not-an-email", true},
+		{"Email/Empty", processor.validateEmailFormat, "", true},
+		// URI
+		{"URI/ValidHTTPS", processor.validateURIFormat, "https://example.com", false},
+		{"URI/ValidFTP", processor.validateURIFormat, "ftp://files.example.com", false},
+		{"URI/Invalid", processor.validateURIFormat, "not-a-uri", true},
+		{"URI/Empty", processor.validateURIFormat, "", true},
+		// UUID
+		{"UUID/Valid", processor.validateUUIDFormat, "550e8400-e29b-41d4-a716-446655440000", false},
+		{"UUID/Invalid", processor.validateUUIDFormat, "not-a-uuid", true},
+		{"UUID/Empty", processor.validateUUIDFormat, "", true},
+		// IPv4
+		{"IPv4/Valid", processor.validateIPv4Format, "192.168.1.1", false},
+		{"IPv4/Valid2", processor.validateIPv4Format, "10.0.0.1", false},
+		{"IPv4/TooManyParts", processor.validateIPv4Format, "192.168.1.1.1", true},
+		{"IPv4/TooFewParts", processor.validateIPv4Format, "192.168.1", true},
+		{"IPv4/OutOfRange", processor.validateIPv4Format, "192.168.1.256", true},
+		{"IPv4/NotNumber", processor.validateIPv4Format, "192.168.1.abc", true},
+		{"IPv4/Negative", processor.validateIPv4Format, "192.168.1.-1", true},
+		// IPv6
+		{"IPv6/Valid", processor.validateIPv6Format, "2001:0db8:85a3:0000:0000:8a2e:0370:7334", false},
+		{"IPv6/Short", processor.validateIPv6Format, "::1", false},
+		{"IPv6/NoColon", processor.validateIPv6Format, "192.168.1.1", true},
+		{"IPv6/Empty", processor.validateIPv6Format, "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs []ValidationError
+			tt.fn(tt.input, "test.path", &errs)
+
+			if tt.wantErr && len(errs) == 0 {
+				t.Error("expected validation error")
+			}
+			if !tt.wantErr && len(errs) > 0 {
+				t.Errorf("unexpected validation errors: %v", errs)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// CONSOLIDATED LOW-COVERAGE TESTS
+// Target: maybeEvictConfigCache (16%), getProcessorWithConfig (50%),
+// Clone (57%), withProcessor (60%)
+// ============================================================================
+
+// TestEncodeStringSpecialAndEdgeCases merges the former
+// TestEncodeStringSpecialChars and TestEncodeStringEdgeCases tables: every
+// special-character and edge-case string must encode without error and
+// round-trip through Unmarshal.
+func TestEncodeStringSpecialAndEdgeCases(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	tests := []struct {
+		name  string
+		input any
+	}{
+		{"StringWithNewline", map[string]any{"text": "line1\nline2"}},
+		{"StringWithTab", map[string]any{"text": "col1\tcol2"}},
+		{"StringWithQuotes", map[string]any{"text": `say "hello"`}},
+		{"StringWithBackslash", map[string]any{"text": `path\to\file`}},
+		{"StringWithUnicode", map[string]any{"text": "Hello 世界"}},
+		{"StringWithHighUnicode", map[string]any{"text": "\U0001F600"}}, // Emoji
+		{"StringWithControlChars", map[string]any{"text": string([]byte{0x01, 0x02})}},
+		{"StringWithNull", map[string]any{"text": string([]byte{0})}},
+		{"StringWithBell", map[string]any{"text": string([]byte{7})}},
+		{"StringWithFormFeed", map[string]any{"text": string([]byte{12})}},
+		{"EmptyString", map[string]any{"text": ""}},
+		{"VeryLongString", map[string]any{"text": strings.Repeat("a", 10000)}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := processor.EncodeWithConfig(tt.input, DefaultConfig())
+			if err != nil {
+				t.Errorf("EncodeWithConfig failed: %v", err)
+			}
+			// Verify it can be decoded back
+			var decoded map[string]any
+			err = processor.Unmarshal([]byte(result), &decoded)
+			if err != nil {
+				t.Errorf("Failed to decode result: %v", err)
+			}
+		})
+	}
+}
+
+// TestEncodeStructEdgeCases tests encoding struct edge cases
+func TestEncodeStructEdgeCases(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	t.Run("StructWithOmitEmpty", func(t *testing.T) {
+		type TestStruct struct {
+			Name    string `json:"name"`
+			Skipped string `json:"skipped,omitempty"`
+			Value   int    `json:"value,omitempty"`
+		}
+
+		data := TestStruct{Name: "test"}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if strings.Contains(result, "skipped") {
+			t.Error("OmitEmpty field should be omitted when empty")
+		}
+	})
+
+	t.Run("StructWithAllFieldsEmpty", func(t *testing.T) {
+		type TestStruct struct {
+			Name  string `json:"name,omitempty"`
+			Value int    `json:"value,omitempty"`
+		}
+
+		data := TestStruct{}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeWithConfig failed: %v", err)
+		}
+		// All fields are empty with omitempty, so nothing should be serialized.
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(result), &decoded); err != nil {
+			t.Fatalf("result is not valid JSON: %v (got %q)", err, result)
+		}
+		if len(decoded) != 0 {
+			t.Errorf("all-omitempty empty struct should encode to {}, got %q", result)
+		}
+	})
+
+	t.Run("StructWithNestedStruct", func(t *testing.T) {
+		type Inner struct {
+			Value string `json:"value"`
+		}
+		type Outer struct {
+			Name  string `json:"name"`
+			Inner Inner  `json:"inner"`
+		}
+
+		data := Outer{Name: "outer", Inner: Inner{Value: "inner"}}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "inner") {
+			t.Error("Result should contain nested struct")
+		}
+	})
+
+	t.Run("StructWithPointerFields", func(t *testing.T) {
+		type TestStruct struct {
+			Name  *string `json:"name"`
+			Value *int    `json:"value"`
+		}
+
+		name := "test"
+		data := TestStruct{Name: &name}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "test") {
+			t.Error("Result should contain pointer value")
+		}
+	})
+}
+
+// TestEncodeArrayEdgeCases tests array encoding edge cases
+func TestEncodeArrayEdgeCases(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	t.Run("EmptyArray", func(t *testing.T) {
+		data := map[string]any{"items": []any{}}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "[]") {
+			t.Error("Result should contain empty array")
+		}
+	})
+
+	t.Run("NestedArrays", func(t *testing.T) {
+		data := map[string]any{
+			"matrix": [][]any{
+				{1, 2, 3},
+				{4, 5, 6},
+			},
+		}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "[[") {
+			t.Error("Result should contain nested arrays")
+		}
+	})
+
+	t.Run("MixedArray", func(t *testing.T) {
+		data := map[string]any{
+			"mixed": []any{1, "two", 3.0, true, nil, map[string]any{"key": "value"}},
+		}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeWithConfig failed: %v", err)
+		}
+		// Every element type must survive the round trip.
+		for _, want := range []string{`"two"`, "true", "null", `"key":"value"`} {
+			if !strings.Contains(result, want) {
+				t.Errorf("result %q missing %s", result, want)
+			}
+		}
+	})
+}
+
+// TestEncodeMapEdgeCases tests map encoding edge cases
+func TestEncodeMapEdgeCases(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	t.Run("EmptyMap", func(t *testing.T) {
+		data := map[string]any{"obj": map[string]any{}}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "{}") {
+			t.Error("Result should contain empty object")
+		}
+	})
+
+	t.Run("NestedMaps", func(t *testing.T) {
+		data := map[string]any{
+			"level1": map[string]any{
+				"level2": map[string]any{
+					"level3": "deep",
+				},
+			},
+		}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeWithConfig failed: %v", err)
+		}
+		// Nested key and deepest value must both be present.
+		for _, want := range []string{`"level3"`, `"deep"`} {
+			if !strings.Contains(result, want) {
+				t.Errorf("result %q missing %s", result, want)
+			}
+		}
+	})
+
+	t.Run("MapWithNumericKeys", func(t *testing.T) {
+		// Map with non-string keys should still encode
+		data := map[int]string{1: "one", 2: "two"}
+		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeWithConfig failed: %v", err)
+		}
+		// Numeric keys become JSON object keys; values must round-trip.
+		for _, want := range []string{`"one"`, `"two"`} {
+			if !strings.Contains(result, want) {
+				t.Errorf("result %q missing %s", result, want)
+			}
+		}
+	})
+}
+
+// TestValidateStringComprehensive tests string validation more comprehensively
+func TestValidateStringComprehensive(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	t.Run("PatternValidation", func(t *testing.T) {
+		schema := &Schema{
+			Type:    "string",
+			Pattern: `^[A-Z]{3}-\d{4}$`,
+		}
+
+		tests := []struct {
+			jsonStr   string
+			expectErr bool
+		}{
+			{`"ABC-1234"`, false},
+			{`"XYZ-9999"`, false},
+			{`"abc-1234"`, true},
+			{`"ABC1234"`, true},
+		}
+
+		for _, tt := range tests {
+			errors, err := processor.ValidateSchema(tt.jsonStr, schema)
+			if err != nil {
+				t.Errorf("ValidateSchema failed: %v", err)
+				continue
+			}
+			hasErrors := len(errors) > 0
+			if hasErrors != tt.expectErr {
+				t.Errorf("ValidateSchema(%s) errors = %v, expectErr = %v", tt.jsonStr, errors, tt.expectErr)
+			}
+		}
+	})
+
+	t.Run("LengthValidation", func(t *testing.T) {
+		schema := &Schema{
+			Type:      "string",
+			MinLength: 3,
+			MaxLength: 10,
+		}
+		schema.hasMinLength = true
+		schema.hasMaxLength = true
+
+		tests := []struct {
+			jsonStr   string
+			expectErr bool
+		}{
+			{`"abc"`, false},
+			{`"abcdefghij"`, false},
+			{`"ab"`, true},
+			{`"abcdefghijk"`, true},
+		}
+
+		for _, tt := range tests {
+			errors, err := processor.ValidateSchema(tt.jsonStr, schema)
+			if err != nil {
+				t.Errorf("ValidateSchema failed: %v", err)
+				continue
+			}
+			hasErrors := len(errors) > 0
+			if hasErrors != tt.expectErr {
+				t.Errorf("ValidateSchema(%s) errors = %v, expectErr = %v", tt.jsonStr, errors, tt.expectErr)
+			}
+		}
+	})
+}
+
+// TestDecoderStreaming merges the former TestTokenMethod and
+// TestDecodeEdgeCases: the More/Token loop must yield the exact typed
+// tokens, Decode must land in an any target, and a multi-value stream must
+// decode every value in order.
+func TestDecoderStreaming(t *testing.T) {
+	t.Run("TokensThroughObject", func(t *testing.T) {
+		decoder := NewDecoder(strings.NewReader(`{"key": [1, 2, 3]}`))
+
+		var tokens []Token
+		for decoder.More() {
+			token, err := decoder.Token()
+			if err != nil {
+				t.Fatalf("Token() error: %v", err)
+			}
+			tokens = append(tokens, token)
+		}
+
+		// The More()/Token() loop stops at the first closing delimiter, so the
+		// trailing ']' and '}' are not part of the yielded stream.
+		want := []Token{Delim('{'), "key", Delim('['), float64(1), float64(2), float64(3)}
+		if len(tokens) != len(want) {
+			t.Fatalf("got %d tokens %v, want %d", len(tokens), tokens, len(want))
+		}
+		for i, w := range want {
+			if tokens[i] != w {
+				t.Errorf("token[%d] = %v (%T), want %v", i, tokens[i], tokens[i], w)
+			}
+		}
+	})
+
+	t.Run("TokenTypesInArray", func(t *testing.T) {
+		decoder := NewDecoder(strings.NewReader(`[1, true, null, "s"]`))
+
+		var tokens []Token
+		for {
+			token, err := decoder.Token()
+			if err != nil {
+				break
+			}
+			tokens = append(tokens, token)
+		}
+
+		want := []Token{Delim('['), float64(1), true, nil, "s", Delim(']')}
+		if len(tokens) != len(want) {
+			t.Fatalf("got %d tokens %v, want %d", len(tokens), tokens, len(want))
+		}
+		for i, w := range want {
+			if tokens[i] != w {
+				t.Errorf("token[%d] = %v (%T), want %v", i, tokens[i], tokens[i], w)
+			}
+		}
+	})
+
+	t.Run("DecodeIntoInterface", func(t *testing.T) {
+		decoder := NewDecoder(strings.NewReader(`{"key": "value"}`))
+
+		var result any
+		err := decoder.Decode(&result)
+		if err != nil {
+			t.Errorf("Decode failed: %v", err)
+		}
+
+		m, ok := result.(map[string]any)
+		if !ok {
+			t.Fatal("Result should be a map")
+		}
+		if m["key"] != "value" {
+			t.Errorf("key = %v, want value", m["key"])
+		}
+	})
+
+	t.Run("MultipleDecodes", func(t *testing.T) {
+		decoder := NewDecoder(strings.NewReader(`1 "two" 3.0`))
+
+		var results []any
+		for decoder.More() {
+			var v any
+			if err := decoder.Decode(&v); err != nil {
+				t.Fatalf("Decode error: %v", err)
+			}
+			results = append(results, v)
+		}
+
+		want := []any{float64(1), "two", float64(3.0)}
+		if len(results) != len(want) {
+			t.Fatalf("decoded %d values %v, want %d", len(results), results, len(want))
+		}
+		for i, w := range want {
+			if results[i] != w {
+				t.Errorf("result[%d] = %v (%T), want %v", i, results[i], results[i], w)
+			}
+		}
+	})
+}
+
+// TestProcessorEncodeWithConfig tests Processor.EncodeWithConfig function
+func TestProcessorEncodeWithConfig(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	config := DefaultConfig()
+	config.Pretty = true
+	config.Indent = "    "
+
+	data := map[string]any{"key": "value"}
+	result, err := processor.EncodeWithConfig(data, config)
+	if err != nil {
+		t.Errorf("EncodeWithConfig failed: %v", err)
+	}
+
+	if !strings.Contains(result, "    ") {
+		t.Error("Result should use custom indent")
+	}
+}
+
+// ============================================================================
+// PARSER EDGE CASES TESTS
+// ============================================================================
+
+// TestEncodeNumberEdgeCases tests number encoding edge cases
+func TestEncodeNumberEdgeCases(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	tests := []struct {
+		name  string
+		input any
+		want  string // must appear verbatim in the encoded output
+	}{
+		{"LargeInt", map[string]any{"value": 9223372036854775807}, "9223372036854775807"},
+		{"SmallInt", map[string]any{"value": -9223372036854775808}, "-9223372036854775808"},
+		{"LargeFloat", map[string]any{"value": 1.7976931348623157e+308}, "1.7976931348623157e+308"},
+		{"SmallFloat", map[string]any{"value": -1.7976931348623157e+308}, "-1.7976931348623157e+308"},
+		{"NegativeZero", map[string]any{"value": 0.0}, "0"},
+		{"VerySmallFloat", map[string]any{"value": 1e-300}, "1e-300"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := processor.EncodeWithConfig(tt.input, DefaultConfig())
+			if err != nil {
+				t.Fatalf("EncodeWithConfig failed: %v", err)
+			}
+			if !strings.Contains(result, tt.want) {
+				t.Errorf("result %q missing %q", result, tt.want)
+			}
+		})
+	}
+}
+
+// TestCustomEncoderEdgeCases tests customEncoder edge cases
+func TestCustomEncoderEdgeCases(t *testing.T) {
+	t.Run("EncodeWithCustomConfig", func(t *testing.T) {
+		config := Config{
+			Pretty:          true,
+			Indent:          "  ",
+			EscapeHTML:      false,
+			SortKeys:        true,
+			ValidateUTF8:    true,
+			MaxDepth:        50,
+			PreserveNumbers: true,
+			EscapeUnicode:   false,
+			IncludeNulls:    true,
+		}
+
+		encoder := newCustomEncoder(config)
+		data := map[string]any{
+			"html": "<script>",
+			"num":  42,
+		}
+
+		result, err := encoder.encode(data)
+		if err != nil {
+			t.Errorf("Encode failed: %v", err)
+		}
+
+		if !strings.Contains(result, "html") {
+			t.Error("Result should contain html key")
+		}
+
+		encoder.close()
+	})
+
+	t.Run("EncodeNil", func(t *testing.T) {
+		config := DefaultConfig()
+		encoder := newCustomEncoder(config)
+
+		result, err := encoder.encode(nil)
+		if err != nil {
+			t.Errorf("Encode failed: %v", err)
+		}
+
+		if result != "null" {
+			t.Errorf("Result = %s, want null", result)
+		}
+
+		encoder.close()
+	})
+}
+
+// TestDecoderMoreBufferedOffset tests Decoder.More(), Buffered(), InputOffset()
+func TestDecoderMoreBufferedOffset(t *testing.T) {
+	t.Run("MoreInArray", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`[1,2,3]`))
+
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("Token() error: %v", err)
+		}
+		if tok != Delim('[') {
+			t.Fatalf("expected '[', got %v", tok)
+		}
+
+		// More should be true before we read all elements
+		if !dec.More() {
+			t.Error("More() should return true at start of array")
+		}
+
+		// Read all three numbers using Token() to handle comma-separated values
+		for i := 0; i < 3; i++ {
+			_, err := dec.Token()
+			if err != nil {
+				t.Errorf("Token(%d) error: %v", i, err)
+			}
+		}
+
+		// More should be false after all elements consumed
+		if dec.More() {
+			t.Error("More() should return false after all elements consumed")
+		}
+
+		// Read closing bracket
+		tok, err = dec.Token()
+		if err != nil {
+			t.Fatalf("closing Token() error: %v", err)
+		}
+		if tok != Delim(']') {
+			t.Fatalf("expected ']', got %v", tok)
+		}
+	})
+
+	t.Run("Buffered", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`{"key":"value"}`))
+		reader := dec.Buffered()
+		if reader == nil {
+			t.Error("Buffered() should return non-nil reader")
+		}
+	})
+
+	t.Run("InputOffset", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`  [1,2,3]`))
+
+		// Before reading, offset should be 0
+		if dec.InputOffset() != 0 {
+			t.Errorf("initial InputOffset() = %d, want 0", dec.InputOffset())
+		}
+
+		// Decode should advance offset
+		var result any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("Decode error: %v", err)
+		}
+
+		offset := dec.InputOffset()
+		if offset == 0 {
+			t.Error("InputOffset() should advance after Decode")
+		}
+	})
+
+	t.Run("MoreWithMultipleObjects", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`{"a":1}{"b":2}`))
+
+		var v1 map[string]any
+		if err := dec.Decode(&v1); err != nil {
+			t.Fatalf("first Decode error: %v", err)
+		}
+
+		if !dec.More() {
+			t.Error("More() should return true with second object pending")
+		}
+
+		var v2 map[string]any
+		if err := dec.Decode(&v2); err != nil {
+			t.Fatalf("second Decode error: %v", err)
+		}
+
+		if dec.More() {
+			t.Error("More() should return false after all objects consumed")
+		}
+	})
+}
+
+// TestNumberMethods tests Number.Int64() and Number.Float64() methods
+func TestNumberMethods(t *testing.T) {
+	t.Run("Int64", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			num     Number
+			want    int64
+			wantErr bool
+		}{
+			{"ValidInteger", Number("42"), 42, false},
+			{"NegativeInteger", Number("-7"), -7, false},
+			{"Zero", Number("0"), 0, false},
+			{"LargeInteger", Number("9223372036854775807"), 9223372036854775807, false},
+			{"InvalidString", Number("invalid"), 0, true},
+			{"FloatString", Number("42.5"), 0, true},
+			{"Empty", Number(""), 0, true},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				got, err := tt.num.Int64()
+				if tt.wantErr {
+					if err == nil {
+						t.Error("expected error, got nil")
+					}
+					return
+				}
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+					return
+				}
+				if got != tt.want {
+					t.Errorf("Int64() = %d, want %d", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Float64", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			num     Number
+			want    float64
+			wantErr bool
+		}{
+			{"ValidFloat", Number("42.5"), 42.5, false},
+			{"IntegerAsFloat", Number("42"), 42.0, false},
+			{"NegativeFloat", Number("-3.14"), -3.14, false},
+			{"Scientific", Number("1e10"), 1e10, false},
+			{"Zero", Number("0"), 0.0, false},
+			{"InvalidString", Number("invalid"), 0, true},
+			{"Empty", Number(""), 0, true},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				got, err := tt.num.Float64()
+				if tt.wantErr {
+					if err == nil {
+						t.Error("expected error, got nil")
+					}
+					return
+				}
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+					return
+				}
+				if got != tt.want {
+					t.Errorf("Float64() = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("String", func(t *testing.T) {
+		// String() returns the underlying literal unchanged.
+		for _, lit := range []string{"123.45", "42", "-3.14", "1e10", "0", ""} {
+			if got := Number(lit).String(); got != lit {
+				t.Errorf("Number(%q).String() = %q, want %q", lit, got, lit)
+			}
+		}
+	})
+}
+
+// TestDecoderParseString tests parseString through the Decoder.Token API
+func TestDecoderParseString(t *testing.T) {
+	t.Run("ValidEscapes", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"Newline", `"hello\nworld"`, "hello\nworld"},
+			{"Tab", `"col1\tcol2"`, "col1\tcol2"},
+			{"Quote", `"say \"hello\""`, `say "hello"`},
+			{"Backslash", `"path\\to\\file"`, "path\\to\\file"},
+			{"UnicodeEscape", `"\u0041"`, "A"},
+			{"Slash", `"a\/b"`, "a/b"},
+			{"Backspace", `"a\bb"`, "a\bb"},
+			{"FormFeed", `"a\fb"`, "a\fb"},
+			{"CarriageReturn", `"a\rb"`, "a\rb"},
+			{"SimpleString", `"hello"`, "hello"},
+			{"EmptyString", `""`, ""},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(tt.input))
+				tok, err := dec.Token()
+				if err != nil {
+					t.Fatalf("Token() error: %v", err)
+				}
+				str, ok := tok.(string)
+				if !ok {
+					t.Fatalf("expected string token, got %T", tok)
+				}
+				if str != tt.want {
+					t.Errorf("got %q, want %q", str, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("InvalidEscape", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`"hello\qworld"`))
+		_, err := dec.Token()
+		if err == nil {
+			t.Error("expected error for invalid escape sequence \\q")
+		}
+	})
+
+	t.Run("MultiByteUTF8", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"Chinese", `"世界"`, "世界"},
+			{"Emoji", `"\u0048\u0065\u006c\u006c\u006f"`, "Hello"},
+			{"Mixed", `"Hello 世界"`, "Hello 世界"},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(tt.input))
+				tok, err := dec.Token()
+				if err != nil {
+					t.Fatalf("Token() error: %v", err)
+				}
+				str, ok := tok.(string)
+				if !ok {
+					t.Fatalf("expected string token, got %T", tok)
+				}
+				if str != tt.want {
+					t.Errorf("got %q, want %q", str, tt.want)
+				}
+			})
+		}
+	})
+}
+
+// TestDecoderParseNumber tests parseNumber through Decoder with UseNumber
+func TestDecoderParseNumber(t *testing.T) {
+	t.Run("UseNumberEnabled", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			input   string
+			wantNum string
+			wantErr bool
+		}{
+			{"Integer", `42`, "42", false},
+			{"NegativeInteger", `-7`, "-7", false},
+			{"Float", `3.14`, "3.14", false},
+			{"ScientificLower", `1e10`, "1e10", false},
+			{"ScientificUpper", `1.5E-3`, "1.5E-3", false},
+			{"Zero", `0`, "0", false},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(tt.input))
+				dec.UseNumber()
+				var result any
+				err := dec.Decode(&result)
+				if tt.wantErr {
+					if err == nil {
+						t.Error("expected error, got nil")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				num, ok := result.(Number)
+				if !ok {
+					t.Fatalf("expected Number type, got %T", result)
+				}
+				if string(num) != tt.wantNum {
+					t.Errorf("got Number(%q), want Number(%q)", num, tt.wantNum)
+				}
+			})
+		}
+	})
+
+	t.Run("UseNumberDisabled", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  any
+		}{
+			{"IntegerAsInt64", `42`, float64(42)},
+			{"Float", `3.14`, float64(3.14)},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dec := NewDecoder(strings.NewReader(tt.input))
+				var result any
+				if err := dec.Decode(&result); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				f, ok := result.(float64)
+				if !ok {
+					t.Fatalf("expected float64, got %T", result)
+				}
+				if f != tt.want {
+					t.Errorf("got %v, want %v", f, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("NumberAtEndOfStream", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`42`))
+		dec.UseNumber()
+		var result any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		num, ok := result.(Number)
+		if !ok {
+			t.Fatalf("expected Number type, got %T", result)
+		}
+		if string(num) != "42" {
+			t.Errorf("got Number(%q), want Number(%q)", num, "42")
+		}
+	})
+
+	t.Run("ScientificNotationInArray", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`[1e10, 1.5E-3, -2.5e+2]`))
+		dec.UseNumber()
+		var result any
+		if err := dec.Decode(&result); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("expected []any, got %T", result)
+		}
+		if len(arr) != 3 {
+			t.Fatalf("expected 3 elements, got %d", len(arr))
+		}
+		for i, elem := range arr {
+			if _, ok := elem.(Number); !ok {
+				t.Errorf("element %d: expected Number, got %T", i, elem)
+			}
+		}
+	})
+}
+
+// TestCustomEncoderEscapeRune tests escapeRune paths via EncodeWithConfig;
+// the EscapeHTML-branch rows moved to boundary_test.go
+// (TestEscapeRune_ConfigBranches) in the FIX-001 consolidation.
+func TestCustomEncoderEscapeRune(t *testing.T) {
+	t.Run("EscapeUnicode", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EscapeUnicode = true
+
+		result, err := EncodeWithConfig(map[string]any{"text": "cafe\u0301"}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		// Characters > 0x7F should be escaped to \uXXXX when EscapeUnicode is true
+		if !strings.Contains(result, `\u`) {
+			t.Errorf("EscapeUnicode should produce \\u escapes, got %q", result)
+		}
+	})
+
+	t.Run("EscapeSlash", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EscapeSlash = true
+
+		result, err := EncodeWithConfig(map[string]any{"path": "a/b/c"}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, `\/`) {
+			t.Errorf("EscapeSlash should escape / to \\/, got %q", result)
+		}
+
+		// Verify without EscapeSlash
+		cfgNoEscape := DefaultConfig()
+		cfgNoEscape.EscapeSlash = false
+		result2, err := EncodeWithConfig(map[string]any{"path": "a/b/c"}, cfgNoEscape)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if strings.Contains(result2, `\/`) {
+			t.Errorf("without EscapeSlash, / should not be escaped, got %q", result2)
+		}
+	})
+
+	t.Run("EscapeNewlinesFalse", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EscapeNewlines = false
+
+		result, err := EncodeWithConfig(map[string]any{"text": "line1\nline2"}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		// With EscapeNewlines=false, literal newline should be kept
+		if !strings.Contains(result, "\n") {
+			t.Errorf("EscapeNewlines=false should keep literal newline, got %q", result)
+		}
+		if strings.Contains(result, `\n`) {
+			t.Errorf("EscapeNewlines=false should keep the newline literal, found escaped \\n in %q", result)
+		}
+	})
+
+	t.Run("EscapeTabsFalse", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EscapeTabs = false
+
+		result, err := EncodeWithConfig(map[string]any{"text": "col1\tcol2"}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		// With EscapeTabs=false, literal tab should be kept
+		if !strings.Contains(result, "\t") {
+			t.Errorf("EscapeTabs=false should keep literal tab, got %q", result)
+		}
+	})
+
+	t.Run("ControlCharacters", func(t *testing.T) {
+		cfg := DefaultConfig()
+		// Default config has EscapeNewlines=true, EscapeTabs=true
+
+		result, err := EncodeWithConfig(map[string]any{"text": string([]byte{0x01, 0x02})}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		// Control chars < 0x20 should be escaped as \uXXXX
+		if !strings.Contains(result, `\u0001`) {
+			t.Errorf("control chars should be unicode-escaped, got %q", result)
+		}
+	})
+
+	t.Run("DisableEscaping", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.DisableEscaping = true
+
+		result, err := EncodeWithConfig(map[string]any{"text": "Hello <World> & /Friends\\"}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		// With DisableEscaping, HTML chars and slash should appear literally
+		if !strings.Contains(result, "<") {
+			t.Errorf("DisableEscaping should keep < literal, got %q", result)
+		}
+		if strings.Contains(result, `\u003c`) {
+			t.Errorf("DisableEscaping should not unicode-escape <, got %q", result)
+		}
+	})
+}
+
+// TestTruncateFloatExtended tests truncateFloat via EncodeWithConfig with FloatPrecision
+func TestTruncateFloatExtended(t *testing.T) {
+	t.Run("FloatPrecision2", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.FloatPrecision = 2
+		cfg.FloatTruncate = true
+
+		result, err := EncodeWithConfig(map[string]any{"pi": 3.14159}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, "3.14") {
+			t.Errorf("FloatPrecision=2 should truncate 3.14159 to 3.14, got %q", result)
+		}
+	})
+
+	t.Run("FloatPrecision0", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.FloatPrecision = 0
+		cfg.FloatTruncate = true
+
+		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, "3") || strings.Contains(result, "3.") {
+			t.Errorf("FloatPrecision=0 should remove decimal, got %q", result)
+		}
+	})
+
+	t.Run("FloatPrecision5", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.FloatPrecision = 5
+		cfg.FloatTruncate = true
+
+		result, err := EncodeWithConfig(map[string]any{"val": 3.14}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, "3.14000") {
+			t.Errorf("FloatPrecision=5 should pad with zeros, got %q", result)
+		}
+	})
+
+	t.Run("FloatPrecisionRoundNotTruncate", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.FloatPrecision = 2
+		cfg.FloatTruncate = false
+
+		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, "3.14") {
+			t.Errorf("FloatPrecision=2 (round) should produce 3.14, got %q", result)
+		}
+	})
+
+	t.Run("NegativePrecisionDisabled", func(t *testing.T) {
+		cfg := DefaultConfig()
+		// Default FloatPrecision is -1, which means disabled
+
+		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		if err != nil {
+			t.Fatalf("EncodeWithConfig error: %v", err)
+		}
+		if !strings.Contains(result, "3.14159") {
+			t.Errorf("FloatPrecision=-1 should use default formatting, got %q", result)
+		}
+	})
+}
+
+// TestNumberUnmarshalJSONKindErrors covers the Number unmarshal contract: the
+// raw literal is stored verbatim, null is a no-op, and non-number literals
+// fail with an encoding/json-style type error naming the actual JSON kind.
+func TestNumberUnmarshalJSONKindErrors(t *testing.T) {
+	valid := []struct {
+		input string
+		want  Number
+	}{
+		{"42", "42"},
+		{"-1.5e3", "-1.5e3"},
+		{"0.10", "0.10"},
+		{"null", ""},
+	}
+	for _, tc := range valid {
+		var n Number
+		if err := json.Unmarshal([]byte(tc.input), &n); err != nil {
+			t.Errorf("Unmarshal(%s): %v", tc.input, err)
+			continue
+		}
+		if n != tc.want {
+			t.Errorf("Unmarshal(%s) = %q, want %q", tc.input, n, tc.want)
+		}
+	}
+
+	invalid := []struct {
+		input      string
+		wantKindIn string // substring expected in the error, e.g. "string"
+	}{
+		{`"s"`, "string"},
+		{`{}`, "object"},
+		{`[]`, "array"},
+		{`true`, "bool"},
+		{`nan`, ""}, // invalid number literal, any message
+		{`12x`, ""},
+	}
+	for _, tc := range invalid {
+		var n Number
+		err := json.Unmarshal([]byte(tc.input), &n)
+		if err == nil {
+			t.Errorf("Unmarshal(%s): expected error, got Number(%q)", tc.input, n)
+			continue
+		}
+		if tc.wantKindIn != "" && !strings.Contains(err.Error(), tc.wantKindIn) {
+			t.Errorf("Unmarshal(%s) error %q does not mention kind %q", tc.input, err.Error(), tc.wantKindIn)
+		}
+	}
+
+	// Direct jsonKindOfLiteral branch coverage (empty + null + number kinds).
+	if got := jsonKindOfLiteral(nil); got != "value" {
+		t.Errorf("jsonKindOfLiteral(empty) = %q, want value", got)
+	}
+	if got := jsonKindOfLiteral([]byte("null")); got != "null" {
+		t.Errorf("jsonKindOfLiteral(null) = %q, want null", got)
+	}
+	if got := jsonKindOfLiteral([]byte("-1")); got != "number" {
+		t.Errorf("jsonKindOfLiteral(-1) = %q, want number", got)
+	}
+}
+
+func TestDecoderSurrogatePair(t *testing.T) {
+	// parseSurrogatePair is called from parseString via the Token() method
+	// Build surrogate pair strings at byte level
+	validPair := string([]byte{
+		'"', '\\', 'u', 'D', '8', '3', 'D',
+		'\\', 'u', 'D', 'E', '0', '0', '"',
+	})
+
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "valid surrogate pair", input: validPair, wantErr: false},
+		{name: "valid emoji UTF8", input: `"😀"`, wantErr: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader(tt.input))
+			tok, err := dec.Token()
+			if tt.wantErr {
+				if err == nil {
+					t.Error("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tok == nil {
+				t.Error("expected non-nil token")
+			}
+		})
+	}
+}
+
+// --- encodeJSONNumber: preserve-rows folded into encoding_test.go in the FIX-001 consolidation ---
+
+// --- validateInputEssential (processor.go:1736, 0% coverage) ---
+// Tested via Processor with SkipValidation enabled and oversized input.
+
+// TestProcessorBufferMethods_HTML tests the HTMLEscape buffer method,
+// including its unique error-writes-original contract; CompactBuffer and
+// Indent are covered in core_test.go.
+func TestProcessorBufferMethods_HTML(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	t.Run("HTMLEscape", func(t *testing.T) {
+		var dst bytes.Buffer
+		src := []byte(`{"html":"<script>"}`)
+		processor.HTMLEscape(&dst, src)
+		if dst.Len() == 0 {
+			t.Error("HTMLEscape should write to dst")
+		}
+	})
+
+	t.Run("HTMLEscapeInvalidJSON", func(t *testing.T) {
+		var dst bytes.Buffer
+		src := []byte(`{invalid}`)
+		processor.HTMLEscape(&dst, src)
+		// Should write original content on error
+		if dst.String() != string(src) {
+			t.Error("HTMLEscape should write original on error")
+		}
+	})
+}
+
+// ============================================================================
+// RECURSIVE PROCESSOR TESTS
+// ============================================================================
+
+// ============================================================================
+// BATCH OPERATIONS TESTS
+// ============================================================================
+
+// ============================================================================
+// NUMBER PRESERVING DECODER TESTS
+// ============================================================================
+
+// TestEncodeWithConfig tests EncodeWithConfig with custom config
+func TestEncodeWithConfig(t *testing.T) {
+	t.Run("WithPretty", func(t *testing.T) {
+		opts := DefaultConfig()
+		opts.Pretty = true
+
+		result, err := EncodeWithConfig(map[string]any{"key": "value"}, opts)
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if !strings.Contains(result, "\n") {
+			t.Error("Result should be pretty-printed")
+		}
+	})
+
+	t.Run("WithCompact", func(t *testing.T) {
+		opts := DefaultConfig()
+		opts.Pretty = false
+
+		result, err := EncodeWithConfig(map[string]any{"key": "value"}, opts)
+		if err != nil {
+			t.Errorf("EncodeWithConfig failed: %v", err)
+		}
+		if strings.Contains(result, "\n") {
+			t.Error("Result should not be pretty-printed")
+		}
+	})
+}
+
+// TestValidateSchemaConstraints merges the former TestValidateNumberEdgeCases,
+// TestValidateNumberComprehensive and TestValuesEqualComprehensive tables:
+// numeric minimum/maximum bounds, multipleOf, and const equality per type.
+// JSON numbers decode to float64, so "number" and "integer" validate
+// identically and only one numeric schema shape is needed.
+func TestValidateSchemaConstraints(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	rangeSchema := &Schema{
+		Type:    "number",
+		Minimum: 0,
+		Maximum: 100,
+	}
+	rangeSchema.hasMinimum = true
+	rangeSchema.hasMaximum = true
+
+	multipleOfSchema := &Schema{
+		Type:       "number",
+		MultipleOf: 5,
+	}
+
+	strConstSchema := &Schema{
+		Type:  "string",
+		Const: "expected",
+	}
+	numConstSchema := &Schema{
+		Type:  "number",
+		Const: 42.0,
+	}
+	boolConstSchema := &Schema{
+		Type:  "boolean",
+		Const: true,
+	}
+
+	tests := []struct {
+		name      string
+		jsonStr   string
+		schema    *Schema
+		expectErr bool
+	}{
+		// Minimum / Maximum
+		{"min/max mid-range", `50`, rangeSchema, false},
+		{"min/max at minimum", `0`, rangeSchema, false},
+		{"min/max at maximum", `100`, rangeSchema, false},
+		{"min/max below minimum", `-1`, rangeSchema, true},
+		{"min/max above maximum", `101`, rangeSchema, true},
+		{"min/max float in range", `19.99`, rangeSchema, false},
+		// MultipleOf
+		{"multipleOf 10", `10`, multipleOfSchema, false},
+		{"multipleOf 15", `15`, multipleOfSchema, false},
+		{"multipleOf 7", `7`, multipleOfSchema, true},
+		// Const per type
+		{"const string match", `"expected"`, strConstSchema, false},
+		{"const string mismatch", `"other"`, strConstSchema, true},
+		{"const number match", `42`, numConstSchema, false},
+		{"const number mismatch", `43`, numConstSchema, true},
+		{"const boolean match", `true`, boolConstSchema, false},
+		{"const boolean mismatch", `false`, boolConstSchema, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs, err := processor.ValidateSchema(tt.jsonStr, tt.schema)
+			if err != nil {
+				t.Fatalf("ValidateSchema failed for %s: %v", tt.jsonStr, err)
+			}
+			if (len(errs) > 0) != tt.expectErr {
+				t.Errorf("ValidateSchema(%s) errors = %v, expectErr = %v", tt.jsonStr, errs, tt.expectErr)
+			}
+		})
+	}
+}
+
+// TestProcessorValidBytes tests ValidBytes method
+func TestProcessorValidBytes(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	tests := []struct {
+		input    []byte
+		expected bool
+	}{
+		{[]byte(`{"key":"value"}`), true},
+		{[]byte(`[1, 2, 3]`), true},
+		{[]byte(`"string"`), true},
+		{[]byte(`123`), true},
+		{[]byte(`{invalid}`), false},
+		{[]byte(``), false},
+	}
+
+	for _, tt := range tests {
+		result := processor.ValidBytes(tt.input)
+		if result != tt.expected {
+			t.Errorf("ValidBytes(%q) = %v, want %v", tt.input, result, tt.expected)
+		}
+	}
+}
+
+// TestValidWithConfig tests ValidWithConfig function
+func TestValidWithConfig(t *testing.T) {
+	t.Run("WithConfig", func(t *testing.T) {
+		cfg := Config{
+			MaxNestingDepthSecurity: 100,
+			MaxJSONSize:             1024 * 1024,
+		}
+
+		tests := []struct {
+			jsonStr  string
+			expected bool
+		}{
+			{`{"key":"value"}`, true},
+			{`{invalid}`, false},
+		}
+
+		for _, tt := range tests {
+			result, _ := ValidWithConfig(tt.jsonStr, cfg)
+			if result != tt.expected {
+				t.Errorf("ValidWithConfig(%q) = %v, want %v", tt.jsonStr, result, tt.expected)
+			}
+		}
+	})
+}
+
+// TestEncode tests Encode function
+func TestEncode(t *testing.T) {
+	t.Run("WithoutConfig", func(t *testing.T) {
+		result, err := Encode(map[string]any{"key": "value"})
+		if err != nil {
+			t.Errorf("Encode failed: %v", err)
+		}
+		if !strings.Contains(result, `"key"`) {
+			t.Error("Result should contain key")
+		}
+	})
+}
+
+// ============================================================================
+// API PRINT FUNCTIONS TESTS
+// ============================================================================
+
+// ============================================================================
+// PROCESSOR METHODS TESTS - Additional coverage
+// ============================================================================
+
+// The former TestProcessorClosedState was merged into
+// TestProcessor_ClosedGuard_Table (core_test.go) in the FIX-001 consolidation,
+// which asserts errors.Is(err, ErrProcessorClosed) across every guarded method.
+
+// TestFastEncoderFunctions tests the fast encoder functions
+func TestFastEncoderFunctions(t *testing.T) {
+	t.Run("FastEncodeSimpleToBytes", func(t *testing.T) {
+		data := map[string]any{"key": "value", "num": 123}
+		result, ok := getDefaultProcessor().fastEncodeSimpleToBytes(data, DefaultMaxDepth)
+		if !ok {
+			t.Error("fastEncodeSimpleToBytes should succeed for simple data")
+		}
+		if !strings.Contains(string(result), `"key"`) {
+			t.Error("Result should contain key")
+		}
+	})
+
+	t.Run("FastEncodeSimpleToBytesWithHTMLEscape", func(t *testing.T) {
+		data := map[string]any{"html": "<script>"}
+		result, ok := getDefaultProcessor().fastEncodeSimpleToBytes(data, DefaultMaxDepth)
+		if !ok {
+			t.Error("fastEncodeSimpleToBytes should succeed")
+		}
+		if !strings.Contains(string(result), "\\u003c") {
+			t.Error("HTML should be escaped")
+		}
+	})
+}
+
+// ============================================================================
+// API wrapper tests for 0% coverage functions
+// ============================================================================
+
+// TestParseTopLevel tests the top-level Parse function
+func TestParseTopLevel(t *testing.T) {
+	t.Run("ParseToAny", func(t *testing.T) {
+		result, err := ParseAny(`{"key":"value"}`)
+		if err != nil {
+			t.Errorf("Parse failed: %v", err)
+		}
+		m, ok := result.(map[string]any)
+		if !ok {
+			t.Fatalf("Expected map, got %T", result)
+		}
+		if m["key"] != "value" {
+			t.Errorf("Result[key] = %v, want value", m["key"])
+		}
+	})
+
+	t.Run("ParseToArray", func(t *testing.T) {
+		result, err := ParseAny(`[1, 2, 3]`)
+		if err != nil {
+			t.Errorf("Parse failed: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("Expected array, got %T", result)
+		}
+		if len(arr) != 3 {
+			t.Errorf("Result length = %d, want 3", len(arr))
+		}
+	})
+
+	t.Run("ParseInvalidJSON", func(t *testing.T) {
+		_, err := ParseAny(`{invalid}`)
+		if err == nil {
+			t.Error("Parse with invalid JSON should return error")
+		}
+	})
+
+	t.Run("ParseIntoStruct", func(t *testing.T) {
+		type testUser struct {
+			Name string `json:"name"`
+			Age  int    `json:"age"`
+		}
+		var user testUser
+		err := Parse(`{"name":"Alice","age":30}`, &user)
+		if err != nil {
+			t.Fatalf("Parse into struct failed: %v", err)
+		}
+		if user.Name != "Alice" {
+			t.Errorf("user.Name = %q, want Alice", user.Name)
+		}
+		if user.Age != 30 {
+			t.Errorf("user.Age = %d, want 30", user.Age)
+		}
+	})
+
+	t.Run("ParseIntoMap", func(t *testing.T) {
+		var obj map[string]any
+		err := Parse(`{"key":"value"}`, &obj)
+		if err != nil {
+			t.Fatalf("Parse into map failed: %v", err)
+		}
+		if obj["key"] != "value" {
+			t.Errorf("obj[key] = %v, want value", obj["key"])
+		}
+	})
+}
+
+// ============================================================================
+// TEST HELPERS - Missing coverage tests
+// ============================================================================
+
+// ============================================================================
+// RESOURCE MANAGER - Removed (drainPool was dead code, tests removed)
+// ============================================================================
+
+// ============================================================================
+// FAST ENCODER TESTS - Missing coverage
+// ============================================================================
+
+// TestNumberPreservingDecoder tests numberPreservingDecoder
+func TestNumberPreservingDecoder(t *testing.T) {
+	decoder := newNumberPreservingDecoder(true)
+
+	t.Run("DecodeInteger", func(t *testing.T) {
+		result, err := decoder.decodeToAny(`42`)
+		if err != nil {
+			t.Fatalf("decodeToAny failed: %v", err)
+		}
+		// Number preservation means the literal must NOT collapse to float64.
+		if _, isFloat := result.(float64); isFloat {
+			t.Errorf("integer 42 decoded as float64; number preservation broken: %#v", result)
+		}
+	})
+
+	t.Run("DecodeFloat", func(t *testing.T) {
+		result, err := decoder.decodeToAny(`3.14`)
+		if err != nil {
+			t.Fatalf("decodeToAny failed: %v", err)
+		}
+		if _, isFloat := result.(float64); isFloat {
+			t.Errorf("float 3.14 decoded as float64; number preservation broken: %#v", result)
+		}
+	})
+
+	t.Run("DecodeObject", func(t *testing.T) {
+		result, err := decoder.decodeToAny(`{"num":42}`)
+		if err != nil {
+			t.Errorf("decodeToAny failed: %v", err)
+		}
+		m, ok := result.(map[string]any)
+		if !ok {
+			t.Fatalf("Result should be map, got %T", result)
+		}
+		if _, ok := m["num"]; !ok {
+			t.Error("num key should exist")
+		}
+	})
+
+	t.Run("DecodeArray", func(t *testing.T) {
+		result, err := decoder.decodeToAny(`[1,2,3]`)
+		if err != nil {
+			t.Errorf("decodeToAny failed: %v", err)
+		}
+		arr, ok := result.([]any)
+		if !ok {
+			t.Fatalf("Result should be array, got %T", result)
+		}
+		if len(arr) != 3 {
+			t.Errorf("Array length = %d, want 3", len(arr))
+		}
+	})
+
+	t.Run("DecodeInvalidJSON", func(t *testing.T) {
+		_, err := decoder.decodeToAny(`{invalid}`)
+		if err == nil {
+			t.Error("decodeToAny should return error for invalid JSON")
+		}
+	})
+}
+
+// TestAssignResult tests assignResult indirectly via typed Unmarshal targets
+func TestAssignResult(t *testing.T) {
+	processor, _ := New()
+	defer processor.Close()
+
+	var (
+		intTarget    int
+		floatTarget  float64
+		boolTarget   bool
+		stringTarget string
+		sliceTarget  []int
+		mapTarget    map[string]int
+	)
+
+	tests := []struct {
+		name   string
+		input  string
+		target any
+		check  func(t *testing.T)
+	}{
+		{
+			name:   "AssignToInt",
+			input:  `42`,
+			target: &intTarget,
+			check: func(t *testing.T) {
+				if intTarget != 42 {
+					t.Errorf("Result = %d, want 42", intTarget)
+				}
+			},
+		},
+		{
+			name:   "AssignToFloat",
+			input:  `3.14`,
+			target: &floatTarget,
+			check: func(t *testing.T) {
+				if floatTarget < 3.13 || floatTarget > 3.15 {
+					t.Errorf("Result = %v, want approximately 3.14", floatTarget)
+				}
+			},
+		},
+		{
+			name:   "AssignToBool",
+			input:  `true`,
+			target: &boolTarget,
+			check: func(t *testing.T) {
+				if !boolTarget {
+					t.Error("Result should be true")
+				}
+			},
+		},
+		{
+			name:   "AssignToString",
+			input:  `"hello"`,
+			target: &stringTarget,
+			check: func(t *testing.T) {
+				if stringTarget != "hello" {
+					t.Errorf("Result = %s, want hello", stringTarget)
+				}
+			},
+		},
+		{
+			name:   "AssignToSlice",
+			input:  `[1, 2, 3]`,
+			target: &sliceTarget,
+			check: func(t *testing.T) {
+				if len(sliceTarget) != 3 {
+					t.Errorf("Result length = %d, want 3", len(sliceTarget))
+				}
+			},
+		},
+		{
+			name:   "AssignToMap",
+			input:  `{"a": 1, "b": 2}`,
+			target: &mapTarget,
+			check: func(t *testing.T) {
+				if mapTarget["a"] != 1 || mapTarget["b"] != 2 {
+					t.Errorf("Result = %v, want {a:1, b:2}", mapTarget)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := processor.Unmarshal([]byte(tt.input), tt.target); err != nil {
+				t.Fatalf("Unmarshal failed: %v", err)
+			}
+			tt.check(t)
+		})
+	}
 }

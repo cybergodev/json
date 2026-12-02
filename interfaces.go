@@ -1,5 +1,3 @@
-// Package json provides extension interfaces for customizing JSON processing behavior.
-// These interfaces enable users to inject custom validation, encoding, and middleware logic.
 package json
 
 import (
@@ -55,35 +53,6 @@ type Validator interface {
 	// Validate checks JSON string for issues.
 	// Returns nil if valid, or an error describing the problem.
 	Validate(jsonStr string) error
-}
-
-// validationChain runs multiple validators in sequence.
-// Stops at the first error encountered.
-//
-// NOTE (D-002/R8 M5): no production caller — Config.CustomValidators are
-// deprecated and never executed (see the Validator interface doc); retained
-// for tests/future use.
-type validationChain []Validator
-
-// Validate executes all validators in order, stopping at first error.
-// Recovers from panics to prevent a misbehaving validator from crashing the
-// processor (SEC-003), mirroring hookChain.executeBefore.
-func (vc validationChain) Validate(jsonStr string) error {
-	for _, v := range vc {
-		var validatorErr error
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					validatorErr = fmt.Errorf("validator panicked: %v", r)
-				}
-			}()
-			validatorErr = v.Validate(jsonStr)
-		}()
-		if validatorErr != nil {
-			return validatorErr
-		}
-	}
-	return nil
 }
 
 // =============================================================================
@@ -148,7 +117,8 @@ type PathSegment = internal.PathSegment
 // HookContext provides context for operation hooks.
 type HookContext struct {
 	// Operation is the type of operation being performed.
-	// Values: "get", "set", "delete", "marshal", "unmarshal"
+	// Values: "get", "get_multiple", "set", "set_multiple", "delete"
+	// (hooks fire only on path operations; Marshal/Unmarshal do not invoke them)
 	Operation string
 
 	// JSONStr is the input JSON string (may be empty for marshal).
@@ -166,7 +136,7 @@ type HookContext struct {
 
 	// Config is the active configuration.
 	//
-	// P-002: this points at a pooled per-call Config and is valid only for the
+	// This points at a pooled per-call Config and is valid only for the
 	// duration of the operation. Hooks MUST NOT retain the pointer past the
 	// call (e.g., queue it for async logging) — once the operation returns the
 	// object's reference fields are cleared and it is recycled into the pool,
@@ -218,8 +188,13 @@ type Hook interface {
 //	    },
 //	})
 type HookFunc struct {
+	// BeforeFn, when non-nil, runs before the operation; returning an error
+	// rejects it (mirrors Hook.Before).
 	BeforeFn func(ctx HookContext) error
-	AfterFn  func(ctx HookContext, result any, err error) (any, error)
+
+	// AfterFn, when non-nil, runs after the operation and may replace the
+	// result or amend the error (mirrors Hook.After).
+	AfterFn func(ctx HookContext, result any, err error) (any, error)
 }
 
 // Before calls the BeforeFn if set, otherwise returns nil.
@@ -251,7 +226,7 @@ func (h *HookFunc) After(ctx HookContext, result any, err error) (any, error) {
 func LoggingHook(logger interface{ Info(msg string, args ...any) }) Hook {
 	return &HookFunc{
 		BeforeFn: func(ctx HookContext) error {
-			// GEN-001 P1: sanitize exactly like the library's own logging
+			// Sanitize exactly like the library's own logging
 			// (logOperation/logError) — the raw path may carry credentials
 			// (.users[0].auth.token) and must not reach logs verbatim.
 			logger.Info("operation starting", "op", ctx.Operation, "path", sanitizePath(ctx.Path))
@@ -260,7 +235,7 @@ func LoggingHook(logger interface{ Info(msg string, args ...any) }) Hook {
 		AfterFn: func(ctx HookContext, result any, err error) (any, error) {
 			errStr := ""
 			if err != nil {
-				errStr = sanitizeError(err) // GEN-001 P1: same redaction as logError
+				errStr = sanitizeError(err) // same redaction as logError
 			}
 			logger.Info("operation completed",
 				"op", ctx.Operation,
@@ -398,34 +373,4 @@ type PathParser interface {
 	// ParsePath parses a path string into segments.
 	// Returns an error if path is syntactically invalid.
 	ParsePath(path string) ([]PathSegment, error)
-}
-
-// =============================================================================
-// Convenience Functions for Path Segments
-// These delegate to internal package constructors.
-// =============================================================================
-
-// newPropertySegment creates a property access segment.
-//
-// NOTE (D-002/R8 M5): no production caller — parsing builds segments via
-// struct literals; retained for tests/future use.
-func newPropertySegment(key string) PathSegment {
-	return internal.NewPropertySegment(key)
-}
-
-// newArraySliceSegment creates an array slice segment.
-//
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
-func newArraySliceSegment(start, end, step int, hasStart, hasEnd, hasStep bool) PathSegment {
-	return internal.NewArraySliceSegment(start, end, step, hasStart, hasEnd, hasStep)
-}
-
-// newAppendSegment creates an append segment.
-//
-// NOTE (D-002/R8 M5): no production caller — parseArrayAccess builds the
-// segment directly; retained for tests/future use.
-func newAppendSegment() PathSegment {
-	return internal.PathSegment{
-		Type: internal.AppendSegment,
-	}
 }

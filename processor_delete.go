@@ -9,6 +9,16 @@ import (
 
 // Delete removes a value from JSON at the specified path
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
+	// SAFETY: an unexpected panic in library internals surfaces as an error
+	// carrying the original input (the documented Delete error contract),
+	// never as a process crash. Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("Delete", r)
+		}
+	}()
+
 	options, jsonHash, err := p.prepareOperation(jsonStr, path, cfg...)
 	if err != nil {
 		// Return the original input on failure, matching every other error path
@@ -35,9 +45,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		return q.Delete(jsonStr, path)
 	}
 
-	// Rate limiting + metrics timing, matching Get/Set (D-002): writes
-	// previously bypassed the rate limit and went unreported in operation
-	// metrics — prologue drift across the five operations. Both are no-ops
+	// Rate limiting + metrics timing, matching Get/Set. Both are no-ops
 	// by default (operationWindow=0, EnableMetrics=false).
 	if p.metrics.operationWindow > 0 {
 		if err := p.checkRateLimit(); err != nil {
@@ -45,9 +53,8 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// Count the operation for stats — see Set for the rationale (mutations
-	// previously went unreported, undercounting GetStats). Error returns below
-	// increment the error counter, as Get does.
+	// Count the operation for stats — see Set for the rationale. Error returns
+	// below increment the error counter, as Get does.
 	p.incrementOperationCount()
 
 	var metricsCollector *internal.MetricsCollector
@@ -90,19 +97,22 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}()
 	}
 
-	// Determine cleanup options from prepared options and config
-	cleanupNulls := options.CleanupNulls || p.config.CleanupNulls
-	compactArrays := options.CompactArrays || p.config.CompactArrays
+	// Determine cleanup options — replacement semantics: a supplied cfg
+	// REPLACES the setting (including explicitly disabling it); with no cfg
+	// the processor's baked configuration applies (Set documents the same
+	// rule). Resolution via the shared helper.
+	cleanupNulls := resolveBoolOption(len(cfg) > 0, options.CleanupNulls, p.config.CleanupNulls)
+	compactArrays := resolveBoolOption(len(cfg) > 0, options.CompactArrays, p.config.CompactArrays)
 
 	// PERFORMANCE: Fast path for simple property delete without cache or cleanup.
 	// compactArrays implies cleanupNulls below (empty arrays are compacted during
 	// reconstruction), so it must also opt out of this fast path.
-	// D-002/R8 (C2): PreserveNumbers opts out too, mirroring Get's fast path —
+	// PreserveNumbers opts out too, mirroring Get's fast path —
 	// unmarshalRootObject parses via stdlib (float64) and the document is
-	// re-marshalled wholesale, which rewrote every untouched big integer as a
-	// float under EnableCache=false.
+	// re-marshalled wholesale, which would rewrite every untouched big integer
+	// as a float under EnableCache=false.
 	if isSimplePropertyAccess(path) && !p.config.EnableCache && !p.config.PreserveNumbers && len(cfg) == 0 && !cleanupNulls && !compactArrays &&
-		p.config.CustomPathParser == nil { // custom syntax: never simple (D-002/M33)
+		p.config.CustomPathParser == nil { // custom syntax: never simple
 		m, isObj, err := unmarshalRootObject(jsonStr)
 		if err != nil {
 			p.incrementErrorCount()
@@ -119,9 +129,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
 			}
-			// D-002/R11 (M2, option A, 回查): the slow path below gained this
-			// check but the fast path did not, breaking the "every mutation path
-			// uniform" claim. Defense-in-depth only — deletion output is at most
+			// Defense-in-depth only — deletion output is at most
 			// input-sized (the no-cfg fast path implies the input was already
 			// validated against the same baked limit), so this cannot fire
 			// outside pathological float-reformat growth at the exact limit.
@@ -161,18 +169,17 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	// Remove deleted markers left by array-element deletes. Both delete paths
 	// (dot notation and the recursive engine) mark array elements with
 	// deletedMarker instead of splicing, so ANY delete targeting an array
-	// element can leave markers — including bracket-less paths ("a.0", "a.*")
-	// that the previous '['-based heuristic missed, corrupting the marshalled
-	// output with {} placeholders (D-002). Detection is by marker presence
-	// (allocation-free walk), not path shape: cleanupDeletedMarkers rebuilds
-	// every container it visits, so it only runs when a marker exists.
+	// element can leave markers — including bracket-less paths ("a.0", "a.*").
+	// Detection is by marker presence (allocation-free walk), not path shape:
+	// cleanupDeletedMarkers rebuilds every container it visits, so it only
+	// runs when a marker exists.
 	if containsDeletedMarker(data) {
 		data = p.cleanupDeletedMarkers(data)
 	}
 
 	// Invalidate cached results for this JSON string since the data changed.
-	// P-003: reuses the hash prepareOperation computed for the validation
-	// prehash — no second full-document scan here.
+	// Reuses the hash prepareOperation computed for the validation prehash —
+	// no second full-document scan here.
 	p.invalidateJSONCacheHashed(jsonHash)
 
 	// Cleanup nulls if requested
@@ -192,9 +199,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// D-002/R11 (M2, option A): see Set — output honors the effective
-	// MaxJSONSize. Defensive here: deletion can only shrink the document, but
-	// the check keeps every mutation path uniform.
+	// See Set — output honors the effective MaxJSONSize. Defensive here:
+	// deletion can only shrink the document, but the check keeps every
+	// mutation path uniform.
 	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "delete", path); err != nil {
 		p.incrementErrorCount()
 		return jsonStr, err

@@ -26,13 +26,11 @@ func (p *Processor) SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 		return AccessResult{Exists: false}
 	}
 
-	// Determine the type (nil check first — fmt.Sprintf("%T", nil) returns "<nil>", not "null")
-	var valueType string
-	if value == nil {
-		valueType = "null"
-	} else {
-		valueType = fmt.Sprintf("%T", value)
-	}
+	// Determine the type. typeName mirrors fmt.Sprintf("%T") for the JSON
+	// value universe (nil -> "null" per the AccessResult contract) without
+	// the per-call reflection (profiling showed fmt.Sprintf dominated
+	// SafeGet's benchmark allocations).
+	valueType := typeName(value)
 
 	return AccessResult{
 		Value:  value,
@@ -41,8 +39,63 @@ func (p *Processor) SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 	}
 }
 
-// Get retrieves a value from JSON using a path expression with performance
+// typeName returns the type label AccessResult.Type carries: byte-identical
+// to fmt.Sprintf("%T", v) for every JSON value shape (including json.Number
+// from preserve-numbers decoding), with nil mapped to "null" per the
+// SafeGet contract. Exotic types fall back to Sprintf.
+func typeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case float64:
+		return "float64"
+	case string:
+		return "string"
+	case Number:
+		return "json.Number"
+	case json.Number:
+		return "json.Number"
+	case map[string]any:
+		return "map[string]interface {}"
+	case []any:
+		return "[]interface {}"
+	case int64:
+		return "int64"
+	case int:
+		return "int"
+	default:
+		return fmt.Sprintf("%T", v)
+	}
+}
+
+// Get retrieves a value from JSON at the specified path.
+// Returns the value as any and requires type assertion. On success with a
+// cache-enabled processor the returned maps/slices are defensive copies, so
+// caller mutation does not poison the cache (Config.CacheSharedResults opts
+// into shared, do-not-mutate results).
+//
+// Errors:
+//   - ErrInvalidJSON: jsonStr is not valid JSON
+//   - ErrPathNotFound: path does not exist in the JSON structure
+//   - ErrProcessorClosed: processor has been closed
+//
+// Example:
+//
+//	value, err := processor.Get(`{"user":{"name":"Alice"}}`, "user.name")
+//	name := value.(string)
 func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err error) {
+	// SAFETY: an unexpected panic in library internals (path resolution,
+	// security scanning, cache handling) surfaces as an error, never as a
+	// process crash. Registered first so the whole method is covered.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("Get", r)
+		}
+	}()
+
 	// Concurrency governance: register the in-flight op (so Close() can drain it
 	// via waitForActiveOps) and acquire the semaphore. Released by endGovernedOp.
 	if err := p.beginGovernedOp(); err != nil {
@@ -56,9 +109,6 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			return nil, err
 		}
 	}
-
-	// Increment operation counter for statistics
-	p.incrementOperationCount()
 
 	options, err := p.prepareOptions(cfg...)
 	if err != nil {
@@ -76,6 +126,12 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
 		return q.Get(jsonStr, path)
 	}
+
+	// Increment operation counter for statistics — AFTER delegation: counting
+	// before it would double-count (p counts an op it hands off AND q counts
+	// the same op); the delegation-aware order used by Delete/Set is the
+	// reference.
+	p.incrementOperationCount()
 
 	// PERFORMANCE: Metrics tracking — only allocate closures when metrics are enabled
 	var metricsCollector *internal.MetricsCollector
@@ -100,10 +156,9 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	}()
 
 	// Defer slow operation logging. Only active when EnableMetrics=true —
-	// startTime is set solely by the metrics prologue above (D-002/R8 m8: the
-	// old comment claimed logger-level gating, which is the SECOND gate; the
+	// startTime is set solely by the metrics prologue above; the
 	// log level then decides visibility: Debug normally, Warn above
-	// slowOperationThreshold).
+	// slowOperationThreshold.
 	// PERF: ctx is created lazily only when slow operation is detected
 	defer func() {
 		if !startTime.IsZero() {
@@ -134,11 +189,10 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		}()
 	}
 
-	// PERFORMANCE (P-001): hash the document ONCE when the result cache is
-	// enabled and share it with the validation cache and both cache keys below —
-	// previously the input was FNV-scanned by ValidateJSONInput and again by
-	// Get. With the cache disabled Get never needs a hash, so validation
-	// computes its own exactly as before.
+	// PERFORMANCE: hash the document ONCE when the result cache is
+	// enabled and share it with the validation cache and both cache keys below.
+	// With the cache disabled Get never needs a hash, so validation
+	// computes its own.
 	jsonHash := uint64(0)
 	if p.config.EnableCache {
 		jsonHash = hashStringToUint64(jsonStr)
@@ -158,7 +212,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	// lose precision here. When PreserveNumbers is on, fall through to parseJSON
 	// (which routes to p.Parse and preserves json.Number).
 	if isSimplePropertyAccess(path) && !p.config.EnableCache && !p.config.PreserveNumbers && len(cfg) == 0 &&
-		p.config.CustomPathParser == nil { // custom syntax: never simple (D-002/M33)
+		p.config.CustomPathParser == nil { // custom syntax: never simple
 		m, isObj, parseErr := unmarshalRootObject(jsonStr)
 		if parseErr != nil {
 			p.incrementErrorCount()
@@ -173,6 +227,9 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			if val, exists := m[path]; exists {
 				return val, nil
 			}
+			// Counted like every other error exit — the recursive path
+			// below counts the same failure, so the fast path must too.
+			p.incrementErrorCount()
 			return nil, ErrPathNotFound
 		}
 		// Not an object — fall through to full recursive processor
@@ -186,7 +243,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			return nil, parseErr
 		}
 
-		result, err = p.recursiveProcessor.ProcessRecursively(data, path, opGet, nil)
+		result, err = p.recursiveProcessor.processRecursively(data, path, opGet, nil)
 		if err != nil {
 			p.incrementErrorCount()
 			return nil, &JsonsError{
@@ -199,7 +256,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		return result, nil
 	}
 
-	// Check cache after validation. jsonHash was computed once above (P-001)
+	// Check cache after validation. jsonHash was computed once above
 	// and shared with the validation-cache lookup.
 	cacheKey := p.createCacheKeyWithHash("get", jsonHash, path, options)
 	if cached, ok := p.getCachedResult(cacheKey); ok {
@@ -210,7 +267,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		// PERFORMANCE: Skip deep copy for JSON primitives (immutable types).
 		// For parsed JSON data, only map[string]any and []any need copying.
 		// This avoids the deepCopySubtree overhead for ~60% of Get results.
-		// D-002/R8 (m1): the library's Number is an immutable string-kind leaf
+		// The library's Number is an immutable string-kind leaf
 		// too (aligned with safeCopyResult) — include it so PreserveNumbers
 		// hits skip a pointless copy.
 		switch cached.(type) {
@@ -252,7 +309,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		// Parse JSON with error context. parseJSON (not p.Parse): the input was
 		// already validated by validateOperationInput, and dereferencing options
 		// into p.Parse would build a transient securityValidator and re-run the
-		// full uncached validation on every parse-cache miss (P-001) — the same
+		// full uncached validation on every parse-cache miss — the same
 		// helper the simple-property fast path above uses.
 		var parseErr error
 		data, parseErr = p.parseJSON(jsonStr, "get", path, options)
@@ -268,7 +325,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	}
 
 	// Use unified recursive processor for all paths (cached instance)
-	result, err = p.recursiveProcessor.ProcessRecursively(data, path, opGet, nil)
+	result, err = p.recursiveProcessor.processRecursively(data, path, opGet, nil)
 	if err != nil {
 		p.incrementErrorCount()
 		return nil, &JsonsError{
@@ -281,9 +338,9 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 
 	// Cache result if enabled. The result aliases the shared parse tree (or
 	// the cached parse entry), so the caller must receive an independent copy —
-	// symmetric with the hit path above. Without this, the FIRST caller held
-	// the very map/slice stored in the get: cache (and aliased into the
-	// parse: cache), and any mutation poisoned every subsequent hit (D-002).
+	// symmetric with the hit path above. Without this, the FIRST caller would
+	// hold the very map/slice stored in the get: cache (and aliased into the
+	// parse: cache), and any mutation would poison every subsequent hit.
 	p.setCachedResult(cacheKey, result, options)
 	if p.config.CacheSharedResults {
 		// Caller opted into the shared, do-not-mutate contract (see hit path).
@@ -292,7 +349,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	switch result.(type) {
 	case nil, bool, float64, string, json.Number, Number:
 		// Immutable JSON primitives — no copy needed (mirrors hit path,
-		// including the library's Number; D-002/R8 m1).
+		// including the library's Number).
 		return result, nil
 	}
 	copied, copyErr := deepCopySubtree(result)
@@ -323,10 +380,12 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 		return nil, err
 	}
 
-	// Check for context cancellation before starting
+	// Check for context cancellation before starting. Not counted as
+	// an operation error — a cancelled context is a lifecycle rejection (the
+	// same policy as Set's pre-op rejections), and the post-op branch below
+	// never counts its identical cancellation either.
 	select {
 	case <-ctx.Done():
-		p.incrementErrorCount()
 		p.logError(ctx, "get_with_context", path, ctx.Err())
 		return nil, ctx.Err()
 	default:
@@ -354,7 +413,7 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 //
 // OPTIMIZED: Pre-parsing avoids repeated JSON parsing overhead for repeated queries.
 //
-// SHARED DATA (P-002): the tree behind Data() is the parse-cache entry itself
+// SHARED DATA: the tree behind Data() is the parse-cache entry itself
 // (zero-copy) and may be read concurrently by other PreParse/GetFromParsed
 // callers on the same processor. It MUST NOT be mutated — mutation poisons the
 // cache for every reader. GetFromParsed remains safe for value extraction by
@@ -362,7 +421,9 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 // mutating workflows use Get (which deep-copies results) or copy what Data()
 // returns before changing it.
 //
-// Call Release() on the returned ParsedJSON when finished to free the processor reference.
+// Call Release() on the returned ParsedJSON when finished so the parsed tree
+// can be garbage-collected even while the ParsedJSON itself stays referenced
+// (ParsedJSON holds data only — no processor reference).
 //
 // Example:
 //
@@ -371,8 +432,16 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 //	defer parsed.Release()
 //	value1, _ := processor.GetFromParsed(parsed, "path1")
 //	value2, _ := processor.GetFromParsed(parsed, "path2")
-func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
-	// D-002/R9 (m3): governance — PreParse reads/writes the parse cache and
+func (p *Processor) PreParse(jsonStr string, cfg ...Config) (parsed *ParsedJSON, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			parsed = nil
+			err = recoverInternalPanic("PreParse", r)
+		}
+	}()
+
+	// Governance — PreParse reads/writes the parse cache and
 	// validator. parseJSON (its heavy path) is ungoverned, so no nesting.
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
@@ -385,7 +454,7 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error)
 	}
 	defer releaseConfig(options)
 
-	// Validate input and build the parse-cache key in one step (P-001: one FNV
+	// Validate input and build the parse-cache key in one step (one FNV
 	// scan of the document instead of two — validation self-hash + key build).
 	parseCacheKey, err := p.validateAndCacheKey("parse", jsonStr, options)
 	if err != nil {
@@ -398,7 +467,7 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error)
 	} else {
 		// Parse JSON. parseJSON (not p.Parse): the input was validated above,
 		// so the sentinel-dereferencing p.Parse call would re-validate through
-		// a transient securityValidator on every parse-cache miss (P-001).
+		// a transient securityValidator on every parse-cache miss.
 		var parseErr error
 		data, parseErr = p.parseJSON(jsonStr, "pre_parse", "", options)
 		if parseErr != nil {
@@ -411,7 +480,7 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error)
 		}
 	}
 
-	// P-002: the tree is returned AS-IS (zero-copy) — this is what makes
+	// The tree is returned AS-IS (zero-copy) — this is what makes
 	// PreParse a performance optimization. It is shared with the parse cache
 	// and concurrent GetFromParsed readers; see the Data() contract. Copying
 	// here was measured at ~47x the hit-path cost on a 100KB document
@@ -426,7 +495,21 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error)
 // This is significantly faster than Get() for repeated queries on the same JSON.
 //
 // OPTIMIZED: Skips JSON parsing, goes directly to path navigation.
-func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
+//
+// The optional cfg is validation-only here (an invalid Config errors as
+// usual): navigation reads no encoding/security options, and the
+// defensive-copy decision follows the processor's baked
+// CacheSharedResults — matching Get's use of the baked value for cache
+// trees.
+func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (result any, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("GetFromParsed", r)
+		}
+	}()
+
 	if parsed == nil {
 		return nil, &JsonsError{
 			Op:      "get_from_parsed",
@@ -435,9 +518,9 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 		}
 	}
 
-	// D-002/R9 (m3): governance — navigation-only, but registered so Close()
+	// Governance — navigation-only, but registered so Close()
 	// drains it like every other op (recursiveProcessor and the validator it
-	// reads are processor state). ProcessRecursively is ungoverned: no nesting.
+	// reads are processor state). processRecursively is ungoverned: no nesting.
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
 	}
@@ -454,7 +537,7 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	}
 
 	// Use unified recursive processor for path navigation
-	result, err := p.recursiveProcessor.ProcessRecursively(parsed.data, path, opGet, nil)
+	result, err = p.recursiveProcessor.processRecursively(parsed.data, path, opGet, nil)
 	if err != nil {
 		return nil, &JsonsError{
 			Op:      "get_from_parsed",
@@ -483,7 +566,15 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 // Returns a new ParsedJSON with the modified data (original is not modified).
 //
 // OPTIMIZED: Skips JSON parsing, works directly on parsed data.
-func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (*ParsedJSON, error) {
+func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (out *ParsedJSON, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = recoverInternalPanic("SetFromParsed", r)
+		}
+	}()
+
 	if parsed == nil {
 		return nil, &JsonsError{
 			Op:      "set_from_parsed",
@@ -492,7 +583,7 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		}
 	}
 
-	// D-002/R9 (m3): governance — see GetFromParsed (mutation variant).
+	// Governance — see GetFromParsed (mutation variant).
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
 	}
@@ -508,6 +599,18 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		return nil, err
 	}
 
+	// Root paths mirror Processor.Set's handling. The
+	// engine's opSet-on-empty-path returns the REPLACEMENT VALUE, which this
+	// method discards (it returns the modified document) — so ""/"." would
+	// be silent no-ops, and "/" (JSON Pointer root parses as an empty-key
+	// property segment) would write a "" key into the document. Replace the
+	// document outright instead. The root check runs BEFORE the deep copy —
+	// the root branch never reads dataCopy, so root replacement does not copy
+	// a multi-MB tree just to drop it for GC.
+	if path == "" || path == "." || path == "/" {
+		return &ParsedJSON{data: value}, nil
+	}
+
 	// Deep copy the data before modification
 	dataCopy, err := deepCopy(parsed.data)
 	if err != nil {
@@ -515,19 +618,15 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	}
 
 	// opSet mutates dataCopy in place (the same contract Set relies on); the
-	// value returned by ProcessRecursivelyWithOptions is the assigned value, not
+	// value returned by processRecursivelyWithOptions is the assigned value, not
 	// the modified document. Returning `result` here was a bug: it made the new
 	// ParsedJSON hold only the set value, so a follow-up GetFromParsed could not
 	// read any other path. The modified root lives in dataCopy.
 	//
-	// D-002/R10: no-cfg resolves CreatePaths from the baked config (mirrors
-	// Set) — the singleton's true previously re-enabled path creation on a
-	// processor built with CreatePaths=false.
-	createPaths := p.config.CreatePaths
-	if options != &defaultConfigSingleton {
-		createPaths = options.CreatePaths
-	}
-	_, err = p.recursiveProcessor.ProcessRecursivelyWithOptions(dataCopy, path, opSet, value, createPaths)
+	// No-cfg resolves CreatePaths from the baked config (mirrors Set).
+	createPaths := resolveBoolOption(len(cfg) > 0, options.CreatePaths, p.config.CreatePaths)
+
+	_, err = p.recursiveProcessor.processRecursivelyWithOptions(dataCopy, path, opSet, value, createPaths)
 	if err != nil {
 		return nil, &JsonsError{
 			Op:      "set_from_parsed",
@@ -578,20 +677,44 @@ func (p *Processor) GetObject(jsonStr, path string, defaultValue ...map[string]a
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
+// GetTypedWithProcessor retrieves a typed value from JSON at the specified
+// path using the given processor — the Processor-layer form of
+// json.GetTyped. Go methods cannot declare type parameters,
+// so the receiver is an explicit first parameter.
+// Returns defaultValue if provided, otherwise the zero value of T when: path
+// not found, value is null, or type conversion fails. A nil processor returns
+// the default.
+func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, defaultValue ...T) T {
+	if processor == nil {
+		var def T
+		if len(defaultValue) > 0 {
+			def = defaultValue[0]
+		}
+		return def
+	}
+	return getTypedWithDefault(processor, jsonStr, path, defaultValue...)
+}
+
 // GetMultiple retrieves multiple values from JSON using multiple path expressions
 func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (results map[string]any, err error) {
-	// D-002/R11 (M1): concurrency governance — GetMultiple was the one batch
-	// read never registered as an in-flight op, so Close() could complete (and
-	// release resources) mid-run while every other read/mutation drains, and
-	// MaxConcurrency / MaxOperationsPerSecond did not apply to it. parseJSON,
-	// validateInputForOptions, and the recursive engine are ungoverned callees,
-	// so this acquire never nests.
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+			err = recoverInternalPanic("GetMultiple", r)
+		}
+	}()
+
+	// Concurrency governance — register the batch read as an in-flight op so
+	// Close() drains it like every other read and MaxConcurrency applies.
+	// parseJSON, validateInputForOptions, and the recursive engine are
+	// ungoverned callees, so this acquire never nests.
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
 	}
 	defer p.endGovernedOp()
 
-	// Rate limiting, matching Get (D-002). No-op unless operationWindow > 0
+	// Rate limiting, matching Get. No-op unless operationWindow > 0
 	// (disabled by default).
 	if p.metrics.operationWindow > 0 {
 		if err := p.checkRateLimit(); err != nil {
@@ -606,13 +729,25 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	}
 	defer releaseConfig(options)
 
-	// Count the operation for stats — see Set for the rationale. Get has
-	// always counted; GetMultiple previously did not.
+	// Per-call custom parser: delegate (see delegateForPerCallParser). The
+	// paths here go through p.validatePath / the recursive engine, which read
+	// only the processor-level parser, so the delegation is what honors a
+	// cfg-carried parser — mirroring Get/Set/SetMultiple/Delete.
+	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
+		if derr != nil {
+			p.incrementErrorCount()
+			return nil, derr
+		}
+		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
+		return q.GetMultiple(jsonStr, paths)
+	}
+
+	// Count the operation for stats — see Set for the rationale.
 	p.incrementOperationCount()
 
-	// Metrics timing + slow-operation logging, matching Get (D-002/R11 M1
-	// 回查): batch reads were the last operations absent from
-	// RecordOperation/GetStats accounting and from slow-op warnings. Both are
+	// Metrics timing + slow-operation logging, matching Get, so batch reads
+	// are covered by RecordOperation/GetStats accounting and slow-op
+	// warnings. Both are
 	// no-ops unless EnableMetrics is set. Registered BEFORE the hooks defer so
 	// hooks unwind first and observe the raw result, mirroring Get.
 	var metricsCollector *internal.MetricsCollector
@@ -638,9 +773,7 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}()
 
-	// Run registered hooks around the batch operation (D-002): GetMultiple
-	// previously ran NO hooks, so audit/transform coverage silently
-	// disappeared for batch reads while Get had it. Before may abort; After
+	// Run registered hooks around the batch operation. Before may abort; After
 	// observes or transforms the results map.
 	hc := p.hooksForOptions(options)
 	if len(hc) > 0 {
@@ -666,14 +799,11 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 		}()
 	}
 
-	// GEN-001 P1 review: honor SkipValidation like Get/Set/Parse (essential
-	// size/depth checks only) — this funnel previously ignored it entirely.
-	if p.effectiveSkipValidation(options) {
-		if err := p.validateInputEssential(jsonStr); err != nil {
-			p.incrementErrorCount()
-			return nil, err
-		}
-	} else if err := p.validateInputForOptions(jsonStr, options); err != nil {
+	// Honor SkipValidation like Get/Set/Parse (essential
+	// size/depth checks only), via validateOperationInputHashed (path "" is
+	// root access, validatePath returns nil for it — one implementation of
+	// the SkipValidation branch serves every operation).
+	if err := p.validateOperationInputHashed(jsonStr, "", options, 0, false); err != nil {
 		p.incrementErrorCount()
 		return nil, err
 	}
@@ -684,7 +814,7 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 
 	// Parse JSON once for all operations. parseJSON (not p.Parse): the input
 	// was validated above; p.Parse would re-validate through a transient
-	// securityValidator per call (P-001).
+	// securityValidator per call.
 	data, err := p.parseJSON(jsonStr, "get_multiple", "", options)
 	if err != nil {
 		p.incrementErrorCount()
@@ -696,11 +826,13 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	var firstError error
 	for _, path := range paths {
 		if err := p.validatePath(path); err != nil {
+			// Counted like every other error exit of this method.
+			p.incrementErrorCount()
 			return nil, err
 		}
 
 		// Use cached recursive processor
-		result, err := p.recursiveProcessor.ProcessRecursively(data, path, opGet, nil)
+		result, err := p.recursiveProcessor.processRecursively(data, path, opGet, nil)
 
 		if err != nil {
 			results[path] = nil

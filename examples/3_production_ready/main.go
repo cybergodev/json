@@ -78,6 +78,7 @@ func demonstrateConfigurations(testData string) {
 	}
 	defer defaultProc.Close()
 
+	// Demo input is valid, so Get errors are elided below.
 	result, _ := defaultProc.Get(testData, "users[0].name")
 	fmt.Printf("   - Result: %v\n", result)
 

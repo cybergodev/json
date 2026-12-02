@@ -458,7 +458,7 @@ result, err = json.Set(data, "new.nested.path", "value", cfg)
 
 ### Array Append with [+]
 
-The `[+]` syntax allows appending values to arrays in a single operation:
+The `[+]` syntax allows appending values to arrays in a single operation. It is **supported by Set only** — Get/Delete on an append marker return an error:
 
 ```go
 // Append single value to array
@@ -934,13 +934,17 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 
 Iterates with early termination support using the exported `IteratorControl` type.
 
-**Note:** For user-facing iteration with control, prefer `ForeachWithPath` with `IterableValue`:
+**Note:** `ForeachWithPath`'s callback cannot terminate the iteration early
+(its callback returns nothing). For early termination use
+`ForeachWithPathAndControl` (or `ForeachWithPathAndIterator`), or the
+`ForeachFile*` family where returning `item.Break()` stops cleanly:
 
 ```go
 json.ForeachWithPath(data, "users", func(key any, item *json.IterableValue) {
     name := item.GetString("name")
     if name == "target" {
-        // Use item.Break() for early termination in file operations
+        // A plain `return` only skips THIS element — iteration continues.
+        // To stop the iteration entirely, use ForeachWithPathAndControl.
         return
     }
 })
@@ -1352,6 +1356,8 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error)
 
 Merges two JSON objects using deep merge strategy. Uses `Config.MergeMode` to specify the merge strategy (defaults to MergeUnion).
 
+Essential DoS-floor limits (`MaxJSONSize`, nesting depth, per-container caps) apply to every input before decoding; the dangerous-pattern scan is not applied. Errors wrap the argument position and keep the underlying sentinel (`ErrSizeLimit`, `ErrDepthLimit`).
+
 **Merge Modes (Config.MergeMode):**
 | Mode | Description |
 |------|-------------|
@@ -1383,6 +1389,8 @@ func MergeMany(jsons []string, cfg ...Config) (string, error)
 ```
 
 Merges multiple JSON objects using the unified Config pattern. Uses `Config.MergeMode` to determine the merge strategy (default: `MergeUnion`).
+
+Essential DoS-floor limits (`MaxJSONSize`, nesting depth, per-container caps) apply to every input before decoding; failures are wrapped with the failing input index. The dangerous-pattern scan is not applied.
 
 **Example:**
 ```go
@@ -1607,20 +1615,28 @@ Returns the default configuration with balanced settings.
 | MaxBatchSize | 2,000 |
 | MaxCacheSize | 128 |
 | ParallelThreshold | 10 |
-| EnableValidation | true |
+| EnableValidation | true (deprecated — no effect) |
 | EnableCache | true |
 | CacheResults | true |
 | CacheTTL | 5 minutes |
-| StrictMode | false |
-| ValidateInput | true |
-| ValidateFilePath | true |
+| StrictMode | false (deprecated — no effect) |
+| ValidateInput | true (deprecated — no effect) |
+| ValidateFilePath | true (deprecated — no effect) |
 | CreatePaths | true |
 | IncludeNulls | true |
 | EscapeHTML | true |
-| ValidateUTF8 | true |
+| ValidateUTF8 | true (deprecated — no effect) |
 | MaxDepth | 100 |
 | FloatPrecision | -1 (auto) |
 | FullSecurityScan | false |
+
+> **Legacy no-op fields:** `MaxPathDepth`, `MaxSecurityValidationSize`,
+> `EnableValidation`, `StrictMode`, and `ValidateInput` are retained for v1
+> compatibility — the listed values are the real field defaults, but the
+> fields are no longer consulted. Validation always runs unless
+> `SkipValidation: true`; path depth/length use fixed internal limits
+> (5,000 characters / 100 segments). See
+> [MIGRATION.md §6.3](./MIGRATION.md).
 
 ---
 
@@ -1636,7 +1652,6 @@ Returns a configuration with enhanced security settings for untrusted input.
 | Setting | Value |
 |---------|-------|
 | MaxJSONSize | 10MB |
-| MaxPathDepth | 30 |
 | MaxNestingDepthSecurity | 30 |
 | MaxSecurityValidationSize | 10MB |
 | MaxObjectKeys | 5,000 |
@@ -1647,6 +1662,12 @@ Returns a configuration with enhanced security settings for untrusted input.
 | EnableValidation | true |
 | FullSecurityScan | true |
 | StrictMode | true |
+
+> `MaxPathDepth` is deliberately **not** set by this preset: it is a legacy
+> no-op field (path length/depth are enforced by fixed internal limits —
+> 5,000 characters / 100 segments), so a preset value would only mislead
+> readers into thinking it tightens anything. See the Security Guide
+> ([Path Depth Limits](./SECURITY.md#path-depth-limits)).
 
 ---
 
@@ -2153,6 +2174,21 @@ type CompiledPath = internal.CompiledPath
 
 A pre-parsed path for fast repeated operations. Create with `Processor.CompilePath`.
 
+Path semantics mirror `Get` for property access, array indexing (including
+negative indices and numeric-string map keys), slices, and wildcards —
+including a non-terminal wildcard distributing over the remaining segments
+(`items[*].name`): elements missing the tail are skipped, explicit nulls and
+null/scalar elements keep positional nil slots, exactly like `Get`.
+Extract (`{a,b}`), append (`[+]`), and deep-flattening forms are rejected
+with `ErrInvalidPath`; use `Get` for those. Residual divergences from `Get`
+(disclosed): an array index over a map WITHOUT the matching numeric-string
+key errors here (`ErrTypeMismatch`) where `Get` distributes the index over
+the map's values; property access applied directly to an ARRAY element
+under a distribution (`arr[*].x` where elements are arrays) skips the
+element here where `Get` broadcasts the property into the array; and an
+index tail over a null/scalar element skips here where `Get` reports an
+error.
+
 ---
 
 ### JSONLWriter
@@ -2341,6 +2377,8 @@ func (it *StreamIterator) Err() error
 ```
 
 Provides memory-efficient iteration over large JSON arrays. Processes elements one at a time without loading the entire array into memory. The optional `cfg` parameter allows customization (e.g., `BufferSize`).
+
+Security note: `MaxJSONSize` is enforced on the total stream; the dangerous-pattern scan, strict UTF-8 rejection, depth-200, and per-container caps are not (a pre-decode scan would defeat streaming). See the `NewStreamIterator` godoc for the full divergence contract.
 
 **Example:**
 ```go

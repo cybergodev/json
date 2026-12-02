@@ -31,7 +31,15 @@ func (p *Processor) checkClosed() error {
 }
 
 // ProcessBatch processes multiple operations in a single batch
-func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]BatchResult, error) {
+func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (results []BatchResult, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+			err = recoverInternalPanic("ProcessBatch", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -44,14 +52,13 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 
 	// Batch size bound. Per-call cfg overrides; otherwise the processor's
 	// baked MaxBatchSize applies — the same no-cfg rule as Set's CreatePaths
-	// and the security limits (D-006: previously the default singleton's value,
-	// so New(cfg).ProcessBatch ignored a tightened baked limit while
-	// json.ProcessBatch(ops, cfg) enforced it).
+	// and the security limits.
 	maxBatchSize := p.config.MaxBatchSize
 	if len(cfg) > 0 {
 		maxBatchSize = options.MaxBatchSize
 	}
 	if len(operations) > maxBatchSize {
+		p.incrementErrorCount() // batch-level rejections surface in GetStats().ErrorCount — SetMultiple's byte-identical check counts
 		return nil, &JsonsError{
 			Op:      "process_batch",
 			Message: fmt.Sprintf("batch size %d exceeds maximum %d", len(operations), maxBatchSize),
@@ -59,7 +66,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 		}
 	}
 
-	results := make([]BatchResult, len(operations))
+	results = make([]BatchResult, len(operations))
 
 	for i, op := range operations {
 		result := BatchResult{ID: op.ID}
@@ -71,11 +78,12 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 			result.Result, result.Error = p.Set(op.JSONStr, op.Path, op.Value, cfg...)
 		case opNameDelete:
 			result.Result, result.Error = p.Delete(op.JSONStr, op.Path, cfg...)
-		case "validate":
+		case opNameValidate:
 			valid, err := p.Valid(op.JSONStr, cfg...)
 			result.Result = map[string]any{"valid": valid}
 			result.Error = err
 		default:
+			p.incrementErrorCount() // same accounting as the size bound above
 			result.Error = fmt.Errorf("unknown operation type: %s", op.Type)
 		}
 
@@ -86,7 +94,15 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) ([]
 }
 
 // WarmupCache pre-loads commonly used paths into cache to improve first-access performance
-func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (*WarmupResult, error) {
+func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (result *WarmupResult, err error) {
+	// SAFETY: see Get — internal panics surface as an error, not a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = recoverInternalPanic("WarmupCache", r)
+		}
+	}()
+
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -120,14 +136,61 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	}
 	defer releaseConfig(options)
 
-	// Validate JSON input. GEN-001 P1 review: honor SkipValidation like the
-	// other input funnels (essential size/depth checks only).
-	var jsonErr error
-	if p.effectiveSkipValidation(options) {
-		jsonErr = p.validateInputEssential(jsonStr)
-	} else {
-		jsonErr = p.validateInputForOptions(jsonStr, options)
+	// Track warmup statistics
+	successCount := 0
+	errorCount := 0
+	var lastError error
+	var failedPaths []string
+
+	// GOVERNANCE: the validation funnel below — the input security
+	// scan and the per-path validatePath — reads the shared securityValidator,
+	// which Close() releases once registered operations drain. The window is
+	// therefore registered as an in-flight op so the validator cannot be torn
+	// down mid-scan. Released before the Get loop — each Get governs itself,
+	// and holding this slot across the loop would nest two acquisitions per
+	// call, so a MaxConcurrency=1 processor would reject every inner Get with
+	// ErrConcurrencyLimit. The release runs via defer inside the closure.
+	// Governance errors return raw and uncounted, matching Set/Delete's
+	// prepareOperation policy. validPaths is allocated BEFORE the acquire so
+	// nothing can panic between begin and the closure's defer registration.
+	validPaths := make([]string, 0, len(paths))
+	if err := p.beginGovernedOp(); err != nil {
+		return nil, err
 	}
+	var jsonErr error
+	func() {
+		defer p.endGovernedOp()
+
+		// Validate JSON input. Honor SkipValidation like the
+		// other input funnels (essential size/depth checks only) via
+		// validateOperationInputHashed (path "" is root access, passes trivially).
+		jsonErr = p.validateOperationInputHashed(jsonStr, "", options, 0, false)
+		if jsonErr != nil {
+			return
+		}
+
+		// Validate every path up front, inside the same governed window.
+		// Invalid paths are accounted exactly as before (failedPaths +
+		// lastError) and never reach the Get loop.
+		for _, path := range paths {
+			if err := p.validatePath(path); err != nil {
+				errorCount++
+				// Surface in GetStats().ErrorCount like every
+				// other operation's failures.
+				p.incrementErrorCount()
+				failedPaths = append(failedPaths, path)
+				lastError = &JsonsError{
+					Op:      "warmup_cache",
+					Path:    path,
+					Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, err),
+					Err:     err,
+				}
+				continue
+			}
+			validPaths = append(validPaths, path)
+		}
+	}()
+
 	if jsonErr != nil {
 		return nil, &JsonsError{
 			Op:      "warmup_cache",
@@ -136,29 +199,10 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 
-	// Track warmup statistics
-	successCount := 0
-	errorCount := 0
-	var lastError error
-	var failedPaths []string
-
 	// Preload each path into cache
-	for _, path := range paths {
-		// Validate path
-		if err := p.validatePath(path); err != nil {
-			errorCount++
-			failedPaths = append(failedPaths, path)
-			lastError = &JsonsError{
-				Op:      "warmup_cache",
-				Path:    path,
-				Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, err),
-				Err:     err,
-			}
-			continue
-		}
-
+	for _, path := range validPaths {
 		// Try to get the value (this will cache it if successful).
-		// D-002/R8 (C1): forward the caller's cfg ONLY when one was supplied.
+		// Forward the caller's cfg ONLY when one was supplied.
 		// Dereferencing the no-cfg singleton into Get parses under DefaultConfig
 		// values, warming the shared parse cache with float64 data on a
 		// PreserveNumbers processor (the cache key cannot distinguish a
@@ -171,6 +215,11 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 		if getErr != nil {
 			errorCount++
+			// No p.incrementErrorCount() here — the
+			// delegated p.Get already counted its own failure internally, so
+			// this site's increment would double-count warmup Get failures.
+			// Only the validation-loop site above (validatePath does not
+			// self-count) needs the explicit increment.
 			failedPaths = append(failedPaths, path)
 			lastError = &JsonsError{
 				Op:      "warmup_cache",
@@ -189,7 +238,7 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		successRate = float64(successCount) / float64(len(paths)) * 100
 	}
 
-	result := &WarmupResult{
+	result = &WarmupResult{
 		TotalPaths:  len(paths),
 		Successful:  successCount,
 		Failed:      errorCount,
@@ -273,7 +322,7 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 	internalStatus := healthChecker.CheckHealth()
 
 	// Convert internal.HealthStatus to HealthStatus
-	checks := make(map[string]CheckResult)
+	checks := make(map[string]CheckResult, len(internalStatus.Checks))
 	for name, result := range internalStatus.Checks {
 		checks[name] = CheckResult{
 			Healthy: result.Healthy,
@@ -281,9 +330,24 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 		}
 	}
 
+	// With EnableMetrics=false (the default) the collector is nil and
+	// the internal checker reports metrics/error_rate as unhealthy — a
+	// default-config processor would report Healthy=false, which reads as
+	// a fault to monitoring endpoints. Metrics being disabled is a
+	// configuration choice, not a fault: report those two checks as
+	// skipped-healthy and let the live memory check decide overall health.
+	// With metrics enabled the internal verdict passes through unchanged.
+	overall := internalStatus.Healthy
+	if p.metrics.collector == nil {
+		const skipped = "skipped: metrics collection disabled (Config.EnableMetrics=false)"
+		checks["metrics"] = CheckResult{Healthy: true, Message: skipped}
+		checks["error_rate"] = CheckResult{Healthy: true, Message: skipped}
+		overall = checks["memory"].Healthy
+	}
+
 	return HealthStatus{
 		Timestamp: internalStatus.Timestamp,
-		Healthy:   internalStatus.Healthy,
+		Healthy:   overall,
 		Checks:    checks,
 	}
 }
@@ -321,17 +385,17 @@ func (p *Processor) checkRateLimit() error {
 	return nil
 }
 
-// incrementErrorCount atomically increments the error counter with optional logging
+// incrementErrorCount atomically increments the error counter. Rate limiting
+// lives in checkRateLimit.
 func (p *Processor) incrementErrorCount() {
 	atomic.AddInt64(&p.metrics.errorCount, 1)
 }
 
 // logError logs an error with structured logging
 func (p *Processor) logError(ctx context.Context, operation, path string, err error) {
+	// getLogger never returns nil (SetLogger and New both store non-nil; a
+	// nil receiver falls back to slog.Default), so no nil guard is needed.
 	logger := p.getLogger()
-	if logger == nil {
-		return
-	}
 
 	errorType := "unknown"
 	var jsonErr *JsonsError
@@ -406,22 +470,9 @@ func (p *Processor) putPathSegments(segments *[]internal.PathSegment) {
 	internal.PutPathSegmentSlice(segments)
 }
 
-// getStringBuilder gets a string builder from the pool
-//
-// NOTE (P-001): no production caller — the composed-string cache keys that
-// used it are gone (CacheKey structs); retained for tests.
-func (p *Processor) getStringBuilder() *strings.Builder {
-	return internal.GetStringBuilder()
-}
-
-// putStringBuilder returns a string builder to the pool
-func (p *Processor) putStringBuilder(sb *strings.Builder) {
-	internal.PutStringBuilder(sb)
-}
-
 // validateInput validates JSON input string with optimized security checks
 func (p *Processor) validateInput(jsonString string) error {
-	return p.securityValidator.ValidateJSONInput(jsonString)
+	return p.securityValidator.validateJSONInput(jsonString)
 }
 
 // validateInputForOptions validates jsonStr against the effective security
@@ -456,19 +507,24 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	sv.cacheDisabled = true // transient one-shot validator: skip cache machinery
-	return sv.ValidateJSONInput(jsonStr)
+	// Transient one-shot validator: caching is opted out (the
+	// lazy CAS otherwise allocates a validationCache + entry on first
+	// success, ~14KB per cfg'd call, pinning large inputs until GC).
+	// Nothing is ever allocated or cached here.
+	sv.disableValidationCache()
+	return sv.validateJSONInput(jsonStr)
 }
 
 // validateInputForOptionsHashed is validateInputForOptions for callers that
-// already hold the document's FNV-1a hash (P-001): the hash feeds the
+// already hold the document's identity hash (internal.HashStringIdentity
+// — runtime maphash, NOT FNV-1a): the hash feeds the
 // validation-cache lookup on BOTH branches — the processor's cached validator
 // and the per-call-cfg transient validator (whose cache is disabled anyway, so
 // the shared hash only replaces its internal computation).
 // jsonHash MUST equal hashStringToUint64(jsonStr).
 func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
 	if options == &defaultConfigSingleton {
-		return p.securityValidator.ValidateJSONInputPrehashed(jsonStr, jsonHash)
+		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
 	sv := newSecurityValidator(
 		options.MaxJSONSize,
@@ -481,28 +537,30 @@ func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Confi
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	sv.cacheDisabled = true // transient one-shot validator: skip cache machinery
-	return sv.ValidateJSONInputPrehashed(jsonStr, jsonHash)
+	// Transient one-shot validator: caching is opted out (see
+	// validateInputForOptions). Nothing is ever allocated or cached here.
+	sv.disableValidationCache()
+	return sv.validateJSONInputPrehashed(jsonStr, jsonHash)
 }
 
 // validateInputEssential performs only essential safety checks (size + depth).
 // SECURITY: These checks protect the process from DoS and must always be enforced,
 // even when SkipValidation is true for trusted input.
 func (p *Processor) validateInputEssential(jsonString string) error {
-	return p.securityValidator.ValidateJSONInputEssential(jsonString)
+	return p.securityValidator.validateJSONInputEssential(jsonString)
 }
 
 // validatePath validates a JSON path string with enhanced security and efficiency
 func (p *Processor) validatePath(path string) error {
 	// Use the cached security validator instead of creating a new one each time
-	return p.securityValidator.ValidatePathInput(path)
+	return p.securityValidator.validatePathInput(path)
 }
 
 // sanitizePath removes potentially sensitive information from paths
 func sanitizePath(path string) string {
-	// Redact BEFORE truncating: the length check previously returned first,
-	// so a >100-character path containing "password" etc. was logged with the
-	// sensitive segment still inside the truncated prefix.
+	// Redact BEFORE truncating: otherwise a >100-character path containing
+	// "password" etc. would be logged with the sensitive segment still
+	// inside the truncated prefix.
 	lowerPath := strings.ToLower(path)
 	// Use package-level sensitivePatterns from security.go for consistency
 	for _, pattern := range sensitivePatterns {
@@ -517,7 +575,7 @@ func sanitizePath(path string) string {
 }
 
 // sanitizeError removes potentially sensitive information from error messages
-// before they are written to logs (GEN-001 must-fix #3). Two layers, mirroring
+// before they are written to logs. Two layers, mirroring
 // sanitizePath:
 //
 //  1. Any sensitive keyword (the shared sensitivePatterns list) anywhere in the

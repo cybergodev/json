@@ -17,17 +17,6 @@ import (
 
 // Merged from: types_test.go, json_test.go, error_test.go
 
-func BenchmarkConcurrentPools(b *testing.B) {
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			sb := internal.GetStringBuilder()
-			sb.WriteString("test")
-			internal.PutStringBuilder(sb)
-		}
-	})
-}
-
 func BenchmarkConvertToFloat64(b *testing.B) {
 	input := 3.14
 	b.ResetTimer()
@@ -52,21 +41,23 @@ func BenchmarkConvertToInt64(b *testing.B) {
 	}
 }
 
-func BenchmarkPathSegmentPool(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		seg := internal.GetPathSegmentSlice(8)
-		internal.PutPathSegmentSlice(seg)
-	}
-}
+func BenchmarkPathSegmentSlicePool(b *testing.B) {
+	b.Run("reuse-empty", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			seg := internal.GetPathSegmentSlice(8)
+			internal.PutPathSegmentSlice(seg)
+		}
+	})
 
-func BenchmarkStringBuilderPool(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		sb := internal.GetStringBuilder()
-		sb.WriteString("benchmark test data")
-		internal.PutStringBuilder(sb)
-	}
+	b.Run("reuse-with-append", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			seg := internal.GetPathSegmentSlice(8)
+			*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
+			internal.PutPathSegmentSlice(seg)
+		}
+	})
 }
 
 func BenchmarkUnifiedTypeConversion(b *testing.B) {
@@ -375,6 +366,7 @@ func TestConvertToFloat64(t *testing.T) {
 		input         any
 		expected      float64
 		shouldSucceed bool
+		wantNaN       bool // expected result is NaN (NaN != NaN, so compared via math.IsNaN)
 	}{
 		{
 			name:          "from float64",
@@ -436,6 +428,25 @@ func TestConvertToFloat64(t *testing.T) {
 			expected:      2.71828,
 			shouldSucceed: true,
 		},
+		// Boundary rows folded from TestTypeConversionBoundaryConditions.
+		{
+			name:          "from float64 max",
+			input:         math.MaxFloat64,
+			expected:      math.MaxFloat64,
+			shouldSucceed: true,
+		},
+		{
+			name:          "from float64 infinity",
+			input:         math.Inf(1),
+			expected:      math.Inf(1),
+			shouldSucceed: true,
+		},
+		{
+			name:          "from float64 NaN",
+			input:         math.NaN(),
+			shouldSucceed: true,
+			wantNaN:       true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -444,7 +455,14 @@ func TestConvertToFloat64(t *testing.T) {
 			if ok != tt.shouldSucceed {
 				t.Errorf("convertToFloat64(%v) success = %v; want %v", tt.input, ok, tt.shouldSucceed)
 			}
-			if ok && result != tt.expected {
+			if !ok {
+				return
+			}
+			if tt.wantNaN {
+				if !math.IsNaN(result) {
+					t.Errorf("convertToFloat64(%v) = %f; want NaN", tt.input, result)
+				}
+			} else if result != tt.expected {
 				t.Errorf("convertToFloat64(%v) = %f; want %f", tt.input, result, tt.expected)
 			}
 		})
@@ -601,71 +619,6 @@ func TestConvertToInt(t *testing.T) {
 			}
 			if ok && result != tt.expected {
 				t.Errorf("convertToInt(%v) = %d; want %d", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
-
-// TestconvertToInt64 tests int64 conversion
-func TestConvertToInt64(t *testing.T) {
-	tests := []struct {
-		name          string
-		input         any
-		expected      int64
-		shouldSucceed bool
-	}{
-		{
-			name:          "from int",
-			input:         42,
-			expected:      42,
-			shouldSucceed: true,
-		},
-		{
-			name:          "from int64",
-			input:         int64(9223372036854775807),
-			expected:      9223372036854775807,
-			shouldSucceed: true,
-		},
-		{
-			name:          "from uint64 in range",
-			input:         uint64(9223372036854775807),
-			expected:      9223372036854775807,
-			shouldSucceed: true,
-		},
-		{
-			name:          "from uint64 out of range",
-			input:         uint64(18446744073709551615),
-			expected:      0,
-			shouldSucceed: false,
-		},
-		{
-			name:          "from string",
-			input:         "1234567890",
-			expected:      1234567890,
-			shouldSucceed: true,
-		},
-		{
-			name:          "from float64 exact",
-			input:         float64(123.0),
-			expected:      123,
-			shouldSucceed: true,
-		},
-		{
-			name:          "from float64 not exact",
-			input:         float64(123.5),
-			expected:      0,
-			shouldSucceed: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, ok := convertToInt64(tt.input)
-			if ok != tt.shouldSucceed {
-				t.Errorf("convertToInt64(%v) success = %v; want %v", tt.input, ok, tt.shouldSucceed)
-			}
-			if ok && result != tt.expected {
-				t.Errorf("convertToInt64(%v) = %d; want %d", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -847,18 +800,15 @@ func TestEncodeConfig_Clone(t *testing.T) {
 	if _, exists := original.CustomEscapes['\t']; exists {
 		t.Error("Modifying clone's CustomEscapes should not affect original")
 	}
-}
 
-// TestEncodeConfig_Clone_Zero tests Clone with zero value
-func TestEncodeConfig_Clone_Zero(t *testing.T) {
-	var config Config
-	cloned := (&config).Clone()
-	if cloned.Pretty != false {
+	// Clone of the zero Config must not panic and must stay zero
+	// (folded from TestEncodeConfig_Clone_Zero).
+	var zero Config
+	zeroClone := (&zero).Clone()
+	if zeroClone.Pretty != false {
 		t.Error("Clone of zero value should have default values")
 	}
 }
-
-// TestErrorClassifier tests error classification functionality
 
 // TestErrorHandling comprehensive error handling tests
 func TestErrorMessages(t *testing.T) {
@@ -897,32 +847,10 @@ func TestErrorMessages(t *testing.T) {
 	})
 }
 
-// TestErrorRecovery tests error recovery scenarios
-func TestErrorRecovery(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("ContinueAfterError", func(t *testing.T) {
-		testData := `{
-			"valid1": "value1",
-			"invalid": null,
-			"valid2": "value2"
-		}`
-
-		// Get multiple paths, some may fail
-		paths := []string{"valid1", "invalid", "valid2"}
-
-		successCount := 0
-		for _, path := range paths {
-			value := GetString(testData, path, "")
-			if value != "" {
-				successCount++
-			}
-		}
-
-		// Should have succeeded for valid paths
-		helper.AssertTrue(successCount >= 2)
-	})
-}
+// The former TestErrorRecovery was removed in the FIX-001 consolidation: it
+// asserted an always-true property (sequential independent GetString calls);
+// the default-on-missing contract it relied on is pinned by
+// TestTypedGetters_DefaultContract (coverage_test.go).
 
 // TestErrorScenarios tests various error scenarios
 func TestErrorScenarios(t *testing.T) {
@@ -1093,57 +1021,10 @@ func TestErrorScenarios(t *testing.T) {
 	})
 }
 
-// TestGetStatsWithResourceManager tests processor GetStats functionality with resource manager
-func TestGetStatsWithResourceManager(t *testing.T) {
-	p, _ := New()
-	defer p.Close()
-
-	stats := p.GetStats()
-
-	// Verify stats are accessible
-	if stats.IsClosed {
-		t.Error("Processor should not be closed")
-	}
-
-	// Perform operations and verify stats update
-	jsonStr := `{"test":"data"}`
-	_, _ = p.Get(jsonStr, "test")
-
-	stats2 := p.GetStats()
-	if stats2.OperationCount == 0 {
-		t.Error("Expected operation count to increase")
-	}
-}
-
-// TestHealthCheckSystem tests health check functionality
-func TestHealthCheckSystem(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("BasicHealthCheck", func(t *testing.T) {
-		processor, _ := New()
-		defer processor.Close()
-
-		health := processor.GetHealthStatus()
-		helper.AssertNotNil(health)
-		// Health status should be available
-		helper.AssertNotNil(health.Checks)
-	})
-
-	t.Run("HealthCheckWithLoad", func(t *testing.T) {
-		processor, _ := New()
-		defer processor.Close()
-
-		testData := `{"test": "value"}`
-		for i := 0; i < 100; i++ {
-			processor.Get(testData, "test")
-		}
-
-		health := processor.GetHealthStatus()
-		helper.AssertNotNil(health)
-		// Health status should still be available after load
-		helper.AssertNotNil(health.Checks)
-	})
-}
+// TestGetStatsWithResourceManager and TestHealthCheckSystem were folded into
+// TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in
+// the FIX-001 consolidation; the cannot-fail HealthCheckWithLoad subtest was
+// dropped.
 
 // TestInvalidUnmarshalError tests the InvalidUnmarshalError type
 func TestInvalidUnmarshalError(t *testing.T) {
@@ -1169,7 +1050,7 @@ func TestInvalidUnmarshalError(t *testing.T) {
 	}
 }
 
-// TestIteratorAdvancedFeatures tests advanced iterator functionality
+// TestMarshalerError pins the MarshalerError message and Unwrap chain.
 func TestMarshalerError(t *testing.T) {
 	type TestType struct{}
 	testType := reflect.TypeOf(TestType{})
@@ -1204,26 +1085,75 @@ func TestMarshalerError(t *testing.T) {
 	}
 }
 
-// TestOperation_String tests operation.String method
-func TestOperation_String(t *testing.T) {
-	tests := []struct {
-		op       operation
-		expected string
-	}{
-		{opGet, "get"},
-		{opSet, "set"},
-		{opDelete, "delete"},
-		{operation(3), "unknown"},
-		{operation(999), "unknown"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			if got := tt.op.String(); got != tt.expected {
-				t.Errorf("operation.String() = %v, want %v", got, tt.expected)
+// TestStringers_Table covers every small Stringer in one table. FIX-001
+// consolidation of TestOperation_String (types_test.go),
+// TestDelim_TypeMethods (core_test.go), TestPatternLevel (coverage_test.go),
+// and TestMergeMode_String (production_readiness_test.go).
+func TestStringers_Table(t *testing.T) {
+	t.Run("operation", func(t *testing.T) {
+		cases := []struct {
+			op   operation
+			want string
+		}{
+			{opGet, "get"},
+			{opSet, "set"},
+			{opDelete, "delete"},
+			{operation(3), "unknown"},
+			{operation(999), "unknown"},
+		}
+		for _, c := range cases {
+			if got := c.op.String(); got != c.want {
+				t.Errorf("operation(%d).String() = %q, want %q", c.op, got, c.want)
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("delim", func(t *testing.T) {
+		for delim, want := range map[Delim]string{
+			Delim('['): "[",
+			Delim(']'): "]",
+			Delim('{'): "{",
+			Delim('}'): "}",
+		} {
+			if got := delim.String(); got != want {
+				t.Errorf("Delim(%q).String() = %q, want %q", rune(delim), got, want)
+			}
+		}
+	})
+
+	t.Run("patternLevel", func(t *testing.T) {
+		cases := []struct {
+			level PatternLevel
+			want  string
+		}{
+			{PatternLevelCritical, "critical"},
+			{PatternLevelWarning, "warning"},
+			{PatternLevelInfo, "info"},
+			{PatternLevel(99), "unknown"},
+		}
+		for _, c := range cases {
+			if got := c.level.String(); got != c.want {
+				t.Errorf("PatternLevel(%d).String() = %q, want %q", c.level, got, c.want)
+			}
+		}
+	})
+
+	t.Run("mergeMode", func(t *testing.T) {
+		cases := []struct {
+			mode MergeMode
+			want string
+		}{
+			{MergeUnion, "union"},
+			{MergeIntersection, "intersection"},
+			{MergeDifference, "difference"},
+			{MergeMode(99), "unknown(99)"},
+		}
+		for _, c := range cases {
+			if got := c.mode.String(); got != c.want {
+				t.Errorf("MergeMode(%d).String() = %q, want %q", c.mode, got, c.want)
+			}
+		}
+	})
 }
 
 // TestProcessorConcurrencyComprehensive consolidates processor and concurrency tests
@@ -1264,6 +1194,8 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 		t.Run("Stats", func(t *testing.T) {
 			_, _ = processor.Get(testData, "user.name")
 			stats := processor.GetStats()
+			// IsClosed check folded from TestGetStatsWithResourceManager.
+			helper.AssertFalse(stats.IsClosed)
 			helper.AssertTrue(stats.OperationCount > 0)
 		})
 
@@ -1274,11 +1206,21 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 		})
 
 		t.Run("Cacheoperations", func(t *testing.T) {
-			_, _ = processor.Get(testData, "user.name")
+			got, err := processor.Get(testData, "user.name")
+			if err != nil || got != "John" {
+				t.Errorf("Get = (%v, %v), want (John, nil)", got, err)
+			}
 			processor.ClearCache()
+			// After clearing, the value must still resolve from a fresh parse.
+			got, err = processor.Get(testData, "user.name")
+			if err != nil || got != "John" {
+				t.Errorf("Get after ClearCache = (%v, %v), want (John, nil)", got, err)
+			}
 
 			samplePaths := []string{"user.name", "active"}
-			_, _ = processor.WarmupCache(testData, samplePaths)
+			if _, err := processor.WarmupCache(testData, samplePaths); err != nil {
+				t.Errorf("WarmupCache error: %v", err)
+			}
 		})
 
 		t.Run("Lifecycle", func(t *testing.T) {
@@ -1612,12 +1554,19 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 			testData := `{"value": "test"}`
 
-			proc.Get(testData, "value")
+			first, err := proc.Get(testData, "value")
+			if err != nil || first != "test" {
+				t.Fatalf("Get before TTL expiry = (%v, %v), want (test, nil)", first, err)
+			}
 
 			time.Sleep(150 * time.Millisecond)
 
-			_, err := proc.Get(testData, "value")
-			helper.AssertNoError(err)
+			// The expired entry must be re-parsed, not served stale: the value
+			// still resolves and stays correct after the TTL window.
+			second, err := proc.Get(testData, "value")
+			if err != nil || second != "test" {
+				t.Errorf("Get after TTL expiry = (%v, %v), want (test, nil)", second, err)
+			}
 		})
 	})
 
@@ -1830,12 +1779,19 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 func TestResourceManager(t *testing.T) {
 	helper := newTestHelper(t)
 
-	t.Run("StringBuilderPool", func(t *testing.T) {
+	t.Run("ResourcePools", func(t *testing.T) {
 		processor, _ := New()
 		defer processor.Close()
 
-		success := testProcessorResourcePools(processor)
-		helper.AssertTrue(success, "Resource pools should be functional")
+		// Inlined from testProcessorResourcePools (removed from
+		// test_helpers_test.go): get/put round-trip on the processor
+		// path-segment pool.
+		segments := processor.getPathSegments()
+		if segments == nil {
+			t.Errorf("Resource pools should be functional: getPathSegments returned nil")
+		} else {
+			processor.putPathSegments(segments)
+		}
 	})
 
 	t.Run("MemoryEfficiency", func(t *testing.T) {
@@ -1906,365 +1862,129 @@ func TestSyntaxError(t *testing.T) {
 	}
 }
 
-// TestTypeConversionBoundaryConditions tests edge cases in type conversion
-func TestTypeConversionBoundaryConditions(t *testing.T) {
-	t.Run("max int64", func(t *testing.T) {
-		result, ok := convertToInt64(int64(math.MaxInt64))
-		if !ok || result != math.MaxInt64 {
-			t.Errorf("Failed to convert max int64")
-		}
-	})
+// TestAccessResultConversions consolidates the five former per-method tests
+// (TestAccessResult_AsBool, TestAccessResult_AsFloat64, TestAccessResult_AsInt,
+// TestAccessResult_AsString, TestAccessResult_AsStringConverted) into one
+// table with a converter column.
+//
+// Note the deliberate strictness split this table pins: AccessResult.AsInt and
+// AsFloat64 reject bool while the package-level convertToInt/convertToFloat64
+// accept it (see TestConvertToInt / TestConvertToFloat64); both behaviors are
+// intentional and covered explicitly below and in those tests.
+func TestAccessResultConversions(t *testing.T) {
+	// Converter adapters give every row the same (any, error) shape.
+	convAsBool := func(r AccessResult) (any, error) { v, err := r.AsBool(); return v, err }
+	convAsFloat64 := func(r AccessResult) (any, error) { v, err := r.AsFloat64(); return v, err }
+	convAsInt := func(r AccessResult) (any, error) { v, err := r.AsInt(); return v, err }
+	convAsString := func(r AccessResult) (any, error) { v, err := r.AsString(); return v, err }
+	convAsStringConverted := func(r AccessResult) (any, error) { v, err := r.AsStringConverted(); return v, err }
 
-	t.Run("min int64", func(t *testing.T) {
-		result, ok := convertToInt64(int64(math.MinInt64))
-		if !ok || result != math.MinInt64 {
-			t.Errorf("Failed to convert min int64")
-		}
-	})
-
-	t.Run("max uint64", func(t *testing.T) {
-		result, ok := convertToUint64(uint64(math.MaxUint64))
-		if !ok || result != math.MaxUint64 {
-			t.Errorf("Failed to convert max uint64")
-		}
-	})
-
-	t.Run("max float64", func(t *testing.T) {
-		result, ok := convertToFloat64(math.MaxFloat64)
-		if !ok || result != math.MaxFloat64 {
-			t.Errorf("Failed to convert max float64")
-		}
-	})
-
-	t.Run("infinity float64", func(t *testing.T) {
-		result, ok := convertToFloat64(math.Inf(1))
-		if !ok || result != math.Inf(1) {
-			t.Errorf("Failed to convert infinity")
-		}
-	})
-
-	t.Run("NaN float64", func(t *testing.T) {
-		result, ok := convertToFloat64(math.NaN())
-		if !ok || !math.IsNaN(result) {
-			t.Errorf("Failed to convert NaN")
-		}
-	})
-}
-
-// TestAccessResult_AsBool tests AsBool method
-func TestAccessResult_AsBool(t *testing.T) {
 	tests := []struct {
 		name        string
+		convert     func(AccessResult) (any, error)
 		value       any
 		exists      bool
-		expected    bool
+		expected    any
 		expectError bool
 	}{
-		{"bool true", true, true, true, false},
-		{"bool false", false, true, false, false},
-		{"string true", "true", true, true, false},
-		{"string false", "false", true, false, false},
-		{"string 1", "1", true, true, false},
-		{"string 0", "0", true, false, false},
-		{"not exists", nil, false, false, true},
-		{"int invalid", 1, true, false, true},
-		{"string invalid", "maybe", true, false, true},
+		// AsBool: only bool and ParseBool-able strings are accepted.
+		{"AsBool bool true", convAsBool, true, true, true, false},
+		{"AsBool bool false", convAsBool, false, true, false, false},
+		{"AsBool string true", convAsBool, "true", true, true, false},
+		{"AsBool string false", convAsBool, "false", true, false, false},
+		{"AsBool string 1", convAsBool, "1", true, true, false},
+		{"AsBool string 0", convAsBool, "0", true, false, false},
+		{"AsBool not exists", convAsBool, nil, false, false, true},
+		{"AsBool int rejected", convAsBool, 1, true, false, true},
+		{"AsBool string invalid", convAsBool, "maybe", true, false, true},
+
+		// AsFloat64: numeric-like inputs convert; bool is rejected
+		// (stricter than convertToFloat64, which accepts bool).
+		{"AsFloat64 float64 value", convAsFloat64, 3.14159, true, 3.14159, false},
+		{"AsFloat64 float32 value", convAsFloat64, float32(2.5), true, 2.5, false},
+		{"AsFloat64 int value", convAsFloat64, 42, true, 42.0, false},
+		{"AsFloat64 int64 value", convAsFloat64, int64(1234567890), true, 1234567890.0, false},
+		{"AsFloat64 uint64 value", convAsFloat64, uint64(1234567890), true, 1234567890.0, false},
+		{"AsFloat64 string number", convAsFloat64, "3.14", true, 3.14, false},
+		{"AsFloat64 not exists", convAsFloat64, nil, false, 0, true},
+		{"AsFloat64 string invalid", convAsFloat64, "abc", true, 0, true},
+		{"AsFloat64 bool rejected", convAsFloat64, true, true, 0, true},
+
+		// AsInt: numeric-like inputs convert; bool is rejected
+		// (stricter than convertToInt, which maps bool to 0/1 — see the
+		// "from bool" rows in TestConvertToInt).
+		{"AsInt int value", convAsInt, 42, true, 42, false},
+		{"AsInt int8 value", convAsInt, int8(127), true, 127, false},
+		{"AsInt int16 value", convAsInt, int16(1000), true, 1000, false},
+		{"AsInt int32 value", convAsInt, int32(50000), true, 50000, false},
+		{"AsInt int64 value", convAsInt, int64(100000), true, 100000, false},
+		{"AsInt uint value", convAsInt, uint(100), true, 100, false},
+		{"AsInt uint8 value", convAsInt, uint8(255), true, 255, false},
+		{"AsInt uint16 value", convAsInt, uint16(1000), true, 1000, false},
+		{"AsInt uint32 value", convAsInt, uint32(100000), true, 100000, false},
+		{"AsInt float32 exact", convAsInt, float32(42.0), true, 42, false},
+		{"AsInt float64 exact", convAsInt, float64(100.0), true, 100, false},
+		{"AsInt string number", convAsInt, "123", true, 123, false},
+		{"AsInt not exists", convAsInt, nil, false, 0, true},
+		{"AsInt float non-integer", convAsInt, 42.5, true, 0, true},
+		{"AsInt string invalid", convAsInt, "abc", true, 0, true},
+		{"AsInt bool rejected", convAsInt, true, true, 0, true},
+
+		// AsString: strict — non-string inputs are an error
+		// (contrast AsStringConverted, which formats any value).
+		{"AsString valid string", convAsString, "hello", true, "hello", false},
+		{"AsString not exists", convAsString, nil, false, "", true},
+		{"AsString non-string rejected", convAsString, 123, true, "", true},
+
+		// AsStringConverted: non-string inputs are formatted via fmt.
+		{"AsStringConverted valid string", convAsStringConverted, "hello", true, "hello", false},
+		{"AsStringConverted int converts", convAsStringConverted, 123, true, "123", false},
+		{"AsStringConverted not exists", convAsStringConverted, nil, false, "", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := AccessResult{Value: tt.value, Exists: tt.exists}
-			got, err := result.AsBool()
+			got, err := tt.convert(AccessResult{Value: tt.value, Exists: tt.exists})
 			if tt.expectError {
 				if err == nil {
-					t.Errorf("AsBool() should return error for %v", tt.value)
+					t.Errorf("%s(%v) should return an error, got (%v, nil)", tt.name, tt.value, got)
 				}
-			} else {
-				if err != nil {
-					t.Errorf("AsBool() unexpected error: %v", err)
-				}
-				if got != tt.expected {
-					t.Errorf("AsBool() = %v, want %v", got, tt.expected)
-				}
+				return
+			}
+			if err != nil {
+				t.Errorf("%s(%v) unexpected error: %v", tt.name, tt.value, err)
+				return
+			}
+			if got != tt.expected {
+				t.Errorf("%s(%v) = %v, want %v", tt.name, tt.value, got, tt.expected)
 			}
 		})
 	}
 }
 
-// TestAccessResult_AsFloat64 tests AsFloat64 method
-func TestAccessResult_AsFloat64(t *testing.T) {
-	tests := []struct {
-		name        string
-		value       any
-		exists      bool
-		expected    float64
-		expectError bool
-	}{
-		{"float64 value", 3.14159, true, 3.14159, false},
-		{"float32 value", float32(2.5), true, 2.5, false},
-		{"int value", 42, true, 42.0, false},
-		{"int64 value", int64(1234567890), true, 1234567890.0, false},
-		{"uint64 value", uint64(1234567890), true, 1234567890.0, false},
-		{"string number", "3.14", true, 3.14, false},
-		{"not exists", nil, false, 0, true},
-		{"string invalid", "abc", true, 0, true},
-		{"bool invalid", true, true, 0, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := AccessResult{Value: tt.value, Exists: tt.exists}
-			got, err := result.AsFloat64()
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("AsFloat64() should return error for %v", tt.value)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("AsFloat64() unexpected error: %v", err)
-				}
-				if got != tt.expected {
-					t.Errorf("AsFloat64() = %v, want %v", got, tt.expected)
-				}
-			}
-		})
-	}
-}
-
-// TestAccessResult_AsInt tests AsInt method
-func TestAccessResult_AsInt(t *testing.T) {
-	tests := []struct {
-		name        string
-		value       any
-		exists      bool
-		expected    int
-		expectError bool
-	}{
-		{"int value", 42, true, 42, false},
-		{"int8 value", int8(127), true, 127, false},
-		{"int16 value", int16(1000), true, 1000, false},
-		{"int32 value", int32(50000), true, 50000, false},
-		{"int64 value", int64(100000), true, 100000, false},
-		{"uint value", uint(100), true, 100, false},
-		{"uint8 value", uint8(255), true, 255, false},
-		{"uint16 value", uint16(1000), true, 1000, false},
-		{"uint32 value", uint32(100000), true, 100000, false},
-		{"float32 exact", float32(42.0), true, 42, false},
-		{"float64 exact", float64(100.0), true, 100, false},
-		{"string number", "123", true, 123, false},
-		{"not exists", nil, false, 0, true},
-		{"float non-integer", 42.5, true, 0, true},
-		{"string invalid", "abc", true, 0, true},
-		{"bool invalid", true, true, 0, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := AccessResult{Value: tt.value, Exists: tt.exists}
-			got, err := result.AsInt()
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("AsInt() should return error for %v", tt.value)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("AsInt() unexpected error: %v", err)
-				}
-				if got != tt.expected {
-					t.Errorf("AsInt() = %v, want %v", got, tt.expected)
-				}
-			}
-		})
-	}
-}
-
-// TestAccessResult_AsString tests AsString method
-func TestAccessResult_AsString(t *testing.T) {
-	t.Run("valid string", func(t *testing.T) {
-		result := AccessResult{Value: "hello", Exists: true}
-		got, err := result.AsString()
-		if err != nil {
-			t.Errorf("AsString() unexpected error: %v", err)
-		}
-		if got != "hello" {
-			t.Errorf("AsString() = %v, want hello", got)
-		}
-	})
-
-	t.Run("not exists returns error", func(t *testing.T) {
-		result := AccessResult{Value: nil, Exists: false}
-		_, err := result.AsString()
-		if err == nil {
-			t.Error("AsString() should return error when not exists")
-		}
-	})
-
-	t.Run("type mismatch returns error", func(t *testing.T) {
-		result := AccessResult{Value: 123, Exists: true}
-		_, err := result.AsString()
-		if err == nil {
-			t.Error("AsString() should return error for non-string type")
-		}
-	})
-}
-
-// TestAccessResult_AsStringConverted tests AsStringConverted method
-func TestAccessResult_AsStringConverted(t *testing.T) {
-	t.Run("valid string", func(t *testing.T) {
-		result := AccessResult{Value: "hello", Exists: true}
-		got, err := result.AsStringConverted()
-		if err != nil {
-			t.Errorf("AsStringConverted() unexpected error: %v", err)
-		}
-		if got != "hello" {
-			t.Errorf("AsStringConverted() = %v, want hello", got)
-		}
-	})
-
-	t.Run("int converts to string", func(t *testing.T) {
-		result := AccessResult{Value: 123, Exists: true}
-		got, err := result.AsStringConverted()
-		if err != nil {
-			t.Errorf("AsStringConverted() unexpected error: %v", err)
-		}
-		if got != "123" {
-			t.Errorf("AsStringConverted() = %v, want 123", got)
-		}
-	})
-
-	t.Run("not exists returns error", func(t *testing.T) {
-		result := AccessResult{Value: nil, Exists: false}
-		_, err := result.AsStringConverted()
-		if err == nil {
-			t.Error("AsStringConverted() should return error when not exists")
-		}
-	})
-}
-
-// TestResult_Ok tests the Ok method
-func TestResult_Ok(t *testing.T) {
-	tests := []struct {
-		name     string
-		result   Result[string]
-		expected bool
-	}{
-		{
-			name:     "valid result",
-			result:   Result[string]{Value: "hello", Exists: true, Error: nil},
-			expected: true,
-		},
-		{
-			name:     "result with error",
-			result:   Result[string]{Value: "", Exists: true, Error: fmt.Errorf("error")},
-			expected: false,
-		},
-		{
-			name:     "result not exists",
-			result:   Result[string]{Value: "", Exists: false, Error: nil},
-			expected: false,
-		},
-		{
-			name:     "result with error and not exists",
-			result:   Result[string]{Value: "", Exists: false, Error: fmt.Errorf("error")},
-			expected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.result.Ok(); got != tt.expected {
-				t.Errorf("Result.Ok() = %v, want %v", got, tt.expected)
-			}
-		})
-	}
-}
-
-// TestResult_Unwrap tests the Unwrap method
-func TestResult_Unwrap(t *testing.T) {
-	t.Run("valid result returns value", func(t *testing.T) {
-		result := Result[int]{Value: 42, Exists: true, Error: nil}
-		if got := result.Unwrap(); got != 42 {
-			t.Errorf("Result.Unwrap() = %v, want 42", got)
-		}
-	})
-
-	t.Run("result with error returns zero", func(t *testing.T) {
-		result := Result[int]{Value: 42, Exists: true, Error: fmt.Errorf("error")}
-		if got := result.Unwrap(); got != 0 {
-			t.Errorf("Result.Unwrap() with error = %v, want 0", got)
-		}
-	})
-}
-
-// TestResult_UnwrapOr tests the UnwrapOr method
-func TestResult_UnwrapOr(t *testing.T) {
-	tests := []struct {
-		name         string
-		result       Result[int]
-		defaultValue int
-		expected     int
-	}{
-		{
-			name:         "valid result returns value",
-			result:       Result[int]{Value: 42, Exists: true, Error: nil},
-			defaultValue: 0,
-			expected:     42,
-		},
-		{
-			name:         "result with error returns default",
-			result:       Result[int]{Value: 42, Exists: true, Error: fmt.Errorf("error")},
-			defaultValue: 100,
-			expected:     100,
-		},
-		{
-			name:         "result not exists returns default",
-			result:       Result[int]{Value: 42, Exists: false, Error: nil},
-			defaultValue: 200,
-			expected:     200,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.result.UnwrapOr(tt.defaultValue); got != tt.expected {
-				t.Errorf("Result.UnwrapOr() = %v, want %v", got, tt.expected)
-			}
-		})
-	}
-}
+// TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr were merged into
+// TestAccessResultOkUnwrapUnwrapOr (bottom of this file) in the FIX-001
+// consolidation: one scenario table drives both result twins, Result[T] and
+// AccessResult.
 
 // TestUnifiedResourceManager tests the internal pool functionality
 func TestUnifiedResourceManager(t *testing.T) {
-	t.Run("StringBuilderPool", func(t *testing.T) {
-		sb1 := internal.GetStringBuilder()
-		if sb1 == nil {
-			t.Fatal("GetStringBuilder returned nil")
-		}
-
-		sb1.WriteString("test data")
-		if sb1.String() != "test data" {
-			t.Errorf("StringBuilder write failed, got: %s", sb1.String())
-		}
-
-		internal.PutStringBuilder(sb1)
-
-		sb2 := internal.GetStringBuilder()
-		if sb2 == nil {
-			t.Fatal("GetStringBuilder returned nil on second call")
-		}
-		sb2.Reset()
-		internal.PutStringBuilder(sb2)
-	})
-
+	// Merged from the former PathSegmentPoolReuse + PathSegmentPool subtests:
+	// identical get/put/get/put sequence, plus the capacity assertion.
 	t.Run("PathSegmentPool", func(t *testing.T) {
-		seg1 := *internal.GetPathSegmentSlice(8)
-		if cap(seg1) == 0 {
+		seg1 := internal.GetPathSegmentSlice(8)
+		if seg1 == nil {
+			t.Fatal("GetPathSegmentSlice returned nil")
+		}
+		if cap(*seg1) == 0 {
 			t.Error("PathSegment should have capacity")
 		}
-
-		internal.PutPathSegmentSlice(&seg1)
+		internal.PutPathSegmentSlice(seg1)
 
 		seg2 := internal.GetPathSegmentSlice(8)
+		if seg2 == nil {
+			t.Fatal("GetPathSegmentSlice returned nil on second call")
+		}
 		internal.PutPathSegmentSlice(seg2)
 	})
 
@@ -2285,9 +2005,9 @@ func TestUnifiedResourceManager(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < opsPerGoroutine; j++ {
-					sb := internal.GetStringBuilder()
-					sb.WriteString("concurrent test")
-					internal.PutStringBuilder(sb)
+					seg := internal.GetPathSegmentSlice(8)
+					*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "y"})
+					internal.PutPathSegmentSlice(seg)
 				}
 			}()
 		}
@@ -2317,19 +2037,20 @@ func TestUnifiedResourceManager(t *testing.T) {
 	})
 
 	t.Run("SizeLimits", func(t *testing.T) {
-		// Test oversized builder is handled without panic
-		oversizedSb := &strings.Builder{}
-		oversizedSb.Grow(100000)
-		internal.PutStringBuilder(oversizedSb)
+		// Oversized slices are handled without panic (cap > 32 is simply not pooled)
+		oversized := make([]internal.PathSegment, 64)
+		internal.PutPathSegmentSlice(&oversized)
 
-		undersizedSb := &strings.Builder{}
-		undersizedSb.Grow(10)
-		internal.PutStringBuilder(undersizedSb)
+		normal := make([]internal.PathSegment, 0, 8)
+		internal.PutPathSegmentSlice(&normal)
 	})
 
 }
 
-// TestUnifiedTypeConversion tests generic type conversion
+// TestUnifiedTypeConversion tests generic type conversion. The former
+// TestUnifiedTypeConversion_Boundary was merged here in the FIX-001
+// consolidation (nil/direct-assertion/failure rows were duplicates; the array
+// unwrap and pointer-target rows are unique and kept).
 func TestUnifiedTypeConversion(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -2391,6 +2112,14 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			expected:      0,
 			shouldSucceed: false,
 		},
+		// Folded from TestUnifiedTypeConversion_Boundary: a
+		// single-element array is unwrapped to its value.
+		{
+			name:          "single element array unwrap",
+			input:         []any{42},
+			expected:      42,
+			shouldSucceed: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2439,6 +2168,18 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			}
 		})
 	}
+
+	// Folded from TestUnifiedTypeConversion_Boundary: target type *int
+	// (Pointer kind) exercises the pointer branch. Whether the conversion
+	// reports ok is implementation-defined; a non-nil result must hold 42.
+	t.Run("pointer_target", func(t *testing.T) {
+		got, ok := unifiedTypeConversion[*int](42)
+		if ok {
+			if got == nil || *got != 42 {
+				t.Errorf("pointer conversion got %v, want *42", got)
+			}
+		}
+	})
 }
 
 // TestUnmarshalTypeError tests the UnmarshalTypeError type
@@ -2664,6 +2405,9 @@ func TestSafeError(t *testing.T) {
 		want  string
 	}{
 		{"nil returns empty", nil, ""},
+		// Rows folded in from security_test.go TestPanicProtectionSafeErrorNilErr.
+		{"JsonsError with nil Err falls back to Message", &JsonsError{Op: "test", Message: "something went wrong"}, "something went wrong"},
+		{"JsonsError with nil Err and empty Message is not empty", &JsonsError{Op: "test"}, "!empty"},
 		{"JsonsError returns sentinel message", &JsonsError{Op: "get", Path: "users.admin.password", Message: "not found", Err: ErrPathNotFound}, "path not found"},
 		{"plain error returns full message", errors.New("something went wrong"), "something went wrong"},
 		{"security error strips context", newSecurityError("parse", "dangerous input"), "security violation detected"},
@@ -2672,6 +2416,12 @@ func TestSafeError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := SafeError(tt.input)
+			if tt.want == "!empty" {
+				if got == "" {
+					t.Errorf("SafeError() = %q, want non-empty", got)
+				}
+				return
+			}
 			if got != tt.want {
 				t.Errorf("SafeError() = %q, want %q", got, tt.want)
 			}
@@ -2754,15 +2504,22 @@ func TestIsEmptyOrZero_Boundary(t *testing.T) {
 	}
 }
 
-// TestConvertToInt64_EdgeCases exercises convertToInt64 (helpers.go).
-func TestConvertToInt64_EdgeCases(t *testing.T) {
+// TestConvertToInt64 is the int64 conversion test (convertToInt64,
+// helpers.go). It merges the former TestConvertToInt64, its _EdgeCases
+// variant, and the int64 boundary rows of TestTypeConversionBoundaryConditions.
+func TestConvertToInt64(t *testing.T) {
 	tests := []struct {
 		name   string
 		v      any
 		want   int64
 		wantOk bool
 	}{
+		{"int", 42, 42, true},
 		{"int64", int64(42), 42, true},
+		{"int64_max", int64(math.MaxInt64), math.MaxInt64, true},
+		{"int64_min", int64(math.MinInt64), math.MinInt64, true},
+		{"uint64_in_range", uint64(math.MaxInt64), math.MaxInt64, true},
+		{"uint64_out_of_range", uint64(math.MaxUint64), 0, false},
 		{"float64_whole", float64(42.0), 42, true},
 		{"float64_fractional", float64(3.14), 0, false},
 		{"float32_whole", float32(42.0), 42, true},
@@ -2891,40 +2648,279 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 	})
 }
 
-// TestUnifiedTypeConversion_Boundary exercises unifiedTypeConversion (helpers.go).
-func TestUnifiedTypeConversion_Boundary(t *testing.T) {
-	t.Run("nil_value", func(t *testing.T) {
-		got, ok := unifiedTypeConversion[string](nil)
-		if !ok || got != "" {
-			t.Errorf("nil conversion got (%q, %v), want (\"\", true)", got, ok)
+// ============================================================================
+// AccessResult Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// AccessResult.Ok / Unwrap / UnwrapOr (types.go)
+// -----------------------------------------------------------------------------
+
+// TestAccessResultOkUnwrapUnwrapOr covers the Ok/Unwrap/UnwrapOr accessors of
+// both result twins — Result[T] (types.go) and AccessResult — through one
+// scenario table, plus their interaction with a real SafeGet result. It
+// absorbed the former TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr
+// in the FIX-001 consolidation. The twins differ in exactly one place:
+// Result.Ok additionally requires Error == nil.
+func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
+	scenarios := []struct {
+		name               string
+		exists             bool
+		withError          bool
+		unwrapDefault      int
+		wantOkResult       bool
+		wantOkAccess       bool
+		wantResultUnwrap   int
+		wantAccessUnwrap   any
+		wantResultUnwrapOr int
+		wantAccessUnwrapOr any
+	}{
+		{
+			name:               "valid result",
+			exists:             true,
+			unwrapDefault:      0,
+			wantOkResult:       true,
+			wantOkAccess:       true,
+			wantResultUnwrap:   42,
+			wantAccessUnwrap:   42,
+			wantResultUnwrapOr: 42,
+			wantAccessUnwrapOr: 42,
+		},
+		{
+			name:               "result with error",
+			exists:             true,
+			withError:          true,
+			unwrapDefault:      100,
+			wantOkResult:       false,
+			wantOkAccess:       true,
+			wantResultUnwrap:   0,
+			wantAccessUnwrap:   42,
+			wantResultUnwrapOr: 100,
+			wantAccessUnwrapOr: 42,
+		},
+		{
+			name:               "result not exists",
+			exists:             false,
+			unwrapDefault:      200,
+			wantOkResult:       false,
+			wantOkAccess:       false,
+			wantResultUnwrap:   0,
+			wantAccessUnwrap:   nil,
+			wantResultUnwrapOr: 200,
+			wantAccessUnwrapOr: 200,
+		},
+		{
+			name:               "result with error and not exists",
+			exists:             false,
+			withError:          true,
+			unwrapDefault:      100,
+			wantOkResult:       false,
+			wantOkAccess:       false,
+			wantResultUnwrap:   0,
+			wantAccessUnwrap:   nil,
+			wantResultUnwrapOr: 100,
+			wantAccessUnwrapOr: 100,
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			var forcedErr error
+			if sc.withError {
+				forcedErr = fmt.Errorf("error")
+			}
+			res := Result[int]{Value: 42, Exists: sc.exists, Error: forcedErr}
+			if got := res.Ok(); got != sc.wantOkResult {
+				t.Errorf("Result.Ok() = %v, want %v", got, sc.wantOkResult)
+			}
+			if got := res.Unwrap(); got != sc.wantResultUnwrap {
+				t.Errorf("Result.Unwrap() = %v, want %v", got, sc.wantResultUnwrap)
+			}
+			if got := res.UnwrapOr(sc.unwrapDefault); got != sc.wantResultUnwrapOr {
+				t.Errorf("Result.UnwrapOr(%d) = %v, want %v", sc.unwrapDefault, got, sc.wantResultUnwrapOr)
+			}
+
+			// AccessResult has no Error field; the error column affects only
+			// the Result[T] expectations above.
+			acc := AccessResult{Value: 42, Exists: sc.exists}
+			if got := acc.Ok(); got != sc.wantOkAccess {
+				t.Errorf("AccessResult.Ok() = %v, want %v", got, sc.wantOkAccess)
+			}
+			if got := acc.Unwrap(); got != sc.wantAccessUnwrap {
+				t.Errorf("AccessResult.Unwrap() = %v, want %v", got, sc.wantAccessUnwrap)
+			}
+			if got := acc.UnwrapOr(sc.unwrapDefault); got != sc.wantAccessUnwrapOr {
+				t.Errorf("AccessResult.UnwrapOr(%d) = %v, want %v", sc.unwrapDefault, got, sc.wantAccessUnwrapOr)
+			}
+		})
+	}
+
+	// Interaction with a real SafeGet result.
+	t.Run("SafeGetInteraction", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		hit := p.SafeGet(`{"a":1}`, "a")
+		if !hit.Ok() || hit.Unwrap() != float64(1) || hit.UnwrapOr(9) != float64(1) {
+			t.Errorf("hit: Ok=%v Unwrap=%v UnwrapOr=%v", hit.Ok(), hit.Unwrap(), hit.UnwrapOr(9))
+		}
+
+		miss := p.SafeGet(`{"a":1}`, "b")
+		if miss.Ok() || miss.Unwrap() != nil || miss.UnwrapOr(9) != 9 {
+			t.Errorf("miss: Ok=%v Unwrap=%v UnwrapOr=%v", miss.Ok(), miss.Unwrap(), miss.UnwrapOr(9))
+		}
+
+		// Zero-value AccessResult behaves as a miss.
+		var zero AccessResult
+		if zero.Ok() || zero.Unwrap() != nil || zero.UnwrapOr("d") != "d" {
+			t.Error("zero AccessResult must behave as a miss")
 		}
 	})
-	t.Run("direct_assertion", func(t *testing.T) {
-		got, ok := unifiedTypeConversion[int](42)
-		if !ok || got != 42 {
-			t.Errorf("direct assertion got (%d, %v), want (42, true)", got, ok)
+}
+
+// -----------------------------------------------------------------------------
+// sizeLimitedReader probe paths + streamMaxSize (iterator_stream.go)
+// -----------------------------------------------------------------------------
+
+// ============================================================================
+// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// deepCopySliceWithDepth (helpers.go)
+// -----------------------------------------------------------------------------
+
+// TestDeepCopySliceWithDepth covers isolation (mutating the copy leaves the
+// original untouched) and the depth-limit error branch.
+func TestDeepCopySliceWithDepth(t *testing.T) {
+	original := []any{
+		map[string]any{"k": "v"},
+		[]any{1.0, 2.0},
+		"scalar",
+	}
+	copied, err := deepCopySliceWithDepth(original, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied[0].(map[string]any)["k"] = "mutated"
+	copied[1].([]any)[0] = 99.0
+	if original[0].(map[string]any)["k"] != "v" || original[1].([]any)[0] != 1.0 {
+		t.Error("mutating the copy leaked into the original")
+	}
+
+	if _, err := deepCopySliceWithDepth(original, deepCopyMaxDepth+1); err == nil {
+		t.Error("depth beyond deepCopyMaxDepth: expected error")
+	}
+}
+
+// ============================================================================
+// deepCopy helper tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
+// ============================================================================
+
+// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the
+// marshal/unmarshal fallback, including its error branch.
+func TestDeepCopyValueWithDepth_Types(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"nil", nil},
+		{"json.Number", json.Number("1.5")},
+		{"Number alias", Number("2.5")},
+		{"map[string]string", map[string]string{"k": "v"}},
+		{"[]string", []string{"a"}},
+		{"[]int", []int{1}},
+		{"[]float64", []float64{1.5}},
+		{"[]bool", []bool{true}},
+		{"struct via fallback", struct{ X int }{7}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := deepCopyValueWithDepth(tt.value, 0)
+			if err != nil {
+				t.Fatalf("deepCopyValueWithDepth(%v): %v", tt.value, err)
+			}
+			if tt.value == nil && got != nil {
+				t.Errorf("nil should copy to nil, got %v", got)
+			}
+		})
+	}
+
+	// Unmarshalable values must surface the marshal error, not panic.
+	if _, err := deepCopyValueWithDepth(make(chan int), 0); err == nil {
+		t.Error("channel should fail to deep-copy via the marshal fallback")
+	}
+
+	// The depth limit must trigger instead of recursing to stack overflow.
+	deep := any(map[string]any{})
+	for range deepCopyMaxDepth + 5 {
+		deep = map[string]any{"child": deep}
+	}
+	if _, err := deepCopyValueWithDepth(deep, 0); err == nil {
+		t.Error("deeply nested value should exceed the copy depth limit")
+	} else if !strings.Contains(err.Error(), "depth limit") {
+		t.Errorf("unexpected depth error: %v", err)
+	}
+}
+
+// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the
+// JSON-specialized fast path and its fallback for non-JSON types.
+func TestDeepCopy_FastPathAndFallback(t *testing.T) {
+	fast := map[string]any{"list": []any{1, "two", false}, "nested": map[string]any{"x": 1.5}}
+	got, err := deepCopy(fast)
+	if err != nil {
+		t.Fatalf("deepCopy(fast): %v", err)
+	}
+	gotMap := got.(map[string]any)
+	gotMap["mutated"] = true
+	if _, exists := fast["mutated"]; exists {
+		t.Error("deepCopy result shares state with the source map")
+	}
+
+	slow, err := deepCopy(struct{ A []int }{A: []int{1, 2}})
+	if err != nil {
+		t.Fatalf("deepCopy(fallback): %v", err)
+	}
+	if b, err := json.Marshal(slow); err != nil || string(b) != `{"A":[1,2]}` {
+		t.Errorf("fallback copy marshaled to %s (err %v), want {\"A\":[1,2]}", b, err)
+	}
+}
+
+// TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow)
+// copies of arrays with nested containers. The copy flows through the
+// deepCopySubtree fast path (Get's cache isolation uses this). The
+// deepCopySliceWithDepth fallback branch is unreachable for []any — the fast
+// path succeeds first — see the GEN-001 dead-code finding in changes.log.
+func TestDeepCopySliceBranch(t *testing.T) {
+	original := []any{
+		1, "two", 3.5, true, nil,
+		[]any{4, map[string]any{"k": "v"}},
+		map[string]any{"nested": []any{5}},
+	}
+	copied, err := deepCopy(original)
+	if err != nil {
+		t.Fatalf("deepCopy error: %v", err)
+	}
+	arr, ok := copied.([]any)
+	if !ok {
+		t.Fatalf("deepCopy([]any) returned %T, want []any", copied)
+	}
+	if len(arr) != len(original) {
+		t.Errorf("copied length = %d, want %d", len(arr), len(original))
+	}
+
+	// Mutating the copy must not affect the original — deep, not shallow.
+	if inner, ok := arr[5].([]any); ok {
+		if m, ok := inner[1].(map[string]any); ok {
+			m["k"] = "mutated"
 		}
-	})
-	t.Run("single_element_array_unwrap", func(t *testing.T) {
-		got, ok := unifiedTypeConversion[int]([]any{42})
-		if !ok || got != 42 {
-			t.Errorf("array unwrap got (%d, %v), want (42, true)", got, ok)
-		}
-	})
-	t.Run("conversion_failure", func(t *testing.T) {
-		got, ok := unifiedTypeConversion[int]("not a number")
-		if ok || got != 0 {
-			t.Errorf("conversion failure got (%d, %v), want (0, false)", got, ok)
-		}
-	})
-	t.Run("pointer_target", func(t *testing.T) {
-		// Target type is *int (Pointer kind) -> exercises the pointer branch.
-		got, ok := unifiedTypeConversion[*int](42)
-		if ok {
-			if got == nil || *got != 42 {
-				t.Errorf("pointer conversion got %v, want *42", got)
+	}
+	if inner, ok := original[5].([]any); ok {
+		if m, ok := inner[1].(map[string]any); ok {
+			if m["k"] != "v" {
+				t.Errorf("deepCopy is not deep: mutating the copy changed the original (k=%q)", m["k"])
 			}
 		}
-		// If !ok, the pointer branch still executed and returned zero — acceptable.
-	})
+	}
 }

@@ -2,6 +2,7 @@ package internal
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -35,7 +36,7 @@ var errorSentinelsOnce sync.Once
 // Concurrent calls are serialized (only the first takes effect, via sync.Once),
 // but a concurrent READ of the sentinel vars racing the FIRST write is still a
 // data race — call it before concurrent use begins, as the root package does
-// from its init() (P-002 note).
+// from its init().
 func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 	errorSentinelsOnce.Do(func() {
 		if pathNotFound != nil {
@@ -58,8 +59,11 @@ func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 // CompiledPath represents a pre-parsed JSON path ready for fast operations
 type CompiledPath struct {
 	segments []PathSegment
-	hash     uint64
 	path     string // Original path for debugging
+	// released narrows double-Release to a no-op while the object has NOT been
+	// recycled. It is reset on checkout, so it cannot protect a stale owner
+	// across a recycle — see Release's doc for the exact single-call contract.
+	released bool
 }
 
 // compiledPathPool pools CompiledPath objects to reduce allocations
@@ -81,38 +85,61 @@ func CompilePath(path string) (*CompiledPath, error) {
 	return compilePathUnchecked(path)
 }
 
-// compilePathUnchecked is the shared implementation for CompilePath and CompilePathUnsafe.
+// compilePathUnchecked is CompilePath's shared implementation.
 func compilePathUnchecked(path string) (*CompiledPath, error) {
 	segments, err := ParsePath(path)
 	if err != nil {
 		return nil, err
 	}
+	return newCompiledPathFromSegments(path, segments), nil
+}
 
+// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled
+// CompiledPath WITHOUT consulting or populating the global cache.
+// Custom-path-parser processors compile locally — the cache is keyed by path
+// string and parses with the built-in parser, so a cache hit would silently
+// hand them standard-syntax segments. Release() still returns the object to
+// the shared pool (checkout resets every field).
+func NewCompiledPathFromSegments(path string, segments []PathSegment) (*CompiledPath, error) {
+	return newCompiledPathFromSegments(path, segments), nil
+}
+
+func newCompiledPathFromSegments(path string, segments []PathSegment) *CompiledPath {
 	cp := compiledPathPool.Get().(*CompiledPath)
 	cp.segments = cp.segments[:0]
-	cp.path = path
-
-	// Copy segments to avoid external modification
 	if cap(cp.segments) < len(segments) {
 		cp.segments = make([]PathSegment, len(segments))
 	} else {
 		cp.segments = cp.segments[:len(segments)]
 	}
 	copy(cp.segments, segments)
-
-	// Compute hash for caching
-	cp.hash = HashStringFNV1a(path)
-
-	return cp, nil
+	cp.path = path
+	cp.released = false
+	return cp
 }
 
-// Release returns the CompiledPath to the pool
-// Do not use the CompiledPath after calling Release
+// Release returns the CompiledPath to the pool.
+// Do not use the CompiledPath after calling Release.
+//
+// Call Release exactly once — the documented pattern is `defer cp.Release()`
+// OR a manual call, never both on the same ownership. The released guard
+// makes an immediate repeat call a no-op, but Release is NOT idempotent:
+// after the Put, a subsequent pool checkout can reset the guard, and a
+// STALE reference releasing then double-Puts — the same value ends up
+// handed to two owners. This is the standard sync.Pool rule ("after a call
+// to Put, the caller must not touch the value again") and cannot be fixed
+// from inside the pooled type.
 func (cp *CompiledPath) Release() {
+	if cp.released {
+		return
+	}
+	// Clear and mark released in BOTH branches, so a contract violation after
+	// Release hands back the same (empty, marked) object on the large-cap and
+	// pooled paths alike.
+	cp.released = true
+	cp.segments = cp.segments[:0]
+	cp.path = ""
 	if cap(cp.segments) <= 32 { // Don't pool very large segment slices
-		cp.segments = cp.segments[:0]
-		cp.path = ""
-		cp.hash = 0
 		compiledPathPool.Put(cp)
 	}
 }
@@ -148,21 +175,43 @@ func (cp *CompiledPath) IsEmpty() bool {
 // ============================================================================
 
 // Get retrieves a value from parsed JSON data using the compiled path
-func (cp *CompiledPath) Get(data any) (any, error) {
+func (cp *CompiledPath) Get(data any) (result any, err error) {
+	// SAFETY: public navigation entry (users hold *CompiledPath directly,
+	// not only via Processor.GetCompiled) — a panic in the recursive segment
+	// navigation surfaces as an error, never as a process crash.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("compiled path navigation panicked: %v", r)
+		}
+	}()
 	return cp.navigate(data)
 }
 
 // Exists checks if a value exists at the compiled path
-func (cp *CompiledPath) Exists(data any) bool {
+func (cp *CompiledPath) Exists(data any) (exists bool) {
+	// SAFETY: see Get.
+	defer func() {
+		if r := recover(); r != nil {
+			exists = false
+		}
+	}()
 	_, err := cp.navigate(data)
 	return err == nil
 }
 
 // navigate traverses the data structure using pre-parsed segments
 func (cp *CompiledPath) navigate(data any) (any, error) {
+	return navigateSegments(data, cp.segments)
+}
+
+// navigateSegments is navigate over an explicit segment slice; the
+// non-terminal wildcard distribution recurses on the tail this way.
+func navigateSegments(data any, segments []PathSegment) (any, error) {
 	current := data
 
-	for _, segment := range cp.segments {
+	for i := 0; i < len(segments); i++ {
+		segment := segments[i]
 		if current == nil {
 			return nil, NewPathError(segment.Key, "nil value in path", ErrPathNotFound)
 		}
@@ -181,6 +230,20 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 			}
 
 		case ArrayIndexSegment:
+			// Backward-compat fallback mirroring the recursive engine
+			// (recursive.go): a map holding a numeric-string key equal to
+			// the index resolves as a KEY lookup, so Get({"0":"x"}, "0")
+			// behaves identically through either engine. A map WITHOUT the
+			// numeric key keeps this engine's type-mismatch error (the
+			// recursive engine instead distributes the index over the map's
+			// values — a disclosed divergence).
+			if m, ok := current.(map[string]any); ok {
+				if val, exists := m[IntToStringFast(segment.Index)]; exists {
+					current = val
+					continue
+				}
+			}
+
 			arr, ok := current.([]any)
 			if !ok {
 				return nil, NewPathError("", "cannot access index on non-array", ErrTypeMismatch)
@@ -209,31 +272,67 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 			current = slice
 
 		case WildcardSegment:
-			// For wildcards, return all values as an array
+			// Collect element values in canonical order first.
+			var elems []any
 			switch v := current.(type) {
 			case []any:
-				current = v
+				elems = v
 			case map[string]any:
 				// Sorted key order: map iteration is randomized per call, so
-				// an unsorted copy made the wildcard result nondeterministic.
-				// Matches the Processor wildcard Get (recursive.go), which
-				// also returns values in ascending key order.
+				// an unsorted copy would make the wildcard result
+				// nondeterministic. Matches the Processor wildcard Get
+				// (recursive.go), which also returns values in ascending key
+				// order.
 				values := make([]any, 0, len(v))
 				for _, key := range slices.Sorted(maps.Keys(v)) {
 					values = append(values, v[key])
 				}
-				current = values
+				elems = values
 			default:
 				return nil, NewPathError("", "wildcard requires array or object", ErrTypeMismatch)
 			}
 
+			if i < len(segments)-1 {
+				// Non-terminal wildcard: distribute the remaining segments
+				// over each element like the recursive engine's Get
+				// (handleWildcardSegmentUnified). Two element rules mirror
+				// that engine: (1) non-container elements (nulls, scalars)
+				// keep a NIL SLOT when the tail starts with a property,
+				// slice, or wildcard segment — the recursive engine returns
+				// (nil, nil) there (its "positional correspondence"
+				// contract); (2) container elements whose tail navigation
+				// fails (missing key, bad index) are SKIPPED, and
+				// successful nils are KEPT (an explicit JSON null is a real
+				// value). Known divergence: an INDEX tail over a
+				// non-container skips here where the recursive engine's own
+				// distribution behavior is error-shaped.
+				tail := segments[i+1:]
+				nilSlotForScalar := tail[0].Type == PropertySegment ||
+					tail[0].Type == ArraySliceSegment || tail[0].Type == WildcardSegment
+				results := make([]any, 0, len(elems))
+				for _, el := range elems {
+					if nilSlotForScalar && !isNavigationContainer(el) {
+						results = append(results, nil)
+						continue
+					}
+					r, err := navigateSegments(el, tail)
+					if err != nil {
+						continue
+					}
+					results = append(results, r)
+				}
+				return results, nil
+			}
+			// Terminal wildcard: return all values as an array.
+			current = elems
+
 		default:
-			// D-002: Extract ({a,b}), Append ([+]), and other segment types
-			// previously fell through SILENTLY — the segment was skipped and
-			// GetCompiled returned the value from before it (e.g. the whole
-			// array for "items{name}"), a wrong result with no error. Reject
-			// explicitly instead; use the recursive engine (Get) for those
-			// segment types.
+			// Extract ({a,b}), Append ([+]), and other segment types beyond
+			// those handled above are not executable by the compiled-path
+			// engine: silently skipping the segment would return the value
+			// from before it (e.g. the whole array for "items{name}"), a
+			// wrong result with no error. Reject explicitly instead; use the
+			// recursive engine (Get) for those segment types.
 			return nil, NewPathError(segment.Key, "unsupported segment type for compiled path: "+segment.TypeString(), ErrInvalidPath)
 		}
 	}
@@ -241,91 +340,42 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 	return current, nil
 }
 
-// applySlice applies a slice segment to an array
+// isNavigationContainer reports whether v is a container the compiled-path
+// navigator can descend into (the two JSON-native container kinds).
+func isNavigationContainer(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	}
+	return false
+}
+
+// applySlice applies a slice segment to an array.
+//
+// Single implementation: delegates to PerformArraySlice (the canonical
+// Python-style slicer the recursive engine routes through) — the 20-shape
+// parity matrix in ad002_r7_review_test.go pins the equivalence this
+// delegation replaced. The step==0 error stays ahead of the delegation:
+// PerformArraySlice treats a zero step as an empty result, while compiled
+// paths reject it as a path-syntax error (matching parse-time validation).
 func applySlice(arr []any, segment *PathSegment) ([]any, error) {
-	n := len(arr)
-
-	start := 0
+	if segment.HasStep() && segment.Step == 0 {
+		return nil, NewPathError("", "slice step cannot be zero", ErrInvalidPath)
+	}
+	var start, end, step *int
 	if segment.HasStart() {
-		start = segment.Index
-		if start < 0 {
-			start = n + start
-		}
+		v := segment.Index // raw form; PerformArraySlice normalizes negatives
+		start = &v
 	}
-
-	end := n
 	if segment.HasEnd() {
-		end = segment.End
-		if end < 0 {
-			end = n + end
-		}
+		v := segment.End
+		end = &v
 	}
-
-	step := 1
 	if segment.HasStep() {
-		step = segment.Step
-		if step == 0 {
-			return nil, NewPathError("", "slice step cannot be zero", ErrInvalidPath)
-		}
+		v := segment.Step
+		step = &v
 	}
-
-	// Handle negative step: Python-style slicing semantics
-	// For step < 0, start should be >= end (iterating downward)
-	if step < 0 {
-		// Python semantics: when start/end are omitted for a negative step,
-		// default to n-1 and -1 (iterate from the end backward). The
-		// positive-step defaults (0, n) set above would otherwise make
-		// start(0) <= end(n) and silently yield an empty result for [::-1].
-		if !segment.HasStart() {
-			start = n - 1
-		}
-		if !segment.HasEnd() {
-			end = -1
-		}
-		// Clamp bounds
-		if start < 0 {
-			start = -1
-		}
-		if start >= n {
-			start = n - 1
-		}
-		if end < -1 {
-			end = -1
-		}
-		if end > n {
-			end = n
-		}
-		// Empty result if start <= end (nothing to iterate downward through)
-		if start <= end {
-			return []any{}, nil
-		}
-		// Build result with negative step
-		result := make([]any, 0, (start-end-1)/(-step)+1)
-		for i := start; i > end; i += step {
-			result = append(result, arr[i])
-		}
-		return result, nil
-	}
-
-	// Positive step: standard forward slicing
-	// Clamp bounds
-	if start < 0 {
-		start = 0
-	}
-	if end > n {
-		end = n
-	}
-	if start >= end {
-		return []any{}, nil
-	}
-
-	// Build result
-	result := make([]any, 0, (end-start+step-1)/step)
-	for i := start; i < end; i += step {
-		result = append(result, arr[i])
-	}
-
-	return result, nil
+	return PerformArraySlice(arr, start, end, step), nil
 }
 
 // NewPathError creates a new path error
@@ -373,7 +423,12 @@ func (e *CompiledPathError) Is(target error) bool {
 // CompiledPathCache caches compiled paths for reuse
 type CompiledPathCache struct {
 	paths map[string]*CompiledPath
-	order []string // insertion order for FIFO eviction
+	// order is a ring buffer of insertion order for FIFO eviction: head is
+	// the oldest entry's slot, entries occupy [head, head+count) mod max.
+	// Ring slots are O(1).
+	order []string
+	head  int
+	count int
 	mu    sync.RWMutex
 	max   int
 }
@@ -385,9 +440,15 @@ var globalCompiledPathCache = NewCompiledPathCache(1000)
 func NewCompiledPathCache(maxSize int) *CompiledPathCache {
 	return &CompiledPathCache{
 		paths: make(map[string]*CompiledPath, maxSize),
-		order: make([]string, 0, maxSize),
+		order: make([]string, max(maxSize, 0)),
 		max:   maxSize,
 	}
+}
+
+// orderTail returns the ring slot where the next insertion goes.
+// Caller must hold c.mu (write).
+func (c *CompiledPathCache) orderTail() int {
+	return (c.head + c.count) % c.max
 }
 
 // Get retrieves a compiled path from the cache, compiling it if not found.
@@ -430,19 +491,20 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 		return cp, nil
 	}
 
-	// Evict if at capacity using FIFO. The len(order) guard keeps a
-	// zero-capacity cache (NewCompiledPathCache(0)) from panicking on an
-	// empty slice index.
-	if len(c.paths) >= c.max && len(c.order) > 0 {
-		evictKey := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order = c.order[:len(c.order)-1]
+	// Evict if at capacity using FIFO. The max>0 guard above keeps the ring
+	// math safe for zero-capacity caches (no inserts ever land there).
+	// Ring slot advance keeps eviction O(1) (no slice shift).
+	if c.count >= c.max {
+		evictKey := c.order[c.head]
+		c.head = (c.head + 1) % c.max
+		c.count--
 		// Let GC handle evicted entry to prevent TOCTOU race
 		delete(c.paths, evictKey)
 	}
 
 	c.paths[path] = cp
-	c.order = append(c.order, path)
+	c.order[c.orderTail()] = path
+	c.count++
 
 	// Return an independent copy so the caller's Release() doesn't affect the cache
 	result := cloneCompiledPathLocked(cp)
@@ -461,7 +523,7 @@ func cloneCompiledPathLocked(src *CompiledPath) *CompiledPath {
 	dst := compiledPathPool.Get().(*CompiledPath)
 	dst.segments = dst.segments[:0]
 	dst.path = src.path
-	dst.hash = src.hash
+	dst.released = false // pooled objects come back with released=true (see Release)
 
 	if cap(dst.segments) < len(src.segments) {
 		dst.segments = make([]PathSegment, len(src.segments))
@@ -484,7 +546,7 @@ func (c *CompiledPathCache) Clear() {
 		cp.Release()
 	}
 	c.paths = make(map[string]*CompiledPath, c.max)
-	c.order = c.order[:0]
+	c.head, c.count = 0, 0 // ring reset; slots are overwritten on re-insert
 	c.mu.Unlock()
 }
 

@@ -192,7 +192,7 @@ if err != nil {
 }
 ```
 
-> **Warning:** Do not target this package's `*json.SyntaxError` when matching errors from the top-level `Unmarshal` — you will get `*JsonsError` (precheck failures) or the standard library's `*encoding/json.SyntaxError` (syntax errors), never this package's `*SyntaxError`. Errors returned from `Processor` methods do use this package's own error types.
+> **Warning:** Do not target this package's `*json.SyntaxError` when matching decode errors — **no decode path returns it today**. Both the top-level `Unmarshal` and the `Processor.Unmarshal` method return `*JsonsError` (precheck failures) or the standard library's `*encoding/json.SyntaxError` (syntax errors in input that passes the precheck); `Decoder.Decode` also returns the stdlib type for syntax errors. Only top-level `Parse` reports syntax failures as `*JsonsError`. The package's own `*SyntaxError` type is retained for v1 API compatibility but is currently produced by no operation.
 
 ## Bonus Features
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 )
@@ -24,10 +25,7 @@ const (
 // line size for a JSONL engine from its Config. All five scanner sites
 // (StreamJSONL / Parallel / Chunked, NDJSONProcessor.ProcessReader,
 // StreamLinesInto) share this helper so the same input meets the same limits
-// regardless of entry point (D-002: the NDJSON engine previously fell back to
-// MaxJSONSize → 100MB while the StreamJSONL family fell back to 1MB, and the
-// token cap was off by one between engines — one accepted a line the other
-// rejected with bufio.ErrTooLong).
+// regardless of entry point.
 //
 // The token cap is maxLine+1 so a line of EXACTLY JSONLMaxLineSize bytes is
 // accepted, matching MaxJSONSize's "exceeds" semantics elsewhere.
@@ -51,10 +49,7 @@ func jsonlScanLimits(cfg *Config) (bufCap, maxToken int) {
 
 // skipJSONLLine reports whether a JSONL line must be skipped before parsing.
 // Whitespace-only lines are ALWAYS skipped — such a line can never be a valid
-// JSONL record, and the engines previously disagreed on them (NDJSON skipped
-// only zero-length lines, StreamJSONL errored unless JSONLSkipEmpty was set,
-// which made the same file succeed or fail depending on the entry point;
-// D-002). Comment lines are skipped when JSONLSkipComments is configured.
+// JSONL record. Comment lines are skipped when JSONLSkipComments is configured.
 func skipJSONLLine(line []byte, cfg *Config) bool {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return true
@@ -62,11 +57,116 @@ func skipJSONLLine(line []byte, cfg *Config) bool {
 	return shouldSkipJSONLLineFromConfig(line, cfg)
 }
 
+// jsonlMemLimit resolves the effective total-bytes cap for a JSONL engine:
+// JSONLMaxMemory, falling back to MaxMemory. The zero branch is defensive
+// only — a validated Config always carries a limit ≥ the 10MB minimum.
+func jsonlMemLimit(opts *Config) int64 {
+	if opts.JSONLMaxMemory > 0 {
+		return opts.JSONLMaxMemory
+	}
+	if opts.MaxMemory > 0 {
+		return opts.MaxMemory
+	}
+	return 0
+}
+
+// jsonlMaxDepth resolves the effective per-line nesting cap for a JSONL
+// engine (SECURITY: prevents stack overflow from deeply nested payloads).
+func jsonlMaxDepth(opts *Config) int {
+	if opts.MaxNestingDepthSecurity > 0 {
+		return opts.MaxNestingDepthSecurity
+	}
+	return DefaultMaxNestingDepth
+}
+
+// jsonlLineStatus reports what a JSONL engine must do with the just-scanned
+// line after the shared pre-decode pipeline ran.
+type jsonlLineStatus int
+
+const (
+	// jsonlLineProcess: the line passed filter/charge/depth — run the
+	// engine's decode and callback path.
+	jsonlLineProcess jsonlLineStatus = iota
+	// jsonlLineSkip: blank or comment line, or a depth failure downgraded by
+	// JSONLContinueOnErr.
+	jsonlLineSkip
+)
+
+// prepareJSONLLine runs the shared pre-decode pipeline for every JSONL engine:
+// the skip filter (whitespace-only always, comments when
+// JSONLSkipComments — see skipJSONLLine), the cumulative byte charge against
+// memLimit (ErrSizeLimit sentinel carrying the engine's Op), and the
+// per-line nesting-depth gate. Depth failures downgrade to skips under
+// JSONLContinueOnErr. totalBytes is the engine's running charge; op is
+// the error Op for the memory-limit JsonsError.
+func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int64, maxDepth int, op string, opts *Config) (jsonlLineStatus, error) {
+	if skipJSONLLine(line, opts) {
+		return jsonlLineSkip, nil
+	}
+
+	// A UTF-8 BOM on a line is rejected with ErrInvalidJSON ("JSON contains
+	// BOM which is not allowed") like every non-streaming entry point —
+	// family-consistent rejection; the JSONLContinueOnErr downgrade
+	// matches the depth gate below.
+	if bytes.HasPrefix(line, []byte{0xEF, 0xBB, 0xBF}) {
+		if opts.JSONLContinueOnErr {
+			return jsonlLineSkip, nil
+		}
+		return 0, &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("line %d: JSON contains BOM which is not allowed", lineNum),
+			Err:     ErrInvalidJSON,
+		}
+	}
+
+	if memLimit > 0 {
+		*totalBytes += int64(len(line))
+		if *totalBytes > memLimit {
+			return 0, &JsonsError{
+				Op:      op,
+				Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", *totalBytes, memLimit, lineNum),
+				Err:     ErrSizeLimit,
+			}
+		}
+	}
+
+	if err := checkNestingDepth(line, maxDepth); err != nil {
+		if opts.JSONLContinueOnErr {
+			return jsonlLineSkip, nil
+		}
+		// Carry ErrDepthLimit like the document-path validateStructureLimits
+		// does. Message text is preserved (callers matching on substrings
+		// keep working; errors.Is(err, ErrDepthLimit) works).
+		return 0, &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("line %d: %v", lineNum, err),
+			Err:     ErrDepthLimit,
+		}
+	}
+
+	return jsonlLineProcess, nil
+}
+
+// wrapJSONLScannerError classifies a bufio.Scanner failure into the family's
+// error contract: ErrTooLong is a size-limit condition and surfaces as
+// ErrSizeLimit under the engine's Op. All other scanner failures (reader I/O)
+// pass through unchanged.
+func wrapJSONLScannerError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, bufio.ErrTooLong) {
+		return &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("line exceeds maximum length: %v", err),
+			Err:     ErrSizeLimit,
+		}
+	}
+	return err
+}
+
 // decodeJSONLLine parses one already-depth-checked JSONL line into a fresh
-// any, honoring the engine's effective PreserveNumbers setting (D-002/R9 m4:
-// the engines previously hard-coded stdlib float64 semantics, ignoring both
-// the baked and the per-call config — the same divergence class C1 fixed for
-// the parse funnel).
+// any, honoring the engine's effective PreserveNumbers setting.
 func decodeJSONLLine(line []byte, preserveNumbers bool) (any, error) {
 	if !preserveNumbers {
 		var data any
@@ -75,7 +175,7 @@ func decodeJSONLLine(line []byte, preserveNumbers bool) (any, error) {
 		}
 		return data, nil
 	}
-	return newNumberPreservingDecoder(true).DecodeToAny(string(line))
+	return newNumberPreservingDecoder(true).decodeToAny(string(line))
 }
 
 // decodeJSONLObject parses one JSONL line into a map[string]any, honoring
@@ -89,7 +189,7 @@ func decodeJSONLObject(line []byte, preserveNumbers bool) (map[string]any, error
 		}
 		return obj, nil
 	}
-	data, err := newNumberPreservingDecoder(true).DecodeToAny(string(line))
+	data, err := newNumberPreservingDecoder(true).decodeToAny(string(line))
 	if err != nil {
 		return nil, err
 	}
@@ -102,16 +202,16 @@ func decodeJSONLObject(line []byte, preserveNumbers bool) (map[string]any, error
 
 // resolveJSONLOptions returns the Config governing a JSONL/stream operation.
 //
-// With no cfg it returns &p.config — the processor's baked configuration,
-// exactly what these engines read before per-call Config support existed, so
-// no-cfg behavior is unchanged. A supplied cfg is deep-copied and validated
-// (clamped) the same way New(cfg) bakes it, then used for this call only —
-// the replace semantics every other cfg-accepting Processor method follows.
+// With no cfg it returns &p.config — the processor's baked configuration. A
+// supplied cfg is deep-copied and validated (clamped) the same way New(cfg)
+// bakes it, then used for this call only — the replace semantics every other
+// cfg-accepting Processor method follows.
 //
 // Not drawn from configPool: the pointer is held for the whole stream, so
-// pool discipline would have to span every return path of three engines (plus
-// panic recovery) and a future refactor could return &p.config itself to the
-// pool. One Clone per explicit-cfg call is negligible next to stream I/O.
+// pool discipline would have to span every return path of the StreamJSONL
+// engines and StreamLinesIntoWithProcessor (plus panic recovery) and a future
+// refactor could return &p.config itself to the pool. One Clone per
+// explicit-cfg call is negligible next to stream I/O.
 func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 	if len(cfg) == 0 {
 		return &p.config, nil
@@ -130,10 +230,13 @@ func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
-//	err := processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue) error {
+//	err = processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue) error {
 //		name := item.GetString("name")
 //		age := item.GetInt("age")
 //		fmt.Printf("Line %d: name=%s, age=%d\n", lineNum, name, age)
@@ -141,9 +244,10 @@ func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 //		// return item.Break() // to stop iteration
 //	})
 //
-// MEMORY LIMIT (D-002 doc): the total-bytes cap falls back
-// JSONLMaxMemory → MaxMemory; when both are 0 (the default) this reader is
-// NOT bounded in total bytes — set JSONLMaxMemory for untrusted streams
+// MEMORY LIMIT: the total-bytes cap falls back
+// JSONLMaxMemory → MaxMemory and is always active on a validated Config —
+// DefaultConfig sets JSONLMaxMemory to 100MB and Validate clamps zero to the
+// 10MB minimum — so set JSONLMaxMemory to bound untrusted streams
 // (StreamIterator, by contrast, always applies DefaultMaxJSONSize).
 //
 // The optional trailing Config overrides the processor's JSONL settings
@@ -151,7 +255,14 @@ func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 // JSONLContinueOnErr) for this call only; omitted, the baked configuration
 // applies.
 func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
-	// SAFETY (SEC-003): a panicking user callback (or any unexpected panic during
+	// Reject a nil reader up front — the scanner panic would otherwise be
+	// caught by the recover below, but the surfaced error would blame the
+	// CALLBACK ("jsonl callback panicked: nil pointer dereference") instead
+	// of the actual degenerate argument.
+	if reader == nil {
+		return &JsonsError{Op: "stream_jsonl", Message: "reader cannot be nil", Err: errOperationFailed}
+	}
+	// SAFETY: a panicking user callback (or any unexpected panic during
 	// the stream) must not crash the program. Recover and surface as an error.
 	// Registered before beginGovernedOp so the governance release (endGovernedOp)
 	// still runs on panic — defers unwind LIFO, so endGovernedOp fires first.
@@ -172,27 +283,25 @@ func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *Ite
 	}
 	defer p.endGovernedOp()
 
-	// Per-call Config (D-005 Phase 2): a supplied cfg's JSONL settings replace
+	// Count the stream as ONE operation so a 10M-line stream is visible in
+	// GetStats().OperationCount for capacity planning and health checks.
+	// (Rate limiting stays scoped to Get/Set/Delete per the
+	// MaxOperationsPerSecond field contract.)
+	p.incrementOperationCount()
+
+	// Per-call Config: a supplied cfg's JSONL settings replace
 	// the baked ones for this call only; resolveJSONLOptions keeps the no-cfg
-	// path on &p.config, byte-identical to the previous behavior.
+	// path on &p.config.
 	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
 		return err
 	}
 
-	// Determine effective memory limit for JSONL processing
-	memLimit := opts.JSONLMaxMemory
-	if memLimit <= 0 && opts.MaxMemory > 0 {
-		memLimit = opts.MaxMemory
-	}
+	// Determine effective memory limit for JSONL processing (shared helper)
+	memLimit := jsonlMemLimit(opts)
 
 	bufSize, maxToken := jsonlScanLimits(opts)
-	// SECURITY: per-line nesting cap to prevent stack overflow from deeply nested
-	// JSONL payloads (mirrors NDJSONProcessor.ProcessReader in file.go).
-	maxDepth := opts.MaxNestingDepthSecurity
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxNestingDepth
-	}
+	maxDepth := jsonlMaxDepth(opts)
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, bufSize), maxToken)
@@ -205,38 +314,17 @@ func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *Ite
 
 		line := scanner.Bytes()
 
-		// Skip lines based on config (blank lines always, comments when configured)
-		if skipJSONLLine(line, opts) {
+		// Shared pre-decode pipeline: skip filter → memory charge → depth gate
+		// (JSONLContinueOnErr downgrades depth failures to skips).
+		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_jsonl", opts)
+		if perr != nil {
+			return perr
+		}
+		if status == jsonlLineSkip {
 			continue
 		}
 
-		// Track memory usage if limit is configured
-		if memLimit > 0 {
-			totalBytes += int64(len(line))
-			if totalBytes > memLimit {
-				// D-002/R8 (m2): carry the ErrSizeLimit sentinel like
-				// NDJSONProcessor (file.go) so errors.Is works uniformly across
-				// the JSONL family.
-				return &JsonsError{
-					Op:      "stream_jsonl",
-					Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", totalBytes, memLimit, lineNum),
-					Err:     ErrSizeLimit,
-				}
-			}
-		}
-
-		// SECURITY: per-line nesting check before unmarshaling (prevents stack overflow
-		// from deeply nested payloads). JSONLContinueOnErr downgrades depth and
-		// parse failures to skips, matching NDJSONProcessor.ProcessReader and
-		// StreamLinesInto (D-002: this knob was previously ignored here).
-		if err := checkNestingDepth(line, maxDepth); err != nil {
-			if opts.JSONLContinueOnErr {
-				continue
-			}
-			return fmt.Errorf("line %d: %w", lineNum, err)
-		}
-
-		// Parse JSON line (honors PreserveNumbers — D-002/R9 m4)
+		// Parse JSON line (honors PreserveNumbers)
 		data, err := decodeJSONLLine(line, opts.PreserveNumbers)
 		if err != nil {
 			if opts.JSONLContinueOnErr {
@@ -256,7 +344,7 @@ func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *Ite
 	}
 
 	if err := scanner.Err(); err != nil {
-		return err
+		return wrapJSONLScannerError("stream_jsonl", err)
 	}
 
 	return nil
@@ -267,10 +355,13 @@ func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *Ite
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
-//	err := processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.IterableValue) error {
+//	err = processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.IterableValue) error {
 //		// Process each item in parallel
 //		return nil
 //	})
@@ -280,7 +371,9 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 
 // StreamJSONLParallelWithContext processes JSONL data in parallel with context support
 // for cancellation. Workers and the scanner goroutine respect context cancellation.
-// RESOURCE FIX: Added context parameter to prevent goroutine leaks when reader/fn blocks.
+// Context cancellation unblocks the feed's channel sends and the
+// workers' between-item checks; it cannot preempt a callback (or the scanner)
+// blocked mid-read — such a call still holds open until that call returns.
 //
 // Example:
 //
@@ -293,6 +386,10 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 // The optional trailing Config overrides the processor's JSONL settings for
 // this call only; omitted, the baked configuration applies.
 func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (retErr error) {
+	// See StreamJSONL's nil-reader guard.
+	if reader == nil {
+		return &JsonsError{Op: "stream_jsonl_parallel", Message: "reader cannot be nil", Err: errOperationFailed}
+	}
 	// Concurrency governance for the full parallel stream (see StreamJSONL for the
 	// rationale: pinning once at entry beats per-line governance, which leaves the
 	// processor unprotected between lines). The in-flight slot is held by this
@@ -303,14 +400,35 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 	}
 	defer p.endGovernedOp()
 
-	// Per-call Config (D-005 Phase 2): see StreamJSONL.
+	// Count the stream as ONE operation so a 10M-line stream is visible in
+	// GetStats().OperationCount for capacity planning and health checks.
+	// (Rate limiting stays scoped to Get/Set/Delete per the
+	// MaxOperationsPerSecond field contract.)
+	p.incrementOperationCount()
+
+	// Per-call Config: see StreamJSONL.
 	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
 		return err
 	}
 
 	if workers <= 0 {
-		workers = 4
+		// Honor Config.JSONLWorkers. resolveJSONLOptions has validated
+		// it into [1,64] already; 4 remains the fallback for a zero-value
+		// options struct.
+		workers = opts.JSONLWorkers
+		if workers <= 0 {
+			workers = 4
+		}
+	}
+	// Clamp the explicit argument — workers sizes
+	// make(chan job, workers*2) and spawns one goroutine each, so an
+	// unbounded value allocates O(workers) memory up front (1e8 → ~4.8GB
+	// before the first line). Same bound as Config.Validate's JSONLWorkers
+	// clamp.
+	const jsonlWorkersCap = 64
+	if workers > jsonlWorkersCap {
+		workers = jsonlWorkersCap
 	}
 
 	// Job structure for parallel processing
@@ -321,9 +439,21 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 
 	jobs := make(chan job, workers*2)
 
+	// aborted is closed when a worker dies (panic recovery — the recover defer
+	// returns the goroutine without consuming another job, unlike the error
+	// path which loops back and unblocks the feed). Without it, feed could sit
+	// blocked on a full buffer with no receivers while ctx is Background and
+	// never return — a permanent deadlock that also leaks the governed slot.
+	aborted := make(chan struct{})
+	var abortOnce sync.Once
+
 	// Error handling
 	var firstErr atomic.Pointer[error]
 	var errCount int32
+	// stopRequested carries the consumer's item.Break() signal separately
+	// from errCount: Break only sets this flag; errCount is reserved for
+	// real errors, so firstErr survives.
+	var stopRequested atomic.Bool
 	var wg sync.WaitGroup
 
 	// Start workers
@@ -335,6 +465,11 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 			// not tear down the process; convert it to an error reported to the caller.
 			defer func() {
 				if r := recover(); r != nil {
+					// Unblock the feed before anything else: this goroutine is
+					// about to exit without re-entering `for job := range jobs`.
+					// If every worker dies this way with a full
+					// buffer, only this close can release the feed's send.
+					abortOnce.Do(func() { close(aborted) })
 					if atomic.CompareAndSwapInt32(&errCount, 0, 1) {
 						e := fmt.Errorf("jsonl worker panicked: %v", r)
 						firstErr.Store(&e)
@@ -342,29 +477,28 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 				}
 			}()
 			for job := range jobs {
-				// RESOURCE FIX: Check context cancellation in workers
+				// Check context cancellation in workers
 				select {
 				case <-ctx.Done():
 					return
 				default:
 				}
-				if atomic.LoadInt32(&errCount) > 0 {
+				if atomic.LoadInt32(&errCount) > 0 || stopRequested.Load() {
 					// Another worker hit an error or the consumer requested a break.
 					// Exit immediately instead of `continue`-ing to drain the rest of
 					// the (bounded) jobs channel performing no useful work. The feed
-					// loop breaks on errCount and closes(jobs), so other workers still
-					// range-out cleanly; defer wg.Done() runs on this return.
+					// loop breaks on errCount/stopRequested and closes(jobs), so other
+					// workers still range-out cleanly; defer wg.Done() runs on this
+					// return.
 					return
 				}
 				item := newIterableValue(job.data)
 				if jobErr := fn(job.lineNum, item); jobErr != nil {
 					if errors.Is(jobErr, errBreak) {
-						// Clean stop: signal the feed loop and other workers to
-						// drain via errCount, mirroring serial StreamJSONL where
-						// errBreak maps to a nil return. Do NOT store firstErr,
-						// so the final return is nil (not an error). CAS keeps a
-						// real error dominant if one was already recorded.
-						atomic.CompareAndSwapInt32(&errCount, 0, 1)
+						// Clean stop: signal the feed loop and other workers,
+						// mirroring serial StreamJSONL where errBreak maps to a
+						// nil return. Set ONLY the stop flag.
+						stopRequested.Store(true)
 					} else if atomic.CompareAndSwapInt32(&errCount, 0, 1) {
 						firstErr.Store(&jobErr)
 					}
@@ -376,33 +510,22 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 	// Feed jobs — respect context cancellation during scan
 	lineNum := 0
 	parBufSize, parMaxToken := jsonlScanLimits(opts)
-	// Total-bytes cap, mirroring the serial/chunked engines (D-002/R10: the
-	// parallel engine was the only JSONL reader without it — JSONLMaxMemory
-	// falls back to MaxMemory; zero disables accounting).
-	memLimit := opts.JSONLMaxMemory
-	if memLimit <= 0 && opts.MaxMemory > 0 {
-		memLimit = opts.MaxMemory
-	}
+	// Total-bytes cap and depth cap via the shared helpers. The
+	// feed loop parses each line before dispatching to workers, so the depth
+	// check belongs here (the overflow would happen in this goroutine).
+	memLimit := jsonlMemLimit(opts)
 	var totalBytes int64
-	// SECURITY: per-line nesting cap to prevent stack overflow from deeply nested
-	// JSONL payloads. The feed loop parses each line before dispatching to workers,
-	// so the check belongs here (the overflow would happen in this goroutine).
-	maxDepth := opts.MaxNestingDepthSecurity
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxNestingDepth
-	}
+	maxDepth := jsonlMaxDepth(opts)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, parBufSize), parMaxToken)
 
-	// P-002: close(jobs) and wg.Wait() run on EVERY exit path — including a
+	// close(jobs) and wg.Wait() run on EVERY exit path — including a
 	// panic in the feed loop below (it has no recover, unlike the workers).
-	// Previously the explicit close+wait pairs covered only the known returns:
-	// a feed-side panic skipped close(jobs) and left every worker blocked
-	// forever on `for job := range jobs`. The wait must also happen BEFORE
+	// The wait must also happen BEFORE
 	// firstErr is read (workers publish their error before wg.Done), so the
-	// post-loop error selection lives in this defer, preserving the original
-	// priority — worker error > scanner error > ctx cancellation — and never
-	// overriding a more specific error the body already chose to return.
+	// post-loop error selection lives in this defer with the priority —
+	// worker error > scanner error > ctx cancellation — never overriding a
+	// more specific error the body already chose to return.
 	defer func() {
 		close(jobs)
 		wg.Wait()
@@ -414,15 +537,27 @@ func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader i
 			return
 		}
 		if serr := scanner.Err(); serr != nil {
-			retErr = serr
+			retErr = wrapJSONLScannerError("stream_jsonl_parallel", serr)
 			return
 		}
 		retErr = ctx.Err()
 	}()
 
+	// SAFETY (parity with StreamJSONL / StreamJSONLChunked): the
+	// feed loop runs library code (decode, depth checks) on this goroutine —
+	// an unexpected panic there must not crash the caller. Registered after
+	// the defer above, so during unwinding this recover runs FIRST and
+	// sets retErr; that defer then still runs (close(jobs), wg.Wait) and
+	// skips its own error selection because retErr is already set.
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("jsonl parallel stream panicked: %v", r)
+		}
+	}()
+
 feedLoop:
 	for scanner.Scan() {
-		// RESOURCE FIX: Check context on each iteration
+		// Check context on each iteration
 		select {
 		case <-ctx.Done():
 			break feedLoop
@@ -433,36 +568,17 @@ feedLoop:
 
 		line := scanner.Bytes()
 
-		// Skip lines based on config (blank lines always, comments when configured)
-		if skipJSONLLine(line, opts) {
+		// Shared pre-decode pipeline: skip filter → memory charge → depth gate
+		// (close(jobs)+wg.Wait() run via the defers on return).
+		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_jsonl_parallel", opts)
+		if perr != nil {
+			return perr
+		}
+		if status == jsonlLineSkip {
 			continue
 		}
 
-		// Total-bytes cap (see memLimit above; ErrSizeLimit sentinel like the
-		// serial/chunked engines — D-002/R9 m2).
-		if memLimit > 0 {
-			totalBytes += int64(len(line))
-			if totalBytes > memLimit {
-				// close(jobs)+wg.Wait() run via the defers registered above.
-				return &JsonsError{
-					Op:      "stream_jsonl_parallel",
-					Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", totalBytes, memLimit, lineNum),
-					Err:     ErrSizeLimit,
-				}
-			}
-		}
-
-		// SECURITY: per-line nesting check before unmarshaling (prevents stack overflow
-		// from deeply nested payloads). JSONLContinueOnErr downgrades depth and
-		// parse failures to skips, matching the serial/chunked engines (D-002).
-		if err := checkNestingDepth(line, maxDepth); err != nil {
-			if opts.JSONLContinueOnErr {
-				continue
-			}
-			return fmt.Errorf("line %d: %w", lineNum, err)
-		}
-
-		// Parse JSON line (honors PreserveNumbers — D-002/R9 m4)
+		// Parse JSON line (honors PreserveNumbers)
 		data, err := decodeJSONLLine(line, opts.PreserveNumbers)
 		if err != nil {
 			if opts.JSONLContinueOnErr {
@@ -472,14 +588,19 @@ feedLoop:
 		}
 
 		// Check if error occurred before sending
-		if atomic.LoadInt32(&errCount) > 0 {
+		if atomic.LoadInt32(&errCount) > 0 || stopRequested.Load() {
 			break
 		}
 
-		// RESOURCE FIX: Select on ctx.Done() when sending to jobs channel
+		// Select on ctx.Done() when sending to jobs channel
 		// to prevent blocking if all workers are busy and context is cancelled.
+		// The aborted case releases the feed when a worker panic took the last
+		// receiver away — with ctx == Background the other two
+		// cases could otherwise block forever.
 		select {
 		case jobs <- job{lineNum: lineNum, data: data}:
+		case <-aborted:
+			break feedLoop
 		case <-ctx.Done():
 			break feedLoop
 		}
@@ -489,27 +610,39 @@ feedLoop:
 	// close(jobs), wg.Wait(), and the error selection (firstErr > scanner
 	// error > ctx.Err) run in the defer registered above — the wait must
 	// precede reading firstErr, and the deferred form also covers a panic
-	// in this feed loop (P-002).
+	// in this feed loop.
 	return nil
 }
 
 // StreamJSONLChunked processes JSONL data in chunks for memory-efficient processing
 // This method provides chunked processing of JSONL files with configurable chunk size
 //
-// Example:
-//
-//	processor, _ := json.New()
-//	defer processor.Close()
+// ITEM LIFETIME: every *IterableValue handed to fn is returned
+// to an internal pool as soon as the callback returns — item.GetData() and
+// field accessors are invalid AFTER fn returns, and a chunk must not be
+// retained past the callback. This is the OPPOSITE of StreamJSONL /
+// StreamJSONLParallel / CollectJSONL, which never recycle items (retaining
+// those is safe). Copy out any data you need inside the callback:
 //
 //	err := processor.StreamJSONLChunked(reader, 1000, func(chunk []*IterableValue) error {
-//		// Process chunk of 1000 items
-//		return nil
+//	    for _, item := range chunk {
+//	        rows = append(rows, item.GetString("id", "")) // copy BEFORE returning
+//	    }
+//	    return nil
 //	})
+//
+// Returning item.Break() from fn stops iteration cleanly
+// (nil error) at the end of the current chunk — same contract as the serial
+// and parallel engines.
 //
 // The optional trailing Config overrides the processor's JSONL settings for
 // this call only; omitted, the baked configuration applies.
 func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(chunk []*IterableValue) error, cfg ...Config) (err error) {
-	// SAFETY (SEC-003): a panicking user callback must not crash the program.
+	// See StreamJSONL's nil-reader guard.
+	if reader == nil {
+		return &JsonsError{Op: "stream_jsonl_chunked", Message: "reader cannot be nil", Err: errOperationFailed}
+	}
+	// SAFETY: a panicking user callback must not crash the program.
 	// Registered first so the pool-cleanup and governance defers (registered later)
 	// still run on panic — defers unwind LIFO, so they fire before this recover.
 	defer func() {
@@ -524,7 +657,13 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 	}
 	defer p.endGovernedOp()
 
-	// Per-call Config (D-005 Phase 2): see StreamJSONL.
+	// Count the stream as ONE operation so a 10M-line stream is visible in
+	// GetStats().OperationCount for capacity planning and health checks.
+	// (Rate limiting stays scoped to Get/Set/Delete per the
+	// MaxOperationsPerSecond field contract.)
+	p.incrementOperationCount()
+
+	// Per-call Config: see StreamJSONL.
 	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
 		return err
@@ -534,11 +673,8 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 		chunkSize = 1000
 	}
 
-	// Determine effective memory limit for JSONL processing
-	memLimit := opts.JSONLMaxMemory
-	if memLimit <= 0 && opts.MaxMemory > 0 {
-		memLimit = opts.MaxMemory
-	}
+	// Determine effective memory limit for JSONL processing (shared helper)
+	memLimit := jsonlMemLimit(opts)
 
 	var chunk []*IterableValue
 	// Return any accumulated pool objects on every return path, including the
@@ -550,12 +686,7 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 	}()
 
 	chunkBufSize, chunkMaxToken := jsonlScanLimits(opts)
-	// SECURITY: per-line nesting cap to prevent stack overflow from deeply nested
-	// JSONL payloads (mirrors NDJSONProcessor.ProcessReader in file.go).
-	maxDepth := opts.MaxNestingDepthSecurity
-	if maxDepth <= 0 {
-		maxDepth = DefaultMaxNestingDepth
-	}
+	maxDepth := jsonlMaxDepth(opts)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, chunkBufSize), chunkMaxToken)
 
@@ -567,36 +698,17 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 
 		line := scanner.Bytes()
 
-		// Skip lines based on config (blank lines always, comments when configured)
-		if skipJSONLLine(line, opts) {
+		// Shared pre-decode pipeline: skip filter → memory charge → depth gate
+		// (JSONLContinueOnErr downgrades depth failures to skips).
+		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_jsonl_chunked", opts)
+		if perr != nil {
+			return perr
+		}
+		if status == jsonlLineSkip {
 			continue
 		}
 
-		// Track memory usage if limit is configured
-		if memLimit > 0 {
-			totalBytes += int64(len(line))
-			if totalBytes > memLimit {
-				// D-002/R8 (m2): ErrSizeLimit sentinel, matching NDJSONProcessor
-				// and the serial engine above.
-				return &JsonsError{
-					Op:      "stream_jsonl_chunked",
-					Message: fmt.Sprintf("jsonl memory limit exceeded: processed %d bytes (limit %d bytes at line %d)", totalBytes, memLimit, lineNum),
-					Err:     ErrSizeLimit,
-				}
-			}
-		}
-
-		// SECURITY: per-line nesting check before unmarshaling (prevents stack overflow
-		// from deeply nested payloads). JSONLContinueOnErr downgrades depth and
-		// parse failures to skips, matching the serial/parallel engines (D-002).
-		if err := checkNestingDepth(line, maxDepth); err != nil {
-			if opts.JSONLContinueOnErr {
-				continue
-			}
-			return fmt.Errorf("line %d: %w", lineNum, err)
-		}
-
-		// Parse JSON line (honors PreserveNumbers — D-002/R9 m4)
+		// Parse JSON line (honors PreserveNumbers)
 		data, err := decodeJSONLLine(line, opts.PreserveNumbers)
 		if err != nil {
 			if opts.JSONLContinueOnErr {
@@ -612,6 +724,11 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 			if err := fn(chunk); err != nil {
 				releaseIterableValues(chunk)
 				chunk = chunk[:0]
+				// Map errBreak to a clean stop like the serial and parallel
+				// engines.
+				if errors.Is(err, errBreak) {
+					return nil
+				}
 				return err
 			}
 			releaseIterableValues(chunk)
@@ -620,7 +737,7 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 	}
 
 	if err := scanner.Err(); err != nil {
-		return err
+		return wrapJSONLScannerError("stream_jsonl_chunked", err)
 	}
 
 	// Process remaining chunk
@@ -641,10 +758,13 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
-//	err := processor.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) error {
+//	err = processor.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) error {
 //		fmt.Printf("Line: %d, Value: %v\n", lineNum, item.GetData())
 //		return nil
 //	})
@@ -663,7 +783,10 @@ func (p *Processor) ForeachJSONL(reader io.Reader, fn func(lineNum int, item *It
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
 //	result, err := processor.MapJSONL(reader, func(lineNum int, item *json.IterableValue) (any, error) {
@@ -704,7 +827,10 @@ func (p *Processor) MapJSONL(reader io.Reader, fn func(lineNum int, item *Iterab
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
 //	totalAge, err := processor.ReduceJSONL(reader, 0, func(acc any, item *json.IterableValue) any {
@@ -736,7 +862,10 @@ func (p *Processor) ReduceJSONL(reader io.Reader, initial any, fn func(acc any, 
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
 //	adults, err := processor.FilterJSONL(reader, func(item *json.IterableValue) bool {
@@ -770,10 +899,13 @@ func (p *Processor) FilterJSONL(reader io.Reader, predicate func(item *IterableV
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
-//	err := processor.StreamJSONLFile("data.jsonl", func(lineNum int, item *json.IterableValue) error {
+//	err = processor.StreamJSONLFile("data.jsonl", func(lineNum int, item *json.IterableValue) error {
 //		fmt.Printf("Line %d: %v\n", lineNum, item.GetData())
 //		return nil
 //	})
@@ -786,15 +918,21 @@ func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *
 	}
 
 	// SECURITY: Validate file path to prevent path traversal attacks; cfg is
-	// forwarded so a per-call AllowedFileDirs override applies here too
-	// (GEN-001 review follow-up).
+	// forwarded so a per-call AllowedFileDirs override applies here too.
 	if err := p.validateFilePath(filename, cfg...); err != nil {
 		return err
 	}
 
-	// Open the symlink-resolved location validated above (GEN-001 TOCTOU
-	// narrowing; see openValidatedFile).
-	file, err := openValidatedFile(filename)
+	// Mirror readValidatedFileOp's tightened shape: validate and open the
+	// same resolved string, so a leaf swapped between symlink resolution and
+	// the open cannot redirect it past every check.
+	resolved := resolvePhysicalPath(filename)
+	if resolved != filename {
+		if err := p.validateFilePath(resolved, cfg...); err != nil {
+			return err
+		}
+	}
+	file, err := os.Open(resolved)
 	if err != nil {
 		return fmt.Errorf("failed to open file: %w", err)
 	}
@@ -807,7 +945,10 @@ func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
 //	items, err := processor.CollectJSONL(reader)
@@ -840,7 +981,10 @@ func (p *Processor) CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableVa
 //
 // Example:
 //
-//	processor, _ := json.New()
+//	processor, err := json.New()
+//	if err != nil {
+//		return err
+//	}
 //	defer processor.Close()
 //
 //	user, found, err := processor.FirstJSONL(reader, func(item *json.IterableValue) bool {
@@ -880,9 +1024,11 @@ func (p *Processor) FirstJSONL(reader io.Reader, predicate func(item *IterableVa
 // supplied it selects a config-cached processor whose baked-in JSONL settings
 // (workers, buffer/line sizes, memory limits) reflect cfg. Explicit parameters
 // (e.g. StreamJSONLParallel's workers) still take precedence over cfg fields.
-// The Processor methods these wrap also accept their own trailing Config
-// (D-005 Phase 2); the package level keeps the baked-processor route because
-// it reuses the config-keyed processor cache across repeated calls.
+// The Processor methods these wrap also accept their own trailing Config;
+// the package level keeps the baked-processor route because
+// it reuses the config-keyed processor cache across repeated calls. Contrast
+// ParseJSONL/ToJSONL/StreamLinesInto, which ALSO forward cfg to the Processor
+// method — those functions apply cfg on both layers.
 // ============================================================================
 
 // StreamJSONL streams JSONL data from a reader with IterableValue callback support.
@@ -920,6 +1066,14 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 
 // StreamJSONLParallelWithContext processes JSONL data in parallel with context support
 // for cancellation. See Processor.StreamJSONLParallelWithContext for details.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: a line is not valid JSON
+//   - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds
+//     the size cap
+//   - ctx.Err() (e.g. context.Canceled): the context is cancelled
+//   - any error returned by fn
 func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
 	p, err := processorForCfg(cfg...)
 	if err != nil {
@@ -979,6 +1133,13 @@ func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, 
 }
 
 // ReduceJSONL reduces JSONL data to a single aggregated result using a reducer function.
+// On error the initial accumulator is returned unchanged.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: a line is not valid JSON
+//   - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds
+//     the size cap
 //
 // Example:
 //
@@ -1002,6 +1163,12 @@ func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableV
 //	adults, err := json.FilterJSONL(reader, func(item *json.IterableValue) bool {
 //		return item.GetInt("age") >= 18
 //	})
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: a line is not valid JSON
+//   - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds
+//     the size cap
 func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg ...Config) ([]*IterableValue, error) {
 	p, err := processorForCfg(cfg...)
 	if err != nil {
@@ -1028,6 +1195,12 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 
 // CollectJSONL collects all JSONL items into a slice.
 //
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: a line is not valid JSON
+//   - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds
+//     the size cap
+//
 // Example:
 //
 //	items, err := json.CollectJSONL(reader)
@@ -1043,6 +1216,13 @@ func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
 }
 
 // FirstJSONL returns the first JSONL item that matches a predicate.
+// found is false when no item matches; that is not an error.
+//
+// Errors:
+//   - ErrProcessorClosed: the default processor has been closed
+//   - ErrInvalidJSON: a line is not valid JSON
+//   - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds
+//     the size cap
 //
 // Example:
 //
