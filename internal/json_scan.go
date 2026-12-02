@@ -1,13 +1,12 @@
 package internal
 
 // JSONScanState tracks the string/escape/depth discipline of a byte-level
-// JSON structure walker. AD-002 (M11): security.go's validateStructureLimits
-// and file.go's checkNestingDepth each carried a private copy of the
-// inString/escaped state machine — a fix to the scanning discipline (escape
-// handling, string awareness) had to be mirrored by hand in both or the JSONL
-// depth cap silently diverged from the document cap. The state machine now
-// lives here once; both walkers consume its event stream and keep only their
-// own accounting (duplicate keys, container counts, bracket defenses).
+// JSON structure walker. The inString/escaped state machine lives here once
+// as the single source of truth: security.go's validateStructureLimits and
+// file.go's checkNestingDepth both consume its event stream instead of
+// carrying private copies whose hand-mirrored fixes could let the JSONL
+// depth cap silently diverge from the document cap. Each walker keeps only
+// its own accounting (duplicate keys, container counts, bracket defenses).
 type JSONScanState struct {
 	depth    int
 	inString bool
@@ -20,7 +19,7 @@ type JSONScanEvent uint8
 const (
 	// JSONScanStringSkip is a byte with no consecutive-open accounting: inside
 	// a string and consumed by a prior escape, or the in-string backslash
-	// itself. Mirrors the former scans' escaped/in-string-'\\' branches.
+	// itself.
 	JSONScanStringSkip JSONScanEvent = iota
 	// JSONScanInString is an ordinary in-string byte (resets consecutive-open
 	// counters under the large-input defenses).

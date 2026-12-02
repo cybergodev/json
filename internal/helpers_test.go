@@ -2,6 +2,7 @@ package internal
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -484,6 +485,26 @@ func BenchmarkIndexIgnoreCase(b *testing.B) {
 // TestDeepMergeWithMode merges the former six per-mode per-container tests
 // (TestDeepMergeWithMode_{Union,Intersection,Difference}_{Objects,Arrays})
 // into one {mode, base, override, expected} table.
+// TestMergeMode_String pins the human-readable names consumed by error
+// messages and diagnostics, including the unknown-value fallback.
+func TestMergeMode_String(t *testing.T) {
+	tests := []struct {
+		mode MergeMode
+		want string
+	}{
+		{MergeUnion, "union"},
+		{MergeIntersection, "intersection"},
+		{MergeDifference, "difference"},
+		{MergeMode(99), "unknown(99)"},
+		{MergeMode(-1), "unknown(-1)"},
+	}
+	for _, tt := range tests {
+		if got := tt.mode.String(); got != tt.want {
+			t.Errorf("MergeMode(%d).String() = %q, want %q", int(tt.mode), got, tt.want)
+		}
+	}
+}
+
 func TestDeepMergeWithMode(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -979,5 +1000,194 @@ func TestMatchBytesIgnoreCase(t *testing.T) {
 				t.Errorf("matchBytesIgnoreCase(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestIsWordChar tests the IsWordChar function
+func TestIsWordChar(t *testing.T) {
+	tests := []struct {
+		char     byte
+		expected bool
+	}{
+		{'a', true},
+		{'Z', true},
+		{'0', true},
+		{'_', true},
+		{'-', false},
+		{' ', false},
+		{'!', false},
+		{'@', false},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.char), func(t *testing.T) {
+			result := IsWordChar(tt.char)
+			if result != tt.expected {
+				t.Errorf("IsWordChar(%q) = %v, want %v", tt.char, result, tt.expected)
+			}
+		})
+	}
+}
+
+// TestIsValidJSONNumber tests the IsValidJSONNumber function
+func TestIsValidJSONNumber(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected bool
+	}{
+		{"123", true},
+		{"123.456", true},
+		{"-123", true},
+		{"-123.456", true},
+		{"0", true},
+		{"0.0", true},
+		{"1e10", true},
+		{"1E10", true},
+		{"1e+10", true},
+		{"1e-10", true},
+		{"-1.5e+10", true},
+		{"", false},
+		{"abc", false},
+		{"12.34.56", false},
+		{"++123", false},
+		{"--123", false},
+		{"e10", false},
+		{"1e", false},
+		{"1e+", false},
+		{"1e-", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			result := IsValidJSONNumber(tt.input)
+			if result != tt.expected {
+				t.Errorf("IsValidJSONNumber(%q) = %v, want %v", tt.input, result, tt.expected)
+			}
+		})
+	}
+}
+
+// TestIsValidJSONPrimitive tests the IsValidJSONPrimitive function
+func TestIsValidJSONPrimitive(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected bool
+	}{
+		{"true", true},
+		{"false", true},
+		{"null", true},
+		{"123", true},
+		{"-123.456", true},
+		{"invalid", false},
+		{"", false},
+		{"True", false},
+		{"FALSE", false},
+		{"NULL", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			result := IsValidJSONPrimitive(tt.input)
+			if result != tt.expected {
+				t.Errorf("IsValidJSONPrimitive(%q) = %v, want %v", tt.input, result, tt.expected)
+			}
+		})
+	}
+}
+
+// TestIsSpaceAndDigit merges the former TestIsSpace and TestIsDigit into one
+// char-class table.
+func TestIsSpaceAndDigit(t *testing.T) {
+	tests := []struct {
+		name     string
+		fn       func(byte) bool
+		char     byte
+		expected bool
+	}{
+		{"space", IsSpace, ' ', true},
+		{"tab", IsSpace, '\t', true},
+		{"newline", IsSpace, '\n', true},
+		{"carriage return", IsSpace, '\r', true},
+		{"letter not space", IsSpace, 'a', false},
+		{"digit not space", IsSpace, '0', false},
+		{"underscore not space", IsSpace, '_', false},
+		{"zero", IsDigit, '0', true},
+		{"five", IsDigit, '5', true},
+		{"nine", IsDigit, '9', true},
+		{"letter not digit", IsDigit, 'a', false},
+		{"space not digit", IsDigit, ' ', false},
+		{"minus not digit", IsDigit, '-', false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if result := tt.fn(tt.char); result != tt.expected {
+				t.Errorf("%s(%q) = %v, want %v", tt.name, tt.char, result, tt.expected)
+			}
+		})
+	}
+}
+
+// TestDeepMerge_NonObjectOverride covers the one DeepMerge branch not
+// already pinned by TestDeepMerge_Objects in helpers_test.go (the two
+// duplicated subtests were removed in the FIX-001 test cleanup).
+func TestDeepMerge_NonObjectOverride(t *testing.T) {
+	t.Run("override non-object with object", func(t *testing.T) {
+		base := map[string]any{"a": 1}
+		override := map[string]any{"a": map[string]any{"b": 2}}
+
+		result := DeepMerge(base, override)
+		resultMap := result.(map[string]any)
+
+		_, ok := resultMap["a"].(map[string]any)
+		if !ok {
+			t.Error("expected a to be a map")
+		}
+	})
+}
+
+// TestMatchPatternIgnoreCaseFast covers the length gate plus the 8-byte and
+// tail loops of the case-folding pattern matcher.
+func TestMatchPatternIgnoreCaseFast(t *testing.T) {
+	cases := []struct {
+		s, pattern string
+		want       bool
+	}{
+		{"users", "USERS", true},
+		{"Users", "uSERS", true},
+		{"users", "users", true},
+		{"users", "user", false},                 // length mismatch
+		{"user", "users", false},                 // length mismatch
+		{"usr", "users", false},                  // short non-match
+		{"user settings", "USER SETTINGS", true}, // >=8 bytes, main loop
+		{"User Settings", "user settings", true},
+		{"user settings", "USER SETTIXG", false},
+		{"aBcDaBcD", "AbCdAbCd", true}, // mixed-case 8-byte block + folding
+		{"", "", true},
+	}
+	for _, tc := range cases {
+		if got := matchPatternIgnoreCaseFast(tc.s, tc.pattern); got != tc.want {
+			t.Errorf("matchPatternIgnoreCaseFast(%q, %q) = %v, want %v", tc.s, tc.pattern, got, tc.want)
+		}
+	}
+}
+
+// TestSafeArithmetic covers the overflow guards used for memory estimation.
+func TestSafeArithmetic(t *testing.T) {
+	if got, ok := safeMultiply(0, 5, 100); !ok || got != 0 {
+		t.Errorf("safeMultiply(0,5) = (%d,%v), want (0,true)", got, ok)
+	}
+	if got, ok := safeMultiply(10, 10, 1000); !ok || got != 100 {
+		t.Errorf("safeMultiply(10,10) = (%d,%v), want (100,true)", got, ok)
+	}
+	if got, ok := safeMultiply(1<<62, 4, math.MaxInt64); ok || got != math.MaxInt64 {
+		t.Errorf("safeMultiply overflow = (%d,%v), want (MaxInt64,false)", got, ok)
+	}
+
+	if got, ok := safeAdd(50, 60, 1000); !ok || got != 110 {
+		t.Errorf("safeAdd(50,60) = (%d,%v), want (110,true)", got, ok)
+	}
+	if got, ok := safeAdd(90, 20, 100); ok || got != 100 {
+		t.Errorf("safeAdd over max = (%d,%v), want (100,false)", got, ok)
 	}
 }

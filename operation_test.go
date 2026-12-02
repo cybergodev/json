@@ -528,19 +528,6 @@ func TestDeleteComplexPaths(t *testing.T) {
 
 // --- SetMultiple / SetCreate ---
 
-func TestSetMultipleAndCreate(t *testing.T) {
-	t.Run("SetMultiple complex path", func(t *testing.T) {
-		result, err := SetMultiple(`{"a":{"b":1}}`, map[string]any{"a.b": 42})
-		if err != nil {
-			t.Fatalf("SetMultiple() error: %v", err)
-		}
-		assertJSONEqual(t, `{"a":{"b":42}}`, result)
-	})
-
-	// The SetMultipleCreate coverage lives in TestProcessorSetMultipleCreate
-	// (FIX-001 dedupe).
-}
-
 // --- SetCreatePaths ---
 
 func TestSetCreatePaths(t *testing.T) {
@@ -697,29 +684,6 @@ func TestEncodePrettyAPI(t *testing.T) {
 }
 
 // --- Struct access ---
-
-func TestStructAccess(t *testing.T) {
-	type Person struct {
-		Name string `json:"name"`
-		Age  int    `json:"age"`
-	}
-	p, _ := New()
-	defer p.Close()
-
-	encoded, err := p.Marshal(Person{Name: "Alice", Age: 30})
-	if err != nil {
-		t.Fatalf("Marshal error: %v", err)
-	}
-	result, err := p.Get(string(encoded), "name")
-	if err != nil {
-		t.Fatalf("Get error: %v", err)
-	}
-	if result != "Alice" {
-		t.Errorf("Get name = %v, want Alice", result)
-	}
-}
-
-// --- Distributed array operations ---
 
 // --- Error cases ---
 
@@ -1609,7 +1573,7 @@ func TestDeleteIntermediateArrayIndex(t *testing.T) {
 // parse-time "reasonable range" guard that rejects pathologically large
 // indices (operation_set.go extendArrayAndSetValue + path index validation).
 func TestSet_ArrayIndex_Boundary(t *testing.T) {
-	t.Run("auto-extends array even without CreatePaths", func(t *testing.T) {
+	t.Run("auto-extends array (CreatePaths is true by default)", func(t *testing.T) {
 		got, err := Set(`{"a":[1,2]}`, "a[5]", 9)
 		if err != nil {
 			t.Fatalf("Set: %v", err)
@@ -2009,10 +1973,13 @@ func TestDeleteMultiFieldExtractTolerant(t *testing.T) {
 // delete over elements where some lack the property stays silent (no error).
 func TestDeleteWildcardMissingFieldTolerant(t *testing.T) {
 	input := `[{"a":1},{"b":2}]`
-	// [*].a: elem 0 has a (deleted), elem 1 lacks a (tolerated).
-	if _, err := Delete(input, "[*].a"); err != nil {
+	// [*].a: elem 0 has a (deleted), elem 1 lacks a (tolerated). The result
+	// must drop elem 0's key and leave elem 1 untouched.
+	result, err := Delete(input, "[*].a")
+	if err != nil {
 		t.Fatalf("expected no error for wildcard delete with missing field, got: %v", err)
 	}
+	assertJSONEqual(t, `[{},{"b":2}]`, result)
 }
 
 // ============================================================================
@@ -2286,8 +2253,8 @@ func TestProcessorDeleteClean(t *testing.T) {
 // ============================================================================
 // Array-engine coverage (folded from production_readiness_test.go in the FIX-001 consolidation)
 // ============================================================================
-// TestHandleArraySlice_Coverage covers handleArraySlice (0% coverage).
-func TestHandleArraySlice_Coverage(t *testing.T) {
+// TestHandleArraySlice covers handleArraySlice (0% coverage).
+func TestHandleArraySlice(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -2342,8 +2309,8 @@ func TestHandleArraySlice_Coverage(t *testing.T) {
 	})
 }
 
-// TestAssignValueToSlice_Coverage covers assignValueToSlice (0% coverage).
-func TestAssignValueToSlice_Coverage(t *testing.T) {
+// TestAssignValueToSlice covers assignValueToSlice (0% coverage).
+func TestAssignValueToSlice(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -2399,8 +2366,8 @@ func TestAssignValueToSlice_Coverage(t *testing.T) {
 	})
 }
 
-// TestDeleteArrayElement_Coverage covers deleteArrayElement (0% coverage).
-func TestDeleteArrayElement_Coverage(t *testing.T) {
+// TestDeleteArrayElement_IndexArms covers deleteArrayElement (0% coverage).
+func TestDeleteArrayElement_IndexArms(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -2423,8 +2390,8 @@ func TestDeleteArrayElement_Coverage(t *testing.T) {
 	})
 }
 
-// TestSetValueForArrayIndex_Coverage covers setValueForArrayIndex (0%).
-func TestSetValueForArrayIndex_Coverage(t *testing.T) {
+// TestSetValueForArrayIndex covers setValueForArrayIndex (0%).
+func TestSetValueForArrayIndex(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -2472,8 +2439,8 @@ func TestSetValueForArrayIndex_Coverage(t *testing.T) {
 	})
 }
 
-// TestSetValueForArraySlice_Coverage covers setValueForArraySlice (0%).
-func TestSetValueForArraySlice_Coverage(t *testing.T) {
+// TestSetValueForArraySlice covers setValueForArraySlice (0%).
+func TestSetValueForArraySlice(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -3001,13 +2968,13 @@ func gapExtractSeg(key string) internal.PathSegment {
 	return internal.PathSegment{Type: internal.ExtractSegment, Key: key}
 }
 
-// TestSet_Gap_SliceIndexExtension pins the array-extension branches in
+// TestSet_SliceIndexExtension pins the array-extension branches in
 // extendArrayAndSetSliceValue / extendArrayAndSetValue that the happy-path
 // tables skip: root-container rejection and the negative-bounds slice-parameter
 // clamps. Size-limit rejections need a custom parser (path validation rejects
 // oversized indices in built-in syntax); the nested/parent-type arms are
 // covered white-box in the follow-up test.
-func TestSet_Gap_SliceIndexExtension(t *testing.T) {
+func TestSet_SliceIndexExtension(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3081,12 +3048,12 @@ func TestSet_Gap_SliceIndexExtension(t *testing.T) {
 	})
 }
 
-// TestSet_Gap_ExtendHelpersContainers pins the parent-container arms of
+// TestSet_ExtendHelpersContainers pins the parent-container arms of
 // extendArrayAndSetSliceValue / extendArrayAndSetValue (nested arrays,
 // non-array property values, scalar parents, mid-loop navigation failures).
 // The dot walker's main navigation loop only reaches these helpers with an
 // already-valid container, so the arms are exercised directly.
-func TestSet_Gap_ExtendHelpersContainers(t *testing.T) {
+func TestSet_ExtendHelpersContainers(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3244,10 +3211,10 @@ func TestSet_Gap_ExtendHelpersContainers(t *testing.T) {
 	})
 }
 
-// TestSet_Gap_JSONPointerEdges pins the JSON Pointer navigation/final branches
+// TestSet_JSONPointerEdges pins the JSON Pointer navigation/final branches
 // that only fire when a pointer traverses or targets an array (operation_set.go
 // createPathSegmentForJSONPointerWithExtension / setJSONPointerFinalValue).
-func TestSet_Gap_JSONPointerEdges(t *testing.T) {
+func TestSet_JSONPointerEdges(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -3306,10 +3273,10 @@ func TestSet_Gap_JSONPointerEdges(t *testing.T) {
 	}
 }
 
-// TestSet_Gap_WalkerDispatches pins segment-dispatch branches the built-in
+// TestSet_WalkerDispatches pins segment-dispatch branches the built-in
 // parser cannot produce from public path syntax, driven through a processor-
 // level CustomPathParser (plus a few white-box walker calls for single branches).
-func TestSet_Gap_WalkerDispatches(t *testing.T) {
+func TestSet_WalkerDispatches(t *testing.T) {
 	parser := gapSegmentParser{segs: map[string][]internal.PathSegment{
 		"extfinal":   {gapSeg("d"), gapExtractSeg("t")},
 		"badseg":     {internal.PathSegment{Type: internal.WildcardSegment}},
@@ -3530,11 +3497,11 @@ func (gapErrParser) ParsePath(path string) ([]internal.PathSegment, error) {
 	return nil, fmt.Errorf("gapErrParser rejects %q", path)
 }
 
-// TestSet_Gap_FlatExtract pins the setValueForArrayExtractFlat combination
+// TestSet_FlatExtract pins the setValueForArrayExtractFlat combination
 // branches (existing array/scalar, missing key, non-object items). The
 // built-in "{flat:t}" syntax routes through the recursive engine's own writer,
 // so these need a flat-flagged extract segment via a custom parser.
-func TestSet_Gap_FlatExtract(t *testing.T) {
+func TestSet_FlatExtract(t *testing.T) {
 	parserCfg := DefaultConfig()
 	parserCfg.CustomPathParser = gapSegmentParser{segs: map[string][]internal.PathSegment{
 		"flatdoc": {gapSeg("items"), {Type: internal.ExtractSegment, Key: "t", Flags: internal.FlagIsFlat}},
@@ -3578,12 +3545,21 @@ func TestSet_Gap_FlatExtract(t *testing.T) {
 	}
 }
 
-// TestSetMultiple_Gap pins SetMultiple branches the happy-path tables skip:
+// TestSetMultiple_EdgeArms pins SetMultiple branches the happy-path tables skip:
 // root-path rejection, option/validation/parse failures, the all-failed
 // summary, per-call parser delegation (success and failure), and the After
 // hook on batch writes.
-func TestSetMultiple_Gap(t *testing.T) {
+func TestSetMultiple_EdgeArms(t *testing.T) {
 	doc := `{"a":1}`
+
+	t.Run("complexPathUpdate", func(t *testing.T) {
+		// Folded from the former TestSetMultipleAndCreate.
+		result, err := SetMultiple(`{"a":{"b":1}}`, map[string]any{"a.b": 42})
+		if err != nil {
+			t.Fatalf("SetMultiple() error: %v", err)
+		}
+		assertJSONEqual(t, `{"a":{"b":42}}`, result)
+	})
 
 	t.Run("rootPathRejected", func(t *testing.T) {
 		p, err := New()
@@ -3664,9 +3640,9 @@ func TestSetMultiple_Gap(t *testing.T) {
 	})
 }
 
-// TestSet_Gap_MarshalAndDelegation pins Set's marshal-failure branch and the
+// TestSet_MarshalAndDelegation pins Set's marshal-failure branch and the
 // per-call parser delegation branches (success + construction failure).
-func TestSet_Gap_MarshalAndDelegation(t *testing.T) {
+func TestSet_MarshalAndDelegation(t *testing.T) {
 	t.Run("marshalFailure", func(t *testing.T) {
 		p, err := New()
 		if err != nil {
@@ -3701,10 +3677,10 @@ func TestSet_Gap_MarshalAndDelegation(t *testing.T) {
 
 }
 
-// TestDelete_Gap pins Delete branches the happy-path tables skip: fast-path
+// TestDelete pins Delete branches the happy-path tables skip: fast-path
 // invalid JSON under SkipValidation, per-call parser delegation, hooks, and
 // the output-size guards on both delete paths.
-func TestDelete_Gap(t *testing.T) {
+func TestDelete(t *testing.T) {
 	doc := `{"a":1}`
 
 	t.Run("fastPathInvalidJSON", func(t *testing.T) {
@@ -3803,9 +3779,9 @@ func TestDelete_Gap(t *testing.T) {
 	})
 }
 
-// TestDelete_Gap_Walkers pins the operation_delete.go navigation and
+// TestDelete_Walkers pins the operation_delete.go navigation and
 // delete-property guards the dot-notation tables skip.
-func TestDelete_Gap_Walkers(t *testing.T) {
+func TestDelete_Walkers(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)

@@ -335,6 +335,39 @@ func TestFastEncoder_EncodeString(t *testing.T) {
 	}
 }
 
+// TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8 pins the two
+// escapeString arms the round-trip table above cannot express: invalid UTF-8
+// bytes become literal \ufffd escapes (round-trip is intentionally lossy),
+// and U+2028/U+2029 are unconditionally escaped for JS-embedded safety
+// (GEN-001 stdlib parity - including under EscapeHTML(false)).
+func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{"invalid utf8 byte", "bad\xffbyte", "bad\\ufffdbyte"},
+		{"invalid utf8 after safe prefix", "abc\xfe", "abc\\ufffd"},
+		{"U+2028 line separator", "a b", "a\\u2028b"},
+		{"U+2029 paragraph separator", "a b", "a\\u2029b"},
+		{"U+2028 alongside safe text", "x y z", "x\\u2028y\\u2029z"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := GetEncoder()
+			defer PutEncoder(e)
+
+			e.EncodeString(tt.input)
+			// e.buf carries the surrounding quotes of the JSON string literal.
+			want := "\"" + tt.expected + "\""
+			if got := string(e.buf); got != want {
+				t.Errorf("EncodeString(%q) = %q, want %q", tt.input, got, want)
+			}
+		})
+	}
+}
+
 // TestNeedsEscape was deleted together with the dead needsEscape production
 // function in the FIX-001 cleanup (zero non-test callers; isSafeString is the
 // live combined escape+UTF-8 check).
@@ -1777,6 +1810,19 @@ func TestFastEncoder_EncodeBase64_Large(t *testing.T) {
 	if string(e.buf) != string(want) {
 		t.Errorf("EncodeBase64 mismatch:\n got %s\nwant %s", e.buf, want)
 	}
+
+	// A payload whose base64 form exceeds any pooled buffer capacity forces
+	// the explicit grow-and-copy branch (cap check fails after Reset).
+	e.Reset()
+	huge := make([]byte, 128*1024)
+	for i := range huge {
+		huge[i] = byte(i * 7)
+	}
+	e.EncodeBase64(huge)
+	want2, _ := json.Marshal(huge)
+	if string(e.buf) != string(want2) {
+		t.Errorf("EncodeBase64 large mismatch: got %d bytes, want %d bytes", len(e.buf), len(want2))
+	}
 }
 
 // --- getEncodeFn closure bodies (fast_encoder.go:1678, 24% coverage) ---
@@ -2020,5 +2066,256 @@ func BenchmarkFastEncoder_WideMap100(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		e.Reset()
 		_ = e.EncodeMap(m)
+	}
+}
+
+// borrowEncoder returns a pooled encoder whose depth cap is guaranteed clean
+// on return, so a test-local SetMaxEncodeDepth cannot leak to later pool users.
+func borrowEncoder(t *testing.T) *FastEncoder {
+	t.Helper()
+	return GetEncoder()
+}
+
+func returnEncoder(e *FastEncoder) {
+	e.SetMaxEncodeDepth(0) // pool reset contract: stale caps must not leak
+	PutEncoder(e)
+}
+
+// nestedMap builds a map nested to the given depth: {"a": {"a": ... {"a": 1}}}.
+func nestedMap(depth int) map[string]any {
+	root := map[string]any{"a": 1.0}
+	for range depth - 1 {
+		root = map[string]any{"a": root}
+	}
+	return root
+}
+
+// TestFastEncoderSetMaxEncodeDepth covers the per-encoder depth cap: explicit
+// enforcement, the n<=0 reset back to the package default, and effectiveMaxDepth.
+func TestFastEncoderSetMaxEncodeDepth(t *testing.T) {
+	enc := borrowEncoder(t)
+	defer returnEncoder(enc)
+
+	if got := enc.effectiveMaxDepth(); got != MaxNestingDepth {
+		t.Errorf("default effectiveMaxDepth = %d, want %d", got, MaxNestingDepth)
+	}
+
+	enc.SetMaxEncodeDepth(3)
+	if got := enc.effectiveMaxDepth(); got != 3 {
+		t.Errorf("cap 3: effectiveMaxDepth = %d, want 3", got)
+	}
+
+	cases := []struct {
+		name  string
+		depth int
+		ok    bool
+	}{
+		{"at cap", 3, true},
+		{"one beyond cap", 4, false},
+		{"far beyond cap", 50, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enc.Reset()
+			err := enc.EncodeValue(nestedMap(tc.depth))
+			if tc.ok && err != nil {
+				t.Fatalf("depth %d within cap: unexpected error %v", tc.depth, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("depth %d exceeds cap: expected error, got %s", tc.depth, enc.Bytes())
+			}
+		})
+	}
+
+	// Reset path: n <= 0 restores the package default.
+	enc.SetMaxEncodeDepth(0)
+	if got := enc.effectiveMaxDepth(); got != MaxNestingDepth {
+		t.Errorf("after reset: effectiveMaxDepth = %d, want %d", got, MaxNestingDepth)
+	}
+	enc.Reset()
+	if err := enc.EncodeValue(nestedMap(MaxNestingDepth + 5)); err == nil {
+		t.Error("depth beyond package default: expected error after reset")
+	}
+}
+
+// TestFastEncoderNilContainers covers the writeNull branches: typed nil maps
+// and slices encode as JSON null (distinct from their empty non-nil forms).
+func TestFastEncoderNilContainers(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"nil any", nil, "null"},
+		{"nil []byte", []byte(nil), "null"},
+		{"empty []byte", []byte{}, `""`},
+		{"nil map[string]any", map[string]any(nil), "null"},
+		{"empty map[string]any", map[string]any{}, `{}`},
+		{"nil map[string]string", map[string]string(nil), "null"},
+		{"nil map[string]int", map[string]int(nil), "null"},
+		{"nil map[string]int64", map[string]int64(nil), "null"},
+		{"nil map[string]float64", map[string]float64(nil), "null"},
+		{"nil map[string]bool", map[string]bool(nil), "null"},
+		{"nil []any", []any(nil), "null"},
+		{"empty []any", []any{}, `[]`},
+		{"nil []string", []string(nil), "null"},
+		{"nil []int", []int(nil), "null"},
+		{"nil []int64", []int64(nil), "null"},
+		{"nil []uint64", []uint64(nil), "null"},
+		{"nil []float64", []float64(nil), "null"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := borrowEncoder(t)
+			defer returnEncoder(enc)
+			if err := enc.EncodeValue(tc.value); err != nil {
+				t.Fatalf("EncodeValue(%v): %v", tc.value, err)
+			}
+			if got := string(enc.Bytes()); got != tc.want {
+				t.Errorf("EncodeValue(%v) = %s, want %s", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFastEncoderUnsupportedFloat covers errUnsupportedFloat: non-finite
+// float32/64 values are rejected on the fast path, matching encoding/json.
+func TestFastEncoderUnsupportedFloat(t *testing.T) {
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{"float64 NaN", math.NaN()},
+		{"float64 +Inf", math.Inf(1)},
+		{"float64 -Inf", math.Inf(-1)},
+		{"float32 NaN", float32(math.NaN())},
+		{"float32 +Inf", float32(math.Inf(1))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, stdErr := json.Marshal(tc.value); stdErr == nil {
+				t.Fatalf("encoding/json unexpectedly accepted %v; parity check invalid", tc.value)
+			}
+			enc := borrowEncoder(t)
+			defer returnEncoder(enc)
+			err := enc.EncodeValue(tc.value)
+			if err == nil {
+				t.Fatalf("EncodeValue(%v): expected unsupported-value error", tc.value)
+			}
+		})
+	}
+
+	// Slice variants carry the same guard as the scalar cases above.
+	enc := borrowEncoder(t)
+	defer returnEncoder(enc)
+	if err := enc.EncodeValue([]float64{1, math.Inf(1)}); err == nil {
+		t.Error("EncodeValue([1, +Inf]): expected error")
+	}
+	if err := enc.EncodeValue([]float32{1, float32(math.NaN())}); err == nil {
+		t.Error("EncodeValue([1, NaN]): expected error")
+	}
+}
+
+// TestFastEncoderReflectKinds drives getEncodeFn/encodeSlow through named
+// (non-fast-switch) types, comparing output byte-for-byte with encoding/json.
+func TestFastEncoderReflectKinds(t *testing.T) {
+	type tStr string
+	type tInt int
+	type tUint uint16
+	type tF32 float32
+	type tF64 float64
+	type tBool bool
+	type tByteSlice []byte
+	type tIntPtr *int
+
+	five := 5
+	type gapInner struct {
+		X int `json:"x"`
+	}
+	// gapKitchen routes one field through every getEncodeFn branch: scalar
+	// kinds, pointer (nil + non-nil), byte slice, generic slice, the four
+	// specialized map types plus a generic map, nested struct, omitempty.
+	type gapKitchen struct {
+		S      string             `json:"s"`
+		I      int                `json:"i"`
+		I8     int8               `json:"i8"`
+		U      uint               `json:"u"`
+		U16    uint16             `json:"u16"`
+		F32    float32            `json:"f32"`
+		F64    float64            `json:"f64"`
+		B      bool               `json:"b"`
+		Ptr    *int               `json:"ptr"`
+		NilPtr *int               `json:"nilptr"`
+		By     []byte             `json:"by"`
+		NilBy  []byte             `json:"nilby"`
+		Sl     []int              `json:"sl"`
+		NilSl  []int              `json:"nilsl"`
+		MSS    map[string]string  `json:"mss"`
+		MSI    map[string]int     `json:"msi"`
+		MS64   map[string]int64   `json:"ms64"`
+		MSF    map[string]float64 `json:"msf"`
+		MSB    map[string]bool    `json:"msb"`
+		N      gapInner           `json:"n"`
+		Opt    string             `json:"opt,omitempty"`
+	}
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{"named string", tStr("hello")},
+		{"named int", tInt(-42)},
+		{"named uint", tUint(7)},
+		{"named float32", tF32(1.5)},
+		{"named float64", tF64(0.25)},
+		{"named bool", tBool(true)},
+		{"named byte slice", tByteSlice{1, 2, 3}},
+		{"array", [3]int{1, 2, 3}},
+		{"non-nil pointer", tIntPtr(&five)},
+		{"struct", struct {
+			A int    `json:"a"`
+			B string `json:"b"`
+		}{A: 1, B: "x"}},
+		{"nested named types", map[string]any{"k": []any{tInt(9), tStr("v")}}},
+		{"kitchen sink struct", gapKitchen{
+			S: "v", I: -1, I8: 2, U: 3, U16: 4, F32: 0.5, F64: 1.5, B: true,
+			Ptr: &five, NilPtr: nil,
+			By: []byte{9, 9}, NilBy: nil,
+			Sl: []int{7}, NilSl: nil,
+			MSS:  map[string]string{"k": "v"},
+			MSI:  map[string]int{"k": 1},
+			MS64: map[string]int64{"k": 2},
+			MSF:  map[string]float64{"k": 3.5},
+			MSB:  map[string]bool{"k": true},
+			N:    gapInner{X: 8},
+			Opt:  "present",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, stdErr := json.Marshal(tc.value)
+			enc := borrowEncoder(t)
+			defer returnEncoder(enc)
+			err := enc.EncodeValue(tc.value)
+			if (err == nil) != (stdErr == nil) {
+				t.Fatalf("error mismatch: fast=%v stdlib=%v", err, stdErr)
+			}
+			if err != nil {
+				return
+			}
+			if got := string(enc.Bytes()); got != string(want) {
+				t.Errorf("fast=%s want(stdlib)=%s", got, want)
+			}
+		})
+	}
+
+	// nil pointer encodes as null.
+	enc := borrowEncoder(t)
+	defer returnEncoder(enc)
+	var nilPtr tIntPtr
+	if err := enc.EncodeValue(nilPtr); err != nil {
+		t.Fatalf("nil pointer: %v", err)
+	}
+	if got := string(enc.Bytes()); got != "null" {
+		t.Errorf("nil pointer = %s, want null", got)
 	}
 }

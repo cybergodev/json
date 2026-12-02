@@ -23,15 +23,11 @@ import (
 // library (a map[string]any round-trip must not depend on Go's random map
 // iteration order).
 //
-// PERFORMANCE: three size tiers (P-001, profile-driven):
+// PERFORMANCE (profile-driven): three size tiers:
 //   - maps with at most one entry are ranged directly (no key slice at all);
 //   - small maps (<= smallKeysBufSize keys) collect into a fixed-size stack
 //     array — deterministic zero-allocation and, crucially, zero pool
-//     traffic. Nested small objects are the dominant shape of real JSON, and
-//     an earlier all-pool variant measurably REGRESSED encoding of documents
-//     made of 100 two-key objects (+14% ns/op): every nested map paid a
-//     pool Get/defer/Put cycle to avoid an allocation that escape analysis
-//     had already made free;
+//     traffic. Nested small objects are the dominant shape of real JSON;
 //   - larger maps collect into a pooled buffer (see pools.go) — profiling
 //     showed that per-encode keys allocation was ~30% of all allocated
 //     objects on the Set/Delete path.
@@ -100,8 +96,7 @@ var needsEscapeTable = [256]bool{
 
 // Note: hexChars and StringToBytes are defined in encoding.go; the byte
 // buffer pools live in encoding.go (encoderBufferPool) and below
-// (FastBufferPool). (R6: a former note here pointed at a nonexistent
-// "BufferPool" symbol.)
+// (FastBufferPool).
 
 // ============================================================================
 // FAST JSON ENCODER
@@ -118,9 +113,7 @@ type FastEncoder struct {
 	depth int
 	// maxDepthCap overrides maxEncodeDepth when positive. The root package
 	// sets it from Config.MaxDepth so the fast path enforces the SAME depth
-	// cap as the custom encoder (D-002: the fast path previously always used
-	// the package-wide 200, silently accepting trees the config'd path
-	// rejects at MaxDepth=100). Zero/negative = package default.
+	// cap as the custom encoder. Zero/negative = package default.
 	maxDepthCap int
 }
 
@@ -198,14 +191,12 @@ var largeEncoderPool = sync.Pool{
 // encoderPoolRot drives GetEncoder's round-robin across the three tiers.
 var encoderPoolRot atomic.Uint32
 
-// GetEncoder retrieves an encoder from the pool.
-// AD-002 P2: rotate across ALL three tiers — PutEncoder routes buffers grown
-// past their tier into medium/large, whose only former exit was
-// GetEncoderWithSize (no production caller), so grown encoders accumulated
-// there unreusable while every GetEncoder allocated a fresh 512B object.
-// Rotation drains every tier; checkout-side resetState makes cross-tier
-// reuse safe (depth/cap state never crosses pool boundaries), and buffers
-// grow to need on demand regardless of which tier an encoder came from.
+// GetEncoder retrieves an encoder from the pool, rotating round-robin
+// across ALL three tiers — PutEncoder routes buffers grown past their tier
+// into medium/large. Rotation drains every tier; checkout-side resetState
+// makes cross-tier reuse safe (depth/cap state never crosses pool
+// boundaries), and buffers grow to need on demand regardless of which tier
+// an encoder came from.
 func GetEncoder() *FastEncoder {
 	var e *FastEncoder
 	switch encoderPoolRot.Add(1) % 3 {
@@ -223,9 +214,8 @@ func GetEncoder() *FastEncoder {
 // GetEncoderWithSize retrieves an encoder with appropriate capacity hint
 // PERFORMANCE: Use tiered pools for better memory management and reduced allocations
 //
-// NOTE (D-002/R8 M5): still no production caller — GetEncoder now drains all
-// three tiers itself (AD-002 P2), so grown buffers circulate regardless.
-// Retained for tests/future use.
+// Currently test-only: GetEncoder drains all three tiers itself, so grown
+// buffers circulate regardless.
 func GetEncoderWithSize(hint int) *FastEncoder {
 	var e *FastEncoder
 	switch {
@@ -412,21 +402,21 @@ func (e *FastEncoder) EncodeValue(v any) error {
 			e.writeNull()
 			return nil
 		}
-		// Non-finite elements are rejected by EncodeFloat itself (R11 m4); a
-		// pre-scan would just duplicate that check on every clean encode.
+		// Non-finite elements are rejected by EncodeFloat itself; a pre-scan
+		// would just duplicate that check on every clean encode.
 		return e.EncodeFloat32Slice(val)
 	case []float64:
 		if val == nil {
 			e.writeNull()
 			return nil
 		}
-		// See []float32: EncodeFloat rejects non-finite values (R11 m4).
+		// See []float32: EncodeFloat rejects non-finite values.
 		return e.EncodeFloatSlice(val)
 	case json.Number:
 		// SECURITY: Validate json.Number content before appending
 		// json.Number should only contain valid JSON number characters
 		//
-		// KNOWN LIMITATION (D-002/R10): the ROOT package's Number type (also a
+		// KNOWN LIMITATION: the ROOT package's Number type (also a
 		// string-kind literal holder, produced by PreserveNumbers parsing)
 		// cannot be case-matched here — internal cannot import the root
 		// package. It falls through to encodeSlow, which marshals it correctly
@@ -465,7 +455,7 @@ func (e *FastEncoder) EncodeValue(v any) error {
 
 // encodeSlow uses standard library for complex types
 func (e *FastEncoder) encodeSlow(v any) error {
-	// Use stdlib marshal (SEC-003: v may carry a panicking user marshaler —
+	// Use stdlib marshal (SECURITY: v may carry a panicking user marshaler —
 	// stdlib re-panics those on json/v2 toolchains; see marshalStdSafe)
 	data, err := marshalStdSafe(v)
 	if err != nil {
@@ -478,8 +468,7 @@ func (e *FastEncoder) encodeSlow(v any) error {
 // EncodeString encodes a JSON string
 // PERFORMANCE: Avoids reflection, uses inline escaping with combined UTF-8 validation
 // SECURITY: Validates UTF-8 encoding per RFC 8259. HTML escaping is NOT
-// applied here — callers post-process with HTMLEscapeBytes when needed
-// (FastEncoder has no escape-config field; the old comment referenced one).
+// applied here — callers post-process with HTMLEscapeBytes when needed.
 func (e *FastEncoder) EncodeString(s string) {
 	e.buf = append(e.buf, '"')
 
@@ -568,10 +557,6 @@ func isSafeString(s string) bool {
 	return true
 }
 
-// needsEscape was deleted in the FIX-001 dead-code cleanup (FIX-001 item 18):
-// it had no production caller — isSafeString superseded it — and only the test
-// referenced it. Use isSafeString for combined escape + UTF-8 checks.
-
 // escapeString escapes special characters for JSON
 // PERFORMANCE: Batch copies safe segments to reduce append calls
 // SECURITY: Validates UTF-8 encoding and replaces invalid sequences.
@@ -599,15 +584,13 @@ func (e *FastEncoder) escapeString(s string) {
 				start = i
 				continue
 			}
-			// GEN-001 (stdlib parity): U+2028/U+2029 are valid JSON but
-			// terminate lines in JavaScript; encoding/json escapes them
-			// UNCONDITIONALLY \u2014 even under SetEscapeHTML(false) \u2014 and so does
-			// escapeRune in the full encoder (see encoding.go). The fast path
-			// previously passed all valid multi-byte UTF-8 through raw, so any
-			// fast-encoder output consumed without the caller's HTML-escape
-			// post-pass (Set/Delete mutation results via FastMarshalToString,
-			// Encoder with SetEscapeHTML(false)) could carry a raw line
-			// separator into a JS-embedded string.
+			// Stdlib parity: U+2028/U+2029 are valid JSON but terminate lines
+			// in JavaScript; encoding/json escapes them UNCONDITIONALLY \u2014 even
+			// under SetEscapeHTML(false) \u2014 and so does escapeRune in the full
+			// encoder (see encoding.go), so fast-encoder output consumed
+			// without the caller's HTML-escape post-pass (Set/Delete mutation
+			// results via FastMarshalToString, Encoder with SetEscapeHTML(false))
+			// carries no raw line separators into JS-embedded strings.
 			if r == 0x2028 || r == 0x2029 {
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
@@ -836,9 +819,8 @@ func init() {
 
 	// Initialize common floats table. Keys and byte values are DERIVED from the
 	// value list via AppendJSONFloat — never hand-write IEEE 754 bit patterns
-	// here: a previous hand-written 2.x/3.x block used a wrong exponent and
-	// silently encoded 2.2 as 2.4 (AD-002 C1). A roundtrip test
-	// (TestCommonFloatsTableIntegrity) guards every entry.
+	// here. A roundtrip test (TestCommonFloatsTableIntegrity) guards every
+	// entry.
 	commonFloats = make(map[uint64][]byte, len(commonFloatValues))
 	for _, v := range commonFloatValues {
 		commonFloats[math.Float64bits(v)] = AppendJSONFloat(nil, v, 64)
@@ -894,13 +876,12 @@ func errUnsupportedFloat(f float64, bits int) error {
 // EncodeFloat encodes a floating point number.
 // PERFORMANCE: Uses pre-computed common values and fast integer conversion.
 //
-// D-002/R11 (m4): NaN and ±Inf are not representable in JSON (RFC 8259), and
-// encoding/json returns UnsupportedValueError for them. This encoder used to
-// emit `null` for them — contradicting the reject-everywhere policy enforced
-// around every production caller (scalar/slice/map pre-checks) and risking
-// that a future direct caller silently produces a value-changed document.
-// EncodeFloat returns the error itself; the per-caller pre-check loops remain
-// only to fail before any partial output is written.
+// NaN and ±Inf are not representable in JSON (RFC 8259), and encoding/json
+// returns UnsupportedValueError for them. EncodeFloat rejects them the same
+// way, matching the reject-everywhere policy enforced around every
+// production caller (scalar/slice/map pre-checks): EncodeFloat returns the
+// error itself; the per-caller pre-check loops only fail before any partial
+// output is written.
 func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 	// Fast path for zero. Negative zero keeps its sign ("-0") for encoding/json
 	// parity (stdlib's floatEncoder emits the sign); positive zero stays on the
@@ -915,7 +896,7 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 	}
 
 	// Non-finite values are not representable in JSON — reject like
-	// encoding/json (see the method comment, D-002/R11 m4).
+	// encoding/json (see the method comment).
 	if math.IsNaN(n) || math.IsInf(n, 0) {
 		return errUnsupportedFloat(n, bits)
 	}
@@ -929,8 +910,7 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 
 	// PERFORMANCE: Fast path for small integer floats (0-99)
 	// These can be encoded using the smallInts lookup table. Bound must stay
-	// n < len(smallInts): 100.0 is served by the commonFloats table above, so
-	// the previous n <= 100 bound only worked by accident of table contents.
+	// n < len(smallInts): 100.0 is served by the commonFloats table above.
 	if n >= 0 && n < 100 {
 		intVal := int64(n)
 		if n == float64(intVal) {
@@ -943,7 +923,7 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 	// A 32-bit value widened to float64 can be an exact integer whose shortest
 	// float32 representation differs (float32(384445856) prints as
 	// "384445860" in stdlib), so 32-bit inputs must fall through to
-	// AppendJSONFloat, which formats with the caller's bit size (AD-002 C1b).
+	// AppendJSONFloat, which formats with the caller's bit size.
 	if bits == 64 && isIntegerFloat(n) {
 		if n < 0 {
 			e.EncodeInt(int64(n))
@@ -1185,7 +1165,7 @@ func (e *FastEncoder) EncodeIntSlice(arr []int) {
 
 // EncodeFloatSlice encodes a []float64
 // PERFORMANCE: Pre-allocates buffer for large slices
-// D-002/R11 (m4): propagates EncodeFloat's non-finite rejection.
+// Propagates EncodeFloat's non-finite rejection.
 func (e *FastEncoder) EncodeFloatSlice(arr []float64) error {
 	// Each float needs at most 24 bytes
 	if n := len(arr); n > 8 {
@@ -1227,7 +1207,7 @@ func (e *FastEncoder) EncodeInt32Slice(arr []int32) {
 
 // EncodeFloat32Slice encodes a []float32
 // PERFORMANCE: Specialized encoder avoids interface conversion overhead
-// D-002/R11 (m4): propagates EncodeFloat's non-finite rejection.
+// Propagates EncodeFloat's non-finite rejection.
 func (e *FastEncoder) EncodeFloat32Slice(arr []float32) error {
 	e.buf = append(e.buf, '[')
 
@@ -1252,17 +1232,16 @@ func (e *FastEncoder) EncodeFloat32Slice(arr []float32) error {
 // EncodeTime encodes a time.Time in RFC3339Nano format, matching encoding/json
 // (which preserves sub-second precision via time.Time.MarshalJSON).
 //
-// D-002/R11 (M3): RFC3339 timestamps cannot represent years outside [0,9999];
-// encoding/json returns an error for those while this fast path used to emit an
-// invalid 5-digit-year timestamp with a nil error. Reject with stdlib's
-// message so the fast path no longer silently produces invalid JSON.
+// RFC3339 timestamps cannot represent years outside [0,9999]; encoding/json
+// returns an error for those, and this fast path rejects them with the same
+// stdlib message rather than silently producing invalid JSON.
 func (e *FastEncoder) EncodeTime(t time.Time) error {
 	if y := t.Year(); y < 0 || y > 9999 {
 		return fmt.Errorf("json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]")
 	}
 	e.buf = append(e.buf, '"')
-	// SP-001r2: AppendFormat writes straight into e.buf — t.Format allocated
-	// a throwaway string per encoded timestamp.
+	// AppendFormat writes straight into e.buf — t.Format would allocate a
+	// throwaway string per encoded timestamp.
 	e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
 	e.buf = append(e.buf, '"')
 	return nil
@@ -1330,8 +1309,8 @@ func (e *FastEncoder) EncodeMapStringFloat64(m map[string]float64) error {
 
 		e.EncodeString(k)
 		e.buf = append(e.buf, ':')
-		// D-002/R11 (m4): EncodeFloat rejects non-finite values itself — a
-		// pre-scan of the map would duplicate that check on every clean encode.
+		// EncodeFloat rejects non-finite values itself — a pre-scan of the map
+		// would duplicate that check on every clean encode.
 		if err := e.EncodeFloat(v, 64); err != nil {
 			return err
 		}
@@ -1376,8 +1355,7 @@ func (e *FastEncoder) EncodeUint64Slice(arr []uint64) {
 // FastParseInt parses an integer from a byte slice
 // PERFORMANCE: Avoids string allocation by parsing directly from bytes
 //
-// NOTE (D-002/R8 M5): no production caller — path parsing uses the string
-// form (ParseIntFast); retained for tests/future use.
+// Currently test-only: production path parsing uses ParseIntFast.
 func FastParseInt(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return 0, strconv.ErrSyntax
@@ -1450,18 +1428,13 @@ func FastParseInt(b []byte) (int64, error) {
 	return n, nil
 }
 
-// FastParseFloat was deleted in the FIX-001 dead-code cleanup (FIX-001 item
-// 18): it had no production or cross-package caller; NaN/Inf rejection on the
-// live parse path is handled by the JSON scanner.
-
 // ============================================================================
 // FAST MARSHAL/UNMARSHAL FUNCTIONS
 // ============================================================================
 
 // FastMarshal marshals a value to JSON using the fast encoder
 //
-// NOTE (D-002/R8 M5): no production caller — FastMarshalToString is the live
-// path; retained for tests/future use.
+// Currently test-only: FastMarshalToString is the live path.
 func FastMarshal(v any) ([]byte, error) {
 	e := GetEncoder()
 	defer PutEncoder(e)
@@ -1517,11 +1490,10 @@ var structEncoderCache sync.Map
 // GetStructEncoder gets cached struct field info
 // PERFORMANCE: Generates type-specific encoding functions for known types
 //
-// NOTE (D-002/R8 M5, confirmed R11): no production caller — encodeSlow routes
-// complex types through stdlib json.Marshal, so this chain (GetStructEncoder/
-// getEncodeFn) is exercised only by tests. ClearStructEncoderCache IS
-// production code (called by the root package's ShutdownGlobalProcessor).
-// Retained for tests/future use.
+// Currently test-only: encodeSlow routes complex types through stdlib
+// json.Marshal, so this chain (GetStructEncoder/getEncodeFn) is exercised
+// only by tests. ClearStructEncoderCache IS production code (called by the
+// root package's ShutdownGlobalProcessor).
 func GetStructEncoder(t reflect.Type) []StructFieldInfo {
 	if v, ok := structEncoderCache.Load(t); ok {
 		return v.([]StructFieldInfo)
@@ -1541,14 +1513,14 @@ func GetStructEncoder(t reflect.Type) []StructFieldInfo {
 
 		if jsonTag != "" {
 			parts := splitTag(jsonTag)
-			// AD-002 P3 (deviation pin): `json:"-"` (skip the whole field in
-			// stdlib) is NOT honored here — the name falls back to f.Name and
-			// the field is encoded. Divergent from stdlib; correct this
-			// BEFORE ever wiring the struct-encoder chain (a bare "-" must
-			// skip the field; "-" with options like "-,omitempty" must not).
-			// R6: splitTag drops empty segments, so the option-only tag `","`
-			// yields a nil slice — guard the index (same fix category as the
-			// "-" deviation above: boundary of the tag grammar).
+			// Deviation pin: `json:"-"` (skip the whole field in stdlib) is
+			// NOT honored here — the name falls back to f.Name and the field
+			// is encoded. Divergent from stdlib; correct this BEFORE ever
+			// wiring the struct-encoder chain (a bare "-" must skip the
+			// field; "-" with options like "-,omitempty" must not).
+			// splitTag drops empty segments, so the option-only tag `","`
+			// yields a nil slice — guard the index (the same tag-grammar
+			// boundary as the "-" deviation above).
 			if len(parts) > 0 {
 				if parts[0] != "" && parts[0] != "-" {
 					name = parts[0]
@@ -1592,12 +1564,12 @@ func ClearStructEncoderCache() {
 // getEncodeFn returns a type-specific encoding function for the given type
 // PERFORMANCE: Avoids reflection for common types by generating specialized encoders
 //
-// NOTE (D-002/R8 M5, confirmed R11): no production caller — see GetStructEncoder.
+// Currently test-only: see GetStructEncoder.
 func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 	// Handle pointer types
 	if t.Kind() == reflect.Pointer {
 		elemType := t.Elem()
-		// AD-002 M6: a pointer-to-struct element encoder is resolved at ENCODE
+		// A pointer-to-struct element encoder is resolved at ENCODE
 		// time, not here. Resolving eagerly recurses into GetStructEncoder for
 		// self-referential types (type Node struct{ Next *Node }) before their
 		// own cache entry exists — infinite recursion, fatal stack overflow.
@@ -1705,7 +1677,7 @@ func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 		}
 		// Fall through to generic handling
 	case reflect.Struct:
-		// AD-002 M6: resolve the field list lazily at first encode, not here —
+		// Resolve the field list lazily at first encode, not here —
 		// an eager call recurses for self-referential structs (see the pointer
 		// branch above). GetStructEncoder memoizes, so the per-encode cost is
 		// one sync.Map hit after warm-up.
@@ -1781,9 +1753,6 @@ func splitTag(tag string) []string {
 // ============================================================================
 // ZERO-COPY STRING OPERATIONS
 // ============================================================================
-// IsValidUTF8 was deleted in the FIX-001 dead-code cleanup (FIX-001 item 18):
-// it had no production caller — the encoders validate inline via
-// utf8.DecodeRune* (see escapeString).
 
 // ============================================================================
 // ADDITIONAL BUFFER POOLS FOR ENCODING
@@ -1798,9 +1767,7 @@ var FastBufferPool = sync.Pool{
 
 // GetFastBuffer gets a buffer from the pool
 //
-// NOTE (D-002/R8 M5): neither GetFastBuffer nor PutFastBuffer has a
-// production caller — the encoder/HTML-escape pools above are the live ones;
-// retained for tests/future use.
+// Currently test-only: the encoder/HTML-escape pools above are the live ones.
 func GetFastBuffer() *bytes.Buffer {
 	buf := FastBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -1810,7 +1777,7 @@ func GetFastBuffer() *bytes.Buffer {
 // PutFastBuffer returns a buffer to the pool
 func PutFastBuffer(buf *bytes.Buffer) {
 	// Nil guard matching every other Put* in this package — a nil buffer
-	// would panic on Cap() instead of being ignored (AD-002 minor).
+	// would panic on Cap() instead of being ignored.
 	if buf == nil {
 		return
 	}

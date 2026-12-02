@@ -60,11 +60,9 @@ func (p *Processor) effectiveReadMaxSize(cfg ...Config) int64 {
 	}
 	if len(cfg) > 0 && cfg[0].MaxJSONSize > 0 {
 		maxSize = cfg[0].MaxJSONSize
-		// GEN-001 P1: Config.Validate caps MaxJSONSize at DefaultMaxJSONSize
-		// (100MB). The read layer previously trusted the raw per-call value,
-		// so a cfg with MaxJSONSize=1GB read (and buffered) up to 1GB before
-		// the subsequent validation clamped it to 100MB and rejected the file
-		// anyway — a pure memory-amplification window.
+		// Config.Validate caps MaxJSONSize at DefaultMaxJSONSize (100MB), so
+		// the read layer applies the same ceiling: a per-call cfg never makes
+		// the read buffer more than the subsequent validation would accept.
 		if maxSize > int64(DefaultMaxJSONSize) {
 			maxSize = int64(DefaultMaxJSONSize)
 		}
@@ -92,15 +90,12 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]b
 		return nil, err
 	}
 
-	// AD-002 P1/P2 (F2, TOCTOU): mirror atomicWriteFileValidated — re-apply
-	// the security checks on the resolved location before opening it, and
-	// then open THAT resolved string directly. P2 tightening: the previous
-	// form re-validated the resolved path (T1) but opened via
-	// openValidatedFile(filePath), which resolves a SECOND time (T2) — a leaf
-	// swapped in between T1 and T2 redirected the open past the re-check.
-	// Validating and opening the same string narrows the read window to the
-	// write path's exact shape: replacing the resolved file itself between
-	// the re-check and open remains inherent to path-based APIs. Same
+	// Mirror atomicWriteFileValidated — re-apply the security checks on the
+	// resolved location before opening it, and then open THAT resolved
+	// string directly. Validating and opening the same string narrows the
+	// read window to the write path's exact shape: replacing the resolved
+	// file itself between the re-check and open remains inherent to
+	// path-based APIs. Same
 	// semantics as the write side: a textual form change under resolution
 	// (Windows 8.3 short names, unclean separators) also re-validates
 	// idempotently.
@@ -176,7 +171,7 @@ func pathWithinDir(path, dir string) bool {
 	return rest == "" || rest[0] == os.PathSeparator || rest[0] == '/'
 }
 
-// validateFileDirAllowlist enforces Config.AllowedFileDirs (GEN-001): when
+// validateFileDirAllowlist enforces Config.AllowedFileDirs: when
 // configured, every file path must resolve inside one of the allowed
 // directories. The check runs on the PHYSICAL path (symlinks resolved) so a
 // link cannot bridge out of an allowed tree. A per-call cfg with a non-empty
@@ -185,9 +180,9 @@ func pathWithinDir(path, dir string) bool {
 func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) error {
 	dirs := p.config.AllowedFileDirs
 	if len(cfg) > 0 && len(cfg[0].AllowedFileDirs) > 0 {
-		// AD-002 M18: per-call entries bypass Config.Validate, so a relative
-		// or uncleaned entry never matched the absolute, symlink-resolved
-		// physical path — every operation failed closed with no hint why
+		// Per-call entries bypass Config.Validate, so a relative
+		// or uncleaned entry never matches the absolute, symlink-resolved
+		// physical path — every operation fails closed with no hint why
 		// (processor-level entries are normalized to absolute by Validate).
 		// Apply the same Abs(Clean()) normalization here; empty and
 		// unresolvable entries are dropped, never widened.
@@ -242,7 +237,7 @@ func (p *Processor) LoadFromReader(reader io.Reader, cfg ...Config) (string, err
 // Shared helper to eliminate duplicate reader validation code.
 // Honors a per-call cfg.MaxJSONSize (see effectiveReadMaxSize).
 //
-// NOTE (D-002/R11 m1): like Unmarshal's no-config branch, this pure-I/O path
+// NOTE: like Unmarshal's no-config branch, this pure-I/O path
 // is not registered via beginGovernedOp — it reads only immutable processor
 // config, so Close-drain and the MaxConcurrency slot do not apply (accepted
 // divergence; the governed entry points are the Parse/Get calls layered on
@@ -251,7 +246,7 @@ func (p *Processor) readValidatedReader(reader io.Reader, cfg ...Config) ([]byte
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
-	// R6 (m8): degenerate calls surface as errors, not panics inside
+	// Degenerate calls surface as errors, not panics inside
 	// io.ReadAll — matching UnmarshalFromFile's explicit nil-target guard.
 	if reader == nil {
 		return nil, &JsonsError{
@@ -291,8 +286,7 @@ func (p *Processor) readValidatedReader(reader io.Reader, cfg ...Config) ([]byte
 // preprocessDataForEncoding normalizes string/[]byte inputs to prevent double-encoding.
 // cfg (when supplied) is honored by the internal parse, so a caller passing
 // AllowComments or custom size limits to SaveToFile/SaveToWriter gets the same
-// parsing rules as the encoding step — previously the parse silently used only
-// the processor's baked-in config and could reject input the cfg allows.
+// parsing rules as the encoding step.
 func (p *Processor) preprocessDataForEncoding(data any, cfg ...Config) (any, error) {
 	switch v := data.(type) {
 	case string:
@@ -344,13 +338,12 @@ func (p *Processor) createDirectoryIfNotExists(filePath string) error {
 // file in the same directory, then renames it over the target. Rename is
 // atomic on POSIX (rename(2)) and on Windows (MoveFileEx with
 // REPLACE_EXISTING), so a PROCESS crash or I/O error mid-write cannot leave
-// the existing file truncated/half-written — the previous os.WriteFile opened
-// with O_TRUNC and could. (R6, scope note: rename atomicity protects the
-// NAME swap, not data durability — the temp file is not fsynced before the
-// rename, so a POWER-LOSS can still surface the target with unflushed/zero
-// blocks, filesystem-dependent. Callers needing power-loss durability must
-// fsync themselves.) Existing file permissions are preserved (matching
-// os.WriteFile, which does not change perms on truncate).
+// the existing file truncated/half-written. Scope note: rename atomicity
+// protects the NAME swap, not data durability — the temp file is not fsynced
+// before the rename, so a POWER-LOSS can still surface the target with
+// unflushed/zero blocks, filesystem-dependent. Callers needing power-loss
+// durability must fsync themselves. Existing file permissions are preserved
+// (matching os.WriteFile, which does not change perms on truncate).
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 	// SYMLINK PRESERVATION: os.Rename replaces the directory ENTRY, so writing
 	// to a symlinked path would destroy the link and leave the real target
@@ -389,13 +382,13 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 }
 
 // atomicWriteFileValidated re-applies the write-path security checks on the
-// symlink-resolved location immediately before writing (AD-002 C3, TOCTOU).
+// symlink-resolved location immediately before writing.
 // writeFileJSON validates the path at T0, but atomicWriteFile resolves the
 // leaf again at T1 so the rename lands on a swapped-in symlink's TARGET —
-// a location that may fail validateUnixPath/validateFileDirAllowlist and was
-// never re-checked. The read path mirrors this re-check as of AD-002 P1
-// (readValidatedFileOp); both paths now give the same "validation inspected
-// the location used" guarantee. When the path has no resolvable symlink
+// a location that may fail validateUnixPath/validateFileDirAllowlist and is
+// not re-checked by atomicWriteFile alone. The read path mirrors this
+// re-check (readValidatedFileOp); both paths give the same "validation
+// inspected the location used" guarantee. When the path has no resolvable symlink
 // (common case: new file, no links), the resolution equals the lexical path
 // and no re-validation runs. A path whose TEXTUAL form changes under
 // resolution (Windows 8.3 short names, unclean separators) also re-validates
@@ -434,9 +427,7 @@ func (p *Processor) SaveToFile(filePath string, data any, cfg ...Config) error {
 // writeFileJSON is the single encode-and-atomic-write pipeline shared by
 // SaveToFile and MarshalToFile. op is the caller's operation name so each
 // public API keeps its own error Op. Encoding goes through Encode
-// exclusively — Marshal/MarshalIndent were proven byte-equivalent for the
-// configurations MarshalToFile historically used (see
-// TestA2EncoderEquivalence), so one pipeline serves both.
+// exclusively, so one pipeline serves both.
 func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) error {
 	if err := p.checkClosed(); err != nil {
 		return err
@@ -463,17 +454,17 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 		return err
 	}
 
-	// Encode data to JSON. D-002/R10: forward the caller's cfg verbatim instead
-	// of fabricating a DefaultConfig value — with no cfg, Encode resolves the
-	// processor's baked configuration (D-006), which also keeps M1's
-	// effectiveEncodeMaxSize on the baked MaxJSONSize. (R11 m3: EncodeWithConfig
-	// is the deprecated alias of Encode — call the live name.)
+	// Encode data to JSON. Forward the caller's cfg verbatim instead of
+	// fabricating a DefaultConfig value — with no cfg, Encode resolves the
+	// processor's baked configuration, which also keeps effectiveEncodeMaxSize
+	// on the baked MaxJSONSize. (EncodeWithConfig is the deprecated alias of
+	// Encode.)
 	jsonStr, err := p.Encode(processedData, cfg...)
 	if err != nil {
 		return err
 	}
 
-	// Permission bits for a newly created file (GEN-001): existing files keep
+	// Permission bits for a newly created file: existing files keep
 	// their permissions (see atomicWriteFile); zero falls back to 0644,
 	// matching os.WriteFile. A per-call cfg overrides the processor setting.
 	mode := os.FileMode(0644)
@@ -486,7 +477,7 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 
 	// Write to file atomically (temp + rename) so a crash mid-write cannot
 	// truncate the existing file. The validated wrapper re-checks the
-	// symlink-resolved location first (AD-002 C3).
+	// symlink-resolved location first.
 	if err := p.atomicWriteFileValidated(filePath, []byte(jsonStr), mode, cfg...); err != nil {
 		return &JsonsError{
 			Op:      op,
@@ -514,7 +505,7 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) erro
 	if err := p.checkClosed(); err != nil {
 		return err
 	}
-	// R6 (m8): nil writer would panic inside io.WriteString/Write — reject
+	// A nil writer would panic inside io.WriteString/Write — reject
 	// it as an error, matching the package's degenerate-call contract.
 	if writer == nil {
 		return &JsonsError{
@@ -530,9 +521,9 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) erro
 		return err
 	}
 
-	// Encode data to JSON. D-002/R10: forward cfg verbatim — no-cfg resolves
-	// the baked configuration inside Encode (see writeFileJSON; R11 m3: call
-	// the live name, EncodeWithConfig is its deprecated alias).
+	// Encode data to JSON. Forward cfg verbatim — no-cfg resolves the baked
+	// configuration inside Encode (see writeFileJSON; EncodeWithConfig is its
+	// deprecated alias).
 	jsonStr, err := p.Encode(processedData, cfg...)
 	if err != nil {
 		return err
@@ -540,7 +531,7 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) erro
 
 	// Write to writer — io.WriteString skips the []byte(jsonStr) copy for
 	// writers that implement io.StringWriter (bytes.Buffer, os.File, ...)
-	// while writing byte-identical output (P-001).
+	// while writing byte-identical output.
 	if _, err := io.WriteString(writer, jsonStr); err != nil {
 		return &JsonsError{
 			Op:      "save_to_writer",
@@ -557,10 +548,8 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) erro
 // Creates parent directories if they don't exist.
 //
 // MarshalToFile shares the SaveToFile encode-and-write pipeline (see
-// writeFileJSON). The supplied cfg is honored in full — historically only the
-// Pretty flag was read, silently dropping Indent/Prefix/EscapeHTML and other
-// encoding options. Output for the previously-supported inputs
-// (no cfg, or PrettyConfig) is byte-identical to the old pipeline.
+// writeFileJSON). The supplied cfg is honored in full (indent, prefix, HTML
+// escaping, and other encoding options).
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -634,10 +623,7 @@ func (p *Processor) UnmarshalFromFile(path string, v any, cfg ...Config) error {
 // validatePathCommon runs the shared steps 1-5 of path validation: basic
 // checks, security patterns, normalization to an absolute path, platform
 // validation on that path, and symlink resolution with restricted-area checks
-// on the physical target. AD-002 R6 (M2): the sequence was triplicated across
-// validateFilePath / validateFilePathForWrite / validateFilePathStandalone —
-// exactly where a step added to one copy (the P2 TOCTOU re-validation fix)
-// was missed in the others. Single implementation, single place to add steps.
+// on the physical target. Single implementation, single place to add steps.
 func validatePathCommon(filePath string) (absPath string, info os.FileInfo, err error) {
 	// Step 1: Basic validation
 	if err := validatePathBasic(filePath); err != nil {
@@ -680,7 +666,7 @@ func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 		return err
 	}
 
-	// Step 6: Directory allowlist on the physical path (GEN-001)
+	// Step 6: Directory allowlist on the physical path
 	if err := p.validateFileDirAllowlist(absPath, cfg...); err != nil {
 		return err
 	}
@@ -694,14 +680,14 @@ func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 // existing-file size check: the size of the file being replaced is
 // irrelevant to the write, and MaxJSONSize applies to the payload being
 // written (enforced by the encoder), not to the stale target file.
-// The optional cfg honors a per-call AllowedFileDirs override (GEN-001),
+// The optional cfg honors a per-call AllowedFileDirs override,
 // matching validateFilePath.
 func (p *Processor) validateFilePathForWrite(filePath string, cfg ...Config) error {
 	absPath, _, err := validatePathCommon(filePath)
 	if err != nil {
 		return err
 	}
-	// Directory allowlist on the physical path (GEN-001) — writes are
+	// Directory allowlist on the physical path — writes are
 	// restricted exactly like reads when the list is configured.
 	return p.validateFileDirAllowlist(absPath, cfg...)
 }
@@ -771,7 +757,7 @@ func validatePathPlatform(absPath string) error {
 // validatePathSymlinks checks for symlink security issues. It returns the
 // leaf's Lstat FileInfo (nil when the path does not exist) so the caller's
 // existing-file size check can reuse it instead of issuing a second,
-// full-walk Stat syscall (P-001).
+// full-walk Stat syscall.
 func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	// INTERMEDIATE SYMLINKS: a symlink anywhere in the directory chain
 	// redirects the eventual open() to a different physical location, and the
@@ -832,9 +818,9 @@ func validateFilePathStandalone(filePath string) error {
 //
 // info is the leaf's FileInfo from validatePathSymlinks when available: for a
 // non-symlink it carries the same size a separate os.Stat would report, so
-// that syscall is skipped (P-001). A symlink leaf still falls back to Stat —
+// that syscall is skipped. A symlink leaf still falls back to Stat —
 // its on-disk "size" describes the link, not the target — and a nil info
-// means the path does not exist yet (no size check, as before).
+// means the path does not exist yet (no size check).
 func (p *Processor) validatePathFileSize(absPath string, info os.FileInfo, maxSize int64) error {
 	if info != nil && info.Mode()&os.ModeSymlink != 0 {
 		statted, err := os.Stat(absPath)
@@ -982,8 +968,7 @@ func hasPrefixIgnoreCase(s, prefix string) bool {
 }
 
 // criticalUnixDirs lists critical system directories blocked by validateUnixPath.
-// Package-level and immutable after init (P-001): the per-call literal slice
-// allocated on every validation for no benefit.
+// Package-level and immutable after init.
 var criticalUnixDirs = []string{
 	"/dev/",
 	"/proc/",
@@ -1005,10 +990,9 @@ var criticalUnixDirs = []string{
 
 // validateUnixPath validates Unix-specific path security
 func validateUnixPath(absPath string) error {
-	// GEN-001 P1: match case-sensitively on case-sensitive filesystems. The
-	// previous unconditional case-insensitive prefix match rejected
-	// legitimate paths on Linux (/Var/log/app/events.json and /ROOT2/… are
-	// ordinary directories there, distinct from /var/log and /root). Windows
+	// Match case-sensitively on case-sensitive filesystems: on Linux,
+	// /Var/log/app/events.json and /ROOT2/… are ordinary directories there,
+	// distinct from /var/log and /root. Windows
 	// and macOS default filesystems are case-insensitive, so the folded match
 	// is kept for them.
 	caseFold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
@@ -1033,7 +1017,7 @@ func validateWindowsPath(absPath string) error {
 		return newSecurityError("validate_windows_path", "UNC paths not allowed")
 	}
 
-	// SECURITY FIX: Comprehensive Alternate Data Streams (ADS) detection
+	// SECURITY: Comprehensive Alternate Data Streams (ADS) detection
 	// ADS format examples: file.txt:stream, C:\path\file.txt:stream
 	// Valid Windows paths can have at most 1 colon for drive letter
 	// Exception: Drive-relative paths like "C:path\file.txt" are valid
@@ -1112,8 +1096,7 @@ func validateWindowsPath(absPath string) error {
 
 // windowsReservedDeviceNames and windowsInvalidPathChars back
 // validateWindowsPath' device-name and invalid-character checks.
-// Package-level and immutable after init (P-001): the per-call literal slices
-// allocated on every validation for no benefit.
+// Package-level and immutable after init.
 var (
 	windowsReservedDeviceNames = []string{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
 	windowsInvalidPathChars    = []string{"<", ">", ":", "\"", "|", "?", "*"}
@@ -1127,9 +1110,9 @@ var (
 // NDJSONProcessor processes newline-delimited JSON files
 //
 // Deprecated: NDJSONProcessor duplicates the StreamJSONL family with a
-// map[string]any callback instead of *IterableValue (D-005 U8). Use a
+// map[string]any callback instead of *IterableValue. Use a
 // Processor and StreamJSONL / StreamJSONLFile, which enforce the same limits
-// (the engines were unified in D-002) and offer typed access:
+// and offer typed access:
 //
 //	p, err := json.New(cfg)
 //	if err != nil { return err }
@@ -1140,8 +1123,8 @@ var (
 //	    return nil
 //	})
 //
-// NDJSONProcessor will not be removed within v1 (per D-005 the module stays
-// on v1.x); it is a permanent deprecated alias of the functionality above.
+// NDJSONProcessor will not be removed within v1; it is a permanent deprecated
+// alias of the functionality above.
 type NDJSONProcessor struct {
 	bufferSize int
 	config     Config
@@ -1161,10 +1144,10 @@ func NewNDJSONProcessor(cfg ...Config) *NDJSONProcessor {
 		config = DefaultConfig()
 	}
 
-	// Validate and clamp like every other constructor (Processor.New does the
-	// same): without this a zero-value JSONLMaxLineSize bypassed the clamp and
-	// hit the legacy MaxJSONSize fallback chain, letting NDJSON accept lines
-	// up to 100MB that the StreamJSONL family rejects at 1MB (D-002).
+	// Validate and clamp like every other constructor (json.New does the
+	// same): without this, a zero-value JSONLMaxLineSize would bypass the
+	// clamp and hit the MaxJSONSize fallback chain, letting NDJSON accept
+	// lines up to 100MB that the StreamJSONL family rejects at 1MB.
 	//
 	// The error is deliberately discarded: this deprecated constructor cannot
 	// return an error, and only the clamping side effect is wanted. The
@@ -1197,11 +1180,8 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 		return err
 	}
 
-	// AD-002 R6 (M1): mirror readValidatedFileOp's tightened shape — the
-	// previous openValidatedFile(filename) form resolved symlinks a SECOND
-	// time after validation, so a leaf swapped between the two resolutions
-	// redirected the open past every check. Validate and open the same
-	// resolved string instead.
+	// Mirror readValidatedFileOp: validate and open the same resolved string
+	// instead of resolving a second time after validation.
 	resolved := resolvePhysicalPath(filename)
 	if resolved != filename {
 		if err := validateFilePathStandalone(resolved); err != nil {
@@ -1227,9 +1207,6 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 // JSONLMaxLineSize caps a single line (zero clamps to the 1MB default via
 // jsonlScanLimits), JSONLMaxMemory (or MaxMemory) caps total processed bytes,
 // and JSONLSkipComments/JSONLSkipEmpty skip comment and blank lines.
-// Historically this method ignored all four knobs and used different
-// fallbacks (MaxJSONSize → 100MB for line size), so the two JSONL entry
-// points silently enforced different rules.
 //
 // Errors:
 //   - a per-line error, wrapped with the line number, when a line exceeds the
@@ -1238,7 +1215,7 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 //   - any error returned by fn, or while reading reader
 //     (including bufio.ErrTooLong when a line exceeds the line-size limit)
 func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, obj map[string]any) error) (err error) {
-	// SAFETY (SEC-003): a panicking user callback must not crash the program.
+	// SAFETY: a panicking user callback must not crash the program.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("ndjson callback panicked: %v", r)
@@ -1246,11 +1223,10 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 	}()
 	// Per-line cap and buffer capacity via the shared JSONL limits helper —
 	// same fallback (1MB default) and same +1 token cap as the StreamJSONL
-	// family and StreamLinesInto, so one file meets one limit everywhere
-	// (D-002: this engine previously fell back to MaxJSONSize → 100MB).
+	// family and StreamLinesInto, so one file meets one limit everywhere.
 	scanBufCap, maxToken := jsonlScanLimits(&np.config)
 
-	// Total-bytes cap and depth cap via the shared JSONL helpers (AD-002 M9).
+	// Total-bytes cap and depth cap via the shared JSONL helpers.
 	// The memory limit is always active here: NewNDJSONProcessor validates its
 	// config, which clamps zero to the 10MB minimum — the zero branch is
 	// defensive only.
@@ -1268,7 +1244,7 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 		line := scanner.Bytes()
 
 		// Shared pre-decode pipeline with the other JSONL engines: skip filter
-		// → memory charge → depth gate (AD-002 M9; JSONLContinueOnErr downgrades
+		// → memory charge → depth gate (JSONLContinueOnErr downgrades
 		// depth failures to skips).
 		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "ndjson_process", &np.config)
 		if perr != nil {
@@ -1291,16 +1267,15 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 		}
 	}
 
-	// AD-002 P3: family-consistent scanner error classification (see
+	// Family-consistent scanner error classification (see
 	// wrapJSONLScannerError in processor_streamjsonl.go).
 	return wrapJSONLScannerError("ndjson_process", scanner.Err())
 }
 
 // checkNestingDepth validates that a JSON line's nesting depth does not exceed maxDepth.
 // This prevents stack overflow from deeply nested JSON structures.
-// AD-002 (M11): the string/escape/depth state machine is shared with
-// validateStructureLimits (internal.JSONScanState) — this used to carry a
-// private copy that could silently diverge from the document-level scanner.
+// The string/escape/depth state machine is shared with
+// validateStructureLimits (internal.JSONScanState).
 func checkNestingDepth(data []byte, maxDepth int) error {
 	var sc internal.JSONScanState
 	for _, b := range data {
@@ -1381,7 +1356,7 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 }
 
 // ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
-// NOTE (D-002): this loads and parses the WHOLE file first, then delivers
+// NOTE: this loads and parses the WHOLE file first, then delivers
 // elements in chunks — memory is O(file size). For genuinely streaming
 // batch processing use StreamJSONLChunked on a JSONL reader.
 //
@@ -1404,7 +1379,7 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 // Accepts an optional Config for per-call parsing and security-validation options,
 // forwarded to LoadFromFile and the underlying Get.
 func (p *Processor) ForeachFileChunked(filePath string, chunkSize int, fn func(chunk []*IterableValue) error, cfg ...Config) (err error) {
-	// SAFETY (SEC-003): a panicking user callback must not crash the program.
+	// SAFETY: a panicking user callback must not crash the program.
 	// A pooled IterableValue held in the current chunk at panic time is simply not
 	// returned — sync.Pool tolerates that (best-effort by design).
 	defer func() {
@@ -1546,7 +1521,7 @@ func ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableV
 }
 
 // ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
-// NOTE (D-002): this loads and parses the WHOLE file first, then delivers
+// NOTE: this loads and parses the WHOLE file first, then delivers
 // elements in chunks — memory is O(file size). For genuinely streaming
 // batch processing use StreamJSONLChunked on a JSONL reader.
 //

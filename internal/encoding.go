@@ -11,8 +11,7 @@ import (
 
 // MarshalJSON marshals a value to JSON string with optional pretty printing.
 //
-// NOTE (D-002/R8 M5): no production caller — MarshalJSONToBytes is the live
-// path; retained for tests/future use.
+// Currently test-only: MarshalJSONToBytes is the live path.
 func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) {
 	resultBytes, err := MarshalJSONToBytes(value, pretty, prefix, indent)
 	if err != nil {
@@ -25,7 +24,7 @@ func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 // user-implemented MarshalJSON/MarshalText methods. On json/v2-backed
 // toolchains stdlib RE-PANICS a panic raised inside such a method, so without
 // this guard a misbehaving implementation crashes the caller through the
-// public API (SEC-003).
+// public API.
 func marshalStdSafe(v any) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -37,7 +36,7 @@ func marshalStdSafe(v any) (data []byte, err error) {
 
 // MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing.
 // PERFORMANCE: Returns []byte directly to avoid string conversion when caller needs bytes.
-// SECURITY (SEC-003): user marshaler panics are converted to errors (see marshalStdSafe).
+// SECURITY: user marshaler panics are converted to errors (see marshalStdSafe).
 func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, error) {
 	if pretty {
 		return marshalIndentStdSafe(value, prefix, indent)

@@ -1,6 +1,7 @@
 package json
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -29,7 +32,10 @@ func TestSecurityValidation(t *testing.T) {
 
 		testData := `{"user": {"name": "Alice", "email": "alice@example.com"}}`
 
-		// Test various path traversal attempts
+		// Every traversal-shaped path must be rejected outright by the path
+		// validator - none may resolve to document data. (The former version
+		// of this subtest scanned for "passwd"/"secret" in a fixture that
+		// contains neither, so it could not fail.)
 		traversalPaths := []string{
 			"../../../etc/passwd",
 			"../secret",
@@ -43,23 +49,16 @@ func TestSecurityValidation(t *testing.T) {
 
 		for _, path := range traversalPaths {
 			t.Run("Path_"+strings.ReplaceAll(path, "/", "_"), func(t *testing.T) {
-				_, err := processor.Get(testData, path)
-				// Should either return error or not expose sensitive data
+				result, err := processor.Get(testData, path)
 				if err == nil {
-					result, _ := processor.Get(testData, path)
-					// Ensure no sensitive data is exposed
-					if resultStr, ok := result.(string); ok {
-						helper.AssertFalse(
-							strings.Contains(resultStr, "passwd") ||
-								strings.Contains(resultStr, "secret") ||
-								strings.Contains(resultStr, "password"),
-							"Path traversal exposed sensitive data for path: %s", path)
-					}
+					t.Fatalf("traversal path %q resolved to %v; must be rejected", path, result)
+				}
+				if result != nil {
+					t.Errorf("traversal path %q returned data %v alongside the error", path, result)
 				}
 			})
 		}
 	})
-
 	t.Run("ResourceLimits", func(t *testing.T) {
 		t.Run("LargeJSON", func(t *testing.T) {
 			if testing.Short() {
@@ -750,46 +749,6 @@ func TestPatternRegistryAPI(t *testing.T) {
 
 // TestPanicProtectionSafeErrorNilErr verifies SafeError does not panic
 // when called with a JsonsError that has a nil Err field.
-func TestPanicProtectionSafeErrorNilErr(t *testing.T) {
-	t.Run("NilErrField", func(t *testing.T) {
-		err := &JsonsError{Op: "test", Message: "something went wrong"}
-		result := SafeError(err)
-		if result != "something went wrong" {
-			t.Errorf("SafeError with nil Err = %q, want %q", result, "something went wrong")
-		}
-	})
-
-	t.Run("NilErrFieldEmptyMessage", func(t *testing.T) {
-		err := &JsonsError{Op: "test"}
-		result := SafeError(err)
-		if result == "" {
-			t.Error("SafeError with nil Err and empty Message should not return empty string")
-		}
-	})
-
-	t.Run("NilInput", func(t *testing.T) {
-		result := SafeError(nil)
-		if result != "" {
-			t.Errorf("SafeError(nil) = %q, want empty string", result)
-		}
-	})
-
-	t.Run("NormalError", func(t *testing.T) {
-		result := SafeError(ErrPathNotFound)
-		if result != "path not found" {
-			t.Errorf("SafeError(ErrPathNotFound) = %q, want %q", result, "path not found")
-		}
-	})
-
-	t.Run("WrappedJsonsError", func(t *testing.T) {
-		inner := &JsonsError{Op: "get", Message: "not found", Err: ErrPathNotFound}
-		result := SafeError(inner)
-		if result != "path not found" {
-			t.Errorf("SafeError(wrapped) = %q, want %q", result, "path not found")
-		}
-	})
-}
-
 // TestPanicProtectionNilProcessor pins SEC-003 across the full public Processor
 // API: every method on a nil *Processor MUST either return an error (mutating /
 // query ops) or a safe zero value (typed getters, stats, config) — never a
@@ -2571,4 +2530,948 @@ type rejectAllValidator struct{}
 
 func (rejectAllValidator) Validate(string) error {
 	return errors.New("reject-all validator must never run")
+}
+
+// ============================================================================
+// GEN-001 production-hardening round (merged from hardening_test.go):
+// root-path Set, duplicate-key detection, file-directory allowlist,
+// SaveFileMode, indicator case invariants, TOCTOU-narrowed file opening.
+// ============================================================================
+
+// ============================================================================
+// Root-path Set (GEN-001 #10)
+// ============================================================================
+
+func TestRootSetReplacesDocument(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"empty path", "", `42`},
+		{"dot path", ".", `{"fresh":true}`},
+		{"json pointer root", "/", `["x"]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var value any
+			switch tc.want {
+			case `42`:
+				value = 42
+			case `{"fresh":true}`:
+				value = map[string]any{"fresh": true}
+			default:
+				value = []string{"x"}
+			}
+			result, err := p.Set(`{"a":1}`, tc.path, value)
+			if err != nil {
+				t.Fatalf("root Set: %v", err)
+			}
+			assertJSONEqual(t, tc.want, result)
+		})
+	}
+
+	// Root Get keeps returning the whole document.
+	root, err := p.Get(`{"a":1}`, "")
+	if err != nil {
+		t.Fatalf("root Get: %v", err)
+	}
+	if _, ok := root.(map[string]any); !ok {
+		t.Errorf("root Get should return the document, got %T", root)
+	}
+
+	// Root Delete remains unsupported.
+	if _, err := p.Delete(`{"a":1}`, ""); err == nil {
+		t.Error("expected error for root Delete")
+	}
+}
+
+// ============================================================================
+// Duplicate-key detection (GEN-001 #10)
+// ============================================================================
+
+func TestDetectDuplicateKeys(t *testing.T) {
+	t.Run("default accepts last-wins", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		if _, err := p.Set(`{"a":1,"a":2}`, "a", 3); err != nil {
+			t.Fatalf("default semantics must accept duplicate keys: %v", err)
+		}
+	})
+
+	t.Run("opt-in rejects with ErrDuplicateKey", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		_, err = p.Set(`{"a":1,"a":2}`, "a", 3)
+		if !errors.Is(err, ErrDuplicateKey) {
+			t.Fatalf("expected ErrDuplicateKey, got %v", err)
+		}
+	})
+
+	t.Run("per-call config enables detection", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		_, err = p.Set(`{"a":1,"a":2}`, "a", 3, Config{DetectDuplicateKeys: true})
+		if !errors.Is(err, ErrDuplicateKey) {
+			t.Fatalf("expected ErrDuplicateKey from per-call cfg, got %v", err)
+		}
+	})
+
+	t.Run("nested duplicates rejected", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		_, err = p.Set(`{"a":1,"b":{"x":1,"x":2}}`, "a", 3)
+		if !errors.Is(err, ErrDuplicateKey) {
+			t.Fatalf("expected ErrDuplicateKey for nested duplicate, got %v", err)
+		}
+	})
+
+	t.Run("array string repeats are not keys", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.Set(`["d","d"]`, "0", "e"); err != nil {
+			t.Fatalf("repeated array elements must not be flagged: %v", err)
+		}
+	})
+
+	t.Run("distinct keys accepted", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.Set(`{"a":1,"b":2}`, "a", 3); err != nil {
+			t.Fatalf("distinct keys must be accepted: %v", err)
+		}
+	})
+}
+
+// ============================================================================
+// File-directory allowlist (GEN-001 #4)
+// ============================================================================
+
+func TestAllowedFileDirs(t *testing.T) {
+	allowed := t.TempDir()
+	other := t.TempDir() // outside the allowlist
+
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{allowed}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	t.Run("write and read inside allowed dir", func(t *testing.T) {
+		path := filepath.Join(allowed, "sub", "data.json")
+		if err := p.SaveToFile(path, map[string]any{"k": 1}); err != nil {
+			t.Fatalf("SaveToFile inside allowlist: %v", err)
+		}
+		if _, err := p.LoadFromFile(path); err != nil {
+			t.Fatalf("LoadFromFile inside allowlist: %v", err)
+		}
+	})
+
+	t.Run("write outside rejected", func(t *testing.T) {
+		path := filepath.Join(other, "data.json")
+		err := p.SaveToFile(path, map[string]any{"k": 1})
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("expected ErrSecurityViolation, got %v", err)
+		}
+	})
+
+	t.Run("read outside rejected", func(t *testing.T) {
+		path := filepath.Join(other, "data.json")
+		if err := os.WriteFile(path, []byte(`{"a":1}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := p.LoadFromFile(path)
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("expected ErrSecurityViolation, got %v", err)
+		}
+	})
+
+	t.Run("per-call override replaces list", func(t *testing.T) {
+		// The per-call list widens access to `other` but no longer includes
+		// `allowed` — override semantics, not union.
+		override := Config{AllowedFileDirs: []string{other}}
+		if err := p.SaveToFile(filepath.Join(other, "ovr.json"), map[string]any{"k": 1}, override); err != nil {
+			t.Fatalf("per-call allowlist should permit other: %v", err)
+		}
+		err := p.SaveToFile(filepath.Join(allowed, "ovr.json"), map[string]any{"k": 1}, override)
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("per-call override should exclude allowed dir, got %v", err)
+		}
+	})
+}
+
+func TestAllowedFileDirsValidation(t *testing.T) {
+	t.Run("relative entries are absolutized with a warning", func(t *testing.T) {
+		cfg := Config{AllowedFileDirs: []string{"data", ""}}
+		warnings := cfg.ValidateWithWarnings()
+
+		if len(cfg.AllowedFileDirs) != 1 {
+			t.Fatalf("empty entry must be dropped, got %v", cfg.AllowedFileDirs)
+		}
+		if !filepath.IsAbs(cfg.AllowedFileDirs[0]) {
+			t.Errorf("relative entry must be absolutized, got %q", cfg.AllowedFileDirs[0])
+		}
+		found := false
+		for _, w := range warnings {
+			if w.Field == "AllowedFileDirs" {
+				found = true
+			}
+		}
+		if !found {
+			t.Error("expected an AllowedFileDirs warning")
+		}
+	})
+
+	t.Run("sibling-prefix directory is not inside", func(t *testing.T) {
+		// /a/base-secret must not be reachable via allowlist /a/base
+		if pathWithinDir("/a/base-secret/f.json", "/a/base") {
+			t.Error("sibling directory with shared prefix must not match")
+		}
+		if !pathWithinDir("/a/base/f.json", "/a/base") {
+			t.Error("direct child must match")
+		}
+	})
+}
+
+// ============================================================================
+// SaveFileMode (GEN-001 #9)
+// ============================================================================
+
+func TestSaveFileMode(t *testing.T) {
+	t.Run("new file honors configured mode", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows only honors the read-only bit; permission-bit assertions are POSIX-only")
+		}
+		cfg := DefaultConfig()
+		cfg.SaveFileMode = 0600
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		path := filepath.Join(t.TempDir(), "secret.json")
+		if err := p.SaveToFile(path, map[string]any{"k": 1}); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0600 {
+			t.Errorf("new file mode = %o, want 600", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("per-call override", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX-only permission-bit assertion")
+		}
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		path := filepath.Join(t.TempDir(), "secret.json")
+		if err := p.SaveToFile(path, map[string]any{"k": 1}, Config{SaveFileMode: 0600}); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0600 {
+			t.Errorf("new file mode = %o, want 600", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("invalid bits are masked with a warning", func(t *testing.T) {
+		cfg := Config{SaveFileMode: os.ModeDir | 0644}
+		warnings := cfg.ValidateWithWarnings()
+		if cfg.SaveFileMode != 0644 {
+			t.Errorf("SaveFileMode = %v, want masked to 0644", cfg.SaveFileMode)
+		}
+		found := false
+		for _, w := range warnings {
+			if w.Field == "SaveFileMode" {
+				found = true
+			}
+		}
+		if !found {
+			t.Error("expected a SaveFileMode warning")
+		}
+	})
+}
+
+// ============================================================================
+// Indicator-set case invariant (GEN-001 #5)
+// ============================================================================
+
+// TestIndicatorCaseInvariant enforces the security.go indicatorChars
+// invariant: every built-in pattern must contain at least one byte position
+// whose every attacker-selectable rendering (both letter casings, or the
+// fixed symbol byte) is an indicator byte. Otherwise the pattern can be
+// written with zero indicator bytes and the large-input scan-skip shortcut
+// would never scan it. Guards future pattern additions.
+func TestIndicatorCaseInvariant(t *testing.T) {
+	all := append(append([]dangerousPattern{}, dangerousPatterns...), criticalPatterns...)
+	if len(all) == 0 {
+		t.Fatal("pattern lists must not be empty")
+	}
+	for _, dp := range all {
+		blocked := false
+		for i := 0; i < len(dp.pattern); i++ {
+			b := dp.pattern[i]
+			isLower := b >= 'a' && b <= 'z'
+			isUpper := b >= 'A' && b <= 'Z'
+			if isLower || isUpper {
+				other := b ^ 0x20 // flip case
+				if indicatorChars[b] && indicatorChars[other] {
+					blocked = true
+					break
+				}
+			} else if indicatorChars[b] {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			t.Errorf("pattern %q can be rendered without any indicator byte; "+
+				"add its letters (both cases) to indicatorChars", dp.pattern)
+		}
+	}
+}
+
+// TestIndicatorUppercaseNoFalsePositives: adding uppercase indicator bytes
+// must not reject legitimate uppercase-only JSON.
+func TestIndicatorUppercaseNoFalsePositives(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Uppercase letters trigger the full scan path now; none match a pattern.
+	big := `["` + strings.Repeat("DATAVALUE", 600) + `"]` // >4KB, uppercase-only
+	if _, err := p.Get(big, "[0]"); err != nil {
+		t.Fatalf("uppercase-only payload must validate: %v", err)
+	}
+}
+
+// ============================================================================
+// TOCTOU-narrowed file open (GEN-001 #3)
+// ============================================================================
+
+func TestOpenValidatedFileSymlinkResolution(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(real, []byte(`{"ok":true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable on this platform/session: %v", err)
+	}
+
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Reading through the link still works: the resolved physical path is
+	// opened, and it passed the same validation.
+	data, err := p.LoadFromFile(link)
+	if err != nil {
+		t.Fatalf("LoadFromFile via symlink: %v", err)
+	}
+	if !strings.Contains(data, `"ok"`) {
+		t.Fatalf("expected file content via symlink, got %q", data)
+	}
+}
+
+// ============================================================================
+// U+2028/U+2029 escaping on the fast paths (GEN-001 must-fix #2, review round)
+// ============================================================================
+
+// TestLineSeparatorEscapingFastPaths pins encoding/json parity: the line
+// separators U+2028/U+2029 must appear as  /  in EVERY output path,
+// including the fast encoder consumed without the caller's HTML-escape
+// post-pass (mutation results, Encoder with SetEscapeHTML(false)).
+func TestLineSeparatorEscapingFastPaths(t *testing.T) {
+	// lsRaw/psRaw carry real U+2028/U+2029 runes; the esc* constants hold
+	// the six-character escape TEXT the output must contain (built via byte
+	// 92 = backslash, avoiding literal escape sequences in this source).
+	lsRaw := "x" + string(rune(0x2028)) + "y"
+	psRaw := "x" + string(rune(0x2029)) + "y"
+	escLS := string([]byte{92, 'u', '2', '0', '2', '8'})
+	escPS := string([]byte{92, 'u', '2', '0', '2', '9'})
+	escAmp := string([]byte{92, 'u', '0', '0', '2', '6'})
+
+	t.Run("Set result escapes line separators", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		result, err := p.Set(`{"a":1}`, "a", lsRaw)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if !strings.Contains(result, escLS) {
+			t.Errorf("Set result must carry the U+2028 escape text, got %q", result)
+		}
+		if strings.Contains(result, lsRaw) {
+			t.Errorf("Set result leaked a raw U+2028: %q", result)
+		}
+	})
+
+	t.Run("Encoder with SetEscapeHTML(false) still escapes", func(t *testing.T) {
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(map[string]any{"v": lsRaw, "w": psRaw, "h": "<&>"}); err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, escLS) || !strings.Contains(out, escPS) {
+			t.Errorf("line separators must be escaped even without EscapeHTML, got %q", out)
+		}
+		if strings.Contains(out, lsRaw) || strings.Contains(out, psRaw) {
+			t.Errorf("raw line separator leaked: %q", out)
+		}
+		// The HTML option itself must still be honored: < and & stay raw.
+		if !strings.Contains(out, "<&>") || strings.Contains(out, escAmp) {
+			t.Errorf("SetEscapeHTML(false) must not escape HTML characters, got %q", out)
+		}
+	})
+
+	t.Run("Marshal escapes (always-HTML contract)", func(t *testing.T) {
+		out, err := Marshal(map[string]any{"v": lsRaw})
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if !strings.Contains(string(out), escLS) {
+			t.Errorf("Marshal must escape U+2028, got %q", out)
+		}
+	})
+}
+
+// ============================================================================
+// sanitizeError redaction (GEN-001 must-fix #3, review round)
+// ============================================================================
+
+func TestSanitizeErrorRedaction(t *testing.T) {
+	t.Run("nil error", func(t *testing.T) {
+		if got := sanitizeError(nil); got != "" {
+			t.Errorf("nil error should sanitize to empty, got %q", got)
+		}
+	})
+
+	t.Run("sensitive keyword redacts whole message", func(t *testing.T) {
+		if got := sanitizeError(errors.New("validation failed for api_key value")); got != "[REDACTED_ERROR]" {
+			t.Errorf("expected full redaction, got %q", got)
+		}
+	})
+
+	t.Run("long quoted spans are masked", func(t *testing.T) {
+		msg := sanitizeError(fmt.Errorf("string 'aaaaaaaaaaaaaaaaaaaa' does not match pattern '^\\d+$'"))
+		if strings.Contains(msg, "aaaaaaaaaaaaaaaaaaaa") {
+			t.Errorf("long quoted value leaked: %q", msg)
+		}
+		if !strings.Contains(msg, "[REDACTED]") {
+			t.Errorf("expected [REDACTED] markers, got %q", msg)
+		}
+	})
+
+	t.Run("short quoted spans are kept for debugging", func(t *testing.T) {
+		msg := sanitizeError(fmt.Errorf("failed to parse path 'a.b': bad segment"))
+		if !strings.Contains(msg, "'a.b'") {
+			t.Errorf("short spans should stay readable, got %q", msg)
+		}
+	})
+
+	t.Run("unterminated quote fails closed", func(t *testing.T) {
+		// The message also contains the sensitive keyword "token", so the
+		// whole-message redaction fires first — either marker is acceptable.
+		msg := sanitizeError(errors.New("value 'secret-token-value-truncated-at-200"))
+		if strings.Contains(msg, "secret-token") {
+			t.Errorf("unterminated span must be masked, got %q", msg)
+		}
+		if !strings.Contains(msg, "REDACTED") {
+			t.Errorf("expected a redaction marker, got %q", msg)
+		}
+	})
+
+	t.Run("messages without quotes pass through", func(t *testing.T) {
+		const in = "context deadline exceeded while decoding"
+		if got := sanitizeError(errors.New(in)); got != in {
+			t.Errorf("plain message altered: %q", got)
+		}
+	})
+}
+
+// TestDuplicateKeyErrorMessageTruncated (GEN-001 must-fix): a long duplicate
+// key reaches the error text display-capped — detection and the sentinel are
+// unchanged; only the rendered message is bounded.
+func TestDuplicateKeyErrorMessageTruncated(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DetectDuplicateKeys = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	key := strings.Repeat("k", 400)
+	doc := `{"` + key + `":1,"` + key + `":2}`
+	_, err = p.Set(doc, key, 3)
+	if !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("err = %v, want ErrDuplicateKey", err)
+	}
+	if len(err.Error()) > 2*errDisplayMaxLen+len(`JSON validate_container_counts failed: duplicate object key "" (caused by: duplicate key)`) {
+		t.Errorf("error text = %d bytes, want display-capped", len(err.Error()))
+	}
+}
+
+// ============================================================================
+// Absorbed from coverage_test.go (FIX-001 dissolution)
+// ============================================================================
+
+func TestValidateInputEssential(t *testing.T) {
+	t.Run("oversized input with SkipValidation", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 100
+		cfg.SkipValidation = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		defer p.Close()
+
+		largeJSON := `{"a":"` + strings.Repeat("x", 200) + `"}`
+		_, err = p.Get(largeJSON, "a")
+		if err == nil {
+			t.Error("expected error for oversized JSON even with SkipValidation")
+		}
+	})
+
+	t.Run("valid input with SkipValidation", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		defer p.Close()
+
+		val, err := p.Get(`{"key":"value"}`, "key")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if val != "value" {
+			t.Errorf("val = %v, want value", val)
+		}
+	})
+}
+
+// --- Recursive processor: array index with delete ---
+
+// ============================================================================
+// Validation-cache behavior cluster (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+func TestValidationCacheLRUEviction(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	sv := p.securityValidator
+	if sv == nil {
+		t.Fatal("processor has no security validator")
+	}
+
+	// Distinct valid inputs, each small enough to qualify for caching
+	// (validationCacheMaxInputSize = 2MB).
+	const inserts = securityCacheHighWatermark + 300
+	for i := range inserts {
+		input := fmt.Sprintf(`{"evict":%d,"pad":"%06d"}`, i, i)
+		if err := sv.validateJSONInput(input); err != nil {
+			t.Fatalf("input %d unexpectedly rejected: %v", i, err)
+		}
+	}
+
+	sv.cache.Load().mu.Lock()
+	size := len(sv.cache.Load().entries)
+	sv.cache.Load().mu.Unlock()
+
+	if size > inserts {
+		t.Errorf("cache size %d exceeds inserts %d", size, inserts)
+	}
+	if size >= inserts {
+		t.Errorf("cache size %d == inserts; eviction never ran (want <= ~75%% of %d)", size, inserts)
+	}
+	if size < securityCacheHighWatermark/2 {
+		t.Errorf("cache size %d collapsed below half the watermark; eviction too aggressive", size)
+	}
+}
+
+// TestValidationCacheLargeInputCached (P-003): inputs between the historical
+// 256KB cutoff and the current per-entry cap are cached, so the full security
+// scan no longer re-runs on every operation for mid-sized documents.
+// cachedBytes must track the pinned input exactly after the first insert.
+func TestValidationCacheLargeInputCached(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sv := p.securityValidator
+
+	// 300KB document: above the old 256KB cutoff, below the 2MB per-entry cap.
+	input := `{"pad":"` + strings.Repeat("a", 300*1024) + `"}`
+	if err := sv.validateJSONInput(input); err != nil {
+		t.Fatalf("valid input rejected: %v", err)
+	}
+
+	sv.cache.Load().mu.RLock()
+	entry, ok := sv.cache.Load().entries[validationCacheKeyFor(input)]
+	pinned := sv.cache.Load().cachedBytes
+	sv.cache.Load().mu.RUnlock()
+
+	if !ok || entry == nil {
+		t.Fatal("300KB input not cached after successful validation (P-003 regression)")
+	}
+	if pinned != len(input) {
+		t.Errorf("cachedBytes = %d, want %d (len of pinned input)", pinned, len(input))
+	}
+}
+
+// TestValidationCacheInputSizeCutoff: inputs above validationCacheMaxInputSize
+// are never cached (revalidated on every use) and never counted in cachedBytes.
+func TestValidationCacheInputSizeCutoff(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sv := p.securityValidator
+
+	tooBig := `{"pad":"` + strings.Repeat("a", validationCacheMaxInputSize+1024) + `"}`
+	if err := sv.validateJSONInput(tooBig); err != nil {
+		t.Fatalf("valid input rejected: %v", err)
+	}
+
+	// The oversized input never reaches the cache: store() returns before the
+	// lazy map is created, so sv.cache is still nil here.
+	var n, pinned int
+	if c := sv.cache.Load(); c != nil {
+		c.mu.RLock()
+		n, pinned = len(c.entries), c.cachedBytes
+		c.mu.RUnlock()
+	}
+
+	if n != 0 || pinned != 0 {
+		t.Errorf("oversized input cached: entries=%d cachedBytes=%d, want 0/0", n, pinned)
+	}
+}
+
+// TestValidationCacheByteBudget (P-003): pinned bytes stay within
+// validationCacheBytesBudget (plus one in-flight insert), and cachedBytes
+// always equals the sum of live entry input lengths (no accounting drift).
+// Drives validationCache.store directly so 40 inserts of 1MB inputs skip the
+// O(size) validation scan.
+func TestValidationCacheByteBudget(t *testing.T) {
+	sv := newSecurityValidator(
+		100*1024*1024, // maxJSONSize
+		internal.MaxPathLength,
+		200,    // maxNestingDepth
+		false,  // fullSecurityScan
+		false,  // disableDefaultPatterns
+		false,  // detectDuplicateKeys
+		nil,    // additionalPatterns
+		100000, // maxObjectKeys
+		100000, // maxArrayElements
+	)
+	defer sv.Close()
+
+	input := strings.Repeat("x", 1024*1024)
+	for i := range 40 {
+		sv.cacheForStore().store(validationKey{length: len(input), h1: uint64(i + 1)}, input, globalPatternGeneration.Load())
+	}
+
+	vc := sv.cache.Load()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+
+	if vc.cachedBytes > validationCacheBytesBudget+validationCacheMaxInputSize {
+		t.Errorf("cachedBytes %d exceeds budget %d (+ one in-flight entry %d)",
+			vc.cachedBytes, validationCacheBytesBudget, validationCacheMaxInputSize)
+	}
+	sum := 0
+	for _, e := range vc.entries {
+		sum += len(e.input)
+	}
+	if sum != vc.cachedBytes {
+		t.Errorf("cachedBytes %d != sum of entry sizes %d (accounting drift)", vc.cachedBytes, sum)
+	}
+	if len(vc.entries) >= 40 {
+		t.Error("no entries evicted despite exceeding the byte budget")
+	}
+}
+
+// TestP003InvalidateJSONCacheHashed (P-003 round 4): the hash-threaded
+// invalidation used by Set/Delete/SetMultiple must remove the mutated
+// document's cache entries exactly like the former re-hashing path — a
+// subsequent Get re-parses rather than serving the stale tree — and a
+// cache-disabled processor must be unaffected.
+func TestP003InvalidateJSONCacheHashed(t *testing.T) {
+	// >256KB so the document also exercises the P-003 validation cache path.
+	doc := `{"a":1,"pad":"` + strings.Repeat("x", 300*1024) + `"}`
+
+	mutate := []struct {
+		name string
+		run  func(p *Processor) (string, error)
+	}{
+		{"Set", func(p *Processor) (string, error) {
+			return p.Set(doc, "a", 2)
+		}},
+		{"Delete", func(p *Processor) (string, error) {
+			return p.Delete(doc, "a")
+		}},
+		{"SetMultiple", func(p *Processor) (string, error) {
+			return p.SetMultiple(doc, map[string]any{"a": 3})
+		}},
+	}
+
+	for _, m := range mutate {
+		t.Run(m.name, func(t *testing.T) {
+			p, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			// Populate parse + result entries for the document.
+			if _, err := p.Get(doc, "."); err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if n := p.cache.EntryCount(); n == 0 {
+				t.Fatal("no cache entries after Get; cannot test invalidation")
+			}
+
+			mutated, err := m.run(p)
+			if err != nil {
+				t.Fatalf("%s: %v", m.name, err)
+			}
+			if n := p.cache.EntryCount(); n != 0 {
+				t.Errorf("%s left %d cache entries; invalidation via shared hash failed", m.name, n)
+			}
+
+			// Post-invalidation Get on the ORIGINAL string must re-parse it
+			// and answer from the true content (a==1: mutations return a new
+			// string; the input string itself never changes), proving no stale
+			// tree is served through the invalidated keys.
+			v, err := p.Get(doc, "a")
+			if err != nil {
+				t.Fatalf("Get after %s: %v", m.name, err)
+			}
+			if v != float64(1) {
+				t.Errorf("Get(a) on original doc after %s = %v, want 1 (re-parsed original content)", m.name, v)
+			}
+
+			// The mutation's RETURNED string carries the new value (and its
+			// own distinct cache identity must not collide with the original's
+			// invalidated entries).
+			if m.name != "Delete" {
+				want := float64(2)
+				if m.name == "SetMultiple" {
+					want = 3
+				}
+				v2, err := p.Get(mutated, "a")
+				if err != nil {
+					t.Fatalf("Get(mutated) after %s: %v", m.name, err)
+				}
+				if v2 != want {
+					t.Errorf("Get(a) on mutated doc after %s = %v, want %v", m.name, v2, want)
+				}
+			}
+		})
+	}
+
+	t.Run("cache-disabled", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.EnableCache = false
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if _, err := p.Set(doc, "a", 9); err != nil {
+			t.Fatalf("Set with cache disabled: %v", err)
+		}
+		if _, err := p.Delete(doc, "a"); err != nil {
+			t.Fatalf("Delete with cache disabled: %v", err)
+		}
+	})
+}
+
+// TestValidationCacheReplacementAccounting (P-003): re-inserting an existing
+// key with a different input (the hash-collision path) releases the old
+// entry's bytes, so cachedBytes cannot drift upward across replacements.
+func TestValidationCacheReplacementAccounting(t *testing.T) {
+	sv := newSecurityValidator(
+		100*1024*1024,
+		internal.MaxPathLength,
+		200,
+		false,
+		false,
+		false,
+		nil,
+		100000,
+		100000,
+	)
+	defer sv.Close()
+
+	key := validationKey{length: 8, h1: 42}
+	sv.cacheForStore().store(key, "12345678", globalPatternGeneration.Load())
+	sv.cacheForStore().store(key, "1234567890", globalPatternGeneration.Load()) // same key, longer input
+
+	vc := sv.cache.Load()
+	vc.mu.RLock()
+	defer vc.mu.RUnlock()
+
+	if n := len(vc.entries); n != 1 {
+		t.Fatalf("replacement produced %d entries, want 1", n)
+	}
+	if vc.cachedBytes != 10 {
+		t.Errorf("cachedBytes = %d after replacement, want 10 (new input only)", vc.cachedBytes)
+	}
+}
+
+// ============================================================================
+// Result-cache invalidation + truncateString (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================
+// -----------------------------------------------------------------------------
+// Processor cache invalidation + truncateString (processor_cache.go / processor_stats.go)
+// -----------------------------------------------------------------------------
+
+// TestInvalidateCachedResult covers the cache-invalidation helper and the
+// disabled-cache no-op guard.
+func TestInvalidateCachedResult(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableCache = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	seedKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "invalidate/me"}
+	p.setCachedResultInternal(seedKey, "v")
+	if v, ok := p.getCachedResult(seedKey); !ok || v != "v" {
+		t.Fatalf("seed failed: got (%v, %v)", v, ok)
+	}
+
+	p.invalidateCachedResult(seedKey)
+	if _, ok := p.getCachedResult(seedKey); ok {
+		t.Error("entry survived invalidateCachedResult")
+	}
+
+	// No-op when caching is disabled.
+	cfg2 := DefaultConfig()
+	cfg2.EnableCache = false
+	p2, err := New(cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	disabledKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "k"}
+	p2.setCachedResultInternal(disabledKey, "v") // must be dropped
+	p2.invalidateCachedResult(disabledKey)       // must not panic
+	if _, ok := p2.getCachedResult(disabledKey); ok {
+		t.Error("disabled cache returned an entry")
+	}
+}
+
+// TestHasEnforcedPatternOccurrence pins the SP-001r3 wrapper: it delegates
+// to scanWindowPatterns in existence mode (nil recording slice), so it must
+// report exactly the enforced set's presence - true for any built-in pattern
+// occurrence at any casing, false for clean input.
+func TestHasEnforcedPatternOccurrence(t *testing.T) {
+	sv := newSecurityValidator(
+		100*1024*1024, // maxJSONSize
+		1024,          // maxPathLength
+		200,           // maxNestingDepth
+		false,         // fullSecurityScan
+		false,         // disableDefaultPatterns
+		false,         // detectDuplicateKeys
+		nil,           // additionalPatterns
+		100000,        // maxObjectKeys
+		100000,        // maxArrayElements
+	)
+
+	tests := []struct {
+		name string
+		doc  string
+		want bool
+	}{
+		{"clean document", `{"id":1,"name":"user42","email":"u@example.com","active":true}`, false},
+		{"empty", ``, false},
+		{"candidate prefix only", `{"x":"onerr"}`, false},
+		{"pattern lowercase", `{"x":"<script>alert(1)</script>"}`, true},
+		{"pattern uppercase", `{"x":"ONERROR"}`, true},
+		{"mid-word occurrence", `{"x":"myonerrorx"}`, true},
+		{"truncated at boundary", `{"a":"eval(`, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sv.hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
+				t.Errorf("hasEnforcedPatternOccurrence(%q) = %v, want %v", tt.doc, got, tt.want)
+			}
+		})
+	}
 }

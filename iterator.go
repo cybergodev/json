@@ -39,8 +39,8 @@ const (
 
 // pathTypeCacheShard represents a single shard of the path type cache
 // PERFORMANCE: Sharding reduces lock contention for concurrent access
-// SECURITY: Added size limit with deterministic hash-based eviction to prevent
-// unbounded growth (the eviction is NOT least-recently-used; see evict below).
+// SECURITY: a size limit with deterministic hash-based eviction prevents
+// unbounded growth (the eviction is NOT least-recently-used; see getPathType below).
 type pathTypeCacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]pathType
@@ -82,10 +82,10 @@ func getPathTypeShard(path string) *pathTypeCacheShard {
 
 // getPathType determines if a path is simple or complex
 // Simple paths are single keys with no dots or brackets
-// SECURITY: Added size limit with eviction to prevent unbounded memory growth
-// FIX: Added double-check pattern to prevent race condition between RLock and Lock
-// FIX: Use deterministic eviction based on hash to avoid unpredictable map iteration
-// AD-002 (m5, disclosure): this classifier feeds IterableValue.resolveValue.
+// SECURITY: a size limit with eviction prevents unbounded memory growth
+// Double-check after upgrading to the write lock prevents a race between RLock and Lock
+// Eviction is deterministic (hash-based) to avoid unpredictable map iteration
+// This classifier feeds IterableValue.resolveValue.
 // A path classified complex here is served by IterableValue.Get, whose own
 // classifier (isComplexPathIterator) recognizes only '[' / ']' — so {…} and
 // wildcard paths degrade to literal-key lookups on IterableValue even though
@@ -353,7 +353,7 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 //	    return nil
 //	})
 //
-// Foreach will not be removed within v1 (per D-005 the module stays on v1.x).
+// Foreach will not be removed within v1.
 func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of
 	// the resolved value, preventing mutation callbacks from corrupting cached
@@ -370,7 +370,7 @@ func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Confi
 // foreachWithIterableValue iterates over a value and applies a function with IterableValue
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations
 func foreachWithIterableValue(data any, fn func(key any, item *IterableValue)) {
-	// SAFETY (SEC-003): a panicking user callback must not crash the program. The
+	// SAFETY: a panicking user callback must not crash the program. The
 	// void signature has no error return, so recover, log, and stop iteration.
 	// A pooled IterableValue held during the panic is simply not returned — sync.Pool
 	// tolerates that (it is best-effort by design).
@@ -417,7 +417,7 @@ func ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue)
 // foreachWithPathIterableValue iterates with IterableValue and path information
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations
 func foreachWithPathIterableValue(data any, currentPath string, fn func(key any, item *IterableValue, currentPath string) IteratorControl) (err error) {
-	// SAFETY (SEC-003): recover a panicking user callback and surface it as an error.
+	// SAFETY: recover a panicking user callback and surface it as an error.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("foreach callback panicked: %v", r)
@@ -479,9 +479,7 @@ func ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ..
 	// Delegate to the Processor method, which deep-copies the resolved value
 	// before iteration and re-marshals it afterwards, so callback mutations via
 	// IterableValue are reflected in the returned string and cached parse data
-	// is not corrupted. Previously this returned the original jsonStr unchanged
-	// while iterating on (mutable) cached data — a divergence from
-	// Processor.ForeachReturn.
+	// is not corrupted.
 	p, err := getProcessorOrFail()
 	if err != nil {
 		return "", err
@@ -491,7 +489,7 @@ func ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ..
 
 // foreachOnValue iterates over a value and applies a function
 func foreachOnValue(data any, fn func(key any, value any) IteratorControl) (err error) {
-	// SAFETY (SEC-003): recover a panicking user callback and surface it as an error.
+	// SAFETY: recover a panicking user callback and surface it as an error.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("foreach callback panicked: %v", r)
@@ -524,8 +522,7 @@ func foreachOnValue(data any, fn func(key any, value any) IteratorControl) (err 
 // Deprecated: ForeachNested drops errors the same way Foreach does — a failed
 // parse or closed processor silently skips the callback. Use
 // ForeachNestedWithError, which returns the error (its callback must return
-// nil to continue). ForeachNested will not be removed within v1 (per D-005
-// the module stays on v1.x).
+// nil to continue). ForeachNested will not be removed within v1.
 func ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of
 	// the resolved value, preventing mutation callbacks from corrupting cached
@@ -544,7 +541,7 @@ const foreachNestedMaxDepth = 200
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations.
 // SECURITY: Depth-limited to prevent stack overflow from deeply nested structures.
 func foreachNestedOnValue(data any, fn func(key any, item *IterableValue)) {
-	// SAFETY (SEC-003): recover is placed here (the entry), NOT in the recursive
+	// SAFETY: recover is placed here (the entry), NOT in the recursive
 	// *Depth variant, so a panic at any depth unwinds fully out of nested iteration
 	// (full stop) rather than resuming sibling subtrees. Void signature → log + stop.
 	defer func() {
@@ -585,7 +582,7 @@ func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), 
 // foreachWithIterableValueError iterates with error-returning callback
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations
 func foreachWithIterableValueError(data any, fn func(key any, item *IterableValue) error) (err error) {
-	// SAFETY (SEC-003): recover a panicking user callback and surface it as an error.
+	// SAFETY: recover a panicking user callback and surface it as an error.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("foreach callback panicked: %v", r)
@@ -627,7 +624,7 @@ func foreachWithIterableValueError(data any, fn func(key any, item *IterableValu
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations.
 // SECURITY: Depth-limited to prevent stack overflow from deeply nested structures.
 func foreachNestedOnValueError(data any, fn func(key any, item *IterableValue) error) (err error) {
-	// SAFETY (SEC-003): recover is placed here (the entry), NOT in the recursive
+	// SAFETY: recover is placed here (the entry), NOT in the recursive
 	// *Depth variant, so a panic at any depth unwinds fully out of nested iteration.
 	defer func() {
 		if r := recover(); r != nil {

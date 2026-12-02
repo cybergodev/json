@@ -42,7 +42,7 @@ import (
 //	var data any
 //	err := processor.Parse(`{"price":19.99}`, &data, cfg)
 func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
-	// D-002/R9 (m3): concurrency governance for the whole parse — in-flight
+	// Concurrency governance for the whole parse — in-flight
 	// registration (so Close() drains via waitForActiveOps) plus the
 	// MaxConcurrency slot. Parse touches the security validator and is the
 	// entry funnel for Unmarshal's cfg path, GetCompiled, and the file/reader
@@ -60,9 +60,7 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 	if len(cfg) == 0 {
 		if _, ok := target.(*any); ok && !p.config.PreserveNumbers {
 			// SECURITY: Full input validation is required (size, depth, security
-			// patterns). GEN-001 P1: honor the processor's baked SkipValidation —
-			// previously only the cfg path below respected it, so a processor
-			// built with SkipValidation still pattern-scanned every no-cfg call.
+			// patterns). Honor the processor's baked SkipValidation.
 			if p.config.SkipValidation {
 				if err := p.validateInputEssential(jsonStr); err != nil {
 					return err
@@ -73,8 +71,8 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 			if err := json.Unmarshal(stringToBytes(jsonStr), target); err != nil {
 				return &JsonsError{
 					Op: "parse",
-					// R6 (m10): identical wrapper to the options-resolved fast
-					// path below — the same failure class must not produce
+					// Identical wrapper to the options-resolved fast path
+					// below — the same failure class must not produce
 					// different error text depending on cfg presence.
 					Message: fmt.Sprintf("invalid JSON for target type %T: %v", target, err),
 					Err:     ErrInvalidJSON,
@@ -94,12 +92,12 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 	}
 	defer releaseConfig(options)
 
-	// GEN-001 P0-3: honor SkipValidation exactly like the operation funnel
+	// Honor SkipValidation exactly like the operation funnel
 	// (validateOperationInputHashed) — with it set, only the essential
-	// size/depth/container limits run. Without this, the documented
+	// size/depth/container limits run. The documented
 	// "SkipValidation: true for stdlib-exact behavior" escape hatch
-	// (COMPATIBILITY.md) was dead for Unmarshal/Parse with a per-call cfg:
-	// content patterns were still rejected.
+	// (COMPATIBILITY.md) applies to Unmarshal/Parse with a per-call cfg
+	// as well.
 	if options.SkipValidation {
 		if err := p.validateInputEssential(jsonStr); err != nil {
 			return err
@@ -116,13 +114,10 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) error {
 		}
 	}
 
-	// D-002/R8 (C1): no-cfg calls resolve PreserveNumbers from the processor's
-	// baked configuration — the shared singleton carries false and previously
-	// won every no-cfg call, so Parse/ParseAny silently parsed with stdlib
-	// float64 semantics on a PreserveNumbers processor. A supplied cfg still
-	// REPLACES the setting (D-006). See parseJSON for the sibling fix.
-	// R5回查: resolved via the shared D-006 helper like every other boolean
-	// option read (the hand-rolled singleton comparison bypassed it).
+	// No-cfg calls resolve PreserveNumbers from the processor's baked
+	// configuration. A supplied cfg REPLACES the setting. See parseJSON for
+	// the sibling case. Resolved via the shared helper like every other
+	// boolean option read.
 	preserveNumbers := resolveBoolOption(len(cfg) > 0, options.PreserveNumbers, p.config.PreserveNumbers)
 
 	// PERFORMANCE: Fast path for the most common case — parsing into *any
@@ -224,11 +219,10 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 	return data, nil
 }
 
-// Valid validates JSON format. Despite the historical wording below, this
-// FULLY parses and materializes the document tree (via the number-preserving
-// decoder), so it is far heavier than encoding/json.Valid's pure syntax scan;
-// the cost buys the security-limit and error-detail behavior of this package.
-// Returns (true, nil) if valid, (false, error) if invalid.
+// Valid fully parses and materializes the document tree (via the
+// number-preserving decoder), so it is far heavier than encoding/json.Valid's
+// pure syntax scan; the cost buys the security-limit and error-detail
+// behavior of this package. Returns (true, nil) if valid, (false, error) if invalid.
 // The error contains details about what makes the JSON invalid.
 //
 // Errors:
@@ -246,7 +240,7 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 //	    // JSON is valid
 //	}
 func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
-	// D-002/R9 (m3): governance (Close-drain + MaxConcurrency) — Valid reads
+	// Governance (Close-drain + MaxConcurrency) — Valid reads
 	// and writes the result cache and the security validator. Standalone op:
 	// no governed callee, so the acquire is never nested.
 	if err := p.beginGovernedOp(); err != nil {
@@ -264,8 +258,8 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
 	}
 	defer releaseConfig(options)
 
-	// Validate input and build the cache key in one step (P-001: one FNV scan
-	// of the document instead of two — validation self-hash + key build).
+	// Validate input and build the cache key in one step — one FNV scan
+	// of the document instead of two (validation self-hash + key build).
 	cacheKey, err := p.validateAndCacheKey("validate", jsonStr, options)
 	if err != nil {
 		return false, err
@@ -302,7 +296,7 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (bool, error) {
 // ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature)
 // This method provides compatibility with the standard library's json.Valid function.
 // The conversion is zero-copy (unsafe string view — Valid only reads).
-// SEMANTICS (AD-002 disclosure): unlike encoding/json.Valid, this runs the
+// SEMANTICS: unlike encoding/json.Valid, this runs the
 // processor's full validation funnel (security limits + governance), so it is
 // considerably heavier than a pure syntax scan.
 func (p *Processor) ValidBytes(data []byte) bool {
@@ -325,7 +319,7 @@ func stringToBytes(s string) []byte {
 // every path-taking operation (Get, Set, Delete, iteration), so without this
 // guard a misbehaving parser would crash the caller through any public API.
 func parsePathGuarded(parser PathParser, path string) (segments []internal.PathSegment, err error) {
-	// SAFETY (SEC-003): user-implemented extension point — mirrors the hook
+	// SAFETY: user-implemented extension point — mirrors the hook
 	// guards in interfaces.go (hookChain.executeBefore/executeAfter).
 	defer func() {
 		if r := recover(); r != nil {
@@ -337,14 +331,9 @@ func parsePathGuarded(parser PathParser, path string) (segments []internal.PathS
 }
 
 // splitPath splits a path into segments for the segment-based walkers
-// (Set's operation path, Delete's dot notation). M20 (AD-002): the standard
-// branch delegates to the single canonical parser (internal.ParsePath) — the
-// former SplitPathIntoSegments chain was a second, diverging parser: it
-// silently accepted step-0 slices and empty extraction keys where ParsePath
-// errors, and mis-parsed "[*]" as index 0. Those two accepted-shape inputs
-// now error exactly like Get on the same path; every other validated shape
-// parsed identically (verified by the M20 differential harness).
-// D-002 (M33): when Config.CustomPathParser is installed it replaces the
+// (Set's operation path, Delete's dot notation). The standard
+// branch delegates to the single canonical parser (internal.ParsePath).
+// When Config.CustomPathParser is installed it replaces the
 // standard splitter entirely — its dot/bracket assumptions do not hold for
 // custom syntaxes, and the caller-provided scratch slice is not reused
 // (custom parsers return their own storage).
@@ -369,16 +358,14 @@ func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]i
 // parsePath splits a path into string segments. Non-complex (pure dot
 // notation) paths — the only kind Delete's dot-notation walker routes here —
 // are split escape-aware with empty parts dropped, so "a\.b" resolves to the
-// literal key "a.b" like Get and Set do (D-002: the previous raw
-// strings.Split produced ["a\", "b"] and Delete failed with "path not found:
-// a\" while Get succeeded). Complex paths keep the historical
+// literal key "a.b" like Get and Set do. Complex paths use the
 // segment.String() rendering for direct callers.
 func (p *Processor) parsePath(path string) ([]string, error) {
 	if path == "" {
 		return []string{}, nil
 	}
 
-	// AD-002 P1 (C4): same ownership rule as setValueDotNotationWithCreation —
+	// Same ownership rule as setValueDotNotationWithCreation —
 	// custom-parser results (their own storage) must never be assigned into
 	// the pooled pointer, or putPathSegments pools the parser's slice.
 	if p.config.CustomPathParser != nil {
@@ -404,7 +391,7 @@ func (p *Processor) parsePath(path string) ([]string, error) {
 // renderPathSegments converts parsed segments to their walker string form —
 // complex paths use the segment String() rendering, dot-notation paths keep
 // numeric indexes as numeric strings. Shared by the pooled and custom-parser
-// branches of parsePath (AD-002 P1 C4).
+// branches of parsePath.
 func renderPathSegments(segments []internal.PathSegment, complexPath bool, path string) ([]string, error) {
 	if complexPath {
 		result := make([]string, len(segments))
@@ -422,8 +409,7 @@ func renderPathSegments(segments []internal.PathSegment, complexPath bool, path 
 		case internal.ArrayIndexSegment:
 			// Dot-separated numerics ("a.0") parse as index segments but must
 			// stay numeric strings here: the dot-notation walker resolves
-			// them against []any parents (previously strings.Split produced
-			// "0" as a plain part).
+			// them against []any parents.
 			result = append(result, strconv.Itoa(segment.Index))
 		default:
 			return nil, fmt.Errorf("unexpected segment type %v in dot-notation path %q", segment.Type, path)
@@ -498,12 +484,11 @@ func newNumberPreservingDecoder(preserveNumbers bool) *numberPreservingDecoder {
 // rejects trailing content. json.Decoder.Decode consumes only the FIRST value
 // and silently ignores the rest, so a decoder-based branch without this probe
 // accepts `{"a":1}{"b":2}` where json.Unmarshal (used by every branch that can)
-// rejects it with "invalid character after top-level value" (D-002/R11 C1 —
-// CompareJSON reported false-equal on garbage-tailed input through exactly
-// this hole). A remainder of pure whitespace still succeeds — Token skips it
-// and returns io.EOF — matching stdlib whole-document semantics.
+// rejects it with "invalid character after top-level value". A remainder of
+// pure whitespace still succeeds — Token skips it and returns io.EOF —
+// matching stdlib whole-document semantics.
 func decodeSingleValue(decoder *json.Decoder, v any) (err error) {
-	// SEC-003: v may be a user type whose UnmarshalJSON panics — stdlib
+	// v may be a user type whose UnmarshalJSON panics — stdlib
 	// re-panics those on json/v2 toolchains; convert to an error.
 	defer func() {
 		if r := recover(); r != nil {
@@ -535,7 +520,7 @@ func (d *numberPreservingDecoder) decodeToAny(jsonStr string) (any, error) {
 	decoder.UseNumber()
 
 	var result any
-	// D-002/R11 (C1): decodeSingleValue enforces the same trailing-content
+	// decodeSingleValue enforces the same trailing-content
 	// rejection the stdlib branch above gets from json.Unmarshal.
 	if err := decodeSingleValue(decoder, &result); err != nil {
 		return nil, err
@@ -723,11 +708,11 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 		if disallowUnknown {
 			decoder := json.NewDecoder(bytes.NewReader(data))
 			decoder.DisallowUnknownFields()
-			// D-002/R11 (C1): decoder-based branch — enforce single-value
+			// Decoder-based branch — enforce single-value
 			// semantics like the json.Unmarshal branches (see decodeSingleValue).
 			return decodeSingleValue(decoder, v)
 		}
-		// SEC-003: v may implement UnmarshalJSON — stdlib re-panics those on
+		// v may implement UnmarshalJSON — stdlib re-panics those on
 		// json/v2 toolchains (see unmarshalStdSafe).
 		return unmarshalStdSafe(data, v)
 	}
@@ -740,7 +725,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	// OPTIMIZED: Try direct decoding for *any type to avoid double conversion
 	if anyPtr, ok := v.(*any); ok {
 		var temp any
-		// D-002/R11 (C1): see decodeSingleValue — reject trailing content.
+		// See decodeSingleValue — reject trailing content.
 		if err := decodeSingleValue(decoder, &temp); err != nil {
 			return err
 		}
@@ -752,7 +737,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	// For other target types, we still need the conversion step
 	// but we optimize by reusing the decoder's buffer
 	var temp any
-	// D-002/R11 (C1): see decodeSingleValue — reject trailing content.
+	// See decodeSingleValue — reject trailing content.
 	if err := decodeSingleValue(decoder, &temp); err != nil {
 		return err
 	}
@@ -781,7 +766,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 		return err
 	}
 	if disallowUnknown {
-		// SEC-003: v may implement UnmarshalJSON — a panic inside it is
+		// v may implement UnmarshalJSON — a panic inside it is
 		// re-panicked by stdlib on json/v2 toolchains; convert to an error.
 		decoder := json.NewDecoder(bytes.NewReader(convertedBytes))
 		decoder.DisallowUnknownFields()
@@ -792,7 +777,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 }
 
 // decodeStdSafe is unmarshalStdSafe for a json.Decoder stream: a panic inside
-// a user UnmarshalJSON/UnmarshalText is converted to an error (SEC-003).
+// a user UnmarshalJSON/UnmarshalText is converted to an error.
 func decodeStdSafe(decoder *json.Decoder, v any) (err error) {
 	defer func() {
 		if r := recover(); r != nil {

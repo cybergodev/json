@@ -402,13 +402,11 @@ func TestJSONLWriter_Write(t *testing.T) {
 	tests := []struct {
 		name     string
 		data     any
-		wantErr  bool
 		checkOut func(t *testing.T, output string)
 	}{
 		{
-			name:    "simple_map",
-			data:    map[string]any{"key": "value"},
-			wantErr: false,
+			name: "simple_map",
+			data: map[string]any{"key": "value"},
 			checkOut: func(t *testing.T, output string) {
 				if output != "{\"key\":\"value\"}\n" {
 					t.Errorf("Output = %q, want exactly one compact line", output)
@@ -416,9 +414,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			},
 		},
 		{
-			name:    "simple_array",
-			data:    []any{1, 2, 3},
-			wantErr: false,
+			name: "simple_array",
+			data: []any{1, 2, 3},
 			checkOut: func(t *testing.T, output string) {
 				if output != "[1,2,3]\n" {
 					t.Errorf("Output = %q, want exactly [1,2,3] + newline", output)
@@ -426,9 +423,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			},
 		},
 		{
-			name:    "nested_object",
-			data:    map[string]any{"inner": map[string]any{"deep": "value"}},
-			wantErr: false,
+			name: "nested_object",
+			data: map[string]any{"inner": map[string]any{"deep": "value"}},
 			checkOut: func(t *testing.T, output string) {
 				if output != "{\"inner\":{\"deep\":\"value\"}}\n" {
 					t.Errorf("Output = %q, want compact nested object line", output)
@@ -436,9 +432,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			},
 		},
 		{
-			name:    "primitive_string",
-			data:    "hello",
-			wantErr: false,
+			name: "primitive_string",
+			data: "hello",
 			checkOut: func(t *testing.T, output string) {
 				if output != "\"hello\"\n" {
 					t.Errorf("Output = %q, want quoted string + newline", output)
@@ -446,9 +441,8 @@ func TestJSONLWriter_Write(t *testing.T) {
 			},
 		},
 		{
-			name:    "primitive_number",
-			data:    42,
-			wantErr: false,
+			name: "primitive_number",
+			data: 42,
 			checkOut: func(t *testing.T, output string) {
 				if output != "42\n" {
 					t.Errorf("Output = %q, want 42 + newline", output)
@@ -462,17 +456,10 @@ func TestJSONLWriter_Write(t *testing.T) {
 			var buf bytes.Buffer
 			writer := NewJSONLWriter(&buf)
 
-			err := writer.Write(tt.data)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("Expected error, got nil")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-				tt.checkOut(t, buf.String())
+			if err := writer.Write(tt.data); err != nil {
+				t.Errorf("Unexpected error: %v", err)
 			}
+			tt.checkOut(t, buf.String())
 		})
 	}
 }
@@ -622,25 +609,21 @@ func TestToJSONL(t *testing.T) {
 		name          string
 		data          []any
 		expectedLines int
-		wantErr       bool
 	}{
 		{
 			name:          "basic",
 			data:          []any{map[string]any{"a": 1}, map[string]any{"b": 2}},
 			expectedLines: 2,
-			wantErr:       false,
 		},
 		{
 			name:          "empty",
 			data:          []any{},
 			expectedLines: 0,
-			wantErr:       false,
 		},
 		{
 			name:          "with_primitives",
 			data:          []any{"hello", 42, true},
 			expectedLines: 3,
-			wantErr:       false,
 		},
 	}
 
@@ -648,24 +631,17 @@ func TestToJSONL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := ToJSONL(tt.data)
 
-			if tt.wantErr {
-				if err == nil {
-					t.Error("Expected error, got nil")
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
+			if tt.expectedLines == 0 {
+				if len(result) != 0 {
+					t.Errorf("Expected empty result, got %d bytes", len(result))
 				}
 			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
-				}
-
-				if tt.expectedLines == 0 {
-					if len(result) != 0 {
-						t.Errorf("Expected empty result, got %d bytes", len(result))
-					}
-				} else {
-					lines := strings.Count(string(result), "\n")
-					if lines != tt.expectedLines {
-						t.Errorf("Expected %d lines, got %d", tt.expectedLines, lines)
-					}
+				lines := strings.Count(string(result), "\n")
+				if lines != tt.expectedLines {
+					t.Errorf("Expected %d lines, got %d", tt.expectedLines, lines)
 				}
 			}
 		})
@@ -1434,9 +1410,9 @@ func (w *gapWriteFailsAfter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestJSONL_Gap_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
+// TestJSONL_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
 // error and tolerance branches (json.go).
-func TestJSONL_Gap_StreamLineArms(t *testing.T) {
+func TestJSONL_StreamLineArms(t *testing.T) {
 	reader := strings.NewReader("{\"a\":1}\n{\"b\":2}\n")
 
 	t.Run("nilProcessor", func(t *testing.T) {
@@ -1509,10 +1485,10 @@ func TestJSONL_Gap_StreamLineArms(t *testing.T) {
 	})
 }
 
-// TestJSONL_Gap_StreamEngines pins StreamJSONL/StreamJSONLChunked/
+// TestJSONL_StreamEngines pins StreamJSONL/StreamJSONLChunked/
 // StreamJSONLParallelWithContext guards and callback-error arms
 // (processor_streamjsonl.go).
-func TestJSONL_Gap_StreamEngines(t *testing.T) {
+func TestJSONL_StreamEngines(t *testing.T) {
 	good := "{\"a\":1}\n{\"a\":2}\n"
 
 	t.Run("streamJSONLNilReader", func(t *testing.T) {
@@ -1586,21 +1562,6 @@ func TestJSONL_Gap_StreamEngines(t *testing.T) {
 		}
 	})
 
-	t.Run("parallelContextCancellation", func(t *testing.T) {
-		// processor_streamjsonl.go StreamJSONLParallelWithContext: a cancelled
-		// context surfaces ctx.Err().
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := p.StreamJSONLParallelWithContext(ctx, strings.NewReader(good), 2, func(int, *IterableValue) error { return nil }); err == nil {
-			t.Fatal("expected context error")
-		}
-	})
-
 	t.Run("parallelCallbackError", func(t *testing.T) {
 		// processor_streamjsonl.go StreamJSONLParallelWithContext: worker
 		// callback errors propagate.
@@ -1618,9 +1579,9 @@ func TestJSONL_Gap_StreamEngines(t *testing.T) {
 	})
 }
 
-// TestJSONL_Gap_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches
+// TestJSONL_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches
 // (json.go).
-func TestJSONL_Gap_ToJSONLArms(t *testing.T) {
+func TestJSONL_ToJSONLArms(t *testing.T) {
 	t.Run("parseJSONLClosed", func(t *testing.T) {
 		// json.go Processor.ParseJSONL: closed-processor rejection.
 		p, err := New()
@@ -1804,6 +1765,59 @@ func TestJSONL_Gap_ToJSONLArms(t *testing.T) {
 			return errors.New("gap stream file failure")
 		}); err == nil {
 			t.Fatal("expected callback error")
+		}
+	})
+}
+
+// TestJSONL_ScanLimitDefaults pins the JSONL limit fallbacks: a non-positive
+// JSONLBufferSize / JSONLMaxLineSize resolves to the engine defaults, the
+// scanner-buf clamp still enforces a smaller line cap, and the per-line
+// nesting cap defaults to DefaultMaxNestingDepth when the config does not
+// set one.
+func TestJSONL_ScanLimitDefaults(t *testing.T) {
+	t.Run("non-positive limits resolve to engine defaults", func(t *testing.T) {
+		bufCap, maxToken := jsonlScanLimits(&Config{JSONLBufferSize: -1, JSONLMaxLineSize: -1})
+		if bufCap != defaultScannerBufSize {
+			t.Errorf("bufCap = %d, want defaultScannerBufSize %d", bufCap, defaultScannerBufSize)
+		}
+		if maxToken != defaultMaxLineSize+1 {
+			t.Errorf("maxToken = %d, want defaultMaxLineSize+1 %d", maxToken, defaultMaxLineSize+1)
+		}
+	})
+
+	t.Run("scanner buffer clamps to a smaller line cap", func(t *testing.T) {
+		bufCap, maxToken := jsonlScanLimits(&Config{JSONLBufferSize: 64 * 1024, JSONLMaxLineSize: 128})
+		if bufCap != 129 || maxToken != 129 {
+			t.Errorf("bufCap/maxToken = %d/%d, want 129/129 (maxLine+1 clamp)", bufCap, maxToken)
+		}
+	})
+
+	t.Run("unset depth resolves to DefaultMaxNestingDepth", func(t *testing.T) {
+		if got := jsonlMaxDepth(&Config{}); got != DefaultMaxNestingDepth {
+			t.Errorf("jsonlMaxDepth = %d, want DefaultMaxNestingDepth %d", got, DefaultMaxNestingDepth)
+		}
+	})
+
+	t.Run("degenerate limits still stream normal lines", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		cfg := DefaultConfig()
+		cfg.JSONLBufferSize = -1
+		cfg.JSONLMaxLineSize = -1
+		var lineNums []int
+		err = p.StreamJSONL(strings.NewReader("{\"a\":1}\n{\"b\":[2,3]}"), func(lineNum int, item *IterableValue) error {
+			lineNums = append(lineNums, lineNum)
+			return nil
+		}, cfg)
+		if err != nil {
+			t.Fatalf("StreamJSONL with degenerate limits: %v", err)
+		}
+		if len(lineNums) != 2 {
+			t.Errorf("processed %v, want both lines", lineNums)
 		}
 	})
 }

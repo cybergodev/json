@@ -2,6 +2,8 @@ package internal
 
 import (
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 )
 
@@ -891,4 +893,86 @@ func TestCompilePath_InvalidPath(t *testing.T) {
 	if _, err := CompilePath("a[]"); err == nil {
 		t.Error("expected error for path with empty brackets")
 	}
+}
+
+// TestPathCacheGlobalEvictionValve drives the global safety valve directly:
+// the below-limit no-op branch, and the evict-a-batch-per-shard branch under
+// simulated overflow. The overflow is induced via the counter (shard-local
+// bounds keep real insertions below it), so the test restores truthful
+// accounting — counter := sum of shard map lengths — before returning.
+func TestPathCacheGlobalEvictionValve(t *testing.T) {
+	segments := []PathSegment{{Type: PropertySegment, Key: "x"}}
+
+	// Below the limit the valve must be a no-op.
+	sizeBefore := atomic.LoadInt64(&pathCacheSize)
+	evictPathCacheEntries()
+	if atomic.LoadInt64(&pathCacheSize) != sizeBefore {
+		t.Fatalf("valve evicted below the hard limit: %d -> %d",
+			sizeBefore, atomic.LoadInt64(&pathCacheSize))
+	}
+
+	// Seed entries until every shard holds at least one (hash placement is
+	// effectively random, so a bounded loop guarantees the precondition).
+	for i := 0; i < pathCacheShardCount*16; i++ {
+		setCachedPathSegments(fmt.Sprintf("valve/seed/%d", i), segments)
+		allNonEmpty := true
+		for j := range pathCacheShards {
+			pathCacheShards[j].mu.Lock()
+			allNonEmpty = allNonEmpty && len(pathCacheShards[j].items) > 0
+			pathCacheShards[j].mu.Unlock()
+		}
+		if allNonEmpty {
+			break
+		}
+		if i == pathCacheShardCount*16-1 {
+			t.Fatal("could not seed every shard after bounded retries")
+		}
+	}
+
+	counts := make([]int, pathCacheShardCount)
+	for i := range pathCacheShards {
+		pathCacheShards[i].mu.Lock()
+		counts[i] = len(pathCacheShards[i].items)
+		pathCacheShards[i].mu.Unlock()
+	}
+
+	// Cross the hard limit in the counter and fire the valve.
+	sizeBeforeValve := atomic.LoadInt64(&pathCacheSize)
+	atomic.AddInt64(&pathCacheSize, pathCacheMaxSize)
+	evictPathCacheEntries()
+
+	removed := int64(0)
+	for i := range pathCacheShards {
+		pathCacheShards[i].mu.Lock()
+		d := counts[i] - len(pathCacheShards[i].items)
+		pathCacheShards[i].mu.Unlock()
+		if d < 0 || d > pathCacheEvictBatch {
+			t.Errorf("shard %d removed %d entries, want 0..%d", i, d, pathCacheEvictBatch)
+		}
+		removed += int64(d)
+	}
+	if removed == 0 {
+		t.Error("valve removed no entries under overflow")
+	}
+
+	// The counter must track exactly the deletions the valve performed:
+	// pre-bump counter + artificial bump - removed.
+	if got, want := atomic.LoadInt64(&pathCacheSize), sizeBeforeValve+pathCacheMaxSize-removed; got != want {
+		t.Errorf("pathCacheSize after valve = %d, want %d", got, want)
+	}
+
+	// Restore truthful accounting for subsequent tests.
+	total := countShardItems()
+	atomic.StoreInt64(&pathCacheSize, int64(total))
+}
+
+// countShardItems sums the per-shard map lengths of the path cache.
+func countShardItems() int {
+	total := 0
+	for i := range pathCacheShards {
+		pathCacheShards[i].mu.Lock()
+		total += len(pathCacheShards[i].items)
+		pathCacheShards[i].mu.Unlock()
+	}
+	return total
 }

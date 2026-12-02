@@ -56,13 +56,9 @@ func (n Number) Int64() (int64, error) {
 }
 
 // MarshalJSON emits the number literal unchanged (unquoted), matching how
-// encoding/json treats its own json.Number. Without this method every
-// stdlib-marshal path — Marshal/Encode without cfg, the fast encoder's
-// fallback, internal.MarshalJSONToBytes — serialized Number as a QUOTED
-// string ("1.10"), corrupting round-trips for data parsed with
-// PreserveNumbers and later re-encoded without a per-call Config.
+// encoding/json treats its own json.Number.
 //
-// Config-less paths therefore honor the literal verbatim; the custom encoder
+// Config-less paths honor the literal verbatim; the custom encoder
 // (which has config context) still normalizes when PreserveNumbers=false —
 // the same fast-vs-custom split stdlib json.Number already exhibits
 // (json.Number("1e3") encodes as 1e3 on the fast path, 1000 via the custom
@@ -76,11 +72,9 @@ func (n Number) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON stores the raw number literal, matching encoding/json's
 // special-casing of its own json.Number: decoding `42` into a *Number
-// succeeds without any UseNumber-style setup. Previously both
-// Unmarshal(data, &n) and Decoder.Decode(&n) failed with "cannot unmarshal
-// number into Go value of type json.Number", breaking the drop-in
-// replacement for the standard `var n json.Number; dec.Decode(&n)` pattern
-// (D-002). JSON null is a no-op (zero Number), per the Unmarshaler contract.
+// succeeds without any UseNumber-style setup, so the standard
+// `var n json.Number; dec.Decode(&n)` pattern works unchanged. JSON null is
+// a no-op (zero Number), per the Unmarshaler contract.
 func (n *Number) UnmarshalJSON(b []byte) error {
 	s := string(b)
 	if s == "null" {
@@ -142,18 +136,15 @@ type Encoder struct {
 	escapeHTML bool
 	indent     string
 	prefix     string
-	// maxJSONSize/maxDepth are the encoding limits resolved at construction
-	// (GEN-001 P1): from the constructor cfg when supplied — clamped exactly
-	// like Config.Validate — else the defaults the shared processor uses
-	// (DefaultMaxJSONSize / DefaultMaxDepth). Previously the constructor cfg's
-	// limits were silently ignored and Encode always read them from the shared
-	// default processor, so a caller tightening MaxJSONSize or MaxDepth got no
-	// protection.
+	// maxJSONSize/maxDepth are the encoding limits resolved at construction:
+	// from the constructor cfg when supplied — clamped exactly like
+	// Config.Validate — else the defaults the shared processor uses
+	// (DefaultMaxJSONSize / DefaultMaxDepth).
 	maxJSONSize int64
 	maxDepth    int
 	// cfg is the constructor cfg when supplied (nil for the no-cfg form). The
 	// slow path applies it wholesale — the same replace semantics as a
-	// per-call cfg (D-006) — so its encoding options (FloatPrecision,
+	// per-call cfg — so its encoding options (FloatPrecision,
 	// CustomEscapes, ...) take effect, not just the limits.
 	cfg *Config
 }
@@ -192,7 +183,7 @@ func NewEncoder(w io.Writer, cfg ...Config) *Encoder {
 				enc.indent = "  " // Default indent
 			}
 		}
-		// GEN-001 P1: resolve the encoding limits with the same normalization
+		// Resolve the encoding limits with the same normalization
 		// Config.Validate applies (<=0 → default, > DefaultMaxJSONSize → cap).
 		enc.maxJSONSize = int64(cfg[0].MaxJSONSize)
 		if enc.maxJSONSize <= 0 {
@@ -234,28 +225,26 @@ func (enc *Encoder) Encode(v any) error {
 
 	// PERFORMANCE: Fast path for simple types with no custom encoding
 	// Avoids Config creation and Encode overhead for common cases.
-	// D-002: the fast encoder honors NONE of the processor's encoding
+	// The fast encoder honors NONE of the processor's encoding
 	// options (FloatPrecision, CustomEscapes, EscapeUnicode, ...), so it may
 	// only run when the processor's config leaves every such option at its
-	// default — otherwise a FloatPrecision=2 processor emitted full precision
-	// for simple values and rounded values for complex ones.
+	// default — otherwise a FloatPrecision=2 processor would emit full
+	// precision for simple values and rounded values for complex ones.
 	if enc.indent == "" && enc.prefix == "" &&
 		encodingFastPathEligible(&processor.config) &&
-		(enc.cfg == nil || encodingFastPathEligible(enc.cfg)) && // GEN-001 P1: constructor cfg's encoding options must disqualify the fast path too
-		// R6 (M3): SetEscapeHTML(false) must disqualify the fast path for
+		(enc.cfg == nil || encodingFastPathEligible(enc.cfg)) && // Constructor cfg's encoding options must disqualify the fast path too
+		// SetEscapeHTML(false) must disqualify the fast path for
 		// non-JSON-native values: their encoding routes through the fast
 		// encoder's stdlib fallback, which ALWAYS HTML-escapes — the option's
-		// effect then depended on the Go type (structs escaped, maps not).
+		// effect would depend on the Go type (structs escaped, maps not).
 		// JSON-native values never hit that fallback and the fast encoder
 		// itself does not escape, so they stay eligible.
 		(enc.escapeHTML || isJSONNativeValue(v)) {
-		// AD-002 (M15): with no constructor cfg the limit baseline follows the
+		// With no constructor cfg the limit baseline follows the
 		// CURRENT global processor's baked config (resolved per call —
 		// SetGlobalProcessor can swap processors between Encode calls), not the
-		// package defaults: after SetGlobalProcessor(New(tighter cfg)) the fast
-		// path previously kept enforcing 100MB/depth-100 while the processor's
-		// own encode funnel rejected the same value. A constructor cfg still
-		// wins — its clamped enc.maxJSONSize/enc.maxDepth are used as-is.
+		// package defaults. A constructor cfg still wins — its clamped
+		// enc.maxJSONSize/enc.maxDepth are used as-is.
 		fastMaxSize, fastMaxDepth := enc.maxJSONSize, enc.maxDepth
 		if enc.cfg == nil {
 			fastMaxSize = processor.config.MaxJSONSize
@@ -302,8 +291,8 @@ func (enc *Encoder) Encode(v any) error {
 	// Use processor's config as base to inherit settings like PreserveNumbers,
 	// FloatPrecision, etc. Only override EscapeHTML when Encoder was explicitly
 	// set to false via SetEscapeHTML(false).
-	// GEN-001 P1: when the constructor received a cfg it REPLACES the base
-	// wholesale — the same replace semantics as a per-call cfg (D-006) — so
+	// When the constructor received a cfg it REPLACES the base
+	// wholesale — the same replace semantics as a per-call cfg — so
 	// the constructor cfg's limits and encoding options actually take effect.
 	config := processor.GetConfig()
 	if enc.cfg != nil {
@@ -354,13 +343,10 @@ func (enc *Encoder) SetIndent(prefix, indent string) {
 
 // Decoder reads and decodes JSON values from an input stream.
 // This type mirrors encoding/json.Decoder's constructor/Decode/More/Token
-// surface. AD-002 (m17, disclosure): Token() performs no container/nesting
-// validation — a closing delimiter is reported at any position where stdlib
-// would return a SyntaxError. AD-002 P1 (E1): a literal truncated by EOF now
-// reports io.ErrUnexpectedEOF like the Decode path — previously Token
-// returned a bare io.EOF, so standard `for { t, err := dec.Token(); if err ==
-// io.EOF { break } }` loops treated a truncated stream as a clean end and
-// silently dropped data. Offsets and Decode error forms match.
+// surface. Token() performs no container/nesting validation — a closing
+// delimiter is reported at any position where stdlib would return a
+// SyntaxError. A literal truncated by EOF reports io.ErrUnexpectedEOF like
+// the Decode path. Offsets and Decode error forms match.
 type Decoder struct {
 	r                     io.Reader
 	buf                   *bufio.Reader
@@ -474,7 +460,7 @@ func (dec *Decoder) Decode(v any) error {
 			if dec.disallowUnknownFields {
 				inner.DisallowUnknownFields()
 			}
-			// SEC-003: v may implement UnmarshalJSON (see decodeStdSafe)
+			// v may implement UnmarshalJSON (see decodeStdSafe)
 			return decodeStdSafe(inner, v)
 		default:
 			// For concrete struct types, decode directly using UseNumber
@@ -484,7 +470,7 @@ func (dec *Decoder) Decode(v any) error {
 			if dec.disallowUnknownFields {
 				inner.DisallowUnknownFields()
 			}
-			// SEC-003: v may implement UnmarshalJSON (see decodeStdSafe)
+			// v may implement UnmarshalJSON (see decodeStdSafe)
 			return decodeStdSafe(inner, v)
 		}
 	}
@@ -538,8 +524,8 @@ func (dec *Decoder) More() bool {
 			return false
 		}
 		// Consume bookkeeping: every other read path advances dec.offset per
-		// byte; skipping it here made InputOffset under-report and skewed
-		// later SyntaxError offsets by the number of bytes More() swallowed.
+		// byte; skipping it here under-reports InputOffset and skews
+		// later SyntaxError offsets by the number of bytes More() swallows.
 		dec.offset++
 		b, err = dec.buf.Peek(1)
 		if err != nil {
@@ -621,7 +607,7 @@ func (dec *Decoder) readStringValue(buf *bytes.Buffer) ([]byte, error) {
 				// clean end-of-stream. Returning bare io.EOF would be
 				// indistinguishable from "no more values" and make streaming
 				// callers silently drop the final value; stdlib returns
-				// io.ErrUnexpectedEOF here (D-002).
+				// io.ErrUnexpectedEOF here.
 				return nil, fmt.Errorf("unexpected EOF in JSON string: %w", io.ErrUnexpectedEOF)
 			}
 			return nil, err
@@ -682,7 +668,7 @@ func (dec *Decoder) readContainerValue(buf *bytes.Buffer, openChar byte) ([]byte
 		if err != nil {
 			if err == io.EOF && buf.Len() > 0 {
 				// Wrap with %w so errors.Is(err, io.ErrUnexpectedEOF) matches,
-				// consistent with readStringValue's truncation error (D-002).
+				// consistent with readStringValue's truncation error.
 				return nil, fmt.Errorf("unexpected EOF in JSON container: %w", io.ErrUnexpectedEOF)
 			}
 			return nil, err
@@ -803,9 +789,9 @@ func (dec *Decoder) parseString() (string, error) {
 	for {
 		b, err := dec.buf.ReadByte()
 		if err != nil {
-			// AD-002 P1 (E1): EOF mid-string is truncation, not a clean end —
-			// a bare io.EOF here made streaming Token loops swallow the rest
-			// of the document (matches the Decode path's D-002 fix).
+			// EOF mid-string is truncation, not a clean end — a bare
+			// io.EOF here would make streaming Token loops swallow the rest
+			// of the document (matching the Decode path).
 			if err == io.EOF {
 				err = fmt.Errorf("unexpected EOF in JSON string: %w", io.ErrUnexpectedEOF)
 			}
@@ -892,8 +878,7 @@ func (dec *Decoder) parseSurrogatePair(high rune) (rune, error) {
 		// An unpaired LOW surrogate: the \uXXXX sequence is already fully
 		// consumed, so substitute U+FFFD and continue — matching encoding/json,
 		// which accepts lone surrogates of either half with a replacement
-		// char. (Previously this returned a hard error whose message even
-		// said "high surrogate".)
+		// char.
 		return unicode.ReplacementChar, nil
 	}
 
@@ -933,7 +918,7 @@ func (dec *Decoder) parseSurrogatePair(high rune) (rune, error) {
 	for i := range 4 {
 		hex[i], err = dec.buf.ReadByte()
 		if err != nil {
-			// AD-002 P1 (E1): truncated \u escape is not a clean end.
+			// A truncated \u escape is not a clean end.
 			if err == io.EOF {
 				err = fmt.Errorf("unexpected EOF in JSON escape: %w", io.ErrUnexpectedEOF)
 			}
@@ -967,7 +952,7 @@ func (dec *Decoder) parseBoolean(first byte) (bool, error) {
 		for _, expectedChar := range expected {
 			b, err := dec.buf.ReadByte()
 			if err != nil {
-				// AD-002 P1 (E1): truncated literal is not a clean end.
+				// A truncated literal is not a clean end.
 				if err == io.EOF {
 					err = fmt.Errorf("unexpected EOF in literal: %w", io.ErrUnexpectedEOF)
 				}
@@ -989,7 +974,7 @@ func (dec *Decoder) parseBoolean(first byte) (bool, error) {
 	for _, expectedChar := range expected {
 		b, err := dec.buf.ReadByte()
 		if err != nil {
-			// AD-002 P1 (E1): truncated literal is not a clean end.
+			// A truncated literal is not a clean end.
 			if err == io.EOF {
 				err = fmt.Errorf("unexpected EOF in literal: %w", io.ErrUnexpectedEOF)
 			}
@@ -1012,7 +997,7 @@ func (dec *Decoder) parseNull() (any, error) {
 	for _, expectedChar := range expected {
 		b, err := dec.buf.ReadByte()
 		if err != nil {
-			// AD-002 P1 (E1): truncated literal is not a clean end.
+			// A truncated literal is not a clean end.
 			if err == io.EOF {
 				err = fmt.Errorf("unexpected EOF in literal: %w", io.ErrUnexpectedEOF)
 			}
@@ -1048,7 +1033,7 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 			break
 		}
 
-		// FIX: Check error from ReadByte to prevent data corruption
+		// Check the error from ReadByte to prevent data corruption
 		actual, readErr := dec.buf.ReadByte()
 		if readErr != nil {
 			return nil, fmt.Errorf("failed to read number character: %w", readErr)
@@ -1065,12 +1050,7 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 
 	numStr := buf.String()
 
-	// AD-002 P1 (E2): gate BOTH modes with the shared RFC 8259 grammar. The
-	// UseNumber path previously validated nothing ("1-2-3"/"01"/"1."/"1e"
-	// became Number values, erroring far away at MarshalJSON/Float64 time),
-	// and the float64 path trusted strconv.ParseFloat, which accepts "1." and
-	// "01" that stdlib rejects — the same decoder judged syntax differently
-	// per mode.
+	// Gate BOTH modes with the shared RFC 8259 grammar.
 	if !internal.IsValidJSONNumber(numStr) {
 		return nil, &SyntaxError{
 			msg:    fmt.Sprintf("invalid number: %s", numStr),
@@ -1083,11 +1063,7 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 	}
 
 	// encoding/json decodes every JSON number into interface{} as float64
-	// (and Token() likewise returns float64). The previous ParseInt fast path
-	// returned int64 for integer literals, which (a) broke type-switching on
-	// Token results (the documented Token contract is float64/Number only) and
-	// (b) diverged from the stdlib-backed fast path used by Get/Unmarshal,
-	// producing different types for the same input depending on the code path.
+	// (and Token() likewise returns float64).
 	val, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		return nil, &SyntaxError{
@@ -1139,12 +1115,9 @@ func (p *Processor) validateDepth(value any, maxDepth, currentDepth int) error {
 		return nil
 	}
 
-	// D-002 (M17): typed containers (structs, typed slices/maps, pointers)
-	// previously fell through here and bypassed the depth cap entirely — a
-	// 150-deep struct chain encoded fine while a 150-deep []any chain was
-	// rejected, for the same configured MaxDepth. Walk them reflectively,
-	// with a pointer-identity visited set so cyclic graphs cannot loop
-	// (recursion is additionally bounded by maxDepth).
+	// Typed containers (structs, typed slices/maps, pointers):
+	// walk them reflectively, with a pointer-identity visited set so cyclic
+	// graphs cannot loop (recursion is additionally bounded by maxDepth).
 	return validateDepthReflect(value, maxDepth, currentDepth, nil)
 }
 
@@ -1230,10 +1203,7 @@ func needsCustomEncodingOpts(cfg Config) bool {
 		cfg.FloatPrecision >= 0 ||
 		!cfg.IncludeNulls ||
 		// PreserveNumbers yields the library's Number type (a string-kind named
-		// type). AD-002 (m15): the historical rationale — both fast paths
-		// corrupting it to a quoted string via json.Marshal — no longer holds
-		// (Number.MarshalJSON emits the raw literal; regression_test.go pins
-		// it). The routing term itself still matters: the fast path and the
+		// type). The routing term itself still matters: the fast path and the
 		// custom encoder's encodeJSONNumber branch disagree on the documented
 		// json.Number("1e3") normalization split, so PreserveNumbers keeps
 		// this routing explicit.
@@ -1241,10 +1211,7 @@ func needsCustomEncodingOpts(cfg Config) bool {
 }
 
 // isNilForIncludeNulls reports whether a value is a nil that the
-// IncludeNulls=false filter must drop. AD-002 (M13): the filter used to check
-// only nil interfaces and nil pointers, so a nil slice, nil map, or an
-// any-typed field holding a nil pointer still encoded as "null" — "no nulls"
-// output depended on which Go type held the nil. Interface/Pointer/Slice/Map
+// IncludeNulls=false filter must drop. Interface/Pointer/Slice/Map
 // IsNil covers every JSON-null carrier.
 func isNilForIncludeNulls(v reflect.Value) bool {
 	switch v.Kind() {
@@ -1261,7 +1228,7 @@ func isNilForIncludeNulls(v reflect.Value) bool {
 // NOTE: like encoding/json.Marshal, the output is always HTML-escaped: a
 // supplied cfg.EscapeHTML = false is overridden on this path, and
 // DisableEscaping still escapes the well-formedness minimum (control chars,
-// AD-002 P3: U+2028/U+2029). Use Encode when caller-controlled escaping is
+// U+2028/U+2029). Use Encode when caller-controlled escaping is
 // required.
 //
 // Errors:
@@ -1277,16 +1244,17 @@ func (p *Processor) Marshal(value any, cfg ...Config) ([]byte, error) {
 	// PERFORMANCE: Fast path for simple types - avoid config processing overhead
 	// Uses HTML escaping to match encoding/json behavior
 	// Encodes directly to []byte to avoid string round-trip
-	// AD-002 (C4): gate on the processor's baked encoding options exactly like
+	// Gate on the processor's baked encoding options exactly like
 	// encodeConfiguredToBytes does — the fast encoder emits compact,
-	// default-escaped JSON only, so running it unconditionally silently ignored
-	// baked Pretty/FloatPrecision/SortKeys/IncludeNulls/CustomEscapes on no-cfg
-	// calls (D-006: a processor's own options apply when no cfg is supplied).
+	// default-escaped JSON only, so running it unconditionally silently
+	// ignores baked Pretty/FloatPrecision/SortKeys/IncludeNulls/CustomEscapes
+	// on no-cfg calls (a processor's own options apply when no cfg is
+	// supplied).
 	if len(cfg) == 0 && !p.config.Pretty && !needsCustomEncodingOpts(p.config) {
 		if result, ok := p.fastEncodeSimpleToBytes(value, p.config.MaxDepth); ok {
 			// Same MaxJSONSize enforcement as encodeWithConfigToBytes' fast
-			// path — previously this early return skipped it, so Marshal
-			// without cfg accepted output the with-cfg form rejects.
+			// path — without it, Marshal without cfg would accept output the
+			// with-cfg form rejects.
 			if int64(len(result)) > p.config.MaxJSONSize {
 				return nil, &JsonsError{
 					Op:      "marshal",
@@ -1299,11 +1267,9 @@ func (p *Processor) Marshal(value any, cfg ...Config) ([]byte, error) {
 	}
 
 	// Fallback: encode directly to []byte, avoiding []byte->string->[]byte round-trip.
-	// D-002/R10: no-cfg starts from the processor's baked configuration (D-006)
-	// — getConfigOrDefault forced DefaultConfig values, which (with M1's
-	// effectiveEncodeMaxSize) bypassed the baked MaxJSONSize and ignored baked
-	// encoding options on custom processors. EscapeHTML is still forced below
-	// (the documented Marshal contract: output is always HTML-escaped).
+	// No-cfg starts from the processor's baked configuration. EscapeHTML is
+	// still forced below (the documented Marshal contract: output is always
+	// HTML-escaped).
 	base := p.config
 	if len(cfg) > 0 {
 		base = cfg[0]
@@ -1320,15 +1286,12 @@ func (p *Processor) Marshal(value any, cfg ...Config) ([]byte, error) {
 //   - ErrSizeLimit: encoded output exceeds MaxJSONSize
 //   - ErrDepthLimit: encoding exceeds the maximum nesting depth
 func (p *Processor) MarshalIndent(value any, prefix, indent string, cfg ...Config) ([]byte, error) {
-	// Nil/closed guard BEFORE reading p.config below (D-002/R10: the baked
-	// base made this the first p dereference; checkClosed keeps the
-	// nil-receiver contract every public method honors).
+	// Nil/closed guard BEFORE reading p.config below: checkClosed keeps the
+	// nil-receiver contract every public method honors.
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
-	// D-002/R10: no-cfg starts from the processor's baked configuration
-	// (D-006) — the previous DefaultConfig() base ignored baked encoding
-	// options and, with M1's effectiveEncodeMaxSize, the baked MaxJSONSize.
+	// No-cfg starts from the processor's baked configuration.
 	// The prefix and indent arguments still override the Config fields.
 	encOpts := p.config
 	if len(cfg) > 0 {
@@ -1368,14 +1331,14 @@ func (p *Processor) Unmarshal(data []byte, value any, cfg ...Config) error {
 	// encoding/json to avoid string conversion overhead. Without this check the
 	// drop-in Unmarshal signature bypassed all security validation.
 	//
-	// NOTE (D-002/R11 m1): this branch is deliberately NOT wired into
+	// NOTE: this branch is deliberately NOT wired into
 	// beginGovernedOp (the cfg branch below is, via governed Parse). It touches
 	// no mutable processor state beyond the mutex-guarded securityValidator,
 	// and gating the encoding/json drop-in on the MaxConcurrency semaphore
 	// would newly reject calls that have always succeeded — an accepted,
 	// documented divergence rather than a behavioral change.
 	if len(cfg) == 0 {
-		// GEN-001 P1: honor the processor's baked SkipValidation (essential
+		// Honor the processor's baked SkipValidation (essential
 		// size/depth checks only), matching Parse's cfg path and the Get/Set/
 		// Delete funnels.
 		if p.config.SkipValidation {
@@ -1385,7 +1348,7 @@ func (p *Processor) Unmarshal(data []byte, value any, cfg ...Config) error {
 		} else if err := p.validateInput(string(data)); err != nil {
 			return err
 		}
-		// SEC-003: value may be a user type with UnmarshalJSON — stdlib
+		// Value may be a user type with UnmarshalJSON — stdlib
 		// re-panics such panics on json/v2 toolchains (see unmarshalStdSafe).
 		return unmarshalStdSafe(data, value)
 	}
@@ -1414,8 +1377,7 @@ func (p *Processor) EncodeStream(values any, cfg ...Config) (string, error) {
 		return "", err
 	}
 	// Variadic passthrough: with no cfg, Encode resolves the processor's baked
-	// configuration (D-006 — previously getConfigOrDefault forced DefaultConfig,
-	// ignoring baked encoding options on a custom processor).
+	// configuration.
 	return p.Encode(values, cfg...)
 }
 
@@ -1436,7 +1398,7 @@ func (p *Processor) EncodeBatch(pairs map[string]any, cfg ...Config) (string, er
 		return "", err
 	}
 	// Variadic passthrough: with no cfg, Encode resolves the processor's baked
-	// configuration (D-006 — see EncodeStream).
+	// configuration.
 	return p.Encode(pairs, cfg...)
 }
 
@@ -1466,11 +1428,8 @@ func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (str
 		return "", err
 	}
 
-	// Parse to any and convert to map. AD-002 (M14): the parse used to run
-	// through p.Parse's float64 path, corrupting integer literals beyond 2^53
-	// (9223372036854775807 → 9223372036854776000) — the same corruption class
-	// Prettify/Compact were rewritten to avoid. The number-preserving decode
-	// keeps the original literals; the final Encode below emits them verbatim.
+	// Parse to any and convert to map. The number-preserving decode keeps the
+	// original literals; the final Encode below emits them verbatim.
 	decoder := newNumberPreservingDecoder(true)
 	anyData, parseErr := decoder.decodeToAny(tempJSON)
 	if parseErr != nil {
@@ -1500,7 +1459,7 @@ func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (str
 	}
 
 	// Variadic passthrough — the final encode honors cfg when supplied,
-	// otherwise the processor's baked encoding options (D-006). Only the
+	// otherwise the processor's baked encoding options. Only the
 	// intermediate encode above still uses DefaultConfig: it serializes the
 	// user value to text without touching the caller's cfg.
 	return p.Encode(filtered, cfg...)
@@ -1508,10 +1467,9 @@ func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (str
 
 // EncodeWithConfig converts any Go value to JSON string with full configuration control.
 //
-// Deprecated: EncodeWithConfig is functionally identical to Encode — the name
-// predates Encode accepting an optional trailing Config. Use Encode(value, cfg).
-// EncodeWithConfig will not be removed within v1 (per D-005 the module stays
-// on v1.x).
+// Deprecated: EncodeWithConfig is functionally identical to Encode; use
+// Encode(value, cfg) (or the PrettyConfig()/SecurityConfig() presets).
+// It will not be removed within v1.
 //
 // Errors: see Encode.
 func (p *Processor) EncodeWithConfig(value any, cfg ...Config) (string, error) {
@@ -1572,9 +1530,6 @@ func (p *Processor) encodeWithConfigToBytes(value any, cfg ...Config) ([]byte, e
 		config = cfg[0]
 	} else {
 		// No-cfg: the processor's baked configuration applies (doc.go contract).
-		// D-006: previously DefaultConfig(), so New(cfg).Encode(v) ignored the
-		// baked encoding options (Pretty, EscapeHTML, FloatPrecision, MaxDepth)
-		// and diverged from json.Encode(v, cfg).
 		config = p.config
 	}
 
@@ -1583,10 +1538,7 @@ func (p *Processor) encodeWithConfigToBytes(value any, cfg ...Config) ([]byte, e
 
 // effectiveEncodeMaxSize returns the output-size cap for an encode operation:
 // a positive per-call config value wins; otherwise the processor's baked limit
-// applies. D-002/R8 (M1): every size check previously read p.config.MaxJSONSize,
-// so a cfg-supplied MaxJSONSize was silently ignored on encoded output despite
-// the doc.go contract ("its security limits take effect on that call"). Mirrors
-// effectiveReadMaxSize in file.go.
+// applies. Mirrors effectiveReadMaxSize in file.go.
 func (p *Processor) effectiveEncodeMaxSize(config Config) int64 {
 	if config.MaxJSONSize > 0 {
 		return config.MaxJSONSize
@@ -1595,13 +1547,8 @@ func (p *Processor) effectiveEncodeMaxSize(config Config) int64 {
 }
 
 // checkMutationOutputSize enforces the effective MaxJSONSize cap on a mutation
-// operation's re-encoded output (Set/SetMultiple/Delete/ForeachReturn).
-// D-002/R11 (M2, option A): the encode funnel gained this check in R8 M1, but
-// the mutation paths re-marshal their modified documents via
-// internal.FastMarshalToString and silently skipped it — Set could return
-// output that the with-cfg Encode of the same configuration rejects. Only the
-// SIZE is enforced: output bytes stay byte-identical to the previous
-// FastMarshalToString behavior (notably, no HTML escaping), and depth is
+// operation's re-encoded output (Set/SetMultiple/Delete/ForeachReturn). Only
+// the SIZE is enforced: output bytes are not HTML-escaped, and depth is
 // deliberately not re-checked (the parse already bounded the tree at
 // MaxNestingDepthSecurity).
 func (p *Processor) checkMutationOutputSize(result string, maxJSONSize int64, op, path string) error {
@@ -1617,14 +1564,14 @@ func (p *Processor) checkMutationOutputSize(result string, maxJSONSize int64, op
 }
 
 // mutationOutputMaxSize resolves the output cap for a mutation operation. It
-// mirrors the no-cfg rule the mutation paths already use for CreatePaths
-// (D-006): with no cfg the processor's baked limit applies; a supplied cfg
+// mirrors the no-cfg rule the mutation paths already use for CreatePaths:
+// with no cfg the processor's baked limit applies; a supplied cfg
 // REPLACES it. options is the prepareOptions-validated per-call config, so its
 // value is always positive (Config.Validate resolves non-positive values to
-// DefaultMaxJSONSize and down-clamps above-maximum values — D-005 Phase 3).
+// DefaultMaxJSONSize and down-clamps above-maximum values).
 // effectiveEncodeMaxSize cannot be reused here — in the no-cfg case it would
 // pick the shared default singleton's 100MB instead of the processor's baked
-// limit (D-002/R11 M2).
+// limit.
 func (p *Processor) mutationOutputMaxSize(options *Config, hasCfg bool) int64 {
 	if hasCfg {
 		return options.MaxJSONSize
@@ -1657,11 +1604,11 @@ func (p *Processor) encodeConfiguredToBytes(value any, config Config) ([]byte, e
 		}
 	}
 
-	// AD-002 P0: 0 previously meant "no limit" here, but the fast path already
-	// caps depth at internal.MaxNestingDepth when the config cap is unset
-	// (fast encoder's effectiveMaxDepth), and an uncapped customEncoder
-	// recursed until a fatal, unrecoverable stack overflow on self-referencing
-	// values. Both paths now share one fallback: 0 = package default cap.
+	// 0 = package default cap (both paths share this fallback): without it an
+	// uncapped customEncoder recurses until a fatal, unrecoverable stack
+	// overflow on self-referencing values; the fast path already caps depth at
+	// internal.MaxNestingDepth when the config cap is unset (the fast
+	// encoder's effectiveMaxDepth).
 	depthLimit := config.MaxDepth
 	if depthLimit <= 0 {
 		depthLimit = internal.MaxNestingDepth
@@ -1704,24 +1651,24 @@ func (p *Processor) encodeConfiguredToBytes(value any, config Config) ([]byte, e
 // that the fast encoder does NOT honor is at its default. The fast encoder
 // (internal.FastEncoder) fixes escaping, precision, and inclusion behavior at
 // stdlib defaults, so running it with a non-default option silently ignores
-// that option (D-002: a processor configured with FloatPrecision=2 emitted
-// full precision here, while Encode rounded). Pretty/Indent/Prefix
+// that option (a processor configured with FloatPrecision=2 would emit full
+// precision here, while Encode rounds). Pretty/Indent/Prefix
 // are handled by the caller's enc.indent/enc.prefix check plus !Pretty here.
 func encodingFastPathEligible(cfg *Config) bool {
 	return !cfg.Pretty &&
 		cfg.EscapeHTML &&
 		cfg.FloatPrecision < 0 &&
-		// FloatTruncate deliberately ABSENT (R6 m11): it is a modifier of
+		// FloatTruncate deliberately ABSENT: it is a modifier of
 		// FloatPrecision and does nothing when that is at its default — every
 		// configuration where it has an effect already fails the
-		// FloatPrecision < 0 term above, so the term was pure dead routing.
+		// FloatPrecision < 0 term above.
 		cfg.CustomEscapes == nil &&
 		cfg.CustomEncoder == nil &&
 		len(cfg.CustomTypeEncoders) == 0 &&
 		!cfg.EscapeUnicode &&
 		!cfg.EscapeSlash &&
 		!cfg.DisableEscaping &&
-		!cfg.SortKeys && // R6 (M2): the stdlib fallback emits declaration order; needsCustomEncodingOpts sorts
+		!cfg.SortKeys && // The stdlib fallback emits declaration order; needsCustomEncodingOpts sorts
 		cfg.EscapeNewlines &&
 		cfg.EscapeTabs &&
 		cfg.IncludeNulls
@@ -1746,9 +1693,8 @@ func isJSONNativeValue(value any) bool {
 // HTML-escaped, matching encoding/json. Returns (nil, false) if the value
 // needs the full encoder.
 //
-// maxDepth is the effective Config.MaxDepth (D-002): the fast encoder
-// previously always used the package-wide nesting bound, silently accepting
-// trees the config'd encoder rejects. n <= 0 keeps the package default.
+// maxDepth is the effective Config.MaxDepth; n <= 0 keeps the package
+// default.
 //
 // PERFORMANCE: Uses append(nil, data...) which is optimized by the compiler
 // into a single allocation (runtime.memmove) without the explicit make+copy.
@@ -1782,7 +1728,7 @@ func (p *Processor) fastEncodeSimpleToBytes(value any, maxDepth int) ([]byte, bo
 	data := encoder.Bytes()
 	if internal.NeedsHTMLEscapeBytes(data) {
 		escaped := internal.HTMLEscapeBytes(data)
-		// P-002 doc fix: escaped is NOT guaranteed fresh — below the pool cap
+		// escaped is NOT guaranteed fresh — below the pool cap
 		// threshold it aliases an htmlEscapeBytesPool backing array. It is
 		// deliberately NOT returned to the pool: the slice escapes to the
 		// caller, forfeiting the buffer to the GC. Do not add a PutHTMLEscapeBytes
@@ -1799,7 +1745,7 @@ func (p *Processor) fastEncodeSimpleToBytes(value any, maxDepth int) ([]byte, bo
 // fastEncodeSimpleToBuffer is fastEncodeSimpleToBytes writing into dst instead
 // of returning a fresh []byte: the pooled encoder's output is copied straight
 // into the caller's accumulation buffer, so the per-item clone allocation
-// (and its memmove) disappears (P-001). Eligibility, depth handling, and the
+// (and its memmove) disappears. Eligibility, depth handling, and the
 // (nil, false)-style fallback contract are identical to fastEncodeSimpleToBytes.
 func (p *Processor) fastEncodeSimpleToBuffer(value any, maxDepth int, dst *bytes.Buffer) bool {
 	if !isJSONNativeValue(value) && maxDepth > 0 {
@@ -1839,7 +1785,7 @@ func (p *Processor) fastEncodeSimpleToBuffer(value any, maxDepth int, dst *bytes
 // never acquires governance itself.
 func (p *Processor) encodeConfiguredToBuffer(value any, config Config, dst *bytes.Buffer) error {
 	start := dst.Len()
-	// D-002/R8 (M1): resolve the effective per-item cap once (per-call cfg
+	// Resolve the effective per-item cap once (per-call cfg
 	// wins, else the processor's baked limit).
 	maxJSONSize := p.effectiveEncodeMaxSize(config)
 
@@ -1855,8 +1801,8 @@ func (p *Processor) encodeConfiguredToBuffer(value any, config Config, dst *byte
 		}
 	}
 
-	// AD-002 P0: same 0 = package-default-cap fallback as encodeConfiguredToBytes
-	// (see the comment there) — an uncapped customEncoder recursed until a
+	// Same 0 = package-default-cap fallback as encodeConfiguredToBytes
+	// (see the comment there) — an uncapped customEncoder recurses until a
 	// fatal stack overflow on self-referencing values.
 	depthLimit := config.MaxDepth
 	if depthLimit <= 0 {
@@ -1892,7 +1838,7 @@ func (p *Processor) encodeConfiguredToBuffer(value any, config Config, dst *byte
 // checkEncodedBufferSize enforces the per-item MaxJSONSize bound for
 // buffer-accumulated encodings: written is the number of bytes appended to dst
 // since start. maxJSONSize is the caller-resolved effective cap
-// (effectiveEncodeMaxSize — D-002/R8 M1), mirroring the size check
+// (effectiveEncodeMaxSize), mirroring the size check
 // encodeConfiguredToBytes applies to its returned []byte, including the error
 // shape.
 func (p *Processor) checkEncodedBufferSize(dst *bytes.Buffer, start int, maxJSONSize int64) error {
@@ -1913,14 +1859,13 @@ func (p *Processor) checkEncodedBufferSize(dst *bytes.Buffer, start int, maxJSON
 func (p *Processor) EncodePretty(value any, cfg ...Config) (string, error) {
 	var config Config
 	if len(cfg) > 0 {
-		// Caller-supplied cfg passes through unchanged (historical contract:
-		// EncodePretty does not force Pretty on an explicit cfg).
+		// Caller-supplied cfg passes through unchanged (EncodePretty does not
+		// force Pretty on an explicit cfg).
 		config = cfg[0]
 	} else {
-		// No-cfg: the processor's baked configuration with Pretty forced
-		// (D-006 — previously PrettyConfig(), which ignored a custom
-		// processor's baked Indent/escaping). For a default processor this
-		// is byte-identical to PrettyConfig(): DefaultConfig sets Indent "  ".
+		// No-cfg: the processor's baked configuration with Pretty forced.
+		// For a default processor this is byte-identical to PrettyConfig():
+		// DefaultConfig sets Indent "  ".
 		config = p.config
 		config.Pretty = true
 	}
@@ -2007,8 +1952,8 @@ func addressablePointer(v reflect.Value) reflect.Value {
 }
 
 // callMarshalerSafe invokes a user-implemented MarshalJSON/MarshalText method,
-// converting a panic inside the implementation into the returned error
-// (SEC-003). The customEncoder funnel calls these methods directly, so without
+// converting a panic inside the implementation into the returned error.
+// The customEncoder funnel calls these methods directly, so without
 // this guard a panicking implementation crashes the caller through every
 // customOpts encode entry (Marshal/Encode/EncodeWithConfig/EncodePretty) —
 // below stdlib parity, where json.Marshal surfaces marshaler panics as a
@@ -2029,7 +1974,7 @@ func callMarshalerSafe(call func() ([]byte, error)) (data []byte, err error) {
 // (Un)MarshalJSON/(Un)MarshalText methods. On json/v2-backed toolchains
 // stdlib RE-PANICS a panic raised inside such a method (v1 converted it to a
 // MarshalerError), so without these guards a misbehaving implementation
-// crashes the caller through the public API (SEC-003). Only call paths that
+// crashes the caller through the public API. Only call paths that
 // can carry user types are routed through them; decoding into *any (parse
 // products only) stays on the raw stdlib calls. The non-panic path is
 // untouched.
@@ -2063,12 +2008,11 @@ func unmarshalStdSafe(data []byte, v any) (err error) {
 	return json.Unmarshal(data, v)
 }
 
-// writeMarshalerJSON embeds a MarshalJSON payload the way encoding/json does
-// (AD-002 M12): stdlib pipes marshaler output through compact(), so
+// writeMarshalerJSON embeds a MarshalJSON payload the way encoding/json does:
+// stdlib pipes marshaler output through compact(), so
 // pre-formatted/indented marshaler output is flattened, <>& and U+2028/29 are
 // escaped when EscapeHTML is on, and invalid JSON fails with a MarshalerError
-// instead of silently corrupting the surrounding document. The previous
-// verbatim buffer.Write did none of the three.
+// instead of silently corrupting the surrounding document.
 func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, sourceFunc string) error {
 	e.scratch.Reset()
 	if err := json.Compact(&e.scratch, data); err != nil {
@@ -2080,7 +2024,7 @@ func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, source
 	}
 	out := e.scratch.Bytes()
 	if e.config.EscapeHTML && internal.NeedsHTMLEscapeBytes(out) {
-		// Consumed immediately and never returned to the pool (see the P-002
+		// Consumed immediately and never returned to the pool (see the
 		// aliasing note on fastEncodeSimpleToBytes).
 		e.buffer.Write(internal.HTMLEscapeBytes(out))
 		return nil
@@ -2091,11 +2035,9 @@ func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, source
 
 // encodeValue encodes any value recursively
 func (e *customEncoder) encodeValue(value any) error {
-	// AD-002 P0: the gate previously required MaxDepth > 0, so MaxDepth=0
-	// (the fast path treats it as "package default cap") left this encoder
-	// with NO depth bound — a self-referencing value crashed the process with
-	// an unrecoverable stack overflow. Fall back like the fast encoder's
-	// effectiveMaxDepth does.
+	// Fall back like the fast encoder's effectiveMaxDepth does: MaxDepth=0
+	// means "package default cap" — without a bound a self-referencing value
+	// would crash the process with an unrecoverable stack overflow.
 	depthLimit := e.config.MaxDepth
 	if depthLimit <= 0 {
 		depthLimit = internal.MaxNestingDepth
@@ -2125,15 +2067,12 @@ func (e *customEncoder) encodeValue(value any) error {
 	}
 
 	// Handle json.Number and the library's Number BEFORE the Marshaler checks:
-	// Number.MarshalJSON (added so stdlib-marshal paths emit the raw literal)
-	// makes the value satisfy the marshaler interface, which would bypass the
-	// PreserveNumbers=false normalization below and change this encoder's
-	// behavior for mixed-config round-trips.
-	// R6 (m4): assert on the DEREFERENCED v as well — the deref loop above
-	// unwraps *json.Number, but testing only the original boxed value missed
-	// the pointer form, which then fell to the string-kind branch and encoded
-	// the number as a QUOTED string while the no-cfg fast path emitted the
-	// raw literal (same input, different JSON type per config).
+	// Number.MarshalJSON makes the value satisfy the marshaler interface,
+	// which would bypass the PreserveNumbers=false normalization below and
+	// change this encoder's behavior for mixed-config round-trips. Assert on
+	// the DEREFERENCED v as well — the deref loop above unwraps
+	// *json.Number, so the pointer form must be tested here too or it falls
+	// to the string-kind branch.
 	if jsonNum, ok := value.(json.Number); ok {
 		return e.encodeJSONNumber(jsonNum)
 	}
@@ -2165,7 +2104,7 @@ func (e *customEncoder) encodeValue(value any) error {
 	// it on the addressable form). v is non-addressable here, so detect the
 	// method via the pointer type and invoke on an addressable copy.
 	//
-	// KNOWN LIMITATION (D-002/R11 m6): for a NON-addressable root value whose
+	// KNOWN LIMITATION: for a NON-addressable root value whose
 	// type implements MarshalJSON only on the POINTER receiver, encoding/json
 	// does NOT call the method at all — newTypeEncoder selects the addressable
 	// form only for struct fields/slice elements, and a boxed root value falls
@@ -2216,8 +2155,7 @@ func (e *customEncoder) encodeValue(value any) error {
 	}
 
 	// (No time.Time special case: time.Time implements MarshalJSON with a
-	// value receiver, so the marshaler checks above always handle it first —
-	// the former special-case branches here were unreachable dead code.)
+	// value receiver, so the marshaler checks above always handle it first.)
 
 	switch v.Kind() {
 	case reflect.Bool:
@@ -2236,10 +2174,7 @@ func (e *customEncoder) encodeValue(value any) error {
 		return e.encodeString(v.String())
 	case reflect.Slice:
 		if v.Type().Elem().Kind() == reflect.Uint8 {
-			// encoding/json encodes []byte as a base64 string; the previous
-			// fall-through to encodeArray emitted a byte-number array
-			// ([104,105]), silently changing the output shape whenever any
-			// custom option routed values through this encoder. Arrays
+			// encoding/json encodes []byte as a base64 string. Arrays
 			// ([N]byte) are intentionally NOT base64'd — stdlib only
 			// special-cases slices.
 			return e.encodeString(base64.StdEncoding.EncodeToString(v.Bytes()))
@@ -2254,7 +2189,7 @@ func (e *customEncoder) encodeValue(value any) error {
 	case reflect.Interface:
 		return e.encodeValue(v.Interface())
 	default:
-		// Fallback to standard JSON encoding (SEC-003: value may carry a
+		// Fallback to standard JSON encoding (value may carry a
 		// panicking user marshaler — see marshalStdSafe)
 		data, err := marshalStdSafe(value)
 		if err != nil {
@@ -2326,9 +2261,7 @@ func (e *customEncoder) encodeFloat(f float64, bits int) error {
 
 	// Default precision: route through AppendJSONFloat, which matches
 	// encoding/json's floatEncoder exactly for all magnitudes — it uses 'e'
-	// format for |f| < 1e-6 or |f| >= 1e21 and 'f' otherwise. The previous
-	// 'f'-format branch for [-1e15, 1e15] emitted 0.0000001 for 1e-7 (and
-	// 0.0000000001 for 1e-10) where stdlib emits 1e-7 / 1e-10.
+	// format for |f| < 1e-6 or |f| >= 1e21 and 'f' otherwise.
 	b := internal.AppendJSONFloat(nil, f, bits)
 	e.buffer.Write(b)
 	return nil
@@ -2379,7 +2312,7 @@ func (e *customEncoder) encodeString(s string) error {
 				e.buffer.WriteString(`\\`)
 			default:
 				if b < 0x20 {
-					// GEN-001 P1: control characters stay escaped even under
+					// Control characters stay escaped even under
 					// DisableEscaping — a raw <0x20 byte inside a string
 					// literal makes the output invalid JSON (RFC 8259 §7)
 					// while Encode still returned nil. DisableEscaping opts
@@ -2392,24 +2325,21 @@ func (e *customEncoder) encodeString(s string) error {
 				} else {
 					r, size := utf8.DecodeRuneInString(s[i:])
 					if r == utf8.RuneError && size == 1 {
-						// AD-002 (m16): invalid UTF-8 emits the same 6-character
+						// Invalid UTF-8 emits the same 6-character
 						// escape text as the escaping branch and stdlib. The
-						// decoded VALUE is identical either way; the previous
-						// raw U+FFFD bytes were an undocumented byte-form split
-						// between the two branches.
+						// decoded VALUE is identical either way.
 						e.buffer.WriteString("\\ufffd")
 						i += size - 1
 						continue
 					}
-					// AD-002 P3: U+2028/U+2029 stay escaped even under
+					// U+2028/U+2029 stay escaped even under
 					// DisableEscaping — both the escaping branch, the fast
 					// encoder, and stdlib (even with SetEscapeHTML(false))
 					// escape them unconditionally (line separators break
 					// JavaScript evaluation), and the CHANGES.md contract
-					// says "every output path". The raw 0xE2 0x80 0xA8/A9
-					// bytes here were an undocumented exception. Check BEFORE
+					// says "every output path". Check BEFORE
 					// WriteRune — emitting both the rune and the escape would
-					// double-write (caught by the P3 regression test).
+					// double-write.
 					if r == 0x2028 {
 						e.buffer.WriteString(`\u2028`)
 						i += size - 1
@@ -2459,8 +2389,7 @@ var hexDigits = [16]byte{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 
 func (e *customEncoder) writeUnicodeEscape(r rune) {
 	// Non-BMP code points (r > 0xFFFF, e.g. emoji) cannot fit in a single
 	// \uXXXX escape. Emit a UTF-16 surrogate pair instead — matching
-	// encoding/json and RFC 8259 §7. The previous code masked to 16 bits and
-	// silently dropped the high bits (U+1F600 -> ).
+	// encoding/json and RFC 8259 §7.
 	if r > 0xFFFF {
 		r1, r2 := utf16.EncodeRune(r)
 		e.writeUnicodeEscape(r1)
@@ -2478,7 +2407,7 @@ func (e *customEncoder) writeUnicodeEscape(r rune) {
 }
 
 func (e *customEncoder) escapeRune(r rune) error {
-	// AD-002 M19: well-formedness floor — a custom mapping for '"', '\' or a
+	// Well-formedness floor — a custom mapping for '"', '\' or a
 	// control rune would emit a string that is not valid JSON (Config.Validate
 	// drops such entries; this guard also covers raw Config values that never
 	// passed Validate, e.g. configs built programmatically).
@@ -2523,9 +2452,7 @@ func (e *customEncoder) escapeRune(r rune) error {
 		// encoding/json escapes them UNCONDITIONALLY — even under
 		// SetEscapeHTML(false) — because emitting them raw reintroduces the
 		// JSONP line-termination risk (see encoding/json encode.go: "It is
-		// valid JSON to escape them, so we do so unconditionally"). The old
-		// EscapeHTML-only condition here diverged from stdlib and silently
-		// un-escaped these line terminators (D-002).
+		// valid JSON to escape them, so we do so unconditionally").
 		e.writeUnicodeEscape(r)
 	default:
 		if r < 0x20 {
@@ -2580,7 +2507,7 @@ func (e *customEncoder) encodeArray(v reflect.Value) error {
 // would use: string-kind keys verbatim, integer kinds in decimal, bool as
 // true/false, interface keys by their element, and TextMarshaler via its
 // text form. reflect.Value.String() cannot be used — for any non-String kind
-// it returns the "<T Value>" placeholder, which destroyed every non-string
+// it returns the "<T Value>" placeholder, which destroys every non-string
 // key (map[int]string{1,2} → two identical "<int Value>" keys).
 func formatMapKey(k reflect.Value) string {
 	if k.Kind() == reflect.Interface {
@@ -2601,14 +2528,14 @@ func formatMapKey(k reflect.Value) string {
 	}
 	if k.CanInterface() {
 		if tm, ok := k.Interface().(encoding.TextMarshaler); ok {
-			// SEC-003: same panic guard as the encodeValue marshaler sites.
+			// Same panic guard as the encodeValue marshaler sites.
 			if text, err := callMarshalerSafe(tm.MarshalText); err == nil {
 				return string(text)
 			}
 		}
 	}
 	// Exotic key kinds (floats, complex...) — encoding/json rejects these;
-	// approximate with the old placeholder rather than erroring here.
+	// approximate with the placeholder form rather than erroring here.
 	return k.String()
 }
 
@@ -2686,8 +2613,8 @@ func (e *customEncoder) encodeStruct(v reflect.Value) error {
 	// Use custom encoding when any of these advanced features are enabled.
 	// CustomEscapes and DisableEscaping must be listed too: both force the
 	// custom encoder at the routing level (needsCustomEncodingOpts), and
-	// falling through to json.Marshal here silently applied stdlib escaping
-	// to struct string fields while map values honored the config.
+	// falling through to json.Marshal here would apply stdlib escaping
+	// to struct string fields while map values honor the config.
 	if !e.config.IncludeNulls || e.config.SortKeys || !e.config.EscapeHTML ||
 		e.config.FloatPrecision >= 0 || !e.config.EscapeNewlines || !e.config.EscapeTabs ||
 		e.config.EscapeSlash || e.config.EscapeUnicode ||
@@ -2696,7 +2623,7 @@ func (e *customEncoder) encodeStruct(v reflect.Value) error {
 	}
 
 	if e.config.Pretty {
-		// SEC-003: struct fields may carry panicking user marshalers
+		// Struct fields may carry panicking user marshalers
 		data, err := marshalIndentStdSafe(v.Interface(), e.config.Prefix, e.config.Indent)
 		if err != nil {
 			return err
@@ -2738,7 +2665,7 @@ func (e *customEncoder) flattenStructFields(v reflect.Value) []cField {
 	// SECURITY: anonymous (embedded) promotion recurses through types — a
 	// self-referential embedded pointer (type T struct{ *T }; n.T = n) would
 	// loop forever and exhaust the goroutine stack before the encoder's depth
-	// gate is ever reached (AD-002 C5). stdlib typeFields terminates on the
+	// gate is ever reached. stdlib typeFields terminates on the
 	// same input via type-queue dedup; seenTypes mirrors that.
 	seenTypes := make(map[reflect.Type]bool)
 	var visit func(sv reflect.Value)

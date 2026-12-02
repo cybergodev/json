@@ -68,7 +68,7 @@ var (
 	// ErrUnsupportedPath indicates that the path operation is not supported.
 	// This may occur with invalid path segments or operations.
 	//
-	// Deprecated: not currently returned by any operation (D-002 audit);
+	// Deprecated: not currently returned by any operation;
 	// unsupported segments surface as ErrInvalidPath or ErrTypeMismatch.
 	// Reserved for future use.
 	ErrUnsupportedPath = errors.New("unsupported path operation")
@@ -90,20 +90,23 @@ var (
 	ErrResourceExhausted = errors.New("system resources exhausted")
 )
 
-// errDisplayMaxLen caps caller-supplied data embedded in Error() text. A
-// multi-megabyte duplicate key or a maximal-length path previously flowed
-// into error strings verbatim — log bloat and a log-injection surface
-// (GEN-001 must-fix). Only the rendered text is capped: the structured
-// fields keep the full values, so errors.Is matching and JSON serialization
-// are unaffected.
+// errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a
+// multi-megabyte duplicate key or a maximal-length path cannot bloat logs or
+// create a log-injection surface. Only the rendered text is capped: the
+// structured fields keep the full values, so errors.Is matching and JSON
+// serialization are unaffected.
 const errDisplayMaxLen = 256
 
 // JsonsError represents a JSON processing error with essential context
 type JsonsError struct {
-	Op      string `json:"op"`      // Operation that failed
-	Path    string `json:"path"`    // JSON path where error occurred
-	Message string `json:"message"` // Human-readable error message
-	Err     error  `json:"err"`     // Underlying error
+	// Op is the operation that failed.
+	Op string `json:"op"`
+	// Path is the JSON path where the error occurred (may be empty).
+	Path string `json:"path"`
+	// Message is the human-readable error message.
+	Message string `json:"message"`
+	// Err is the underlying error, if any.
+	Err error `json:"err"`
 }
 
 // Error returns a human-readable description of the JSON processing failure,
@@ -216,9 +219,7 @@ func newSecurityError(operation, message string) error {
 // SECURITY: Prevents path content from leaking into logs or error responses.
 //
 // Every non-empty path is fully masked to "***" so no segment — including the
-// boundary characters of long paths — can leak. A previous implementation exposed
-// the first and last 8 bytes of paths longer than 32, which leaked more from long
-// paths than from short ones: the opposite of the security intent.
+// boundary characters of long paths — can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

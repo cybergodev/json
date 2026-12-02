@@ -35,7 +35,7 @@ const smallKeysBufSize = 8
 const maxPooledKeysCap = 256
 
 // sortedKeysPool pools []string buffers used to collect map keys before
-// sorting (SortedEntries' multi-key path). Profiling (P-001) showed that
+// sorting (SortedEntries' multi-key path). Profiling showed that
 // allocation was ~30% of ALL allocated objects on the Set/Delete path, where
 // every result encode sorts the keys of a multi-key map.
 //
@@ -62,7 +62,7 @@ func GetSortedKeysSlice(hint int) *[]string {
 	if cap(*s) < hint {
 		// The pooled buffer is smaller than needed: appending would regrow it
 		// through several copy rounds, and after every GC pool clear that
-		// churn repeats (P-001: it measurably slowed 100-key map encodes).
+		// churn repeats (it measurably slows 100-key map encodes).
 		// Swap in one exact-sized buffer instead.
 		ns := make([]string, 0, hint)
 		s = &ns

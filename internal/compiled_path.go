@@ -35,7 +35,7 @@ var errorSentinelsOnce sync.Once
 // Concurrent calls are serialized (only the first takes effect, via sync.Once),
 // but a concurrent READ of the sentinel vars racing the FIRST write is still a
 // data race — call it before concurrent use begins, as the root package does
-// from its init() (P-002 note).
+// from its init().
 func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 	errorSentinelsOnce.Do(func() {
 		if pathNotFound != nil {
@@ -60,12 +60,9 @@ type CompiledPath struct {
 	segments []PathSegment
 	path     string // Original path for debugging
 	// released narrows double-Release to a no-op while the object has NOT been
-	// recycled (AD-002 C2). It is reset on checkout, so it cannot protect a
-	// stale owner across a recycle — see Release's doc for the exact single-
-	// call contract (R6 correction of the former "idempotent" claim).
+	// recycled. It is reset on checkout, so it cannot protect a stale owner
+	// across a recycle — see Release's doc for the exact single-call contract.
 	released bool
-	// AD-002 (m6): the former hash field was write-only (set at compile,
-	// zeroed in Release, copied on clone — never read anywhere); removed.
 }
 
 // compiledPathPool pools CompiledPath objects to reduce allocations
@@ -87,8 +84,7 @@ func CompilePath(path string) (*CompiledPath, error) {
 	return compilePathUnchecked(path)
 }
 
-// compilePathUnchecked is CompilePath's shared implementation (the historical
-// CompilePathUnsafe entry point no longer exists).
+// compilePathUnchecked is CompilePath's shared implementation.
 func compilePathUnchecked(path string) (*CompiledPath, error) {
 	segments, err := ParsePath(path)
 	if err != nil {
@@ -98,8 +94,8 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 }
 
 // NewCompiledPathFromSegments wraps caller-supplied segments in a pooled
-// CompiledPath WITHOUT consulting or populating the global cache. AD-002 P1:
-// custom-path-parser processors compile locally — the cache is keyed by path
+// CompiledPath WITHOUT consulting or populating the global cache.
+// Custom-path-parser processors compile locally — the cache is keyed by path
 // string and parses with the built-in parser, so a cache hit would silently
 // hand them standard-syntax segments. Release() still returns the object to
 // the shared pool (checkout resets every field).
@@ -126,20 +122,19 @@ func newCompiledPathFromSegments(path string, segments []PathSegment) *CompiledP
 //
 // Call Release exactly once — the documented pattern is `defer cp.Release()`
 // OR a manual call, never both on the same ownership. The released guard
-// makes an immediate repeat call a no-op (AD-002 C2), but R6 corrects the
-// earlier "Release is idempotent" over-claim: after the Put, a subsequent
-// pool checkout can reset the guard, and a STALE reference releasing then
-// double-Puts — the same value ends up handed to two owners. This is the
-// standard sync.Pool rule ("after a call to Put, the caller must not touch
-// the value again") and cannot be fixed from inside the pooled type.
+// makes an immediate repeat call a no-op, but Release is NOT idempotent:
+// after the Put, a subsequent pool checkout can reset the guard, and a
+// STALE reference releasing then double-Puts — the same value ends up
+// handed to two owners. This is the standard sync.Pool rule ("after a call
+// to Put, the caller must not touch the value again") and cannot be fixed
+// from inside the pooled type.
 func (cp *CompiledPath) Release() {
 	if cp.released {
 		return
 	}
-	// AD-002 P0: clear and mark released in BOTH branches — previously the
-	// large-cap branch skipped all three steps, so a contract violation after
-	// Release handed back a fully populated object while the pooled branch
-	// handed back an empty one (asymmetric misuse behavior).
+	// Clear and mark released in BOTH branches, so a contract violation after
+	// Release hands back the same (empty, marked) object on the large-cap and
+	// pooled paths alike.
 	cp.released = true
 	cp.segments = cp.segments[:0]
 	cp.path = ""
@@ -246,9 +241,10 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 				current = v
 			case map[string]any:
 				// Sorted key order: map iteration is randomized per call, so
-				// an unsorted copy made the wildcard result nondeterministic.
-				// Matches the Processor wildcard Get (recursive.go), which
-				// also returns values in ascending key order.
+				// an unsorted copy would make the wildcard result
+				// nondeterministic. Matches the Processor wildcard Get
+				// (recursive.go), which also returns values in ascending key
+				// order.
 				values := make([]any, 0, len(v))
 				for _, key := range slices.Sorted(maps.Keys(v)) {
 					values = append(values, v[key])
@@ -259,12 +255,12 @@ func (cp *CompiledPath) navigate(data any) (any, error) {
 			}
 
 		default:
-			// D-002: Extract ({a,b}), Append ([+]), and other segment types
-			// previously fell through SILENTLY — the segment was skipped and
-			// GetCompiled returned the value from before it (e.g. the whole
-			// array for "items{name}"), a wrong result with no error. Reject
-			// explicitly instead; use the recursive engine (Get) for those
-			// segment types.
+			// Extract ({a,b}), Append ([+]), and other segment types beyond
+			// those handled above are not executable by the compiled-path
+			// engine: silently skipping the segment would return the value
+			// from before it (e.g. the whole array for "items{name}"), a
+			// wrong result with no error. Reject explicitly instead; use the
+			// recursive engine (Get) for those segment types.
 			return nil, NewPathError(segment.Key, "unsupported segment type for compiled path: "+segment.TypeString(), ErrInvalidPath)
 		}
 	}
@@ -406,9 +402,7 @@ type CompiledPathCache struct {
 	paths map[string]*CompiledPath
 	// order is a ring buffer of insertion order for FIFO eviction: head is
 	// the oldest entry's slot, entries occupy [head, head+count) mod max.
-	// SP-001: the previous slice FIFO copied the whole order slice on every
-	// insert-at-capacity (copy(order, order[1:]), ~16KB memmove at max=1000)
-	// — ~13% of cache-churn insertion cost. Ring slots are O(1).
+	// Ring slots are O(1).
 	order []string
 	head  int
 	count int
@@ -476,7 +470,7 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 
 	// Evict if at capacity using FIFO. The max>0 guard above keeps the ring
 	// math safe for zero-capacity caches (no inserts ever land there).
-	// SP-001: ring slot advance replaces the O(n) slice shift per eviction.
+	// Ring slot advance keeps eviction O(1) (no slice shift).
 	if c.count >= c.max {
 		evictKey := c.order[c.head]
 		c.head = (c.head + 1) % c.max

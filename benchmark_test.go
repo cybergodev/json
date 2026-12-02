@@ -74,19 +74,6 @@ func BenchmarkFastEncoder_SimpleMap(b *testing.B) {
 	}
 }
 
-func BenchmarkStdLib_SimpleMap(b *testing.B) {
-	data := map[string]any{
-		"name":   "test",
-		"age":    30,
-		"active": true,
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		json.Marshal(data)
-	}
-}
-
 func BenchmarkFastEncoder_SimpleArray(b *testing.B) {
 	data := []any{1, 2, 3, 4, 5, "test", true}
 
@@ -565,7 +552,7 @@ func BenchmarkIterableValue_GetTyped(b *testing.B) {
 // ADDITIONAL PERFORMANCE BENCHMARKS
 // ----------------------------------------------------------------------------
 
-// BenchmarkSet_Simple for comparison with FastSet
+// BenchmarkSet_Simple measures the production Set path
 func BenchmarkSet_Simple(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
@@ -578,7 +565,7 @@ func BenchmarkSet_Simple(b *testing.B) {
 	}
 }
 
-// BenchmarkDelete_Simple for comparison with FastDelete
+// BenchmarkDelete_Simple measures the production Delete path
 func BenchmarkDelete_Simple(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
@@ -685,104 +672,6 @@ func BenchmarkGet_ArraySlice_100(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_, _ = processor.Get(jsonStr, "[0:50]")
 	}
-}
-
-// ----------------------------------------------------------------------------
-// PerformArraySlice A/B micro-benchmark (legacy vs optimized unit-step path)
-// ----------------------------------------------------------------------------
-
-// performArraySliceLegacy is the pre-optimization implementation: it always
-// builds a temporary []int index slice via PerformArraySliceIndices, then
-// appends element-by-element. Kept here only to A/B against the optimized
-// internal.PerformArraySlice (unit-step fast path uses make+copy, no []int).
-func performArraySliceLegacy(arr []any, start, end, step *int) []any {
-	indices := internal.PerformArraySliceIndices(len(arr), start, end, step)
-	result := make([]any, 0, len(indices))
-	for _, i := range indices {
-		result = append(result, arr[i])
-	}
-	return result
-}
-
-// BenchmarkPerformArraySlice_AB compares the legacy (temp []int + append loop)
-// implementation against the optimized unit-step path (make + copy) on a
-// 1000-element []any sliced [0:500]. Isolates the slice function from parsing
-// and deep-copy so the allocation/CPU delta is visible.
-func BenchmarkPerformArraySlice_AB(b *testing.B) {
-	arr := make([]any, 1000)
-	for i := range arr {
-		arr[i] = i
-	}
-	start, end := 0, 500
-	var step *int // nil step → unit step (fast path)
-
-	b.Run("legacy", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = performArraySliceLegacy(arr, &start, &end, step)
-		}
-	})
-
-	b.Run("optimized", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = internal.PerformArraySlice(arr, &start, &end, step)
-		}
-	})
-}
-
-// ----------------------------------------------------------------------------
-// Foreach path-build A/B micro-benchmark (per-element buffer vs reused buffer)
-// ----------------------------------------------------------------------------
-
-// buildPathLegacy mirrors the pre-optimization per-element path construction
-// that foreachWithPathIterableValue used: a fresh []byte is appended from nil
-// each element, then copied to a string — 2 allocations per element.
-func buildPathLegacy(currentPath string, i int) string {
-	var buf []byte
-	buf = append(buf, currentPath...)
-	buf = append(buf, '[')
-	buf = strconv.AppendInt(buf, int64(i), 10)
-	buf = append(buf, ']')
-	return string(buf)
-}
-
-// benchmarkPathSink prevents dead-code elimination of string(buf) so the
-// per-element string allocation (which the real callback consumes) is measured.
-var benchmarkPathSink string
-
-// BenchmarkForeachPathBuild_AB isolates the per-element path-string construction
-// in foreachWithPathIterableValue (iterator.go). "legacy" allocates a fresh
-// []byte per element (the old code); "reused" reuses one buffer across all
-// elements (the optimization now in place). Only the string(buf) conversion
-// allocates per element in the reused path.
-func BenchmarkForeachPathBuild_AB(b *testing.B) {
-	const n = 1000
-	currentPath := "users"
-
-	b.Run("legacy", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			for j := 0; j < n; j++ {
-				benchmarkPathSink = buildPathLegacy(currentPath, j)
-			}
-		}
-	})
-
-	b.Run("reused", func(b *testing.B) {
-		b.ReportAllocs()
-		buf := make([]byte, 0, 64)
-		for i := 0; i < b.N; i++ {
-			for j := 0; j < n; j++ {
-				buf = buf[:0]
-				buf = append(buf, currentPath...)
-				buf = append(buf, '[')
-				buf = strconv.AppendInt(buf, int64(j), 10)
-				buf = append(buf, ']')
-				benchmarkPathSink = string(buf)
-			}
-		}
-	})
 }
 
 // ============================================================================
@@ -928,92 +817,6 @@ func BenchmarkFastEncoder_SingleKeyMap(b *testing.B) {
 }
 
 // ----------------------------------------------------------------------------
-// Security scan A/B micro-benchmark (legacy per-pattern scan vs prefilter)
-// ----------------------------------------------------------------------------
-
-// scanWindowLegacy mirrors the pre-P-001 scan shape: one full
-// fastIndexIgnoreCase pass per pattern over the window, ~29 scans total on a
-// clean window. Kept here only to A/B against scanWindowPatterns.
-func scanWindowLegacy(window string) bool {
-	for _, dp := range dangerousPatterns {
-		if fastIndexIgnoreCase(window, dp.pattern) != -1 {
-			return true
-		}
-	}
-	return false
-}
-
-// scanWindowLegacyFull mirrors the pre-P-003 scanWindowForPatterns shape: the
-// existence prefilter, then one fastIndexIgnoreCase rescan per pattern once it
-// hits. Kept here only to A/B against the single-pass recording mode.
-func scanWindowLegacyFull(window string) bool {
-	if !scanWindowPatterns(window, nil) {
-		return false
-	}
-	for _, dp := range dangerousPatterns {
-		if fastIndexIgnoreCase(window, dp.pattern) != -1 {
-			return true
-		}
-	}
-	return false
-}
-
-// BenchmarkScanWindow_AB isolates the built-in-pattern scan stage of input
-// validation on a clean window (the common case): legacy scans the window
-// once per pattern; the single pass scans once and finds nothing.
-func BenchmarkScanWindow_AB(b *testing.B) {
-	window := `{"id":12345,"name":"user42","email":"user42@example.com","note":"plain descriptive text","active":true,"score":12.5,"tags":["a","b","c"]}`
-
-	b.Run("legacy", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if scanWindowLegacy(window) {
-				b.Fatal("clean window must not match")
-			}
-		}
-	})
-
-	b.Run("prefilter", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if scanWindowPatterns(window, nil) {
-				b.Fatal("clean window must not match")
-			}
-		}
-	})
-}
-
-// BenchmarkScanWindow_Dirty_AB (P-003) covers the prefilter-hit case: the
-// window contains pattern occurrences (but none in dangerous word context),
-// so the old shape rescanned once per pattern while the recording mode
-// collects every first occurrence in the same single pass that detected them.
-func BenchmarkScanWindow_Dirty_AB(b *testing.B) {
-	window := `{"desc":"mentioning atob and onerror casually: 'myatobx myonerrorx'","note":"evaluate options on time"}`
-
-	b.Run("legacy-rescan", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if !scanWindowLegacyFull(window) {
-				b.Fatal("dirty window must match the existence check")
-			}
-		}
-	})
-
-	b.Run("record-first", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			first := make([]int32, len(dangerousPatterns))
-			for j := range first {
-				first[j] = -1
-			}
-			if !scanWindowPatterns(window, first) {
-				b.Fatal("dirty window must record at least one occurrence")
-			}
-		}
-	})
-}
-
-// ----------------------------------------------------------------------------
 // Cache-keyed operation benchmarks (P-001 round 2)
 // These exercise the validate → cache-key → cache-hit steady state of the
 // non-Get cache consumers (PreParse/Prettify/Compact/Valid) on a large
@@ -1039,29 +842,6 @@ func genLargeDoc() string {
 func BenchmarkPreParse_Large(b *testing.B) {
 	doc := genLargeDoc()
 	processor, _ := New()
-	defer processor.Close()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		parsed, err := processor.PreParse(doc)
-		if err != nil {
-			b.Fatal(err)
-		}
-		parsed.Release()
-	}
-}
-
-// BenchmarkPreParse_LargeShared runs BenchmarkPreParse_Large with
-// CacheSharedResults=true. P-002: PreParse's hit path is zero-copy in BOTH
-// modes (the Data() tree is shared and documented do-not-mutate; copying it
-// was measured at ~47x the hit-path cost), so the two benchmarks differ only
-// in GetFromParsed's result copying, not in PreParse itself. Kept as the
-// labeled zero-copy comparison point for that contract.
-func BenchmarkPreParse_LargeShared(b *testing.B) {
-	doc := genLargeDoc()
-	cfg := DefaultConfig()
-	cfg.CacheSharedResults = true
-	processor, _ := New(cfg)
 	defer processor.Close()
 
 	b.ResetTimer()
@@ -1488,184 +1268,4 @@ func BenchmarkSafeGet(b *testing.B) {
 			b.Fatal("expected hit")
 		}
 	}
-}
-
-// BenchmarkFlatExtractPhase_AB measures the skip in one process: "legacy"
-// drives the retired full-pass-then-two-phase shape (legacyFlatExtractShape,
-// sp001_perf_parity_test.go); "skip-first-pass" drives production. Same doc,
-// same path, shared machine state.
-func BenchmarkFlatExtractPhase_AB(b *testing.B) {
-	processor, err := New()
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer processor.Close()
-	rp := newRecursiveProcessor(processor)
-
-	doc := genFlatExtractDoc(20)
-	data, err := processor.ParseAny(doc)
-	if err != nil {
-		b.Fatal(err)
-	}
-	const path = "orders{flat:items}[0:4]"
-
-	b.Run("legacy-full-pass", func(b *testing.B) {
-		b.ReportAllocs()
-		var sink any
-		for i := 0; i < b.N; i++ {
-			r, err := legacyFlatExtractShape(rp, data, path)
-			if err != nil {
-				b.Fatal(err)
-			}
-			sink = r
-		}
-		if sink == nil {
-			b.Fatal("unreachable sink")
-		}
-	})
-
-	b.Run("skip-first-pass", func(b *testing.B) {
-		b.ReportAllocs()
-		var sink any
-		for i := 0; i < b.N; i++ {
-			r, err := rp.processRecursivelyWithOptions(data, path, opGet, nil, false)
-			if err != nil {
-				b.Fatal(err)
-			}
-			sink = r
-		}
-		if sink == nil {
-			b.Fatal("unreachable sink")
-		}
-	})
-}
-
-// BenchmarkFlatExtractPhase_AB_Reverse is the same pair with the legs
-// swapped. b.Run legs execute sequentially, so the second leg inherits the
-// machine's thermal drift; running both orders cancels the ordering bias
-// when the two files are read together (bench/sp001r3/NOTES.md).
-func BenchmarkFlatExtractPhase_AB_Reverse(b *testing.B) {
-	processor, err := New()
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer processor.Close()
-	rp := newRecursiveProcessor(processor)
-
-	doc := genFlatExtractDoc(20)
-	data, err := processor.ParseAny(doc)
-	if err != nil {
-		b.Fatal(err)
-	}
-	const path = "orders{flat:items}[0:4]"
-
-	b.Run("skip-first-pass", func(b *testing.B) {
-		b.ReportAllocs()
-		var sink any
-		for i := 0; i < b.N; i++ {
-			r, err := rp.processRecursivelyWithOptions(data, path, opGet, nil, false)
-			if err != nil {
-				b.Fatal(err)
-			}
-			sink = r
-		}
-		if sink == nil {
-			b.Fatal("unreachable sink")
-		}
-	})
-
-	b.Run("legacy-full-pass", func(b *testing.B) {
-		b.ReportAllocs()
-		var sink any
-		for i := 0; i < b.N; i++ {
-			r, err := legacyFlatExtractShape(rp, data, path)
-			if err != nil {
-				b.Fatal(err)
-			}
-			sink = r
-		}
-		if sink == nil {
-			b.Fatal("unreachable sink")
-		}
-	})
-}
-
-// BenchmarkJSONLWriter_Write_AB isolates Group D in one process:
-// "legacy-string-roundtrip" drives the retired body (legacyJSONLWriteLine,
-// sp001_perf_parity_test.go); "single-buffer" drives production. Run with
-// both HTML-clean and HTML-dirty lines.
-func BenchmarkJSONLWriter_Write_AB(b *testing.B) {
-	clean := map[string]any{"event": "login", "user": "alice-42", "ms": 123, "ok": true}
-	dirty := make(map[string]any, 100)
-	for i := 0; i < 100; i++ {
-		dirty[fmt.Sprintf("key%d", i)] = fmt.Sprintf("<b>value & %d</b> &gt; %d", i, i)
-	}
-
-	cases := []struct {
-		name  string
-		value any
-	}{
-		{"clean", clean},
-		{"html-dirty", dirty},
-	}
-
-	for _, tc := range cases {
-		b.Run("legacy-string-roundtrip/"+tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				if _, err := legacyJSONLWriteLine(tc.value, true); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-
-		b.Run("single-buffer/"+tc.name, func(b *testing.B) {
-			w := NewJSONLWriter(io.Discard)
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				if err := w.Write(tc.value); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkFragmentGate_Armed_AB isolates the changed region: the trigger
-// probe plus the conditional second scan, on the realistic trigger document.
-// "legacy-fragment-probe" drives the retired table (legacyHasPatternFragments,
-// sp001_perf_parity_test.go); "existence-scan" drives production. Detection
-// parity on a real-pattern doc is asserted up front — both gates MUST find it.
-func BenchmarkFragmentGate_Armed_AB(b *testing.B) {
-	sv := newArmedGateValidatorForTest()
-
-	doc := genRealisticTriggerDoc()
-	if err := sv.validateJSONInput(doc); err != nil {
-		b.Fatalf("trigger doc must validate clean: %v", err)
-	}
-
-	// Detection parity: a doc carrying a real pattern must trip BOTH gates.
-	attackDoc := genRealisticTriggerDoc()
-	attack := attackDoc[:96] + "<script>alert(1)</script>" + attackDoc[96:]
-	if !legacyHasPatternFragments(attack) || !sv.hasEnforcedPatternOccurrence(attack) {
-		b.Fatal("gate parity broken: real pattern must trip both trigger probes")
-	}
-
-	b.Run("legacy-fragment-probe", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if legacyHasPatternFragments(doc) {
-				_ = sv.scanWindowForPatterns(doc, nil) // nil = empty global snapshot
-			}
-		}
-	})
-
-	b.Run("existence-scan", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if sv.hasEnforcedPatternOccurrence(doc) {
-				_ = sv.scanWindowForPatterns(doc, nil) // nil = empty global snapshot
-			}
-		}
-	})
 }

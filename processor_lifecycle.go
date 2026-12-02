@@ -10,7 +10,7 @@ import (
 // This method is idempotent and thread-safe.
 // After Close is called, all operations on the processor will return ErrProcessorClosed.
 //
-// RETURN VALUE (AD-002 disclosure): Close returns nil both on a fully
+// RETURN VALUE: Close returns nil both on a fully
 // reclaimed shutdown and on the closeOperationTimeout path — when in-flight
 // operations exceed the timeout the processor enters CloseTimedOut and the
 // last draining operation finishes the deferred teardown, but the caller
@@ -33,10 +33,8 @@ func (p *Processor) Close() error {
 		atomic.StoreInt32(&p.state, processorStateClosing)
 
 		// Wait for in-flight operations to finish (bounded by closeOperationTimeout).
-		// Previously this drained the concurrency semaphore by RECEIVING tokens,
-		// which raced with releaseSemaphore() (also a receive) and could strand
-		// in-flight operations blocking forever on their release. The atomic
-		// activeOps counter (incremented by beginGovernedOp) has no such contention.
+		// The drain polls the atomic activeOps counter (incremented by
+		// beginGovernedOp), not the concurrency semaphore.
 		// If the drain timed out, in-flight operations are STILL running. Do NOT
 		// tear down the cache or security validator: those ops may concurrently
 		// read/write them (getCachedResult/setCachedResult), and tearing them down
@@ -45,7 +43,7 @@ func (p *Processor) Close() error {
 		// finish against undisturbed state.
 		if !p.waitForActiveOps(closeOperationTimeout) {
 			atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
-			// D-002: if the last in-flight op raced this store and finished
+			// If the last in-flight op raced this store and finished
 			// between the timeout and the state write, no endGovernedOp will
 			// fire the deferred teardown below — finish it here. (Mirrors
 			// beginGovernedOp's double-check pattern.)
@@ -74,10 +72,10 @@ func (p *Processor) finishDeferredTeardown() {
 // releaseProcessorResources tears down the processor's own resources. It may
 // only run once every in-flight operation has completed (see Close).
 func (p *Processor) releaseProcessorResources() {
-	// Safely close cache: cancels cleanup goroutines. AD-002 P3 (comment
-	// correction): Close does NOT eagerly clear entries — cached data is
-	// released with the processor object itself, and the CloseTimedOut path
-	// must stay able to read a cache that in-flight ops may still touch.
+	// Safely close cache: cancels cleanup goroutines. Close does NOT eagerly
+	// clear entries — cached data is released with the processor object
+	// itself, and the CloseTimedOut path must stay able to read a cache that
+	// in-flight ops may still touch.
 	if p.cache != nil {
 		p.cache.Close()
 	}
@@ -201,7 +199,7 @@ func (p *Processor) snapshotHooks() hookChain {
 }
 
 // delegateForPerCallParser builds a one-shot processor for a per-call
-// Config.CustomPathParser (D-002/M33). The path-parsing funnels read the
+// Config.CustomPathParser. The path-parsing funnels read the
 // PROCESSOR-level parser only, so a parser arriving solely through a call's
 // cfg would be ignored; delegating the whole operation to a processor built
 // from that cfg honors it with the same semantics the package-level API
@@ -216,10 +214,8 @@ func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error
 	if err != nil {
 		return nil, err
 	}
-	// R6 (M1): the delegated operation runs entirely on q, whose hook chain
-	// held only the cfg's Hooks — the processor's own AddHook-registered
-	// hooks silently never fired on this path (D-002 had fixed the same
-	// coverage hole for the batch ops). Merge p's hooks ahead of the cfg's,
+	// The delegated operation runs entirely on q, whose hook chain holds only
+	// the cfg's Hooks. Merge p's hooks ahead of the cfg's,
 	// mirroring hooksForOptions' order; q is a private one-shot, so writing
 	// its fields directly under the lock is safe.
 	if ph := p.snapshotHooks(); len(ph) > 0 {
@@ -237,10 +233,8 @@ func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error
 // hooksForOptions returns the hook chain for an operation: the processor's
 // installed hooks plus any hooks supplied through the per-call Config.
 //
-// D-002: cfg.Hooks always take effect via New (they are installed as
-// processor hooks), so package-level calls built from cfg run them — but the
-// per-call form p.Get(s, path, cfgWithHooks) silently ignored the same field
-// while it still participated in config hashing and cache keys. Honoring
+// cfg.Hooks always take effect via New (they are installed as
+// processor hooks), so package-level calls built from cfg run them. Honoring
 // per-call hooks here makes both layers behave identically.
 func (p *Processor) hooksForOptions(options *Config) hookChain {
 	hc := p.snapshotHooks()

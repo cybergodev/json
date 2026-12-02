@@ -22,12 +22,11 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 }
 
 // resolveParentArrayIndex normalizes a segment's raw index against the parent
-// array it will be written back into. AD-002 P2: the three container
+// array it will be written back into. The three container
 // write-back sites in operation_set.go (append / extend-index / extend-slice)
-// previously each judged bounds with the raw segment index while the
-// navigation side normalized negatives — the CR4 defect class. Every
-// write-back now funnels through this single helper, which also carries the
-// RAW index in the error (the normalized value alone read as "传 -5 报 -2").
+// all funnel through this single helper, which also carries the
+// RAW index in the error (reporting only the normalized value would read as
+// "pass -5, got -2").
 func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	idx, err := normalizeNegativeIndex(raw, parentLen)
 	if err != nil {
@@ -38,9 +37,8 @@ func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 
 // normalizeNegativeIndexAllowExtend converts a negative array index to a positive one.
 // Unlike normalizeNegativeIndex, it allows index >= length (for array extension scenarios).
-// AD-002 P3: the error carries the RAW index alongside the normalized value —
-// the previous message showed only the converted number, so a user passing
-// -5 read an error about "-2".
+// The error carries the RAW index alongside the normalized value — a user
+// passing -5 gets an error about -5, not just the converted "-2".
 func normalizeNegativeIndexAllowExtend(index, length int) (int, error) {
 	raw := index
 	if index < 0 {
@@ -120,8 +118,7 @@ func (p *Processor) isArrayIndex(segment string) bool {
 }
 
 // navigateToArrayIndexWithNegative resolves one array-index segment during
-// path traversal. R6: the former createPaths parameter was vestigial — every
-// caller reached the M9 branch, which rejects mid-path extension
+// path traversal. It rejects mid-path extension
 // unconditionally (no parent write-back exists in a navigation helper).
 func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (any, error) {
 	switch v := current.(type) {
@@ -132,9 +129,7 @@ func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (an
 		}
 
 		if idx >= len(v) {
-			// AD-002 M9: the old branch returned (nil, nil) labeled "extend
-			// array by one element" without extending anything — callers then
-			// failed on <nil> with a misleading type error. Mid-path index
+			// Mid-path index
 			// extension has no parent write-back in this navigation helper;
 			// fail explicitly, mirroring the JSON-Pointer navigation path.
 			return nil, fmt.Errorf("array index %d out of bounds (length %d): mid-path extension is not supported; append with [+] instead", idx, len(v))
@@ -155,7 +150,7 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 	}
 
 	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past
-	// MinInt and indexes the array out of range (AD-002 C4). A step >= the
+	// MinInt and indexes the array out of range. A step >= the
 	// range width writes only position start, so the clamp is semantically
 	// identical.
 	if step > end-start {

@@ -23,11 +23,8 @@ func ParseArrayIndex(property string) (int, bool) {
 // ParseSliceComponents parses a slice expression like "1:5:2" into start, end, step pointers.
 // Missing components are returned as nil.
 //
-// AD-002 (M8): this delegates to parseSliceAccess — the single parser for the
-// [start:end:step] syntax. The former independent implementation accepted the
-// same shapes but lacked the near-MaxInt step clamp (AD-002 C4 overflow
-// class), so the "layered defense" the consumers describe existed in only one
-// of the two parsers. Error wording now comes from the shared parser.
+// This delegates to parseSliceAccess — the single parser for the
+// [start:end:step] syntax. Error wording comes from the shared parser.
 func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 	seg, err := parseSliceAccess(slicePart)
 	if err != nil {
@@ -164,8 +161,8 @@ func PerformArraySliceIndices(length int, start, end, step *int) []int {
 		rangeSize := endIdx - startIdx
 		// SECURITY: clamp an oversized step before `i += stepVal` — a
 		// near-MaxInt step wraps past MinInt on the first addition and the
-		// loop then yields out-of-range indices that panic consumers (AD-002
-		// C4). A step >= rangeSize visits only startIdx, so clamping to
+		// loop then yields out-of-range indices that panic consumers. A
+		// step >= rangeSize visits only startIdx, so clamping to
 		// rangeSize is semantically identical; the parse-time clamp in
 		// parseSliceAccess is the first line of defense, this is the second.
 		if stepVal > rangeSize {

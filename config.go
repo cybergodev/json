@@ -19,7 +19,7 @@ const (
 	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB).
 	// JSON documents larger than this will be rejected with ErrSizeLimit.
 	// Config.MaxJSONSize can TIGHTEN this limit; values above it are
-	// down-clamped back to this default during Validate (D-005 Phase 3) —
+	// down-clamped back to this default during Validate —
 	// it is a ceiling, not an adjustable knob.
 	DefaultMaxJSONSize = 100 * 1024 * 1024
 
@@ -30,7 +30,7 @@ const (
 
 	// DefaultMaxPathDepth is the seed value for Config.MaxPathDepth (50).
 	//
-	// Deprecated: the config field it seeds is dead (AD-002 M15) — path
+	// Deprecated: the config field it seeds is dead — path
 	// length/depth are enforced by fixed internal limits (MaxPathLength,
 	// MaxPathParseDepth), so adjusting Config.MaxPathDepth has no effect.
 	DefaultMaxPathDepth = 50
@@ -55,9 +55,8 @@ const (
 	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize
 	// (10MB).
 	//
-	// Deprecated: the config field it seeds is dead (AD-002 M15) — the rolling
-	// window scan covers 100% of documents at any size, so the historical
-	// "sampling above this size" behavior no longer exists.
+	// Deprecated: the config field it seeds is dead — the rolling
+	// window scan covers 100% of documents at any size.
 	DefaultMaxSecuritySize = 10 * 1024 * 1024
 
 	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000).
@@ -124,7 +123,7 @@ func DefaultConfig() Config {
 		// Concurrency
 		MaxConcurrency:         DefaultMaxConcurrency,
 		ParallelThreshold:      DefaultParallelThreshold,
-		MaxOperationsPerSecond: 0, // rate limit disabled by default (D-002/R8 M3)
+		MaxOperationsPerSecond: 0, // rate limit disabled by default
 
 		// Processing Options
 		EnableValidation: true,
@@ -241,11 +240,8 @@ func (c *Config) Clone() *Config {
 		copy(clone.AdditionalDangerousPatterns, c.AdditionalDangerousPatterns)
 	}
 
-	// Deep copy AllowedFileDirs slice (AD-002 P1: previously shared its
-	// backing array with the original — this field gates file access, so a
-	// caller mutating the original's elements mid-stream rewrote the clone's
-	// allowlist in place; the field was also inconsistently treated as a
-	// reference field by releaseConfig but a value field here).
+	// Deep copy AllowedFileDirs slice (this field gates file access, so the
+	// clone must not share the original's backing array).
 	if c.AllowedFileDirs != nil {
 		clone.AllowedFileDirs = make([]string, len(c.AllowedFileDirs))
 		copy(clone.AllowedFileDirs, c.AllowedFileDirs)
@@ -275,17 +271,22 @@ func (c *Config) Validate() error {
 
 // ConfigWarning represents a configuration modification made during validation.
 type ConfigWarning struct {
-	Field    string // The field that was modified
-	OldValue any    // The original value (may be nil for invalid values)
-	NewValue any    // The corrected value
-	Reason   string // Why the modification was made
+	// Field is the name of the config field that was adjusted.
+	Field string
+	// OldValue is the value before adjustment (may be nil for invalid
+	// values).
+	OldValue any
+	// NewValue is the adjusted value now in effect.
+	NewValue any
+	// Reason explains why the value was adjusted.
+	Reason string
 }
 
 // ValidateWithWarnings validates the configuration and returns warnings for any
 // modifications made. This is useful for debugging configuration issues or
 // informing users about automatic adjustments.
 //
-// D-005 Phase 3: the acceptance-limit fields (MaxJSONSize, MaxObjectKeys,
+// The acceptance-limit fields (MaxJSONSize, MaxObjectKeys,
 // MaxArrayElements, MaxBatchSize, MaxNestingDepthSecurity) treat 0 as
 // "unset → default"; other size/buffer knobs keep the clamp-to-minimum
 // semantics. See docs/MIGRATION.md §5.
@@ -354,12 +355,12 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		}
 	}
 
-	// D-005 Phase 3 (option A): helpers for the live ACCEPTANCE LIMIT fields.
-	// Zero (unset) resolves to the default — mirroring the M4 MaxConcurrency
-	// precedent — so a partially-filled Config no longer imposes surprising
+	// Helpers for the live ACCEPTANCE LIMIT fields.
+	// Zero (unset) resolves to the default — mirroring the MaxConcurrency
+	// precedent — so a partially-filled Config does not impose surprising
 	// minimums (e.g. a 1MB input cap). Explicit positive values are kept
 	// as-is, including tight limits well below the default; only
-	// above-maximum values still down-clamp (unchanged).
+	// above-maximum values still down-clamp.
 	checkInt64Default := func(ptr *int64, defaultVal, maxVal int64, fieldName string) {
 		original := *ptr
 		switch {
@@ -404,20 +405,18 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		}
 	}
 
-	// Size and depth limits. D-005 Phase 3 (option A): the five LIVE acceptance
+	// Size and depth limits. The five LIVE acceptance
 	// limits treat 0 (unset) as "use the default"; buffer knobs below keep the
 	// minimum-clamp (smaller is safer for resources). MaxPathDepth is a dead
-	// field (AD-002 M15) — its clamp is retained only for v1 field stability.
+	// field — its clamp is retained only for v1 field stability.
 	checkInt64Default(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize")
 	checkIntClamp(&c.MaxPathDepth, 10, 200, "MaxPathDepth")
 	checkIntDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity")
 
-	// D-002/R8 (M4): MaxConcurrency <= 0 means "use the default (50)", not the
-	// minimum (1). The old <=0→1 clamp made any partially-filled Config
-	// (json.New(Config{...})) serialize all operations — the second concurrent
-	// op failed with ErrConcurrencyLimit. Zero is the struct zero value, so the
-	// default is the friendly interpretation; explicit [1,200] values and the
-	// >200 clamp are unchanged.
+	// MaxConcurrency <= 0 means "use the default (50)", not the
+	// minimum (1). Zero is the struct zero value, so the default is the
+	// friendly interpretation; explicit [1,200] values and the >200 clamp
+	// apply as-is.
 	if c.MaxConcurrency <= 0 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxConcurrency",
@@ -438,7 +437,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 
 	checkIntClamp(&c.ParallelThreshold, 1, 50, "ParallelThreshold")
 
-	// D-002/R8 (M3): rate-limit wiring. 0 (the default) stays 0 = disabled;
+	// Rate-limit wiring. 0 (the default) stays 0 = disabled;
 	// negative is invalid → disabled; the 1,000,000 cap keeps checkRateLimit's
 	// int64(time.Second)/window divisor comfortably away from zero.
 	if c.MaxOperationsPerSecond < 0 || c.MaxOperationsPerSecond > 1000000 {
@@ -535,7 +534,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	checkIntClamp(&c.JSONLChunkSize, 100, 10000, "JSONLChunkSize")
 	checkInt64Clamp(&c.JSONLMaxMemory, 10*1024*1024, 1024*1024*1024, "JSONLMaxMemory")
 
-	// File access allowlist (GEN-001): entries must be absolute so the
+	// File access allowlist: entries must be absolute so the
 	// restriction cannot silently shift with the working directory. Relative
 	// entries are resolved to absolute (with a warning) rather than dropped —
 	// dropping would widen the allowlist. Empty entries are removed.
@@ -570,7 +569,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.AllowedFileDirs = cleaned
 	}
 
-	// SaveFileMode (GEN-001): permission bits only. Masking (rather than
+	// SaveFileMode: permission bits only. Masking (rather than
 	// rejecting) matches the clamp-and-warn semantics of this method; a stray
 	// os.ModeDir etc. in the value cannot alter file creation.
 	if c.SaveFileMode&^0777 != 0 {
@@ -583,7 +582,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.SaveFileMode &= 0777
 	}
 
-	// CustomEscapes (AD-002 M19): the escape text is written verbatim into a
+	// CustomEscapes: the escape text is written verbatim into a
 	// quoted JSON string, so a mapping whose KEY is '"' or '\' (or a control
 	// rune), or whose VALUE contains '"', can silently produce invalid JSON —
 	// the encoder's own well-formedness floor forbids exactly these. Drop
@@ -645,8 +644,8 @@ func SecurityConfig() Config {
 	config.MaxObjectKeys = 5000
 	config.MaxArrayElements = 5000
 	config.MaxJSONSize = 10 * 1024 * 1024 // 10MB max payload
-	// MaxPathDepth is deliberately NOT set here: the field is dead (AD-002 M15
-	// — path length/depth are fixed internal limits), so a preset value would
+	// MaxPathDepth is deliberately NOT set here: the field is dead
+	// (path length/depth are fixed internal limits), so a preset value would
 	// only mislead readers into thinking it tightens anything.
 	// Security features enabled
 	config.FullSecurityScan = true

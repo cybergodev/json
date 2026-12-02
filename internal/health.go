@@ -26,11 +26,10 @@ type HealthCheckerConfig struct {
 }
 
 // NewHealthChecker creates a new health checker with optional custom thresholds.
-// AD-002 P3 (disclosure): invalid thresholds are silently replaced by the
-// defaults — MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes, and
-// MaxErrorRatePercent outside (0, 100] falls back to
-// defaultMaxErrorRatePercent. The caller cannot distinguish "configured"
-// from "ignored"; there is no error return.
+// Invalid thresholds are silently replaced by the defaults — MaxMemoryBytes
+// <= 0 falls back to defaultMaxMemoryBytes, and MaxErrorRatePercent outside
+// (0, 100] falls back to defaultMaxErrorRatePercent. The caller cannot
+// distinguish "configured" from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
 	maxMemory := uint64(defaultMaxMemoryBytes)
 	maxErrorRate := defaultMaxErrorRatePercent
@@ -53,10 +52,9 @@ func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *H
 
 // CheckHealth performs health checks and returns overall status
 func (hc *HealthChecker) CheckHealth() HealthStatus {
-	// SP-001r2: one shared snapshot. CheckHealth used to build up to THREE
-	// independent GetMetrics snapshots (each allocating a fresh errorsByType
-	// map + copying a full runtime.MemStats), and the three checks could then
-	// disagree with one another within a single verdict.
+	// One shared snapshot: all three checks read the same GetMetrics result
+	// and cannot disagree within a single verdict. Each independent snapshot
+	// would allocate a fresh errorsByType map + copy a full runtime.MemStats.
 	var snapshot Metrics
 	if hc.metrics != nil {
 		snapshot = hc.metrics.GetMetrics()
@@ -190,8 +188,8 @@ type CheckResult struct {
 
 // GetSummary returns a formatted summary of the health status
 //
-// NOTE (D-002/R8 M5): no production caller — the root package converts
-// internal.HealthStatus to its own type; retained for tests/future use.
+// Currently test-only: the root package converts internal.HealthStatus to
+// its own type.
 func (hs *HealthStatus) GetSummary() string {
 	status := "HEALTHY"
 	if !hs.Healthy {
@@ -226,7 +224,7 @@ func (hs *HealthStatus) GetSummary() string {
 
 // GetFailedChecks returns a list of failed health check names
 //
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
+// Currently test-only.
 func (hs *HealthStatus) GetFailedChecks() []string {
 	var failed []string
 	for name, result := range hs.Checks {

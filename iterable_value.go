@@ -11,14 +11,10 @@ import (
 // iterableValuePool pools IterableValue objects to reduce allocations
 // PERFORMANCE: Significant reduction in allocations during nested iteration
 //
-// GEN-001 P0-1 single-putter invariant: exactly one goroutine — the iteration
+// Single-putter invariant: exactly one goroutine — the iteration
 // loop that took a value from the pool — ever Puts it back, and only after
 // its callback returned. The public Release() merely clears the data
-// reference and never touches the pool. This invariant closes the pool
-// corruption the previous design allowed (Release and putIterableValue both
-// Put, potentially from different goroutines: after a re-Get reset the
-// released flag, a late Put that should have lost its guard instead won it
-// and recycled an object another goroutine was actively using). Values handed
+// reference and never touches the pool. Values handed
 // to a callback must not be retained past the callback — pooling APIs
 // recycle them immediately after it returns.
 var iterableValuePool = sync.Pool{
@@ -74,7 +70,7 @@ type IterableValue struct {
 	data any
 	// released is a same-goroutine double-put guard for putIterableValue:
 	// set when the value is returned to the pool, reset when the pool hands
-	// the object out again. GEN-001 P0-1: the public Release does NOT set it
+	// the object out again. The public Release does NOT set it
 	// — a Released value still belongs to the owning loop, which recycles it
 	// (with data already cleared) as usual.
 	released bool
@@ -117,10 +113,8 @@ func (iv *IterableValue) Get(path string) any {
 	if isComplexPathIterator(path) {
 		// Use compiled path cache for complex paths. Get returns an
 		// INDEPENDENT CLONE (compiled_path.go) — callers may Release() it for
-		// pool reuse; skipping the Release is harmless (GC). (AD-002 m9: the
-		// old "do NOT Release cached paths" note described the pre-clone
-		// design and contradicted the cache's contract.)
-		// AD-002 P1 (C3): this always uses the BUILT-IN parser — IterableValue
+		// pool reuse; skipping the Release is harmless (GC).
+		// This always uses the BUILT-IN parser — IterableValue
 		// is processor-independent, so Config.CustomPathParser does not apply
 		// here (the Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
@@ -141,11 +135,10 @@ func (iv *IterableValue) Get(path string) any {
 		if i == len(path) || path[i] == '.' {
 			if i > start {
 				part := path[start:i]
-				// R6 (M4): a bare numeric dot part is array-index grammar in
-				// the canonical parser ("items.0.id" == "items[0].id"), so the
-				// map-only descent below returned nil the moment current was
-				// an array — Get resolved the path while IterableValue.Get
-				// silently missed. Index arrays on numeric parts; numeric
+				// A bare numeric dot part is array-index grammar in
+				// the canonical parser ("items.0.id" == "items[0].id"), so a
+				// map-only descent would silently miss array elements that
+				// Get resolves. Index arrays on numeric parts; numeric
 				// parts on MAPS keep key semantics (the recursive engine's
 				// documented {"0":"x"} behavior).
 				if arr, ok := current.([]any); ok {
@@ -198,7 +191,7 @@ func (iv *IterableValue) resolveValue(key string) (any, bool) {
 
 // getTypedValue resolves a value and applies a type conversion function.
 // Returns the converted value on success, or the provided zero value on
-// failure. AD-002 (m4): the zero-value special case of
+// failure. The zero-value special case of
 // getTypedValueWithDefault — one implementation, two names.
 func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
 	return getTypedValueWithDefault(iv, key, convert, zero)
@@ -304,9 +297,8 @@ func (iv *IterableValue) IsNullData() bool {
 }
 
 // IsNull checks if a specific key's or path's value is null.
-// AD-002 (m4, disclosure): a MISSING key also reports true — missing and
-// JSON-null are conflated by this historical behavior. Distinguish the two
-// with SafeGet/Get + Exists-style checks if it matters.
+// A MISSING key also reports true — missing and JSON-null are conflated.
+// Distinguish the two with SafeGet/Get + Exists-style checks if it matters.
 func (iv *IterableValue) IsNull(key string) bool {
 	val, found := iv.resolveValue(key)
 	if !found {
@@ -364,10 +356,9 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 // ForeachFileChunked) pool after each BATCH callback — under those APIs the
 // values handed to callbacks are recycled and must not be retained past the
 // callback. The serial JSONL APIs (StreamJSONL and friends) do NOT pool:
-// their values are caller-owned and safe to retain. (D-002 doc correction:
-// the old text claimed ALL iteration functions pool.)
+// their values are caller-owned and safe to retain.
 //
-// GEN-001 P0-1: Release is mark-only — it does NOT return the object to the
+// Release is mark-only — it does NOT return the object to the
 // pool. Under concurrent iteration a callback's Put could race another
 // goroutine's Get (resetting the pool guard), turning the owning loop's own
 // later put into a second Put of an object in active use. Instead the owning
@@ -404,7 +395,7 @@ func navigateToPathSimple(data any, path string) (any, error) {
 }
 
 // isComplexPathIterator checks if the path contains array indices or other
-// complex syntax. AD-002 (m5, disclosure): this classifier recognizes only
+// complex syntax. This classifier recognizes only
 // '[' / ']' — NARROWER than internal.IsComplexPath (which also counts '{',
 // '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
 // like "{flat:field}" or "users[*]" is NOT treated as complex here and

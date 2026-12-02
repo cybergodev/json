@@ -13,7 +13,7 @@ import (
 // back the SHARED cached tree itself (EnableCache + CacheSharedResults). In
 // that one mode a copy failure returns an error instead of the original data:
 // handing the cached tree to mutation callbacks would poison it for concurrent
-// readers (P-002), mirroring safeCopyResult's "return nil rather than alias"
+// readers, mirroring safeCopyResult's "return nil rather than alias"
 // discipline.
 func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
 	if err := p.checkClosed(); err != nil {
@@ -23,9 +23,6 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// AD-002 (M3): the copy used to run unconditionally, doubling the cost of
-	// every Foreach on cache-enabled processors and adding a pointless copy on
-	// cache-disabled ones.
 	if p.config.EnableCache && p.config.CacheSharedResults {
 		dataCopy, copyErr := deepCopySubtree(data)
 		if copyErr != nil {
@@ -48,7 +45,7 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (any, error) {
 //	    return nil
 //	})
 //
-// Foreach will not be removed within v1 (per D-005 the module stays on v1.x).
+// Foreach will not be removed within v1.
 func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
@@ -60,7 +57,7 @@ func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue
 // ForeachWithPath iterates over JSON arrays or objects at a specific path using this processor
 // This allows using custom processor configurations (security limits, nesting depth, etc.)
 //
-// AD-002 R6 (m6 disclosure): a target that is neither array nor object is a
+// A target that is neither array nor object is a
 // silent zero-invocation success here (0 callbacks, nil error) — the same
 // split ForeachWithError's godoc pins. ForeachWithPathAndControl is the
 // variant that reports it (ErrTypeMismatch, "value is not iterable").
@@ -104,7 +101,7 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	foreachWithIterableValue(data, fn)
 	result, err := internal.FastMarshalToString(data)
 	if err != nil {
-		// R5: wrapped like every other mutation path's encode failure
+		// Wrapped like every other mutation path's encode failure
 		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
 		return jsonStr, &JsonsError{
 			Op:      "foreach_return",
@@ -112,12 +109,12 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 			Err:     err,
 		}
 	}
-	// D-002/R11 (M2, option A): like Set/Delete, the re-encoded output honors
+	// Like Set/Delete, the re-encoded output honors
 	// MaxJSONSize (a mutation callback can grow the document past the limit).
 	// cfg arrives raw here (no prepareOptions validation), so only a positive
-	// per-call value overrides the baked limit — and unlike the governed ops,
-	// zero does NOT clamp down to 1MB (AD-002 minor disclosure: a per-call 0
-	// inherits the baked limit instead of the validated 1MB minimum).
+	// per-call value overrides the baked limit; a per-call 0 inherits the
+	// baked limit, where governed ops would have resolved it to the
+	// DefaultMaxJSONSize default during validation.
 	maxSize := p.config.MaxJSONSize
 	if len(cfg) > 0 && cfg[0].MaxJSONSize > 0 {
 		maxSize = cfg[0].MaxJSONSize
@@ -134,8 +131,7 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 // Deprecated: ForeachNested drops errors the same way Foreach does — a failed
 // parse or closed processor silently skips the callback. Use
 // ForeachNestedWithError, which returns the error (its callback must return
-// nil to continue). ForeachNested will not be removed within v1 (per D-005
-// the module stays on v1.x).
+// nil to continue). ForeachNested will not be removed within v1.
 func (p *Processor) ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
@@ -150,7 +146,7 @@ func (p *Processor) ForeachNested(jsonStr string, fn func(key any, item *Iterabl
 //   - errBreak (via item.Break()): stop iteration without error
 //   - other error: stop iteration and return the error
 //
-// AD-002 P3 回查 (scalar-root disclosure): a SCALAR root document silently
+// Scalar-root behavior: a SCALAR root document silently
 // no-ops here (nil, zero callback invocations), while ForeachWithPathAndIterator
 // / ForeachWithPathAndControl return ErrTypeMismatch for the same input —
 // the split is pinned by tests; pick the Path variants when a scalar root
@@ -197,7 +193,7 @@ func (p *Processor) ForeachNestedWithError(jsonStr string, fn func(key any, item
 // The returned CompiledPath can be reused for multiple GetCompiled operations
 // (Set/Delete variants do not exist yet).
 // Call Release() on the returned CompiledPath when done to return it to the pool.
-// AD-002 P1 (C3): a processor with Config.CustomPathParser compiles LOCALLY
+// A processor with Config.CustomPathParser compiles LOCALLY
 // with its configured parser — the global cache is keyed by path string and
 // parses with the built-in parser, so a hit would silently hand back
 // standard-syntax segments and GetCompiled would navigate differently from
@@ -241,10 +237,8 @@ func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
 		}
 	}
 
-	// AD-002 (M2): validation happens inside Parse, which is governed via
-	// beginGovernedOp. The previous standalone validateInput ran OUTSIDE
-	// governance — racing Close()'s validator teardown — and scanned the
-	// document a second time, since Parse re-validates on every path.
+	// Validation happens inside Parse, which is governed via
+	// beginGovernedOp.
 	var data any
 	if err := p.Parse(jsonStr, &data); err != nil {
 		return nil, err

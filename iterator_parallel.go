@@ -16,9 +16,8 @@ import (
 // ParallelIterator processes arrays in parallel using worker goroutines
 type ParallelIterator struct {
 	data []any
-	// sem is no longer acquired per item (SP-001 worker-pool rework); its
-	// capacity remains the configured maximum worker count and is read via
-	// cap() by the dispatch loop.
+	// sem is not acquired per item; its capacity remains the configured
+	// maximum worker count and is read via cap() by the dispatch loop.
 	sem    chan struct{}
 	done   chan struct{}
 	closed atomic.Bool
@@ -28,8 +27,7 @@ type ParallelIterator struct {
 // The optional cfg parameter allows customization using the unified Config pattern.
 // The worker count is cfg.MaxConcurrency; a non-positive value resolves to
 // DefaultMaxConcurrency, matching Config.Validate's library-wide rule for
-// MaxConcurrency (AD-002: the previous code split this into two defaults —
-// 50 with no config, 4 with an explicit non-positive value).
+// MaxConcurrency.
 //
 // Example:
 //
@@ -51,7 +49,7 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 	workers := config.MaxConcurrency
 	if workers <= 0 {
 		// Same fallback rule as Config.Validate: non-positive MaxConcurrency
-		// means "use the default", never a hardcoded 4 (AD-002).
+		// means "use the default", never a hardcoded 4.
 		workers = DefaultMaxConcurrency
 	}
 	if workers > len(data) {
@@ -76,26 +74,20 @@ func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 
 // forEachParallel is the shared dispatch/worker skeleton behind
 // ForEachWithContext (items = it.data, T = any) and ForEachBatchWithContext
-// (items = batches, T = []any). Both public methods previously carried a
-// verbatim copy of this loop — including the panic-recovery block — which
-// would silently drift apart on any concurrency fix. panicLabel keeps each
-// caller's historical panic message.
+// (items = batches, T = []any). panicLabel keeps each caller's panic
+// message unchanged.
 //
-// Semantics (unchanged across the SP-001 worker-pool rework):
+// Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
 //   - ctx cancellation returns ctx.Err(); iterator Close returns nil
 //   - a callback panic is converted to an error instead of crashing
 //
-// DISPATCH (SP-001): the previous design spawned one goroutine per item with
-// a semaphore — a no-op callback over 10k items measured 790ns/item and 2
-// allocs/item, because every item paid goroutine spawn plus a full
-// spawn→schedule→release→wake latency chain pipelined only `workers` wide.
-// A fixed worker pool amortizes that: workers drain an index channel, so
+// DISPATCH: workers drain an index channel from a fixed worker pool, so
 // throughput is bounded by callback cost, not dispatch latency. Worker count
 // stays exactly the configured maximum (the semaphore's capacity), and every
 // semantic above is preserved item-for-item.
 func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) (retErr error) {
-	// SSP-002: a nil ctx panics at every ctx.Done() evaluation below (worker
+	// A nil ctx panics at every ctx.Done() evaluation below (worker
 	// select, feed select, post-join selection). Normalize once at entry so a
 	// public ForEachWithContext(nil, …) call degrades to untracked ForEach
 	// behavior instead of crashing the caller and stranding the worker pool.
@@ -126,8 +118,8 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				// Per-item checks, same as the per-goroutine design's
-				// post-spawn select + hasError gate.
+				// Per-item checks: the ctx/Close select plus the
+				// hasError gate.
 				select {
 				case <-ctx.Done():
 					continue
@@ -139,11 +131,10 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 					continue
 				}
 
-				// SAFETY (SEC-003): a panic inside the user callback fn must
+				// SAFETY: a panic inside the user callback fn must
 				// not tear down the process; convert it to an error reported
 				// to the caller. Recovered INSIDE the loop so the worker
-				// survives and keeps draining (the per-goroutine design's
-				// recover lived at goroutine scope and ended that goroutine).
+				// survives and keeps draining.
 				err := func() (err error) {
 					defer func() {
 						if r := recover(); r != nil {
@@ -169,11 +160,9 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}()
 	}
 
-	// P-002 parity with StreamJSONLParallelWithContext (processor_streamjsonl.go):
+	// Parity with StreamJSONLParallelWithContext (processor_streamjsonl.go):
 	// close(jobs) and wg.Wait() run on EVERY exit path — including a panic in
-	// the feed loop below. The previous straight-line close+wait stranded every
-	// worker on the never-closed jobs channel when the feed panicked: workers
-	// block in `for idx := range jobs` and cannot reach their own recover. The
+	// the feed loop below. The
 	// join must also precede the error selection (workers publish errCh
 	// entries before wg.Done), so that selection lives in this defer.
 	defer func() {
@@ -182,15 +171,12 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		if retErr != nil {
 			return
 		}
-		// Post-join error selection. Priority mirrors the per-goroutine design,
-		// whose dispatcher re-checked ctx and Close on EVERY item before the
-		// recorded-error path (blocking on the semaphore made mid-run
-		// cancellation observable there). The pool's dispatcher cannot observe
-		// it — a fully-buffered feed completes instantly — so the same priority
-		// is applied after the join: ctx cancellation > Close > recorded
-		// error. This preserves the documented contracts (ctx.Err() when
-		// cancelled before completion; the first fn error otherwise) and the
-		// TestSemaphoreAcquireRespectsContext family.
+		// Post-join error selection, applied in priority order after the join
+		// (a fully-buffered feed completes before the join, so mid-run
+		// cancellation can only be observed here): ctx cancellation > Close >
+		// recorded error. This preserves the documented contracts (ctx.Err()
+		// when cancelled before completion; the first fn error otherwise) and
+		// the TestParallelIteratorContextContract table.
 		select {
 		case <-ctx.Done():
 			retErr = ctx.Err()
@@ -209,7 +195,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}
 	}()
 
-	// SEC-003 parity with the JSONL engines: the feed loop runs on this
+	// Parity with the JSONL engines: the feed loop runs on this
 	// goroutine and an unexpected panic must not crash the caller — nor leak
 	// the workers (the join defer above still runs during unwind). Registered
 	// AFTER the join defer, so on unwind this recover runs FIRST and sets
@@ -250,7 +236,6 @@ feed:
 // ForEachWithContext processes each element in parallel with context support for cancellation
 // The function receives the index and value of each element
 // Returns the first error encountered, or ctx.Err() if context is cancelled
-// RESOURCE FIX: Added context support for graceful goroutine termination
 func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int, any) error) error {
 	return forEachParallel(ctx, it, it.data, fn, "parallel iterator worker")
 }
@@ -267,7 +252,6 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 
 // ForEachBatchWithContext processes elements in batches with context support for cancellation
 // Each batch is processed by a single goroutine
-// RESOURCE FIX: Added context support for graceful goroutine termination
 //
 // Errors:
 //   - the first error returned by fn across all batches
@@ -337,7 +321,7 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 		}
 		return nil
 	}); err != nil {
-		// SEC-003: ForEach returns a non-nil error only when a worker recovered a
+		// ForEach returns a non-nil error only when a worker recovered a
 		// panic (see the recover in ForEachWithContext). Filter has no error return,
 		// so log rather than silently swallow — keeps the panic visible without
 		// crashing the program.

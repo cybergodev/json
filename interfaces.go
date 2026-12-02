@@ -136,7 +136,7 @@ type HookContext struct {
 
 	// Config is the active configuration.
 	//
-	// P-002: this points at a pooled per-call Config and is valid only for the
+	// This points at a pooled per-call Config and is valid only for the
 	// duration of the operation. Hooks MUST NOT retain the pointer past the
 	// call (e.g., queue it for async logging) — once the operation returns the
 	// object's reference fields are cleared and it is recycled into the pool,
@@ -226,7 +226,7 @@ func (h *HookFunc) After(ctx HookContext, result any, err error) (any, error) {
 func LoggingHook(logger interface{ Info(msg string, args ...any) }) Hook {
 	return &HookFunc{
 		BeforeFn: func(ctx HookContext) error {
-			// GEN-001 P1: sanitize exactly like the library's own logging
+			// Sanitize exactly like the library's own logging
 			// (logOperation/logError) — the raw path may carry credentials
 			// (.users[0].auth.token) and must not reach logs verbatim.
 			logger.Info("operation starting", "op", ctx.Operation, "path", sanitizePath(ctx.Path))
@@ -235,7 +235,7 @@ func LoggingHook(logger interface{ Info(msg string, args ...any) }) Hook {
 		AfterFn: func(ctx HookContext, result any, err error) (any, error) {
 			errStr := ""
 			if err != nil {
-				errStr = sanitizeError(err) // GEN-001 P1: same redaction as logError
+				errStr = sanitizeError(err) // same redaction as logError
 			}
 			logger.Info("operation completed",
 				"op", ctx.Operation,

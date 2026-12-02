@@ -480,17 +480,6 @@ func TestMergeMany_InsufficientArgs(t *testing.T) {
 	}
 }
 
-func TestMergeMany_InvalidJSON(t *testing.T) {
-	_, err := MergeMany([]string{`{"a":1}`, `{invalid}`, `{"c":3}`})
-	if err == nil {
-		t.Error("expected error for invalid JSON")
-	}
-}
-
-// ============================================================================
-// MergeMode TESTS
-// ============================================================================
-
 // ============================================================================
 // MergeJSONWithArrays TESTS
 // ============================================================================

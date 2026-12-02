@@ -836,3 +836,172 @@ func TestSSP002_ClearVsSetCounterInvariant(t *testing.T) {
 		t.Fatalf("memoryUsage = %d, want >= 0", got)
 	}
 }
+
+// TestCacheManagerClose covers the cache shutdown path and its idempotency.
+// TestCacheManagerClose covers the cache shutdown path and its idempotency.
+func TestCacheManagerClose(t *testing.T) {
+	cm := NewCacheManager(true, 100, time.Minute)
+	key := CacheKey{Op: "get", JSONHash: 42, Path: "k"}
+	cm.Set(key, "v")
+
+	if v, ok := cm.Get(key); !ok || v != "v" {
+		t.Fatalf("pre-close Get = (%v, %v), want (v, true)", v, ok)
+	}
+
+	cm.Close()
+	cm.Close() // second close must not panic or hang
+}
+
+// populateJSONHashDocs inserts docs×3 entries per document (mixed ops) —
+// the canonical Get(sameDoc, manyPaths) population for sweep tests.
+func populateJSONHashDocs(t *testing.T, cm *CacheManager, docs int) {
+	t.Helper()
+	for d := 0; d < docs; d++ {
+		h := uint64(5000 + d)
+		cm.Set(CacheKey{Op: "get", JSONHash: h, Path: "a"}, d)
+		cm.Set(CacheKey{Op: "get", JSONHash: h, Path: "b"}, d)
+		cm.Set(CacheKey{Op: "parse", JSONHash: h, Path: ""}, d)
+	}
+}
+
+func jsonHashSurvivors(t *testing.T, cm *CacheManager) map[CacheKey]bool {
+	t.Helper()
+	m := make(map[CacheKey]bool)
+	for _, shard := range cm.shards {
+		shard.mu.RLock()
+		for key := range shard.items {
+			m[key] = true
+			if len(shard.byJSONHash[key.JSONHash]) == 0 {
+				shard.mu.RUnlock()
+				t.Fatalf("key %v live in items with empty index bucket", key)
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	return m
+}
+
+// TestDeleteByJSONHash_SweepEquivalence pins single-threaded sweep semantics
+// against an independently computed expectation: sweeping a document hash
+// must remove exactly the entries whose JSONHash matches — survivors (by
+// full CacheKey), entryCount — and hold the index invariant. Covers both the
+// miss (hash absent) and hit (entries swept) paths.
+func TestDeleteByJSONHash_SweepEquivalence(t *testing.T) {
+	expected := func(docs int, target uint64) map[CacheKey]bool {
+		want := make(map[CacheKey]bool)
+		for d := 0; d < docs; d++ {
+			h := uint64(5000 + d)
+			if h == target {
+				continue
+			}
+			want[CacheKey{Op: "get", JSONHash: h, Path: "a"}] = true
+			want[CacheKey{Op: "get", JSONHash: h, Path: "b"}] = true
+			want[CacheKey{Op: "parse", JSONHash: h, Path: ""}] = true
+		}
+		return want
+	}
+
+	// Hashes: one absent from the cache, one present — both sweep paths.
+	for _, target := range []uint64{4999, 5010} {
+		cm := NewCacheManager(true, 256, 0)
+		populateJSONHashDocs(t, cm, 20)
+		cm.DeleteByJSONHash(target)
+
+		got := jsonHashSurvivors(t, cm)
+		want := expected(20, target)
+		if len(got) != len(want) {
+			t.Fatalf("hash %d: survivor count = %d, want %d", target, len(got), len(want))
+		}
+		for k := range want {
+			if !got[k] {
+				t.Fatalf("hash %d: expected survivor %v missing", target, k)
+			}
+		}
+		if gotN := cm.EntryCount(); gotN != int64(len(want)) {
+			t.Fatalf("hash %d: entryCount = %d, want %d", target, gotN, len(want))
+		}
+		assertJSONHashIndexInvariant(t, cm)
+		cm.Close()
+	}
+
+	// A miss on a fully populated cache must remove nothing.
+	untouched := NewCacheManager(true, 256, 0)
+	defer untouched.Close()
+	populateJSONHashDocs(t, untouched, 20)
+	before := untouched.EntryCount()
+	untouched.DeleteByJSONHash(999999)
+	if untouched.EntryCount() != before {
+		t.Fatalf("no-match sweep changed entryCount: %d -> %d", before, untouched.EntryCount())
+	}
+	assertJSONHashIndexInvariant(t, untouched)
+}
+
+// TestDeleteByJSONHash_ConcurrentSurvival stresses the sweep under racing
+// fills: workers insert entries for a rotating doc hash while sweepers
+// invalidate the same hashes. At quiescence the index invariant must hold
+// and any surviving entry must be exact for its key (content-addressed —
+// survivors are memory retention, never wrong reads).
+func TestDeleteByJSONHash_ConcurrentSurvival(t *testing.T) {
+	cm := NewCacheManager(true, 256, 0)
+	defer cm.Close()
+
+	const docs = 32
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Fillers: continuously (re)populate doc d's two entries.
+	for d := 0; d < docs; d += 2 {
+		wg.Add(1)
+		go func(doc int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				h := uint64(7000 + doc)
+				cm.Set(CacheKey{Op: "get", JSONHash: h, Path: "a"}, doc)
+				cm.Set(CacheKey{Op: "get", JSONHash: h, Path: "b"}, doc)
+			}
+		}(d)
+	}
+	// Sweepers: invalidate the same docs the fillers populate.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				cm.DeleteByJSONHash(uint64(7000 + (i+w)%docs))
+			}
+		}(w)
+	}
+
+	// Interleaved invariant checks under -race.
+	for c := 0; c < 3; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if err := checkJSONHashIndexInvariant(cm, false); err != nil {
+					t.Errorf("invariant mid-flight: %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	// Run long enough to interleave sweeps with fills, then stop and drain.
+	for i := 0; i < 50000; i++ {
+		cm.DeleteByJSONHash(uint64(7000 + i%docs))
+	}
+	close(stop)
+	wg.Wait()
+
+	assertJSONHashIndexInvariant(t, cm)
+}

@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -329,4 +331,239 @@ func TestIsValidCacheKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Slice boundary semantics ---
+// Pins the negative-index wrapping and clamp arms of the slicing helpers on
+// both the unit-step fast path and the general stride path (Python-style
+// semantics). Root-package tests exercise the same helpers through the public
+// API; these unit rows pin the helper-local arms — including the nil-indices
+// contract and the oversized-step clamp that bounds index overflow.
+
+// intPtr is a local helper for slice-bound rows.
+func intPtr(v int) *int { return &v }
+
+func TestPerformArraySlice_NegativeAndClampBounds(t *testing.T) {
+	arr := []any{0, 1, 2, 3, 4}
+
+	tests := []struct {
+		name  string
+		start *int
+		end   *int
+		step  *int
+		want  []any
+	}{
+		// Unit-step fast path (step nil).
+		{"fast path start wraps from the end", intPtr(-2), intPtr(-1), nil, []any{3}},
+		{"fast path end wraps from the end", intPtr(0), intPtr(-1), nil, []any{0, 1, 2, 3}},
+		{"fast path start clamps at zero after wrap", intPtr(-100), intPtr(2), nil, []any{0, 1}},
+		{"fast path end clamps at length", intPtr(2), intPtr(100), nil, []any{2, 3, 4}},
+		// General stride path (step != 1).
+		{"stride path start wraps", intPtr(-1), intPtr(5), intPtr(2), []any{4}},
+		{"stride path start clamps at zero after wrap", intPtr(-100), nil, intPtr(2), []any{0, 2, 4}},
+		{"stride path end clamps at length", intPtr(1), intPtr(100), intPtr(2), []any{1, 3}},
+		{"stride path empty range yields non-nil empty", intPtr(2), intPtr(2), intPtr(2), []any{}},
+		{"stride >= range visits only the start index", intPtr(0), intPtr(3), intPtr(10), []any{0}},
+		{"reverse start clamps to the last index", intPtr(100), nil, intPtr(-1), []any{4, 3, 2, 1, 0}},
+		{"reverse start wrapped below zero yields nothing", intPtr(-100), nil, intPtr(-1), []any{}},
+		{"reverse end wrapped past the start stops at the beginning", intPtr(4), intPtr(-100), intPtr(-1), []any{4, 3, 2, 1, 0}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := PerformArraySlice(arr, tt.start, tt.end, tt.step)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("PerformArraySlice(start=%v, end=%v, step=%v) = %v; want %v",
+					tt.start, tt.end, tt.step, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestPerformArraySliceIndices_Boundaries pins the index-list contract
+// PerformArraySlice routes through for stride slices: zero length and zero
+// step yield nil (never an empty non-nil slice), and a negative start wraps
+// against the length.
+func TestPerformArraySliceIndices_Boundaries(t *testing.T) {
+	if got := PerformArraySliceIndices(0, nil, nil, intPtr(1)); got != nil {
+		t.Errorf("PerformArraySliceIndices(len=0) = %v, want nil", got)
+	}
+	if got := PerformArraySliceIndices(3, nil, nil, intPtr(0)); got != nil {
+		t.Errorf("PerformArraySliceIndices(step=0) = %v, want nil", got)
+	}
+	if got := PerformArraySliceIndices(3, intPtr(-1), nil, intPtr(2)); !reflect.DeepEqual(got, []int{2}) {
+		t.Errorf("PerformArraySliceIndices(start=-1) = %v, want [2]", got)
+	}
+}
+
+func TestCalculateSliceCapacity_Bounds(t *testing.T) {
+	tests := []struct {
+		name      string
+		rangeSize int
+		step      int
+		want      int
+	}{
+		{"zero range", 0, 1, 0},
+		{"negative range", -3, 1, 0},
+		{"zero step", 5, 0, 0},
+		{"negative step", 5, -2, 0},
+		{"normal stride", 5, 2, 3},
+		{"single element range", 1, 5, 1},
+		{"range over MaxInt32 yields zero", math.MaxInt32 + 1, 1, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := calculateSliceCapacity(tt.rangeSize, tt.step); got != tt.want {
+				t.Errorf("calculateSliceCapacity(%d, %d) = %d, want %d",
+					tt.rangeSize, tt.step, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseSliceComponents tests the ParseSliceComponents function
+func TestParseSliceComponents(t *testing.T) {
+	tests := []struct {
+		input       string
+		expectStart int
+		expectEnd   int
+		expectStep  int
+		hasStart    bool
+		hasEnd      bool
+		hasStep     bool
+		expectError bool
+	}{
+		{"1:5", 1, 5, 0, true, true, false, false},
+		{":5", 0, 5, 0, false, true, false, false},
+		{"1:", 1, 0, 0, true, false, false, false},
+		{":", 0, 0, 0, false, false, false, false},
+		{"1:5:2", 1, 5, 2, true, true, true, false},
+		{"::2", 0, 0, 2, false, false, true, false},
+		{"1::2", 1, 0, 2, true, false, true, false},
+		{":5:2", 0, 5, 2, false, true, true, false},
+		{"abc", 0, 0, 0, false, false, false, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			start, end, step, err := ParseSliceComponents(tt.input)
+
+			if tt.expectError {
+				if err == nil {
+					t.Errorf("ParseSliceComponents(%q) should return error", tt.input)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Errorf("ParseSliceComponents(%q) unexpected error: %v", tt.input, err)
+				return
+			}
+
+			if tt.hasStart {
+				if start == nil {
+					t.Error("start should not be nil")
+				} else if *start != tt.expectStart {
+					t.Errorf("start = %d, want %d", *start, tt.expectStart)
+				}
+			} else if start != nil {
+				t.Error("start should be nil")
+			}
+
+			if tt.hasEnd {
+				if end == nil {
+					t.Error("end should not be nil")
+				} else if *end != tt.expectEnd {
+					t.Errorf("end = %d, want %d", *end, tt.expectEnd)
+				}
+			} else if end != nil {
+				t.Error("end should be nil")
+			}
+
+			if tt.hasStep {
+				if step == nil {
+					t.Error("step should not be nil")
+				} else if *step != tt.expectStep {
+					t.Errorf("step = %d, want %d", *step, tt.expectStep)
+				}
+			} else if step != nil {
+				t.Error("step should be nil")
+			}
+		})
+	}
+}
+
+func TestPerformArraySlice(t *testing.T) {
+	arr := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+
+	t.Run("full slice", func(t *testing.T) {
+		result := PerformArraySlice(arr, nil, nil, nil)
+		if len(result) != 10 {
+			t.Errorf("PerformArraySlice returned %d items, want 10", len(result))
+		}
+	})
+
+	t.Run("first 5", func(t *testing.T) {
+		start, end := 0, 5
+		result := PerformArraySlice(arr, &start, &end, nil)
+		expected := []any{0, 1, 2, 3, 4}
+		if len(result) != len(expected) {
+			t.Errorf("PerformArraySlice returned %d items, want %d", len(result), len(expected))
+			return
+		}
+		for i, v := range result {
+			if v != expected[i] {
+				t.Errorf("result[%d] = %v, want %v", i, v, expected[i])
+			}
+		}
+	})
+
+	t.Run("step 2", func(t *testing.T) {
+		step := 2
+		result := PerformArraySlice(arr, nil, nil, &step)
+		expected := []any{0, 2, 4, 6, 8}
+		if len(result) != len(expected) {
+			t.Errorf("PerformArraySlice returned %d items, want %d", len(result), len(expected))
+			return
+		}
+		for i, v := range result {
+			if v != expected[i] {
+				t.Errorf("result[%d] = %v, want %v", i, v, expected[i])
+			}
+		}
+	})
+
+	t.Run("negative step", func(t *testing.T) {
+		// start=9, end=-1 on length 10: end wraps to 9, so the range is empty
+		// (9 > 9 is false) — Python's arr[9:-1:-1] is also empty. Pin that.
+		start, end, step := 9, -1, -1
+		result := PerformArraySlice(arr, &start, &end, &step)
+		if len(result) != 0 {
+			t.Errorf("PerformArraySlice(9, -1, -1) returned %d items, want 0 (end=-1 wraps to start)", len(result))
+		}
+
+		// True reverse slice: no bounds with step -1 must yield 9..0.
+		revStep := -1
+		result = PerformArraySlice(arr, nil, nil, &revStep)
+		if len(result) != 10 || result[0] != 9 || result[9] != 0 {
+			t.Errorf("PerformArraySlice(nil, nil, -1) = %v, want [9..0]", result)
+		}
+	})
+
+	t.Run("empty array", func(t *testing.T) {
+		emptyArr := []any{}
+		result := PerformArraySlice(emptyArr, nil, nil, nil)
+		if len(result) != 0 {
+			t.Errorf("PerformArraySlice on empty array should return empty, got %d", len(result))
+		}
+	})
+
+	t.Run("zero step", func(t *testing.T) {
+		step := 0
+		result := PerformArraySlice(arr, nil, nil, &step)
+		if len(result) != 0 {
+			t.Errorf("Zero step should return empty slice")
+		}
+	})
 }

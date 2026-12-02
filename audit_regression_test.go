@@ -406,10 +406,9 @@ func TestAD002_P1_F2_ReadPathResolvesWithinAllowlist(t *testing.T) {
 // C3: CompilePath honors Config.CustomPathParser — previously it went through
 // the string-keyed global cache (built-in parser) and silently produced
 // standard-syntax segments.
-type fixedKeyParser struct{ calls int }
+type fixedKeyParser struct{}
 
 func (f *fixedKeyParser) ParsePath(path string) ([]internal.PathSegment, error) {
-	f.calls++
 	return []internal.PathSegment{{Type: internal.PropertySegment, Key: "custom"}}, nil
 }
 
@@ -441,9 +440,7 @@ func TestAD002_P1_C3_CompilePathHonorsCustomParser(t *testing.T) {
 // P3: JSON Pointer segments bypassed MaxPathParseDepth.
 func TestAD002_P1_P3_JSONPointerDepthLimit(t *testing.T) {
 	deep := "/" + strings.Repeat("k/", 150) + "v"
-	if _, err := Get(`{}`, deep); err == nil {
-		t.Fatal("150-segment pointer path passed the depth limit")
-	}
+	// mustErrText already asserts the call errors; one call suffices.
 	if !strings.Contains(mustErrText(t, func() error {
 		_, err := Get(`{}`, deep)
 		return err

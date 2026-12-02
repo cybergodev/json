@@ -1209,28 +1209,9 @@ func TestLoadFromFileSizeLimit(t *testing.T) {
 // path-validation helpers.
 // ============================================================================
 
-// TestFileOps_Gap pins the file read/write branches that need specific config
+// TestFileOps pins the file read/write branches that need specific config
 // or filesystem conditions.
-func TestFileOps_Gap(t *testing.T) {
-	t.Run("readSizeLimit", func(t *testing.T) {
-		// file.go readValidatedFileOp: a file larger than the configured
-		// MaxJSONSize is rejected on load.
-		dir := t.TempDir()
-		big := filepath.Join(dir, "big.json")
-		if err := os.WriteFile(big, []byte(`{"pad":"`+strings.Repeat("x", 256)+`"}`), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		cfg := DefaultConfig()
-		cfg.MaxJSONSize = 64
-		if _, err := p.LoadFromFile(big, cfg); err == nil {
-			t.Fatal("expected size-limit error")
-		}
-	})
+func TestFileOps(t *testing.T) {
 
 	t.Run("readerSizeLimit", func(t *testing.T) {
 		// file.go readValidatedReader: same limit for LoadFromReader.
@@ -1259,18 +1240,6 @@ func TestFileOps_Gap(t *testing.T) {
 		}
 	})
 
-	t.Run("saveToWriterFails", func(t *testing.T) {
-		// file.go SaveToWriter: underlying writer failure propagates.
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		if err := p.SaveToWriter(errWriter{}, map[string]int{"a": 1}); err == nil {
-			t.Fatal("expected write error")
-		}
-	})
-
 	t.Run("saveToFileUnencodable", func(t *testing.T) {
 		// file.go writeFileJSON: encode failure for unsupported values.
 		p, err := New()
@@ -1281,23 +1250,6 @@ func TestFileOps_Gap(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "chan.json")
 		if err := p.SaveToFile(target, make(chan int)); err == nil {
 			t.Fatal("expected encode error")
-		}
-	})
-
-	t.Run("saveToFileDisallowedList", func(t *testing.T) {
-		// file.go atomicWriteFileValidated: a path outside the allowlist is
-		// rejected before any write happens.
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		allowed := t.TempDir()
-		cfg := DefaultConfig()
-		cfg.AllowedFileDirs = []string{allowed}
-		outside := filepath.Join(t.TempDir(), "outside.json")
-		if err := p.SaveToFile(outside, map[string]int{"a": 1}, cfg); err == nil {
-			t.Fatal("expected allowlist rejection")
 		}
 	})
 

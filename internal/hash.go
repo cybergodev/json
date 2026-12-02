@@ -8,18 +8,29 @@ const (
 	FNVPrime       uint64 = 1099511628211
 )
 
-// identityHashSeed 是进程级 memhash 种子。身份哈希只作进程内缓存/校验键
-// （不序列化、不持久化、不出进程），跨进程值稳定性不是契约——运行期随机种子无碍正确性。
+// identityHashSeed is the process-wide memhash seed. Identity hashes serve
+// only as in-process cache/validation keys (never serialized, persisted, or
+// shared across processes), so cross-process value stability is not a
+// contract; a random per-run seed is fine.
 var identityHashSeed = maphash.MakeSeed()
 
-// HashStringIdentity 计算进程内身份哈希（缓存键/校验键）。
-// PERFORMANCE: 走 runtime memhash（amd64 AES-NI 硬件加速、字级吞吐）——对比 FNV-1a
-// 逐块串行乘法链（每块 ~5 cycle，延迟受限），全文档扫描（EnableCache 下每次 Get 一遍）
-// 的 CPU 占比从 ~30% 降至个位数（pprof 实测）。64 位非加密哈希，碰撞语义与 FNV 全扫
-// 同级：结果缓存键碰撞 → 进程内错误命中（64 位碰撞概率与原实现同级）；校验缓存键
-// 碰撞 → 一次冗余重校验（validationCache.lookup 以精确字符串复核，绝不误信）。
-// 值不作跨进程序列化——换算法须同批身份调用点（hashStringToUint64 /
-// validationCacheKeyFor / validateJSONInputPrehashed）一致切换，禁止只改一侧。
+// HashStringIdentity computes the in-process identity hash used for cache
+// and validation keys.
+//
+// PERFORMANCE: routes through the runtime memhash (AES-NI accelerated on
+// amd64, word-at-a-time throughput) instead of FNV-1a's serial per-block
+// multiply chain (~5 cycles per block, latency-bound), cutting the
+// full-document scan done on every Get under EnableCache from ~30% of CPU
+// to single digits (pprof-measured).
+//
+// Non-cryptographic 64-bit hash with FNV-equivalent collision semantics: a
+// result-cache key collision serves a wrong in-process result; a
+// validation-cache key collision costs one redundant re-validation
+// (validationCache.lookup always re-checks the exact string, so a colliding
+// entry is never trusted). The value is never serialized across processes;
+// if the algorithm ever changes, switch every identity call site
+// (hashStringToUint64 / validationCacheKeyFor / validateJSONInputPrehashed)
+// in the same change — never just one side.
 func HashStringIdentity(s string) uint64 {
 	return maphash.String(identityHashSeed, s)
 }
@@ -72,12 +83,12 @@ func HashString(h uint64, s string) uint64 {
 }
 
 // HashStringFNV1a computes a hash for a string (full scan).
-// AD-002 P3 (naming correction): strings <16 bytes get true FNV-1a; longer
-// strings get an 8-byte-word XOR/prime variant — NOT byte-wise FNV-1a. The
-// two branches are individually deterministic but mutually INCOMPATIBLE
-// (different values for the same input across the length boundary); any
-// persisted hash must pin one path. Shard selection and in-process keys are
-// unaffected (see the CORRECTNESS note on HashBytesFNV1a).
+// Strings <16 bytes get true FNV-1a; longer strings get an 8-byte-word
+// XOR/prime variant — NOT byte-wise FNV-1a. The two branches are
+// individually deterministic but mutually INCOMPATIBLE (different values for
+// the same input across the length boundary); any persisted hash must pin
+// one path. Shard selection and in-process keys are unaffected (see the
+// CORRECTNESS note on HashBytesFNV1a).
 // PERFORMANCE: Optimized with small-string fast path and improved loop structure.
 func HashStringFNV1a(s string) uint64 {
 	h := FNVOffsetBasis
@@ -111,12 +122,10 @@ func HashStringFNV1a(s string) uint64 {
 // HashBytesFNV1a computes FNV-1a hash for a byte slice.
 // This is a fast, non-cryptographic hash function suitable for cache keys.
 // PERFORMANCE: Uses 8-byte batch loading for ~40% improvement.
-// CORRECTNESS (AD-002 M6): the <16-byte fast path MUST match
-// HashStringFNV1a's byte-for-byte — the two were used as shard keys for the
-// same intern table (Intern stores under HashStringFNV1a, InternBytes probes
-// under HashBytesFNV1a), and without the fast path the interleaved per-byte
-// mixing vs one word-XOR/multiply disagreed for lengths 8-15, so every
-// common-length key missed its shard and paid the string conversion fallback.
+// CORRECTNESS: the <16-byte fast path MUST match HashStringFNV1a
+// byte-for-byte — the two are used as shard keys for the same intern table
+// (Intern stores under HashStringFNV1a, InternBytes probes under
+// HashBytesFNV1a).
 func HashBytesFNV1a(b []byte) uint64 {
 	h := FNVOffsetBasis
 	n := len(b)

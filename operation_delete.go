@@ -9,7 +9,7 @@ import (
 )
 
 func (p *Processor) deleteValueAtPath(data any, path string) error {
-	// D-002 (M33): custom path syntax routes through the recursive engine
+	// Custom path syntax routes through the recursive engine
 	// exclusively — the dot-notation walker below assumes standard
 	// '.'-separated keys and would mis-split custom syntax. The existence
 	// pre-check preserves the "delete missing path → error" contract for
@@ -30,8 +30,7 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 
 	// Complex paths go through the unified recursive processor — the same engine
 	// used by Get/Set — which fully supports wildcard, slice, extract, and index
-	// segments. This replaces the legacy operation_delete.go complex-path handling
-	// that lacked wildcard support and mis-parsed bracketed indices.
+	// segments.
 	if p.isComplexPath(path) {
 		// Precise complex paths (property/index only, no wildcard/extract/slice)
 		// must keep the "delete non-existent path → error" public contract.
@@ -96,7 +95,7 @@ func (p *Processor) navigateToParent(data any, segments []string) (any, string, 
 			if index, ok := internal.ParseAndValidateArrayIndex(segment, len(v)); ok {
 				current = v[index]
 			} else {
-				// AD-002 P1 (R3): Get distributes property reads across array
+				// Get distributes property reads across array
 				// elements ("g.a"); this walker only accepts numeric indexes —
 				// say so instead of reporting the property as a bad index.
 				return nil, "", fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", segment)
@@ -148,7 +147,7 @@ func (p *Processor) deletePropertyValue(current any, property string) error {
 		if _, err := strconv.Atoi(property); err == nil {
 			return p.deleteArrayElement(current, property)
 		}
-		// AD-002 P1 (R3): Get distributes property reads across array
+		// Get distributes property reads across array
 		// elements; this walker only accepts numeric indexes — say so.
 		return fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", property)
 	default:

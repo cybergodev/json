@@ -11,8 +11,7 @@ import (
 // ============================================================================
 // GLOBAL PATH SEGMENT CACHE
 // PERFORMANCE: sharded RWMutex maps — one raw-string hash + RLock'd lookup per
-// hit. The former sync.Map hashed an interface-boxed key (nilinterhash path)
-// and read time.Now() on every hit; both dominated the lookup cost (SP-001).
+// hit: no clock read, no interface boxing on the hot path.
 // SECURITY: size is bounded to prevent unbounded cache growth; all mutation
 // serializes on shard write locks, so the accounting cannot drift.
 // ============================================================================
@@ -23,7 +22,7 @@ const (
 	pathCacheMaxSize       = 10000 // Maximum cached paths
 	pathCacheEvictCount    = 1000  // Number of entries to evict when limit reached
 
-	// SP-001: shard count must be a power of two (index = hash & mask).
+	// Shard count must be a power of two (index = hash & mask).
 	// Per-shard bounds keep the shard-sum at or below the global bound, so a
 	// single hot shard cannot crowd out the rest.
 	pathCacheShardBits   = 4
@@ -32,21 +31,18 @@ const (
 	pathCacheEvictBatch  = pathCacheEvictCount / pathCacheShardCount
 )
 
-// pathCacheEntry wraps cached path segments. The former lastAccess LRU field
-// is gone: reading a clock on every hit cost ~13% of the lookup, and the old
-// code already documented that approximate recency is sufficient. Eviction is
-// now a random batch per shard — Go map range order is randomized per
-// iteration, so victims are an unordered sample with no extra bookkeeping. A
-// hot path that is evicted self-heals: the next lookup re-parses and
-// re-inserts it.
+// pathCacheEntry wraps cached path segments. Entries carry no recency
+// bookkeeping: eviction is a random batch per shard — Go map range order is
+// randomized per iteration, so victims are an unordered sample with no extra
+// bookkeeping. A hot path that is evicted self-heals: the next lookup
+// re-parses and re-inserts it.
 type pathCacheEntry struct {
 	segments []PathSegment
 }
 
 // pathCacheShard is one shard of the path segment cache. The write lock makes
-// size accounting exact — the counter-drift race class the sync.Map design had
-// to patch with CAS dances (D-002) cannot occur when inserts, overwrites and
-// evictions serialize on the same lock.
+// size accounting exact: inserts, overwrites and evictions serialize on the
+// same lock, so the counter cannot drift from the map length.
 type pathCacheShard struct {
 	mu    sync.RWMutex
 	items map[string]*pathCacheEntry
@@ -96,13 +92,13 @@ func getCachedPathSegments(path string) ([]PathSegment, bool) {
 // setCachedPathSegments stores path segments in cache with size limit.
 // Only paths up to pathCacheMaxPathLength are cached. The stored slice is an
 // exact-capacity copy: callers may append to their own slice without touching
-// the shared backing array (P-002 contract, see ParsePath).
+// the shared backing array (see the ParsePath contract below).
 func setCachedPathSegments(path string, segments []PathSegment) {
 	if len(path) > pathCacheMaxPathLength || len(path) == 0 || len(segments) == 0 {
 		return
 	}
 
-	// Global valve first (mirrors the old structure): under heavy insertion
+	// Global valve first: under heavy insertion
 	// pressure it keeps the total well below pathCacheMaxSize before the
 	// shard-local bound is even reached.
 	if atomic.LoadInt64(&pathCacheSize) >= pathCacheMaxSize {
@@ -243,7 +239,7 @@ func UnescapeJSONPointer(s string) string {
 }
 
 // HasEscapeSequence checks if path contains backslash escape sequences.
-// Test-only (no production caller; the parser scans escapes inline) — AD-002 m10.
+// Currently test-only: the parser scans escapes inline.
 // PERFORMANCE: Single scan, returns early on first match
 func HasEscapeSequence(path string) bool {
 	pathLen := len(path)
@@ -304,10 +300,7 @@ const escapedPathChars = ".\\[]{}"
 // occurrence of any byte in targets within s. A backslash escapes the byte
 // following it only when that byte is in escapedPathChars — the same escape
 // model as smartSplitPath and UnescapePathSegment, so every layer answers
-// "which characters are syntax" identically. AD-002 P0: the segment parsers
-// previously scanned raw bytes here and treated ESCAPED [ ] { } as syntax,
-// splitting escaped-bracket keys apart (Get("a\\{b\\}") reported not-found;
-// Set wrote a garbage "a\" key while reporting success). Returns len(s) when
+// "which characters are syntax" identically. Returns len(s) when
 // no unescaped target exists.
 func indexUnescapedSpecial(s, targets string) int {
 	for i := 0; i < len(s); i++ {
@@ -343,8 +336,8 @@ type PathSegment struct {
 	Type  PathSegmentType
 	Key   string           // Used for PropertySegment and ExtractSegment
 	Index int              // Used for ArrayIndexSegment and slice start
-	End   int              // Direct value (was *int) for ArraySliceSegment
-	Step  int              // Direct value (was *int) for ArraySliceSegment
+	End   int              // Direct value for ArraySliceSegment
+	Step  int              // Direct value for ArraySliceSegment
 	Flags PathSegmentFlags // Bit-packed flags
 }
 
@@ -358,26 +351,26 @@ func (ps *PathSegment) HasEnd() bool { return ps.Flags&FlagHasEnd != 0 }
 func (ps *PathSegment) HasStep() bool { return ps.Flags&FlagHasStep != 0 }
 
 // IsNegativeIndex returns true if Index is negative.
-// Test-only convenience (production reads the FlagIsNegative bit directly).
+// Currently test-only (production reads the FlagIsNegative bit directly).
 func (ps *PathSegment) IsNegativeIndex() bool { return ps.Flags&FlagIsNegative != 0 }
 
 // IsWildcardSegment returns true for WildcardSegment.
-// Test-only convenience (production checks Type directly).
+// Currently test-only (production checks Type directly).
 func (ps *PathSegment) IsWildcardSegment() bool { return ps.Flags&FlagIsWildcard != 0 }
 
 // IsFlatExtract returns true for flat extraction
 func (ps *PathSegment) IsFlatExtract() bool { return ps.Flags&FlagIsFlat != 0 }
 
 // GetStart returns the start value and whether it was set.
-// Test-only convenience (production reads HasStart/Index directly).
+// Currently test-only (production reads HasStart/Index directly).
 func (ps *PathSegment) GetStart() (int, bool) { return ps.Index, ps.HasStart() }
 
 // GetEnd returns the end value and whether it was set.
-// Test-only convenience (production reads HasEnd/End directly).
+// Currently test-only (production reads HasEnd/End directly).
 func (ps *PathSegment) GetEnd() (int, bool) { return ps.End, ps.HasEnd() }
 
 // GetStep returns the step value and whether it was set.
-// Test-only convenience (production reads HasStep/Step directly).
+// Currently test-only (production reads HasStep/Step directly).
 func (ps *PathSegment) GetStep() (int, bool) { return ps.Step, ps.HasStep() }
 
 // PathSegmentType represents the type of path segment
@@ -425,9 +418,8 @@ func (ps PathSegment) TypeString() string {
 }
 
 // Helper functions to create PathSegments with proper types.
-// AD-002 (m10): the constructors below are TEST-ONLY conveniences — the
-// parser builds segments via struct literals. Retained for the internal test
-// suite; do not call from production code.
+// Currently test-only conveniences: the parser builds segments via struct
+// literals. Do not call from production code.
 
 // NewPropertySegment creates a property access segment
 func NewPropertySegment(key string) PathSegment {
@@ -451,7 +443,7 @@ func NewArrayIndexSegment(index int) PathSegment {
 }
 
 // NewArraySliceSegment creates an array slice access segment
-// Now accepts direct values instead of pointers to avoid heap allocations
+// Accepts direct values instead of pointers to avoid heap allocations.
 func NewArraySliceSegment(start, end, step int, hasStart, hasEnd, hasStep bool) PathSegment {
 	var flags PathSegmentFlags
 	if hasStart {
@@ -507,17 +499,16 @@ func NewExtractSegmentWithFlat(key string, flat bool) PathSegment {
 
 // emptyPathSegments is a cached empty slice for empty/root paths
 // PERFORMANCE: Avoids repeated allocations for common empty path case.
-// SAFETY (SSP-002): cap MUST remain 0 — this slice is shared process-wide and
+// SAFETY: cap MUST remain 0 — this slice is shared process-wide and
 // callers append to returned segments; cap==0 forces every append to
 // reallocate, which is what makes the sharing race-free. Do not "optimize"
-// this to a nonzero capacity (see the P-002 contract on ParsePath below).
+// this to a nonzero capacity (see the ParsePath contract below).
 var emptyPathSegments = make([]PathSegment, 0)
 
-// ParsePath parses a JSON path string into segments
-// PERFORMANCE: Added sync.Map-based cache for lock-free reads
-// PERFORMANCE: Added fast path for simple single-property access
+// ParsePath parses a JSON path string into segments.
+// PERFORMANCE: fast path for simple single-property access.
 //
-// CONCURRENCY (P-002): results are cached process-wide. The returned slice may
+// CONCURRENCY: results are cached process-wide. The returned slice may
 // be shared across goroutines via that cache — callers MUST NOT modify its
 // elements. Appending is safe: cached slices are stored with cap == len, so an
 // append reallocates instead of writing into the shared backing array.
@@ -593,14 +584,14 @@ func ParsePath(path string) ([]PathSegment, error) {
 }
 
 // ParseComplexSegment parses a complex segment that may contain mixed syntax.
-// Test-only wrapper (production calls parseComplexSegment directly) — AD-002 m10.
+// Currently test-only wrapper (production calls parseComplexSegment directly).
 func ParseComplexSegment(part string) ([]PathSegment, error) {
 	return parseComplexSegment(part)
 }
 
 // parseDotNotation parses dot notation paths like "user.name" or "users[0].name"
 // PERFORMANCE: Pre-calculates segment count to avoid slice growth allocations
-// PERFORMANCE: Added fast paths for common simple cases (1-2 segments, no brackets)
+// PERFORMANCE: Fast paths for common simple cases (1-2 segments, no brackets)
 // ESCAPE: Handles \. \\ \[ \] \{ \} escape sequences
 // SECURITY: Enforces MaxPathParseDepth limit to prevent stack overflow attacks
 func parseDotNotation(path string) ([]PathSegment, error) {
@@ -644,9 +635,7 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 				start = i + 1
 				if part == "" {
 					// Drop empty parts (".a", "a.", "a..b") so this fast path
-					// agrees with SplitPathIntoSegments, which skips them —
-					// previously Get(".a") emitted PropertySegment("") and
-					// returned nil while Set(".a") wrote "a" (D-002).
+					// agrees with the slow path below, which skips them.
 					continue
 				}
 				// Numeric index, bare wildcard ("*"), or property name.
@@ -679,12 +668,9 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 
 	// Pre-calculate segment count for better allocation
 	// Count dots outside brackets and add 1 for the initial segment
-	// SECURITY (AD-002 C1): dotCount is reset before this pass — the fast-path
-	// scan above already counted every dot of a bracket-free path, and re-using
-	// the value double-counted (estimatedSegments = 2×dots+1), falsely rejecting
-	// legal paths at half of MaxPathParseDepth (a 51-segment dot path was
-	// reported as "estimated 101 segments (max 100)" while ValidatePath,
-	// which counts correctly, accepted it).
+	// SECURITY: dotCount is reset before this pass — the fast-path
+	// scan above already counted every dot of a bracket-free path, and
+	// re-using the value would double-count and falsely reject legal paths.
 	if !hasBrackets {
 		dotCount = 0
 		bracketDepth := 0
@@ -704,11 +690,11 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 
 	// SECURITY: Early depth check - if estimated segments exceed limit, fail fast
 	// This is consistent with ValidatePath's depth check.
-	// AD-002 (retrospective review): the early REJECTION is skipped for
-	// escape-containing paths — dotCount there also counts ESCAPED dots, which
-	// are not separators, so a legal path with ≥MaxPathParseDepth escaped dots
-	// (one literal key with many dots) would be falsely rejected although its
-	// real segment count is tiny. The per-segment checks in the parse loop
+	// The early REJECTION is skipped for escape-containing paths — dotCount
+	// there also counts ESCAPED dots, which are not separators, so a legal
+	// path with ≥MaxPathParseDepth escaped dots (one literal key with many
+	// dots) would be falsely rejected although its real segment count is
+	// tiny. The per-segment checks in the parse loop
 	// below enforce the true limit; the estimate remains only the capacity
 	// hint (an inflated estimate merely over-allocates once).
 	estimatedSegments := dotCount + 1
@@ -897,7 +883,7 @@ func smartSplitPath(path string) []string {
 }
 
 // parsePropertyWithArray parses property access with array notation like "users[0]" or "data[1:3]"
-// AD-002 P0: bracket scans are escape-aware — an ESCAPED '[' is data, so a
+// Bracket scans are escape-aware — an ESCAPED '[' is data, so a
 // part like `a\[0]` resolves to the single literal key "a[0]" (the escape
 // table documents `\[`) instead of property "a\" plus array index 0.
 func parsePropertyWithArray(part string) ([]PathSegment, error) {
@@ -947,7 +933,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 	for len(remaining) > 0 {
 		// Check for extraction syntax first
 		if strings.HasPrefix(remaining, "{") {
-			// AD-002 P0: escaped \} inside is data — the closer is the first
+			// An escaped \} inside is data — the closer is the first
 			// UNESCAPED '}' (remaining[0] is '{', not a target).
 			braceEnd := indexUnescapedSpecial(remaining, "}")
 			if braceEnd == len(remaining) {
@@ -977,11 +963,10 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 					if field == "" {
 						return nil, fmt.Errorf("empty field name in extraction '%s'", remaining[:braceEnd+1])
 					}
-					// AD-002 P1 (MJ-P4): no identifier-shaped gate here — the
-					// single-field branch never applied one, so the same
-					// literal key was reachable as obj{k.x} but not
-					// obj{k.x,y}. Both branches now accept any non-empty
-					// field name (empty fields are still rejected above).
+					// No identifier-shaped gate here: both branches accept any
+					// non-empty field name (empty fields are still rejected
+					// above), so the same literal key is reachable as
+					// obj{k.x} and as obj{k.x,y}.
 					validatedFields = append(validatedFields, field)
 				}
 				// Rebuild with trimmed and validated fields
@@ -1004,7 +989,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 
 		// Check for array access
 		if strings.HasPrefix(remaining, "[") {
-			// AD-002 P0: escape-aware closer scan (same rationale as the brace
+			// Escape-aware closer scan (same rationale as the brace
 			// scan above; remaining[0] is the unescaped '[').
 			bracketEnd := indexUnescapedSpecial(remaining, "]")
 			if bracketEnd == len(remaining) {
@@ -1029,7 +1014,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 		}
 
 		// If we reach here, it's a property name at the beginning
-		// Find the next special character — AD-002 P0: escaped \[ / \{ are
+		// Find the next special character — escaped \[ / \{ are
 		// data, so a part like `a\{b\}` finds NO special character and stays
 		// one literal property instead of splitting at the escaped brace.
 		nextSpecial := indexUnescapedSpecial(remaining, "[{")
@@ -1040,7 +1025,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 		propertyName := remaining[:nextSpecial]
 		// Unescape like the sibling branches (parsePropertyWithArray and
 		// parseDotNotation): `a\.b{x}` must look up the literal key "a.b",
-		// not "a\.b" (D-002).
+		// not "a\.b".
 		segments = append(segments, PathSegment{
 			Type: PropertySegment,
 			Key:  UnescapePathSegment(propertyName),
@@ -1181,8 +1166,8 @@ func parseSliceAccess(slicePart string) (PathSegment, error) {
 				return PathSegment{}, fmt.Errorf("slice step cannot be zero")
 			}
 			// SECURITY: clamp to maxArrayIndex — a near-MaxInt step overflows
-			// the consumers' `i += step` loops into negative indices (AD-002
-			// C4). |step| >= segment width visits only the first element, so
+			// the consumers' `i += step` loops into negative indices.
+			// |step| >= segment width visits only the first element, so
 			// the clamp never changes observable semantics.
 			if stepVal > maxArrayIndex {
 				stepVal = maxArrayIndex
@@ -1212,11 +1197,9 @@ func parseJSONPointer(path string) ([]PathSegment, error) {
 	path = strings.TrimPrefix(path, "/")
 	parts := strings.Split(path, "/")
 
-	// AD-002 P1 (P3): pointer segments previously bypassed MaxPathParseDepth —
-	// ValidatePath counts '/' as data, so a 102-segment pointer path passed
-	// validation while the equivalent dotted path was rejected (the same
-	// stack-overflow defense, selectively enforced). Mirror parseDotNotation's
-	// limit here.
+	// Pointer segments are subject to the same MaxPathParseDepth limit as
+	// dotted paths — one stack-overflow defense, enforced uniformly. Mirror
+	// parseDotNotation's limit here.
 	if len(parts) > MaxPathParseDepth {
 		return nil, fmt.Errorf("path too deep: %d segments (max %d)", len(parts), MaxPathParseDepth)
 	}
@@ -1284,9 +1267,9 @@ func ValidatePath(path string) error {
 
 	// SLOW PATH: Complex path with brackets, braces, etc.
 	// Single-pass validation for syntax only. depth starts at 1 for the first
-	// segment (AD-002 m7: starting at 0 under-counted bracket paths by one —
-	// "a[0].b" counted 2 vs its 3 real segments — so the reported depth and
-	// this limit disagreed with both the simple-path counter and the parser).
+	// segment so the reported depth matches the real segment count (e.g.
+	// "a[0].b" has 3 segments), agreeing with both the simple-path counter
+	// and the parser.
 	depth = 1
 	inBracket := false
 	bracketStart := 0
@@ -1299,22 +1282,21 @@ func ValidatePath(path string) error {
 	for i := 0; i < pathLen; i++ {
 		c := path[i]
 
-		// AD-002 P1 (MJ-P2): mirror the parser's post-bracket grammar —
+		// Mirror the parser's post-bracket grammar —
 		// parsePropertyWithArray/parseComplexSegment only accept '.','[','{'
-		// (or end) after a bracket group, so anything else here reaches the
-		// parser and fails there ("a.b[0]b" previously validated clean and
-		// errored at parse time).
+		// (or end) after a bracket group; anything else is rejected here
+		// instead of surfacing as a parse-time error (e.g. "a.b[0]b").
 		if justClosedBracket && c != '.' && c != '[' && c != '{' {
 			return fmt.Errorf("unexpected '%c' after ']' at position %d", c, i)
 		}
 		justClosedBracket = false
 
-		// AD-002 (retrospective review): escape awareness — a backslash makes
+		// Escape awareness — a backslash makes
 		// the NEXT character data, not syntax. Without this, a literal key
-		// containing many ESCAPED dots ("a\.b\.c…" as one key) inflated depth
-		// by every escaped dot and was falsely rejected at half the real
-		// limit; an escaped '[' or ']' was also mis-parsed as syntax here while
-		// the parser treats it as data.
+		// containing many ESCAPED dots ("a\.b\.c…" as one key) would inflate
+		// depth by every escaped dot and be falsely rejected at half the real
+		// limit; an escaped '[' or ']' would also be mis-parsed as syntax here
+		// while the parser treats it as data.
 		if escaped {
 			escaped = false
 			if c == '[' || c == ']' {
@@ -1335,16 +1317,14 @@ func ValidatePath(path string) error {
 				escapedBracketSeen = false
 			}
 		case '/':
-			// SP-001r3 fuzz differential (c4acaa47…): pointer segments were
-			// uncounted — a 101-slash path validated clean while the parser
-			// counted 101 empty pointer segments and hit the depth limit.
-			// Mirror the parser's per-slash segment count (brace/bracket
+			// Mirror the parser's per-slash segment count — each '/' outside
+			// braces/brackets starts a pointer segment (brace/bracket
 			// content is data and stays uncounted).
 			if !inBracket && !inBrace {
 				depth++
 			}
 		case '[':
-			// AD-002 P1 (MJ-P2): bracket syntax inside an extraction field is
+			// Bracket syntax inside an extraction field is
 			// data ({a[0]} looks up the literal key "a[0]") — the parser's
 			// brace branch never parses brackets in the field name.
 			if !inBracket && !inBrace {
@@ -1364,22 +1344,19 @@ func ValidatePath(path string) error {
 			} else if inBrace {
 				// Data inside an extraction field ({a[0]} — see '[' above).
 			} else if !escapedBracketSeen {
-				// AD-002 M13: a stray ']' with no open bracket passed the old
-				// loop, so Set("a]x") sailed through syntax validation while
-				// the parser treated it as a literal key — writes silently
-				// landed on the wrong key.
+				// A stray ']' with no open bracket is rejected so it cannot
+				// pass validation while the parser treats it as a literal
+				// key — an acceptance gap that would land writes on the
+				// wrong key.
 				return fmt.Errorf("unmatched ']' at position %d", i)
 			}
-			// AD-002 P0: an escaped \[ earlier in this segment puts the parser
+			// An escaped \[ earlier in this segment puts the parser
 			// into literal-key mode for the property head (parsePropertyWithArray
 			// scans for the first UNESCAPED '['), so this stray ']' is data —
-			// "a\[0]" is the literal key "a[0]". Rejecting it here (the previous
-			// behavior) made a documented escape spelling unusable end to end.
+			// "a\[0]" is the literal key "a[0]" (a documented escape spelling).
 		case '{':
-			// AD-002 P1 (MJ-P2): braces were previously untracked — "obj{"
-			// validated clean and only failed at parse time ("missing closing
-			// brace"). Track pairing and non-empty content to match the
-			// parser's acceptance window.
+			// Track brace pairing and non-empty content to match the parser's
+			// acceptance window (an unterminated '{' is parse-rejected).
 			if !inBracket && !inBrace {
 				inBrace = true
 				braceStart = i
@@ -1387,10 +1364,9 @@ func ValidatePath(path string) error {
 		case '}':
 			if inBrace && !inBracket {
 				content := path[braceStart+1 : i]
-				// Mirror parseComplexSegment's extraction-field rules (AD-002
-				// P2 differential finding on "obj{x,}"): empty content, an
-				// empty flat spec ("flat:"), and any blank comma-separated
-				// piece are all parser-rejected.
+				// Mirror parseComplexSegment's extraction-field rules: empty
+				// content, an empty flat spec ("flat:"), and any blank
+				// comma-separated piece are all parser-rejected.
 				if content == "" || content == "flat:" {
 					return fmt.Errorf("empty extraction field at position %d", braceStart)
 				}
@@ -1403,25 +1379,23 @@ func ValidatePath(path string) error {
 				}
 				inBrace = false
 			} else if !inBracket {
-				// SP-001r3 fuzz differential (b7e700d8…): a stray '}' with no
-				// open brace passed validation while parseComplexSegment
-				// rejected it ("}{." crasher) — the same validator-accepts-
-				// parser-rejects class as the M13 stray-']' policy above,
-				// which this mirrors.
+				// A stray '}' with no open brace is rejected —
+				// parseComplexSegment rejects it too, mirroring the stray-']'
+				// policy above (the same validator-accepts-parser-rejects
+				// class).
 				return fmt.Errorf("unmatched '}' at position %d", i)
 			}
 		}
 	}
 
-	// AD-002 M13: an unterminated '[X' passed the old loop (inBracket stayed
-	// true with no closing check), so Set(json, "a[0", v) silently wrote the
-	// literal key "[0" while Get on the same path errored — the read/write
-	// divergence the SkipValidation path relies on this function to prevent.
+	// An unterminated '[X' must fail validation: the parser rejects it too,
+	// and letting it through would diverge reads from writes — exactly what
+	// the SkipValidation path relies on this function to prevent.
 	if inBracket {
 		return fmt.Errorf("missing closing ']' for '[' at position %d", bracketStart)
 	}
 
-	// AD-002 P1 (MJ-P2): same closure guarantee for extraction braces —
+	// Same closure guarantee for extraction braces —
 	// parseComplexSegment rejects an unterminated '{', so validation does too.
 	if inBrace {
 		return fmt.Errorf("missing closing brace for '{' at position %d", braceStart)
@@ -1431,15 +1405,11 @@ func ValidatePath(path string) error {
 		return fmt.Errorf("path too deep: %d segments (max %d)", depth, MaxPathParseDepth)
 	}
 
-	// SP-001r3 agreement gate: the scans above are a fast pre-filter, but the
-	// parser's grammar is the authority — fuzzing found three holes in one
-	// minute (stray '}', uncounted pointer depth, escaped-head + bracket +
-	// trailing-dot interaction) where this scan accepted what ParsePath
-	// rejects, and each patch invites the next drift (the AD-002 tokenizer
-	// note's exact concern). Delegating the final verdict makes the
+	// Agreement gate: the scans above are a fast pre-filter, but the parser's
+	// grammar is the authority. Delegating the final verdict makes the
 	// one-directional invariant hold by construction: ValidatePath-accepts
-	// implies ParsePath-accepts. The converse is NOT claimed (R6 wording
-	// fix): the pre-delegation scans are deliberately stricter than the
+	// implies ParsePath-accepts. The converse is NOT claimed: the
+	// pre-delegation scans are deliberately stricter than the
 	// parser — e.g. a stray ']' or '}' is rejected here while ParsePath
 	// treats it as a literal key, and validateNumericIndex enforces the
 	// maxArrayIndex overflow bound — so ValidatePath-rejects does NOT imply
@@ -1479,11 +1449,10 @@ func validateArrayIndexContent(content string, maxIndex int) error {
 	}
 
 	if hasColon {
-		// AD-002 P1 (MJ-P1): mirror parseSliceAccess's grammar — at most two
-		// colons ([start:end:step]) and a non-zero step. The validator
-		// previously accepted "[1:3:0]" and "[1:2:3:4]" that the parser then
-		// rejected, so callers surfaced parser-phase errors for paths that
-		// passed validation (validate/parse acceptance diverged).
+		// Mirror parseSliceAccess's grammar — at most two
+		// colons ([start:end:step]) and a non-zero step — so validation and
+		// parsing accept the same slice forms and callers never see
+		// parser-phase errors for paths that passed validation.
 		colonCount := strings.Count(content, ":")
 		first := strings.Index(content, ":")
 		second := -1
@@ -1601,8 +1570,7 @@ func (ps PathSegment) String() string {
 	case WildcardSegment:
 		return "[*]"
 	case AppendSegment:
-		// AD-002 P3: the only parser-producible type missing here — append
-		// markers rendered as "[unknown:7]" in debug output.
+		// Append markers render as "[+]".
 		return "[+]"
 	case ExtractSegment:
 		if ps.IsFlatExtract() {
@@ -1615,14 +1583,14 @@ func (ps PathSegment) String() string {
 }
 
 // IsArrayAccess returns true if this segment accesses an array.
-// Test-only convenience (production switches on Type directly) — AD-002 m10.
+// Currently test-only (production switches on Type directly).
 func (ps PathSegment) IsArrayAccess() bool {
 	return ps.Type == ArrayIndexSegment || ps.Type == ArraySliceSegment || ps.Type == WildcardSegment
 }
 
 // GetArrayIndex returns the array index, handling negative indices.
-// Test-only convenience (production normalizes via normalizeNegativeIndex-style
-// helpers) — AD-002 m10.
+// Currently test-only (production normalizes via normalizeNegativeIndex-style
+// helpers).
 func (ps PathSegment) GetArrayIndex(arrayLength int) (int, error) {
 	if ps.Type != ArrayIndexSegment {
 		return 0, fmt.Errorf("not an array index segment")

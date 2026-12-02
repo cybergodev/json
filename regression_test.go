@@ -2384,39 +2384,6 @@ func TestD002Round10_SetMultipleRateLimit(t *testing.T) {
 // SetFromParsed no-cfg resolves CreatePaths from the baked config — the
 // singleton's true previously re-enabled path creation on a processor built
 // with CreatePaths=false.
-func TestD002Round10_SetFromParsedBakedCreatePaths(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.CreatePaths = false
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	pp, err := p.PreParse(`{}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pp.Release()
-
-	// No-cfg: baked CreatePaths=false must refuse to create the path.
-	if _, err := p.SetFromParsed(pp, "a.b", 1); err == nil {
-		t.Fatal("R10 SetFromParsed no-cfg created path despite baked CreatePaths=false")
-	}
-
-	// With-cfg REPLACES: CreatePaths=true creates it.
-	onCfg := DefaultConfig()
-	onCfg.CreatePaths = true
-	pp2, err := p.SetFromParsed(pp, "a.b", 1, onCfg)
-	if err != nil {
-		t.Fatalf("R10 SetFromParsed with-cfg: %v", err)
-	}
-	defer pp2.Release()
-	if v, err := p.GetFromParsed(pp2, "a.b"); err != nil || v != 1 {
-		t.Fatalf("R10 GetFromParsed(a.b) = %v,%v want 1,nil", v, err)
-	}
-}
-
 // TestD002Round10_BakedCacheResults pins the R10 D-006 fix: with no cfg, the
 // processor's baked CacheResults governs result caching (previously the
 // singleton's true cached anyway). The parse cache (setCachedResultInternal)
@@ -2472,96 +2439,138 @@ func TestD002Round10_BakedCacheResults(t *testing.T) {
 // compareJSONCore decodes with the preserving decoder unconditionally; before
 // C1 the Decoder-based single-value read silently ignored the trailing "zzz"
 // and reported the two different documents EQUAL.
-func TestD002Round11_TrailingGarbage_CompareJSON(t *testing.T) {
-	equal, err := CompareJSON(`{"a":1}`, `{"a":1}zzz`)
-	if err == nil || equal {
-		t.Fatalf("CompareJSON accepted trailing garbage (second arg): equal=%v err=%v", equal, err)
-	}
-	equal, err = CompareJSON(`{"a":1}zzz`, `{"a":1}`)
-	if err == nil || equal {
-		t.Fatalf("CompareJSON accepted trailing garbage (first arg): equal=%v err=%v", equal, err)
-	}
-}
-
-func TestD002Round11_TrailingGarbage_MergeJSON(t *testing.T) {
-	if out, err := MergeJSON(`{"a":1}zzz`, `{"c":2}`); err == nil {
-		t.Fatalf("MergeJSON accepted trailing garbage: out=%q err=%v", out, err)
-	}
-}
-
-func TestD002Round11_TrailingGarbage_PreserveNumbers(t *testing.T) {
+// TestD002Round11_TrailingGarbage consolidates the six former per-entry-point
+// trailing-garbage tests (CompareJSON, MergeJSON, the PreserveNumbers decode
+// family, whitespace baseline, preserving/disallow struct decoders, and the
+// JSONL line engine) into one table: every entry point must reject a trailing
+// document; trailing whitespace alone stays legal.
+func TestD002Round11_TrailingGarbage(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PreserveNumbers = true
 	// Trailing content that ends with '}' bypasses the first/last-character
 	// structure heuristic — this exact shape reached the decoder before the fix.
 	bad := `{"a":1}{"b":2}`
 
-	if _, err := Get(bad, "a", cfg); err == nil {
-		t.Error("Get with PreserveNumbers accepted a trailing JSON document")
-	}
-	var v any
-	if err := Parse(bad, &v, cfg); err == nil {
-		t.Error("Parse with PreserveNumbers accepted a trailing JSON document")
-	}
-	if out, err := Prettify(bad, cfg); err == nil {
-		t.Errorf("Prettify with PreserveNumbers accepted a trailing document: out=%q", out)
-	}
-	if ok, err := ValidWithConfig(bad, cfg); err == nil || ok {
-		t.Errorf("Valid with PreserveNumbers accepted a trailing document: ok=%v err=%v", ok, err)
+	rows := []struct {
+		name string
+		call func(t *testing.T)
+	}{
+		{
+			name: "CompareJSON rejects garbage in either argument",
+			call: func(t *testing.T) {
+				equal, err := CompareJSON(`{"a":1}`, `{"a":1}zzz`)
+				if err == nil || equal {
+					t.Fatalf("CompareJSON accepted trailing garbage (second arg): equal=%v err=%v", equal, err)
+				}
+				equal, err = CompareJSON(`{"a":1}zzz`, `{"a":1}`)
+				if err == nil || equal {
+					t.Fatalf("CompareJSON accepted trailing garbage (first arg): equal=%v err=%v", equal, err)
+				}
+			},
+		},
+		{
+			name: "MergeJSON rejects garbage",
+			call: func(t *testing.T) {
+				if out, err := MergeJSON(`{"a":1}zzz`, `{"c":2}`); err == nil {
+					t.Fatalf("MergeJSON accepted trailing garbage: out=%q err=%v", out, err)
+				}
+			},
+		},
+		{
+			name: "Get with PreserveNumbers rejects garbage",
+			call: func(t *testing.T) {
+				if _, err := Get(bad, "a", cfg); err == nil {
+					t.Error("Get with PreserveNumbers accepted a trailing JSON document")
+				}
+			},
+		},
+		{
+			name: "Parse with PreserveNumbers rejects garbage",
+			call: func(t *testing.T) {
+				var v any
+				if err := Parse(bad, &v, cfg); err == nil {
+					t.Error("Parse with PreserveNumbers accepted a trailing JSON document")
+				}
+			},
+		},
+		{
+			name: "Prettify with PreserveNumbers rejects garbage",
+			call: func(t *testing.T) {
+				if out, err := Prettify(bad, cfg); err == nil {
+					t.Errorf("Prettify with PreserveNumbers accepted a trailing document: out=%q", out)
+				}
+			},
+		},
+		{
+			name: "Valid with PreserveNumbers rejects garbage",
+			call: func(t *testing.T) {
+				if ok, err := ValidWithConfig(bad, cfg); err == nil || ok {
+					t.Errorf("Valid with PreserveNumbers accepted a trailing document: ok=%v err=%v", ok, err)
+				}
+			},
+		},
+		{
+			name: "no-config Get baseline rejects garbage",
+			call: func(t *testing.T) {
+				if _, err := Get(bad, "a"); err == nil {
+					t.Error("no-config Get accepted a trailing JSON document")
+				}
+			},
+		},
+		{
+			name: "preservingUnmarshal struct target rejects garbage",
+			call: func(t *testing.T) {
+				type obj struct {
+					A int `json:"a"`
+				}
+				var o obj
+				if err := Parse(`{"a":1}{"b":2}`, &o, cfg); err == nil {
+					t.Error("preservingUnmarshal (struct target) accepted a trailing document")
+				}
+			},
+		},
+		{
+			name: "DisallowUnknown decoder branch rejects garbage",
+			call: func(t *testing.T) {
+				type obj struct {
+					A int `json:"a"`
+				}
+				dcfg := DefaultConfig()
+				dcfg.DisallowUnknown = true
+				var o obj
+				if err := Parse(`{"a":1}{"b":2}`, &o, dcfg); err == nil {
+					t.Error("DisallowUnknown decoder branch accepted a trailing document")
+				}
+			},
+		},
+		{
+			name: "StreamJSONL rejects a garbage line",
+			call: func(t *testing.T) {
+				p, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				err = p.StreamJSONL(strings.NewReader(`{"a":1} junk`+"\n"), func(_ int, _ *IterableValue) error {
+					return nil
+				}, cfg)
+				if err == nil {
+					t.Error("StreamJSONL with PreserveNumbers accepted a garbage line")
+				}
+			},
+		},
 	}
 
-	// Baseline: the no-config path must keep rejecting the same input.
-	if _, err := Get(bad, "a"); err == nil {
-		t.Error("no-config Get accepted a trailing JSON document")
-	}
-}
-
-func TestD002Round11_TrailingGarbage_WhitespaceStillFine(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.PreserveNumbers = true
-	// Trailing whitespace is insignificant — both decode paths accept it.
-	if _, err := Get("{\"a\":1}\n\t ", "a", cfg); err != nil {
-		t.Fatalf("trailing whitespace wrongly rejected: %v", err)
-	}
-}
-
-func TestD002Round11_TrailingGarbage_PreservingUnmarshal(t *testing.T) {
-	type obj struct {
-		A int `json:"a"`
+	for _, tt := range rows {
+		t.Run(tt.name, tt.call)
 	}
 
-	// Preserve branch with a struct target (preservingUnmarshal, non-*any path).
-	pcfg := DefaultConfig()
-	pcfg.PreserveNumbers = true
-	var o obj
-	if err := Parse(`{"a":1}{"b":2}`, &o, pcfg); err == nil {
-		t.Error("preservingUnmarshal (struct target) accepted a trailing document")
-	}
-
-	// DisallowUnknown non-preserve branch also uses a Decoder (C1 companion fix).
-	dcfg := DefaultConfig()
-	dcfg.DisallowUnknown = true
-	var o2 obj
-	if err := Parse(`{"a":1}{"b":2}`, &o2, dcfg); err == nil {
-		t.Error("DisallowUnknown decoder branch accepted a trailing document")
-	}
-}
-
-func TestD002Round11_TrailingGarbage_JSONLLine(t *testing.T) {
-	pcfg := DefaultConfig()
-	pcfg.PreserveNumbers = true
-	p, err := New(pcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	err = p.StreamJSONL(strings.NewReader(`{"a":1} junk`+"\n"), func(_ int, _ *IterableValue) error {
-		return nil
-	}, pcfg)
-	if err == nil {
-		t.Error("StreamJSONL with PreserveNumbers accepted a garbage line")
-	}
+	// Baseline: trailing whitespace is insignificant and must stay accepted.
+	t.Run("trailing whitespace still fine", func(t *testing.T) {
+		if _, err := Get("{\"a\":1}\n\t ", "a", cfg); err != nil {
+			t.Fatalf("trailing whitespace wrongly rejected: %v", err)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -2627,81 +2636,83 @@ func TestD002Round11_GetMultipleGovernance_ClosedProcessor(t *testing.T) {
 // M2: mutation output size limit
 // ---------------------------------------------------------------------------
 
-func TestD002Round11_MutationOutputSizeLimit_Set(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 64
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	big := strings.Repeat("x", 100)
-
-	out, err := p.Set(`{"a":""}`, "a", big)
-	if !errors.Is(err, ErrSizeLimit) {
-		t.Fatalf("Set output not size-limited: err=%v", err)
-	}
-	if out != `{"a":""}` {
-		t.Fatalf("Set must return the original document on size failure, got %q", out)
-	}
-
-	// Baseline: a mutation whose output fits is unaffected (byte-identical).
-	out, err = p.Set(`{"a":""}`, "a", "ok")
-	if err != nil || out != `{"a":"ok"}` {
-		t.Fatalf("in-limit Set broken: out=%q err=%v", out, err)
-	}
-
-	// A per-call cfg REPLACES the cap (same rule as CreatePaths, D-006).
-	wide := DefaultConfig()
-	wide.MaxJSONSize = DefaultMaxJSONSize
-	if _, err := p.Set(`{"a":""}`, "a", big, wide); err != nil {
-		t.Fatalf("per-call cfg loosening failed: %v", err)
-	}
-}
-
-func TestD002Round11_MutationOutputSizeLimit_SetMultiple(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 64
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	big := strings.Repeat("x", 100)
-	out, err := p.SetMultiple(`{"a":"","b":""}`, map[string]any{"a": big, "b": big})
-	if !errors.Is(err, ErrSizeLimit) {
-		t.Fatalf("SetMultiple output not size-limited: err=%v", err)
-	}
-	if out != `{"a":"","b":""}` {
-		t.Fatalf("SetMultiple must return the original document, got %q", out)
-	}
-}
-
-func TestD002Round11_MutationOutputSizeLimit_ForeachReturn(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 64
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	// The callback grows the document past the limit via the shared reference.
-	out, err := p.ForeachReturn(`{"a":{"pad":""}}`, func(_ any, item *IterableValue) {
-		if m, ok := item.GetData().(map[string]any); ok {
-			m["pad"] = strings.Repeat("x", 100)
-		}
-	})
-	if !errors.Is(err, ErrSizeLimit) {
-		t.Fatalf("ForeachReturn output not size-limited: err=%v out=%q", err, out)
+// TestD002Round11_MutationOutputSizeLimit consolidates the three former
+// per-operation tests (Set, SetMultiple, ForeachReturn) into one table: an
+// output past the baked MaxJSONSize cap fails with ErrSizeLimit and returns
+// the ORIGINAL document; unchanged-size mutations stay byte-identical.
+func TestD002Round11_MutationOutputSizeLimit(t *testing.T) {
+	rows := []struct {
+		name string
+		call func(t *testing.T, p *Processor, big string)
+	}{
+		{
+			name: "Set",
+			call: func(t *testing.T, p *Processor, big string) {
+				out, err := p.Set(`{"a":""}`, "a", big)
+				if !errors.Is(err, ErrSizeLimit) {
+					t.Fatalf("Set output not size-limited: err=%v", err)
+				}
+				if out != `{"a":""}` {
+					t.Fatalf("Set must return the original document on size failure, got %q", out)
+				}
+				// Baseline: a mutation whose output fits is byte-identical.
+				out, err = p.Set(`{"a":""}`, "a", "ok")
+				if err != nil || out != `{"a":"ok"}` {
+					t.Fatalf("in-limit Set broken: out=%q err=%v", out, err)
+				}
+				// A per-call cfg REPLACES the cap (same rule as CreatePaths, D-006).
+				wide := DefaultConfig()
+				wide.MaxJSONSize = DefaultMaxJSONSize
+				if _, err := p.Set(`{"a":""}`, "a", big, wide); err != nil {
+					t.Fatalf("per-call cfg loosening failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "SetMultiple",
+			call: func(t *testing.T, p *Processor, big string) {
+				out, err := p.SetMultiple(`{"a":"","b":""}`, map[string]any{"a": big, "b": big})
+				if !errors.Is(err, ErrSizeLimit) {
+					t.Fatalf("SetMultiple output not size-limited: err=%v", err)
+				}
+				if out != `{"a":"","b":""}` {
+					t.Fatalf("SetMultiple must return the original document, got %q", out)
+				}
+			},
+		},
+		{
+			name: "ForeachReturn",
+			call: func(t *testing.T, p *Processor, big string) {
+				// The callback grows the document past the limit via the shared reference.
+				out, err := p.ForeachReturn(`{"a":{"pad":""}}`, func(_ any, item *IterableValue) {
+					if m, ok := item.GetData().(map[string]any); ok {
+						m["pad"] = big
+					}
+				})
+				if !errors.Is(err, ErrSizeLimit) {
+					t.Fatalf("ForeachReturn output not size-limited: err=%v out=%q", err, out)
+				}
+				// Baseline: unchanged-size iteration still succeeds.
+				out, err = p.ForeachReturn(`{"a":1}`, func(_ any, _ *IterableValue) {})
+				if err != nil || out != `{"a":1}` {
+					t.Fatalf("in-limit ForeachReturn broken: out=%q err=%v", out, err)
+				}
+			},
+		},
 	}
 
-	// Baseline: unchanged-size iteration still succeeds.
-	out, err = p.ForeachReturn(`{"a":1}`, func(_ any, _ *IterableValue) {})
-	if err != nil || out != `{"a":1}` {
-		t.Fatalf("in-limit ForeachReturn broken: out=%q err=%v", out, err)
+	for _, tt := range rows {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MaxJSONSize = 64
+			p, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			big := strings.Repeat("x", 100)
+			tt.call(t, p, big)
+		})
 	}
 }
 

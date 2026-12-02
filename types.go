@@ -31,16 +31,20 @@ type Config struct {
 	// resolves to DefaultCacheTTL (5m).
 	CacheTTL time.Duration `json:"cache_ttl"`
 
-	// EnableCache turns on the result/parse caches. SECURITY NOTE (D-002):
-	// cache identity is a 64-bit FNV-1a hash of the input document — fast,
-	// but collision-constructible by an attacker who controls stored
-	// payloads. A deliberate collision can serve one document's cached
-	// result for another. For workloads where attackers control BOTH
-	// documents that hash to the same key, disable caching (or key results
-	// externally). Accidental collisions remain astronomically unlikely.
+	// EnableCache turns on the result/parse caches. SECURITY NOTE:
+	// cache identity is a 64-bit hash of the input document keyed by a
+	// per-process random seed, so collisions cannot be precomputed by an
+	// attacker. A collision would still serve one document's cached result
+	// for another; accidental collisions remain astronomically unlikely.
 	EnableCache bool `json:"enable_cache"`
 
-	CacheResults bool `json:"cache_results"` // Per-operation caching
+	// CacheResults enables the operation-result cache: results of Get,
+	// Valid, Prettify, and Compact are stored under a key of operation,
+	// document, path, and config, and reused on identical calls. Has an
+	// effect only when EnableCache is true; a per-call Config overrides the
+	// processor's value, and results containing sensitive data are never
+	// cached. DefaultConfig sets it true.
+	CacheResults bool `json:"cache_results"`
 
 	// CacheSharedResults, when true, lets cache-hit Get/GetFromParsed return the
 	// cached value directly WITHOUT a defensive deep copy. This eliminates the
@@ -57,20 +61,20 @@ type Config struct {
 	// Get the same large subtrees repeatedly. The tradeoff is explicit and
 	// opt-in; default behavior is unchanged.
 	//
-	// AD-002 P2 (disclosure): this flag is read from the PROCESSOR's baked
+	// This flag is read from the PROCESSOR's baked
 	// configuration only — a per-call Config cannot override it in either
 	// direction (the shared-vs-copy decision happens on the cache-hit path
 	// before per-call options are consulted). Configure it via New(cfg).
 	CacheSharedResults bool `json:"cache_shared_results"`
 
 	// MaxJSONSize caps the input document size (bytes). Zero (unset) resolves
-	// to DefaultMaxJSONSize during validation (D-005 Phase 3).
+	// to DefaultMaxJSONSize during validation.
 	MaxJSONSize int64 `json:"max_json_size"`
 	// MaxBatchSize caps batch operation count. Zero (unset) resolves to
-	// DefaultMaxBatchSize during validation (D-005 Phase 3).
+	// DefaultMaxBatchSize during validation.
 	MaxBatchSize int `json:"max_batch_size"`
 
-	// MaxPathDepth has NO effect on any operation (AD-002 M15): path length
+	// MaxPathDepth has NO effect on any operation: path length
 	// and depth are enforced by fixed internal limits (MaxPathLength,
 	// MaxPathParseDepth), not by this field. The field survives only to keep
 	// the serialized Config shape stable; setting it changes nothing.
@@ -80,12 +84,11 @@ type Config struct {
 	MaxPathDepth int `json:"max_path_depth"`
 
 	// MaxNestingDepthSecurity caps parse-time nesting depth. Zero (unset)
-	// resolves to DefaultMaxNestingDepth during validation (D-005 Phase 3).
+	// resolves to DefaultMaxNestingDepth during validation.
 	MaxNestingDepthSecurity int `json:"max_nesting_depth"`
 
-	// MaxSecurityValidationSize has NO effect on any operation (AD-002 M15):
-	// the rolling-window scan covers 100% of documents of any size, so the
-	// historical "sampling above this size" behavior no longer exists. The
+	// MaxSecurityValidationSize has NO effect on any operation:
+	// the rolling-window scan covers 100% of documents of any size. The
 	// field survives only to keep the serialized Config shape stable.
 	//
 	// Deprecated: dead setting — no code path consumes it. Will be removed
@@ -93,11 +96,11 @@ type Config struct {
 	MaxSecurityValidationSize int64 `json:"max_security_validation_size"`
 
 	// MaxObjectKeys caps object member count. Zero (unset) resolves to
-	// DefaultMaxObjectKeys during validation (D-005 Phase 3).
+	// DefaultMaxObjectKeys during validation.
 	MaxObjectKeys int `json:"max_object_keys"`
 
 	// MaxArrayElements caps array element count. Zero (unset) resolves to
-	// DefaultMaxArrayElements during validation (D-005 Phase 3).
+	// DefaultMaxArrayElements during validation.
 	MaxArrayElements int `json:"max_array_elements"`
 	// FullSecurityScan enables full (non-sampling) security validation for all JSON input.
 	//
@@ -133,8 +136,6 @@ type Config struct {
 	// Delete) on this processor: an operation starting less than
 	// 1/MaxOperationsPerSecond seconds after the previous one is rejected with
 	// a rate-limit error. Zero (the default) disables the cap.
-	// D-002/R8 (M3): this wires up the previously unreachable checkRateLimit —
-	// the limiter existed but no Config field could ever set it.
 	// Clamped to [0, 1000000] by Validate.
 	MaxOperationsPerSecond int `json:"max_operations_per_second"`
 
@@ -143,13 +144,13 @@ type Config struct {
 	// Deprecated: EnableValidation is not consulted by any operation —
 	// validation runs unless SkipValidation is set. Setting it has no effect
 	// (it only participates in config cache keying). Retained for v1
-	// compatibility. (D-002/R8 M2)
+	// compatibility.
 	EnableValidation bool `json:"enable_validation"`
 	// StrictMode was intended to enable stricter parsing rules.
 	//
 	// Deprecated: StrictMode is not consulted by any parser or operation —
 	// setting it has no effect (it only participates in config cache keying).
-	// Retained for v1 compatibility. (D-002/R8 M2)
+	// Retained for v1 compatibility.
 	StrictMode bool `json:"strict_mode"`
 
 	// CreatePaths lets Set/SetMultiple create missing intermediate paths
@@ -173,10 +174,10 @@ type Config struct {
 	//
 	// Deprecated: AllowComments is not consulted by any parser — setting it has
 	// no effect (it only participates in config cache keying). Retained for v1
-	// compatibility. (D-002/R8 M2)
+	// compatibility.
 	AllowComments bool `json:"allow_comments"`
 	// PreserveNumbers keeps numeric literals instead of collapsing them to
-	// float64. AD-002 (M4, disclosure): the two parse funnels realize this
+	// float64. The two parse funnels realize this
 	// differently — the Get/Set/Delete funnel (parseJSON) keeps the literal
 	// EXACTLY as the library's Number string type ("1.0", "1.50" round-trip
 	// verbatim), while Parse/ParseAny/Unmarshal and the JSONL readers convert
@@ -189,7 +190,7 @@ type Config struct {
 	//
 	// Deprecated: ValidateInput is not consulted by any operation — setting it
 	// has no effect (it only participates in config cache keying). Retained
-	// for v1 compatibility. (D-002/R8 M2)
+	// for v1 compatibility.
 	ValidateInput bool `json:"validate_input"`
 
 	// ValidateFilePath was intended to gate file-path security validation.
@@ -211,7 +212,7 @@ type Config struct {
 	// (false) preserves encoding/json semantics: duplicates are silently
 	// resolved last-wins. Applies wherever input validation runs — including
 	// per-call Configs — but note it also fires under SkipValidation, since it
-	// is an explicitly requested semantic check (GEN-001).
+	// is an explicitly requested semantic check.
 	// LIMITATION: keys are compared as raw bytes, so spellings that differ
 	// only by escape encoding (e.g. "a" vs "a") are treated as distinct.
 	DetectDuplicateKeys bool `json:"detect_duplicate_keys"`
@@ -256,8 +257,7 @@ type Config struct {
 	// FloatTruncate truncates (instead of rounds) formatted floats to
 	// FloatPrecision decimal digits. It is a MODIFIER of FloatPrecision: with
 	// FloatPrecision at its default (-1) it has no effect on any encoding
-	// path (R6 disclosure — it formerly no-op'd silently while still pushing
-	// json.Encoder off its fast path for nothing).
+	// path.
 	FloatTruncate bool `json:"float_truncate"`
 
 	// DisableEscaping minimizes string escaping (control characters are
@@ -270,7 +270,7 @@ type Config struct {
 	// EscapeSlash escapes / in string output.
 	EscapeSlash bool `json:"escape_slash"`
 	// EscapeNewlines, when false, keeps literal newline bytes inside string
-	// values instead of the short backslash-n escape. CAUTION (GEN-001 review):
+	// values instead of the short backslash-n escape. CAUTION:
 	// a raw
 	// control character makes the output NON-STANDARD JSON — RFC 8259 §7
 	// requires U+0000–U+001F to be escaped, and strict parsers will reject
@@ -284,7 +284,7 @@ type Config struct {
 	EscapeTabs bool `json:"escape_tabs"`
 	// IncludeNulls, when true (default), encodes nil slices/maps/pointers and
 	// nil interfaces as JSON null. When false, every JSON-null carrier is
-	// dropped uniformly (AD-002 M13): "no nulls" output no longer depends on
+	// dropped uniformly: "no nulls" output does not depend on
 	// which Go type held the nil.
 	IncludeNulls bool `json:"include_nulls"`
 
@@ -297,15 +297,13 @@ type Config struct {
 	// GetHealthStatus: with it false (the default), the metrics and
 	// error-rate health checks are reported as skipped (healthy) and the
 	// overall verdict is driven by the memory check alone — a processor
-	// without metrics is not "unhealthy" (R6 M4; formerly those checks
-	// reported a permanent false alarm).
+	// without metrics is not "unhealthy".
 	EnableMetrics bool `json:"enable_metrics"`
 	// EnableHealthCheck was intended to gate health checking.
 	//
 	// Deprecated: EnableHealthCheck is not consulted — GetHealthStatus/
 	// GetStats work regardless of this flag. Setting it has no effect (it only
 	// participates in config cache keying). Retained for v1 compatibility.
-	// (D-002/R8 M2)
 	EnableHealthCheck bool `json:"enable_health_check"`
 
 	// ChunkSize was intended as the chunk size for chunked large-file
@@ -314,7 +312,7 @@ type Config struct {
 	// Deprecated: ChunkSize is not read by any code path — the streaming
 	// readers use BufferSize, and no chunked file reader exists. Setting it has
 	// no effect (it only participates in config cache keying). Retained for v1
-	// compatibility. (D-002/R8 M2)
+	// compatibility.
 	ChunkSize int64 `json:"chunk_size"`
 
 	// MaxMemory is the maximum memory to use for large file processing.
@@ -329,7 +327,7 @@ type Config struct {
 	// create a NEW file; existing files keep their current permissions
 	// (matching os.WriteFile, which does not change them on overwrite).
 	// Zero falls back to 0644. Use 0600 when the data is sensitive and the
-	// file should not be group/world-readable (GEN-001). Validated to
+	// file should not be group/world-readable. Validated to
 	// permission bits only (<= 0777).
 	SaveFileMode os.FileMode `json:"save_file_mode,omitempty"`
 
@@ -339,14 +337,13 @@ type Config struct {
 	// to rolling-window mode automatically above 4KB (see FullSecurityScan);
 	// this field never governed it. Setting it has no effect (it only
 	// participates in config cache keying). Retained for v1 compatibility.
-	// (D-002/R8 M2)
 	SamplingEnabled bool `json:"sampling_enabled"`
 
 	// SampleSize was intended as the sample count for sampled security scans.
 	//
 	// Deprecated: SampleSize is not consulted by any code path (see
 	// SamplingEnabled). Setting it has no effect (it only participates in
-	// config cache keying). Retained for v1 compatibility. (D-002/R8 M2)
+	// config cache keying). Retained for v1 compatibility.
 	SampleSize int `json:"sample_size"`
 
 	// ===== JSONL (JSON Lines) Configuration =====
@@ -388,8 +385,8 @@ type Config struct {
 	// Default: MergeUnion (combine all keys/elements)
 	MergeMode MergeMode `json:"merge_mode"`
 
-	// AllowedFileDirs restricts file operations to the listed directories
-	// (GEN-001). When non-empty, every path passed to the path-based file APIs
+	// AllowedFileDirs restricts file operations to the listed directories.
+	// When non-empty, every path passed to the path-based file APIs
 	// — LoadFromFile, UnmarshalFromFile, SaveToFile, MarshalToFile, the
 	// ForeachFile* family, and StreamJSONLFile — must resolve (after symlink
 	// resolution) inside one of these directories; anything else is rejected
@@ -449,13 +446,12 @@ type Config struct {
 	// results bypass the global path-segment cache (the cache is keyed by
 	// path string and cannot distinguish parser implementations).
 	//
-	// AD-002 P1 (C3): CompilePath/GetCompiled also honor this parser (local
+	// CompilePath/GetCompiled also honor this parser (local
 	// uncached compilation). EXCEPTION: IterableValue.Get (Foreach callbacks)
 	// is processor-independent and still uses the built-in parser.
 	//
-	// D-002 (M33): previously this field was documented but never invoked —
-	// setting it changed no behavior. Configs carrying a custom parser are
-	// also excluded from the config-processor cache (see getProcessorWithConfig).
+	// Configs carrying a custom parser are also excluded from the
+	// config-processor cache (see getProcessorWithConfig).
 	CustomPathParser PathParser
 }
 
@@ -490,14 +486,13 @@ func (c *Config) AddDangerousPattern(pattern DangerousPattern) {
 
 // ParsedJSON represents a pre-parsed JSON document that can be reused for multiple operations.
 // This is a performance optimization for scenarios where the same JSON is queried multiple times.
-// OPTIMIZED: Pre-parsing avoids repeated JSON parsing overhead for repeated queries.
 type ParsedJSON struct {
 	data any
 }
 
 // Data returns the underlying parsed data.
 //
-// P-002 CONTRACT: the returned tree is shared with the processor's parse cache
+// CONTRACT: the returned tree is shared with the processor's parse cache
 // and may be read concurrently by other PreParse/GetFromParsed callers. It
 // MUST NOT be mutated — doing so poisons the cache for every reader (a data
 // race under -race, silent corruption otherwise). Copy the parts you need to
@@ -514,8 +509,8 @@ func (p *ParsedJSON) Data() any {
 // After calling Release, Data() returns nil.
 // Call this when finished with a pre-parsed JSON document so the parsed tree
 // can be garbage-collected even while the ParsedJSON itself is still referenced.
-// AD-002 P3 (contract note): Release is not synchronized against a concurrent
-// GetFromParsed on the SAME handle — the P-002 guarantee covers concurrent
+// Release is not synchronized against a concurrent
+// GetFromParsed on the SAME handle — the CONTRACT on Data covers concurrent
 // readers of the tree, not Release racing a read on the handle itself.
 // Ensure no in-flight GetFromParsed on this *ParsedJSON when Release runs.
 func (p *ParsedJSON) Release() {
@@ -699,8 +694,10 @@ func (e *InvalidUnmarshalError) Error() string {
 // SyntaxError is a description of a JSON syntax error.
 // Unmarshal will return a SyntaxError if the JSON can't be parsed.
 type SyntaxError struct {
-	msg    string // description of error
-	Offset int64  // error occurred after reading Offset bytes
+	msg string // description of error
+	// Offset is the input position: the error occurred after reading Offset
+	// bytes.
+	Offset int64
 }
 
 // Error returns the syntax-error description.
@@ -714,12 +711,20 @@ func (e *SyntaxError) Error() string {
 // UnmarshalTypeError describes a JSON value that was
 // not appropriate for a value of a specific Go type.
 type UnmarshalTypeError struct {
-	Value  string       // description of JSON value - "bool", "array", "number -5"
-	Type   reflect.Type // type of Go value it could not be assigned to
-	Offset int64        // error occurred after reading Offset bytes
-	Struct string       // name of the root type containing the field
-	Field  string       // the full path from root node to the value
-	Err    error        // may be nil
+	// Value describes the JSON value: "bool", "array", "number -5", etc.
+	Value string
+	// Type is the type of the Go value the JSON value could not be assigned
+	// to.
+	Type reflect.Type
+	// Offset is the input position: the error occurred after reading Offset
+	// bytes.
+	Offset int64
+	// Struct is the name of the root type containing the field.
+	Struct string
+	// Field is the full path from the root node to the value.
+	Field string
+	// Err is the underlying cause, which may be nil.
+	Err error
 }
 
 // Error returns a human-readable description of the type mismatch.
@@ -872,24 +877,24 @@ type Schema struct {
 
 	// MinLength is the minimum string length (for strings).
 	//
-	// CAUTION (AD-002 M14): NOT enforced when the Schema is built as a struct
+	// CAUTION: NOT enforced when the Schema is built as a struct
 	// literal — the enforcement is gated by an internal has* flag that only
 	// NewSchema sets. Use NewSchema(SchemaConfig{... MinLength: &n ...}).
 	MinLength int `json:"minLength,omitempty"`
 
 	// MaxLength is the maximum string length (for strings).
 	//
-	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
+	// CAUTION: see MinLength — literal-built schemas ignore this.
 	MaxLength int `json:"maxLength,omitempty"`
 
 	// Minimum is the minimum numeric value (for numbers/integers).
 	//
-	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
+	// CAUTION: see MinLength — literal-built schemas ignore this.
 	Minimum float64 `json:"minimum,omitempty"`
 
 	// Maximum is the maximum numeric value (for numbers/integers).
 	//
-	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
+	// CAUTION: see MinLength — literal-built schemas ignore this.
 	Maximum float64 `json:"maximum,omitempty"`
 
 	// Pattern is a regex pattern that the string must match (for strings).
@@ -900,7 +905,7 @@ type Schema struct {
 
 	// AdditionalProperties controls whether extra properties are allowed (for objects).
 	//
-	// CAUTION (GEN-001 P1): the zero value REJECTS additional properties — the
+	// CAUTION: the zero value REJECTS additional properties — the
 	// inverse of JSON Schema's default (additionalProperties defaults to true
 	// there). A hand-written schema literal like &Schema{Type: "object"}
 	// therefore rejects every property; use DefaultSchema() or NewSchema()
@@ -911,12 +916,12 @@ type Schema struct {
 
 	// MinItems is the minimum number of items (for arrays).
 	//
-	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
+	// CAUTION: see MinLength — literal-built schemas ignore this.
 	MinItems int `json:"minItems,omitempty"`
 
 	// MaxItems is the maximum number of items (for arrays).
 	//
-	// CAUTION (AD-002 M14): see MinLength — literal-built schemas ignore this.
+	// CAUTION: see MinLength — literal-built schemas ignore this.
 	MaxItems int `json:"maxItems,omitempty"`
 
 	// UniqueItems requires all array elements to be unique (for arrays).
@@ -1029,7 +1034,7 @@ type Result[T any] struct {
 func (r Result[T]) Ok() bool { return r.Error == nil && r.Exists }
 
 // Unwrap returns the value or zero value if there's an error or value doesn't exist.
-// It never panics (SEC-003): on error or missing path it returns the zero value of T.
+// It never panics: on error or missing path it returns the zero value of T.
 // To distinguish a genuine zero value from a missing/error case, inspect the Error
 // and Exists fields directly, or use UnwrapOr to supply a default.
 func (r Result[T]) Unwrap() T {
@@ -1302,10 +1307,6 @@ func ptrBool(v bool) *bool { return &v }
 //	cfg.Type = "object"
 //	cfg.Required = []string{"name", "email"}
 //	schema := json.NewSchema(cfg)
-//
-// D-005 Phase 2: NewSchema replaces NewSchemaWithConfig — every other
-// constructor in this package is New*(cfg) with no suffix, so the schema
-// constructor now follows the same convention.
 func NewSchema(cfg SchemaConfig) *Schema {
 	s := &Schema{
 		Type:        cfg.Type,
@@ -1375,10 +1376,8 @@ func NewSchema(cfg SchemaConfig) *Schema {
 
 // NewSchemaWithConfig creates a new Schema with the provided configuration.
 //
-// Deprecated: NewSchemaWithConfig is functionally identical to NewSchema — the
-// "WithConfig" suffix predates the unified Config convention and no other
-// constructor carries it. Use NewSchema(cfg). NewSchemaWithConfig will not be
-// removed within v1 (per D-005 the module stays on v1.x).
+// Deprecated: NewSchemaWithConfig is functionally identical to NewSchema; use
+// NewSchema(cfg). It will not be removed within v1.
 func NewSchemaWithConfig(cfg SchemaConfig) *Schema {
 	return NewSchema(cfg)
 }

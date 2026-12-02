@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1313,8 +1315,14 @@ func TestEncodingEdgeCases_Boundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(result, "3.") {
-			t.Errorf("expected float in result: %s", result)
+		// Truncation (not rounding) at the default precision of 6: the digits
+		// beyond the cut point must be gone without a carry into digit 6
+		// (rounding would produce ...415927, truncation ...415926).
+		if !strings.Contains(result, "3.141592") {
+			t.Errorf("FloatTruncate output must carry 6 truncated digits, got: %s", result)
+		}
+		if strings.Contains(result, "3.141593") {
+			t.Errorf("FloatTruncate rounded instead of truncating, got: %s", result)
 		}
 	})
 }
@@ -1335,15 +1343,28 @@ func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
 		}
 		defer parsed.Release()
 
-		// Read from parsed data concurrently
+		// Read from parsed data concurrently (the former version of this
+		// subtest ran a serial loop despite its name).
+		var wg sync.WaitGroup
+		errs := make(chan error, 10)
 		for i := 0; i < 10; i++ {
-			val, err := p.GetFromParsed(parsed, "x")
-			if err != nil {
-				t.Errorf("GetFromParsed failed: %v", err)
-			}
-			if val != float64(1) {
-				t.Errorf("val = %v, want 1", val)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				val, err := p.GetFromParsed(parsed, "x")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if val != float64(1) {
+					errs <- fmt.Errorf("val = %v, want 1", val)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
 		}
 	})
 
@@ -1353,8 +1374,12 @@ func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New() failed: %v", err)
 			}
-			p.Get(`{"test": "value"}`, "test")
-			p.Close()
+			if _, err := p.Get(`{"test": "value"}`, "test"); err != nil {
+				t.Fatalf("cycle %d: Get failed: %v", i, err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatalf("cycle %d: Close failed: %v", i, err)
+			}
 		}
 	})
 }
@@ -1622,9 +1647,9 @@ func TestJSONLMemLimit(t *testing.T) {
 // unexported pure helpers; everything else goes through the public API.
 // ============================================================================
 
-// TestHelpers_Gap_Conversions pins the type-arm branches of the conversion
+// TestHelpers_Conversions pins the type-arm branches of the conversion
 // helpers (helpers.go convertToUint64/convertToFloat64/convertToBool).
-func TestHelpers_Gap_Conversions(t *testing.T) {
+func TestHelpers_Conversions(t *testing.T) {
 	t.Run("convertToUint64Arms", func(t *testing.T) {
 		tests := []struct {
 			name  string
@@ -1718,10 +1743,10 @@ func TestHelpers_Gap_Conversions(t *testing.T) {
 	})
 }
 
-// TestHelpers_Gap_CopyAndNormalize pins the deep-copy and nil-container
+// TestHelpers_CopyAndNormalize pins the deep-copy and nil-container
 // normalization arms (helpers.go deepCopyValueWithDepth, deepCopySubtreeWithDepth,
 // convertLibraryNumbersWithDepth, normalizeNilContainersAtDepth).
-func TestHelpers_Gap_CopyAndNormalize(t *testing.T) {
+func TestHelpers_CopyAndNormalize(t *testing.T) {
 	t.Run("deepCopyValueArms", func(t *testing.T) {
 		// helpers.go deepCopyValueWithDepth: depth cap, scalars returned as-is.
 		if _, err := deepCopyValueWithDepth([]any{}, deepCopyMaxDepth+1); err == nil {
@@ -1838,9 +1863,9 @@ func TestHelpers_Gap_CopyAndNormalize(t *testing.T) {
 	})
 }
 
-// TestConfig_Gap_Warnings pins ValidateWithWarnings arms (config.go): nil
+// TestConfig_Warnings pins ValidateWithWarnings arms (config.go): nil
 // receiver, range clamps, and CustomEscapes sanitization.
-func TestConfig_Gap_Warnings(t *testing.T) {
+func TestConfig_Warnings(t *testing.T) {
 	t.Run("nilReceiver", func(t *testing.T) {
 		// config.go ValidateWithWarnings: nil receiver returns a synthetic warning.
 		var c *Config
@@ -1905,10 +1930,10 @@ func TestConfig_Gap_Warnings(t *testing.T) {
 	})
 }
 
-// TestPath_Gap_ConvertJSONNumber pins the number-conversion branches of
+// TestPath_ConvertJSONNumber pins the number-conversion branches of
 // numberPreservingDecoder.convertJSONNumber (path.go) — a pure function, so
 // the overflow and odd-literal arms are exercised directly.
-func TestPath_Gap_ConvertJSONNumber(t *testing.T) {
+func TestPath_ConvertJSONNumber(t *testing.T) {
 	tests := []struct {
 		name  string
 		in    string
@@ -1995,10 +2020,10 @@ func TestPath_Gap_ConvertJSONNumber(t *testing.T) {
 	})
 }
 
-// TestProcessor_Gap_GovernanceAndLogging pins the processor governance,
+// TestProcessor_GovernanceAndLogging pins the processor governance,
 // logging, and stats internals (processor.go, processor_lifecycle.go,
 // processor_stats.go) that only fire under specific option combinations.
-func TestProcessor_Gap_GovernanceAndLogging(t *testing.T) {
+func TestProcessor_GovernanceAndLogging(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("newInvalidConfig", func(t *testing.T) {
@@ -2349,10 +2374,10 @@ func TestProcessor_Gap_GovernanceAndLogging(t *testing.T) {
 	})
 }
 
-// TestSchema_Gap pins the schema validation arms (encoding_schema.go):
+// TestSchema pins the schema validation arms (encoding_schema.go):
 // integer/boolean/null type checks, numeric bounds via Number forms, and the
 // email-format validation branches.
-func TestSchema_Gap(t *testing.T) {
+func TestSchema(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2445,10 +2470,10 @@ func TestSchema_Gap(t *testing.T) {
 	})
 }
 
-// TestFormat_Gap pins Prettify/Compact/Indent branches (encoding_format.go):
+// TestFormat pins Prettify/Compact/Indent branches (encoding_format.go):
 // empty-container inlining, cache-type-mismatch eviction, invalid-input
 // rejection, and the Indent validation arms.
-func TestFormat_Gap(t *testing.T) {
+func TestFormat(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2522,10 +2547,10 @@ func TestFormat_Gap(t *testing.T) {
 	})
 }
 
-// TestSecurity_Gap pins the security scanner arms (security.go): sampling
+// TestSecurity pins the security scanner arms (security.go): sampling
 // density checks across string regions, the rolling-window scan on large
 // documents, sensitive-data recursion, and the structure-limit gates.
-func TestSecurity_Gap(t *testing.T) {
+func TestSecurity(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2613,9 +2638,9 @@ func TestSecurity_Gap(t *testing.T) {
 	})
 }
 
-// TestAPI_Gap_PackageLevel pins the package-level delegation arms (api.go)
+// TestAPI_PackageLevel pins the package-level delegation arms (api.go)
 // that the processor-level tables skip.
-func TestAPI_Gap_PackageLevel(t *testing.T) {
+func TestAPI_PackageLevel(t *testing.T) {
 	doc := `{"a":1}`
 
 	t.Run("statsAndHealth", func(t *testing.T) {

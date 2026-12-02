@@ -70,10 +70,10 @@ func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool
 	if memoryUsed > 0 {
 		atomic.AddInt64(&mc.totalMemoryAllocated, memoryUsed)
 		newUsage := atomic.AddInt64(&mc.cumulativeMemoryUsage, memoryUsed)
-		// AD-002 P3: peak previously tracked the monotone CUMULATIVE counter,
-		// whose maximum equals its current value — "Peak" carried no
-		// independent signal and always equaled CurrentMemoryUsage. Track the
-		// per-operation memoryUsed high-water mark instead.
+		// Peak tracks the per-operation memoryUsed high-water mark, NOT the
+		// monotone CUMULATIVE counter — a cumulative maximum always equals
+		// its current value, so "Peak" would carry no independent signal and
+		// would always equal CurrentMemoryUsage.
 		updateMax(&mc.peakMemoryUsage, memoryUsed)
 		_ = newUsage
 	}
@@ -201,8 +201,8 @@ func (mc *MetricsCollector) Reset() {
 	atomic.StoreInt64(&mc.cumulativeMemoryUsage, 0)
 	// activeConcurrentOps is deliberately NOT reset: it tracks LIVE in-flight
 	// operations, not a cumulative total. Resetting it to 0 while operations
-	// are still running made every subsequent EndConcurrentOperation push the
-	// counter negative (AD-002 minor).
+	// are still running would push the counter negative on every subsequent
+	// EndConcurrentOperation.
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
 	// Replace errorsByType and startTime atomically. GetMetrics() reads both
 	// under errorsMu.RLock(), so the writes must occur under the matching Lock
@@ -215,8 +215,7 @@ func (mc *MetricsCollector) Reset() {
 
 // GetSummary returns a formatted summary of metrics
 //
-// NOTE (D-002/R8 M5): no production caller — the root package renders its own
-// Stats; retained for tests/future use.
+// Currently test-only: the root package renders its own Stats.
 func (mc *MetricsCollector) GetSummary() string {
 	metrics := mc.GetMetrics()
 
@@ -308,9 +307,9 @@ func updateMin(target *int64, value int64) {
 	for {
 		current := atomic.LoadInt64(target)
 		// Update when the sentinel (-1, "not yet recorded") is present OR when
-		// value is a new minimum. The previous condition short-circuited on
-		// `current < 0` and returned WITHOUT updating, so the sentinel was
-		// never replaced and MinProcessingTime was reported as 0 forever.
+		// value is a new minimum. Short-circuiting on `current < 0` without
+		// updating would leave the sentinel in place and report
+		// MinProcessingTime as 0 forever.
 		if current >= 0 && value >= current {
 			return
 		}

@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"testing"
 )
@@ -280,6 +281,33 @@ func TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled(t *testing.T) {
 	for i, b := range backing[:cap(backing)] {
 		if b != 0 {
 			t.Fatalf("caller backing array written at offset %d (byte %q) — empty alias was pooled", i, b)
+		}
+	}
+}
+
+// TestHTMLEscapeBytesTo pins the buffer-writing HTML escaper to byte parity
+// with encoding/json.HTMLEscape for the mandatory escapes plus the U+2028 and
+// U+2029 line separators.
+func TestHTMLEscapeBytesTo(t *testing.T) {
+	inputs := []string{
+		``,
+		`plain`,
+		`<div>`,
+		`a&b`,
+		`"<script>&</script>"`,
+		"a\u2028b", // U+2028 line separator
+		"a\u2029b", // U+2029 paragraph separator
+		"mixed <b>&amp;</b>  ",
+	}
+	for _, in := range inputs {
+		var want bytes.Buffer
+		json.HTMLEscape(&want, []byte(in))
+
+		var got bytes.Buffer
+		HTMLEscapeBytesTo(&got, []byte(in))
+
+		if got.String() != want.String() {
+			t.Errorf("HTMLEscapeBytesTo(%q) = %q, want %q (stdlib parity)", in, got.String(), want.String())
 		}
 	}
 }

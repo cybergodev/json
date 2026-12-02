@@ -18,7 +18,7 @@ const (
 	// maxArrayIndex bounds array indices AND slice steps parsed from paths —
 	// it is the memory-amplification budget for a single path segment. A
 	// near-MaxInt slice step overflows the consumers' `i += step` loops into
-	// negative indices (AD-002 C4), so steps are clamped to this value at
+	// negative indices, so steps are clamped to this value at
 	// parse time; |step| >= segment width is semantically identical to the
 	// clamped value everywhere.
 	maxArrayIndex = 1000000
@@ -32,8 +32,6 @@ const (
 	MinPoolBufferSize = 256   // Minimum capacity to pool (smaller buffers not worth pooling)
 	MaxPoolBufferSize = 32768 // Upper bound on pooled byte-slice capacity. The
 	// encoder and HTML-escape pools retain only up to MaxPoolBufferSize/4
-	// (8KB) — escaping/encoding outputs of the full 32KB are discarded. (R6:
-	// a former note here pointed at a "string-builder pool with a 16KB
-	// cutoff" that does not exist — no such pool survives in this package.)
+	// (8KB) — escaping/encoding outputs of the full 32KB are discarded.
 	// Tune the per-pool divisors where the pools are defined, not here.
 )

@@ -38,9 +38,7 @@ func (m MergeMode) String() string {
 }
 
 // DeepMerge recursively merges two JSON values using union merge strategy
-// (default). NOTE: no production caller — retained for tests and future use
-// (an internal/ package has no external compatibility surface; R6 corrected
-// the former "backward compatibility" rationale, which was meaningless here).
+// (default). Currently test-only.
 // Delegates to DeepMergeWithMode.
 func DeepMerge(base, override any) any {
 	return DeepMergeWithMode(base, override, MergeUnion)
@@ -169,10 +167,9 @@ func mergeObjectsIntersection(baseMap, overrideMap map[string]any, mode MergeMod
 	minLen := min(len(baseMap), len(overrideMap))
 	result := make(map[string]any, minLen)
 
-	// Only include keys that exist in both. AD-002 (M7): the old `merged != nil`
-	// filter dropped legitimate JSON nulls — in intersection mode
-	// deepMergeWithMode returns the override verbatim for leaf pairs, so
-	// {"a":null} ∩ {"a":null} produced {} instead of {"a":null}. The nil
+	// Only include keys that exist in both. In intersection mode
+	// deepMergeWithMode returns the override verbatim for leaf pairs, so JSON
+	// nulls are included: {"a":null} ∩ {"a":null} yields {"a":null}. The nil
 	// exclusion sentinel belongs to MergeDifference (which signals exclusion by
 	// returning nil); intersection includes by key existence, so whatever
 	// deepMergeWithMode returns is stored as-is.
@@ -200,12 +197,12 @@ func mergeObjectsDifference(baseMap, overrideMap map[string]any, mode MergeMode,
 			overrideNested, overrideIsNested := overrideValue.(map[string]any)
 
 			if baseIsNested && overrideIsNested {
-				// AD-002 M5: dispatch through mergeObjects — the previous
-				// direct self-recursion skipped the visited-set cycle guard,
-				// so a self-referential map under MergeDifference overflowed
-				// the stack (union/intersection nested merges all route
-				// through mergeObjects and were protected). Same computation,
-				// plus the cycle guard every other mode has.
+				// Dispatch through mergeObjects, not direct self-recursion, so
+				// nested merges get the visited-set cycle guard: a
+				// self-referential map under MergeDifference would otherwise
+				// overflow the stack. Union/intersection nested merges route
+				// through mergeObjects too — same computation, plus the cycle
+				// guard every other mode has.
 				diff := mergeObjects(baseNested, overrideNested, mode, depth+1, visited)
 				// Only include if difference is not empty
 				if len(diff) > 0 {
@@ -241,8 +238,8 @@ func slicePtr(s []any) uintptr {
 
 // mergeArrays handles array merging based on mode
 func mergeArrays(baseArray, overrideArray []any, mode MergeMode, visited map[uintptr]bool) []any {
-	// R6回查 (disclosure): this array-side cycle bookkeeping is currently
-	// DEAD defense — mergeArrays* are flat (deepMergeWithMode recurses only
+	// This array-side cycle bookkeeping is currently DEAD defense —
+	// mergeArrays* are flat (deepMergeWithMode recurses only
 	// through mergeObjects), so no array is ever re-entered while its entry
 	// is live. It stays as forward-looking protection: if array merging ever
 	// becomes element-recursive, the map-side cycle detection alone will not
@@ -286,12 +283,11 @@ type arrayMergeContext struct {
 
 // prepareArrayMergeContext creates a shared context for array merge operations
 //
-// SP-001r2 note: a shared-merge-encoder variant (one encoder per merge,
-// prefix-in-buffer keys) was measured against this shape and REVERTED —
-// the eliminable per-element overhead (pool round trip + one string concat,
-// ~30-50ns) is noise next to the semantically-required per-element encode,
-// and the variant measured +3 allocs/op from pool dynamics. Data in
-// changes.log 2026-12-01 Group C.
+// A shared-merge-encoder variant (one encoder per merge, prefix-in-buffer
+// keys) is deliberately not used: the eliminable per-element overhead (pool
+// round trip + one string concat, ~30-50ns) is noise next to the
+// semantically-required per-element encode, and a shared encoder measured
+// +3 allocs/op from pool dynamics.
 func prepareArrayMergeContext(baseArray, overrideArray []any) *arrayMergeContext {
 	overrideSet := make(map[string]bool, len(overrideArray))
 	for _, item := range overrideArray {
@@ -391,11 +387,11 @@ func ArrayItemKey(item any) string {
 		if err := encoder.EncodeMap(v); err == nil {
 			return "o:" + string(encoder.Bytes())
 		}
-		// AD-002 P3: pointer-identity fallback — the former constant "o:map"
-		// made two DISTINCT unencodable maps dedupe to one element (silent
-		// loss in mergeArraysUnion). %p keeps distinct values distinct for
-		// the life of one merge; reachable only via DeepMerge's `any` inputs
-		// (func/chan fields), never via pure encoding/json output.
+		// Pointer-identity fallback: %p keeps distinct values distinct for
+		// the life of one merge — two DISTINCT unencodable maps must not
+		// dedupe to one element (silent loss in mergeArraysUnion). Reachable
+		// only via DeepMerge's `any` inputs (func/chan fields), never via
+		// pure encoding/json output.
 		return fmt.Sprintf("o:%p", v)
 	case []any:
 		encoder := GetEncoder()
@@ -421,14 +417,14 @@ func FormatNumberForDedup(f float64) string {
 
 // IsArrayPath checks if a path contains array access
 //
-// NOTE (D-002/R8 M5): no production caller; retained for tests/future use.
+// Currently test-only.
 func IsArrayPath(path string) bool {
 	return strings.Contains(path, "[") && strings.Contains(path, "]")
 }
 
 // IndexIgnoreCase finds a pattern in s case-insensitively without allocation
 // This is a shared utility function used by multiple packages for security pattern matching
-// PERFORMANCE: Optimized with reduced branching and batch processing
+// PERFORMANCE: Reduced branching and batch processing
 func IndexIgnoreCase(s, pattern string) int {
 	plen := len(pattern)
 	if plen == 0 {
@@ -490,9 +486,9 @@ func matchPatternIgnoreCaseFast(s, pattern string) bool {
 		}
 		// Handle remaining bytes. Fold BOTH sides: the pattern is caller-
 		// supplied (Config.AdditionalDangerousPatterns, global registry) and
-		// may contain uppercase letters — folding only the subject made every
-		// uppercase pattern byte unmatchable, so such patterns were silently
-		// never detected.
+		// may contain uppercase letters — folding only the subject would
+		// leave every uppercase pattern byte unmatchable, silently skipping
+		// such patterns.
 		for i := (n / 8) * 8; i < n; i++ {
 			if FoldLowerASCII(s[i]) != FoldLowerASCII(pattern[i]) {
 				return false
@@ -540,11 +536,10 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 
 // CleanupNullValues recursively removes null values and empty containers from JSON data.
 // When compactArrays is true, null elements are also removed from arrays.
-// AD-002 (m11, disclosure): empty STRING values are removed too — the
-// IsNilOrEmpty filter treats "" as empty. User-visible via
-// Processor.Delete's CleanupNulls option.
+// Empty STRING values are removed too — the IsNilOrEmpty filter treats ""
+// as empty. User-visible via Processor.Delete's CleanupNulls option.
 //
-// SP-001r2 CONTRACT (copy-on-write): subtrees with nothing to clean are
+// CONTRACT (copy-on-write): subtrees with nothing to clean are
 // returned as-is, so the result MAY ALIAS input subtrees (and, for a fully
 // clean input, the input itself). Callers must not mutate the result in
 // place. The only production caller (Processor.Delete) freshly parses the
@@ -605,13 +600,13 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 		var result []any
 		for i, item := range v {
 			cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
-			// R6 (M5): !childChanged alone is the skip condition — the callee
+			// !childChanged alone is the skip condition — the callee
 			// returns the input unchanged by construction when it reports no
-			// change. The former `item != nil &&` conjunct made every KEPT
-			// null slot diverge (non-compact mode keeps nulls by design, and
-			// cleanupNullValuesCOW(nil) reports (nil, false)), forcing a full
-			// copy of this array and every ancestor for "array containing a
-			// null" — the exact shape the COW contract promises to alias.
+			// change. Non-compact mode keeps nulls by design, and
+			// cleanupNullValuesCOW(nil) reports (nil, false), so kept null
+			// slots do not force a copy of this array or its ancestors — the
+			// COW contract's aliasing promise holds for "array containing a
+			// null".
 			if !childChanged {
 				continue // slot keeps the original (identical to cleaned)
 			}
@@ -667,9 +662,8 @@ func cleanupArrayCompactCOW(arr []any, compactArrays bool) ([]any, bool) {
 // This is needed because standard json.Marshal encodes json.Number as strings
 // PERFORMANCE: Pre-allocates result containers with capacity hints
 //
-// NOTE (D-002/R8 M5): no production caller — the root package uses its own
-// convertLibraryNumbers (helpers.go, distinct depth limit); retained for
-// tests/future use.
+// Currently test-only: the root package uses its own convertLibraryNumbers
+// (helpers.go, distinct depth limit).
 func ConvertNumbersToFloat(data any) any {
 	return convertNumbersToFloatDepth(data, 0)
 }

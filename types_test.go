@@ -41,21 +41,23 @@ func BenchmarkConvertToInt64(b *testing.B) {
 	}
 }
 
-func BenchmarkPathSegmentPool(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		seg := internal.GetPathSegmentSlice(8)
-		internal.PutPathSegmentSlice(seg)
-	}
-}
-
 func BenchmarkPathSegmentSlicePool(b *testing.B) {
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		seg := internal.GetPathSegmentSlice(8)
-		*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
-		internal.PutPathSegmentSlice(seg)
-	}
+	b.Run("reuse-empty", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			seg := internal.GetPathSegmentSlice(8)
+			internal.PutPathSegmentSlice(seg)
+		}
+	})
+
+	b.Run("reuse-with-append", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			seg := internal.GetPathSegmentSlice(8)
+			*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
+			internal.PutPathSegmentSlice(seg)
+		}
+	})
 }
 
 func BenchmarkUnifiedTypeConversion(b *testing.B) {
@@ -1048,7 +1050,7 @@ func TestInvalidUnmarshalError(t *testing.T) {
 	}
 }
 
-// TestIteratorAdvancedFeatures tests advanced iterator functionality
+// TestMarshalerError pins the MarshalerError message and Unwrap chain.
 func TestMarshalerError(t *testing.T) {
 	type TestType struct{}
 	testType := reflect.TypeOf(TestType{})
@@ -1204,11 +1206,21 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 		})
 
 		t.Run("Cacheoperations", func(t *testing.T) {
-			_, _ = processor.Get(testData, "user.name")
+			got, err := processor.Get(testData, "user.name")
+			if err != nil || got != "John" {
+				t.Errorf("Get = (%v, %v), want (John, nil)", got, err)
+			}
 			processor.ClearCache()
+			// After clearing, the value must still resolve from a fresh parse.
+			got, err = processor.Get(testData, "user.name")
+			if err != nil || got != "John" {
+				t.Errorf("Get after ClearCache = (%v, %v), want (John, nil)", got, err)
+			}
 
 			samplePaths := []string{"user.name", "active"}
-			_, _ = processor.WarmupCache(testData, samplePaths)
+			if _, err := processor.WarmupCache(testData, samplePaths); err != nil {
+				t.Errorf("WarmupCache error: %v", err)
+			}
 		})
 
 		t.Run("Lifecycle", func(t *testing.T) {
@@ -1542,12 +1554,19 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 			testData := `{"value": "test"}`
 
-			proc.Get(testData, "value")
+			first, err := proc.Get(testData, "value")
+			if err != nil || first != "test" {
+				t.Fatalf("Get before TTL expiry = (%v, %v), want (test, nil)", first, err)
+			}
 
 			time.Sleep(150 * time.Millisecond)
 
-			_, err := proc.Get(testData, "value")
-			helper.AssertNoError(err)
+			// The expired entry must be re-parsed, not served stale: the value
+			// still resolves and stays correct after the TTL window.
+			second, err := proc.Get(testData, "value")
+			if err != nil || second != "test" {
+				t.Errorf("Get after TTL expiry = (%v, %v), want (test, nil)", second, err)
+			}
 		})
 	})
 
@@ -2386,6 +2405,9 @@ func TestSafeError(t *testing.T) {
 		want  string
 	}{
 		{"nil returns empty", nil, ""},
+		// Rows folded in from security_test.go TestPanicProtectionSafeErrorNilErr.
+		{"JsonsError with nil Err falls back to Message", &JsonsError{Op: "test", Message: "something went wrong"}, "something went wrong"},
+		{"JsonsError with nil Err and empty Message is not empty", &JsonsError{Op: "test"}, "!empty"},
 		{"JsonsError returns sentinel message", &JsonsError{Op: "get", Path: "users.admin.password", Message: "not found", Err: ErrPathNotFound}, "path not found"},
 		{"plain error returns full message", errors.New("something went wrong"), "something went wrong"},
 		{"security error strips context", newSecurityError("parse", "dangerous input"), "security violation detected"},
@@ -2394,6 +2416,12 @@ func TestSafeError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := SafeError(tt.input)
+			if tt.want == "!empty" {
+				if got == "" {
+					t.Errorf("SafeError() = %q, want non-empty", got)
+				}
+				return
+			}
 			if got != tt.want {
 				t.Errorf("SafeError() = %q, want %q", got, tt.want)
 			}

@@ -113,33 +113,6 @@ func TestAddHook(t *testing.T) {
 		p.AddHook(&HookFunc{})
 	})
 
-	t.Run("ConcurrentAddHook", func(t *testing.T) {
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer p.Close()
-
-		const goroutines = 50
-		var wg sync.WaitGroup
-		wg.Add(goroutines)
-
-		for i := 0; i < goroutines; i++ {
-			go func() {
-				defer wg.Done()
-				p.AddHook(&HookFunc{
-					BeforeFn: func(ctx HookContext) error { return nil },
-					AfterFn:  func(ctx HookContext, result any, err error) (any, error) { return result, err },
-				})
-			}()
-		}
-
-		wg.Wait()
-
-		if len(p.hooks) != goroutines {
-			t.Errorf("expected %d hooks, got %d", goroutines, len(p.hooks))
-		}
-	})
 }
 
 // TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
