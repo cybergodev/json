@@ -1,7 +1,6 @@
 package json
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 
@@ -11,12 +10,10 @@ import (
 // iterableValuePool pools IterableValue objects to reduce allocations
 // PERFORMANCE: Significant reduction in allocations during nested iteration
 //
-// Single-putter invariant: exactly one goroutine — the iteration
-// loop that took a value from the pool — ever Puts it back, and only after
-// its callback returned. The public Release() merely clears the data
-// reference and never touches the pool. Values handed
-// to a callback must not be retained past the callback — pooling APIs
-// recycle them immediately after it returns.
+// Single-putter invariant: exactly one goroutine — the iteration loop that took a value
+// from the pool — ever Puts it back, and only after its callback returned. The public Release()
+// merely clears the data reference and never touches the pool. Values handed to a callback must
+// not be retained past the callback — pooling APIs recycle them immediately after it returns.
 var iterableValuePool = sync.Pool{
 	New: func() any {
 		return &IterableValue{}
@@ -33,9 +30,9 @@ func getIterableValue(data any) *IterableValue {
 	return iv
 }
 
-// putIterableValue returns an IterableValue to the pool. The released guard
-// makes it idempotent — a structural double-put at a call site inserts the
-// pointer only once. Only the owning iteration loop calls this.
+// putIterableValue returns an IterableValue to the pool. The released guard makes it idempotent —
+// a structural double-put at a call site inserts the pointer only once. Only the owning iteration
+// loop calls this.
 func putIterableValue(iv *IterableValue) {
 	if iv.released {
 		return
@@ -105,28 +102,37 @@ func (iv *IterableValue) Break() error {
 
 // Get returns a value by path (supports dot notation and array indices)
 func (iv *IterableValue) Get(path string) any {
+	val, _ := iv.lookup(path)
+	return val
+}
+
+// lookup resolves path to (value, found). found distinguishes "path exists with JSON null"
+// from "path does not exist" — Get collapses both to nil, so consumers that need the
+// distinction (resolveValue/Exists/IsNull) must use lookup. Resolution order and semantics
+// are identical to Get's historical behavior; only the found signal is new.
+func (iv *IterableValue) lookup(path string) (any, bool) {
 	if path == "" || path == "." {
-		return iv.data
+		return iv.data, true
 	}
 
 	// Use enhanced path navigation for complex paths
 	if isComplexPathIterator(path) {
-		// Complex-path results are, like the simple-path results below, live
-		// references into the wrapped data (CompiledPath.Get navigates the
-		// tree without copying) — mutating a returned map/slice writes
-		// through to the source. This always uses the BUILT-IN parser —
-		// IterableValue is processor-independent, so
-		// Config.CustomPathParser does not apply here (the
-		// Config.CustomPathParser godoc discloses this exception).
+		// Complex-path results are, like the simple-path results below, live references
+		// into the wrapped data (CompiledPath.Get navigates the tree without copying) — mutating
+		// a returned map/slice writes through to the source. This always uses the BUILT-IN parser
+		// — IterableValue is processor-independent, so Config.CustomPathParser does not apply
+		// here (the Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		result, err := cp.Get(iv.data)
 		if err != nil {
-			return nil
+			return nil, false
 		}
-		return result
+		// Found — including a JSON null leaf: cp.Get returns (nil, nil) for an existing null,
+		// and reporting found=false here would make Exists lie about dotted null leaves.
+		return result, true
 	}
 
 	// Fast path for simple paths - avoid strings.Split allocation
@@ -136,16 +142,15 @@ func (iv *IterableValue) Get(path string) any {
 		if i == len(path) || path[i] == '.' {
 			if i > start {
 				part := path[start:i]
-				// A bare numeric dot part is array-index grammar in
-				// the canonical parser ("items.0.id" == "items[0].id"), so a
-				// map-only descent would silently miss array elements that
-				// Get resolves. Index arrays on numeric parts; numeric
-				// parts on MAPS keep key semantics (the recursive engine's
-				// documented {"0":"x"} behavior).
+				// A bare numeric dot part is array-index grammar in the canonical parser
+				// ("items.0.id" == "items[0].id"), so a map-only descent would silently miss
+				// array elements that Get resolves. Index arrays on numeric parts; numeric parts
+				// on MAPS keep key semantics (the recursive engine's documented {"0":"x"}
+				// behavior).
 				if arr, ok := current.([]any); ok {
 					idx, isIdx := internal.ParseArrayIndex(part)
 					if !isIdx || idx < 0 || idx >= len(arr) {
-						return nil
+						return nil, false
 					}
 					current = arr[idx]
 					start = i + 1
@@ -153,17 +158,19 @@ func (iv *IterableValue) Get(path string) any {
 				}
 				obj, ok := current.(map[string]any)
 				if !ok {
-					return nil
+					return nil, false
 				}
-				current, ok = obj[part]
-				if !ok {
-					return nil
+				val, exists := obj[part]
+				if !exists {
+					return nil, false
 				}
+				current = val
 			}
 			start = i + 1
 		}
 	}
-	return current
+	// A found null leaf arrives here as (nil, true) — the distinction resolveValue needs.
+	return current, true
 }
 
 // getSimpleValue retrieves a raw value from the underlying data by simple key lookup.
@@ -178,22 +185,22 @@ func (iv *IterableValue) getSimpleValue(key string) (any, bool) {
 }
 
 // resolveValue retrieves a value by key or path, handling both simple and complex paths.
-// For complex paths, delegates to iv.Get(). For simple paths, does a direct map lookup.
+// For complex paths, delegates to iv.lookup() — NOT Get, whose nil return cannot
+// distinguish "missing" from "existing JSON null" (a dotted null leaf must report
+// found=true). For simple paths, does a direct map lookup.
 func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	switch getPathType(key) {
 	case pathTypeComplex:
-		val := iv.Get(key)
-		return val, val != nil
+		return iv.lookup(key)
 	case pathTypeSimple:
 		return iv.getSimpleValue(key)
 	}
 	return nil, false
 }
 
-// getTypedValue resolves a value and applies a type conversion function.
-// Returns the converted value on success, or the provided zero value on
-// failure. The zero-value special case of
-// getTypedValueWithDefault — one implementation, two names.
+// getTypedValue resolves a value and applies a type conversion function. Returns the converted
+// value on success, or the provided zero value on failure. The zero-value special case
+// of getTypedValueWithDefault — one implementation, two names.
 func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
 	return getTypedValueWithDefault(iv, key, convert, zero)
 }
@@ -264,10 +271,11 @@ func (iv *IterableValue) GetWithDefault(key string, defaultValue any) any {
 }
 
 // GetStringWithDefault returns a string value by key or path with a default fallback.
+// Conversion is lenient, matching GetString: non-string values (numbers, bools) convert
+// to their string form; the default only applies to missing/null/unconvertible values.
 func (iv *IterableValue) GetStringWithDefault(key string, defaultValue string) string {
 	return getTypedValueWithDefault(iv, key, func(v any) (string, bool) {
-		str, ok := v.(string)
-		return str, ok
+		return convertToString(v), true
 	}, defaultValue)
 }
 
@@ -334,14 +342,16 @@ func (iv *IterableValue) IsEmpty(key string) bool {
 	return isEmptyOrZero(val)
 }
 
-// ForeachNested iterates over nested JSON structures with a path
+// ForeachNested iterates over nested JSON structures with a path. Resolution uses the
+// same full path grammar as Get (dot keys, numeric dot parts, bracket indices) via
+// lookup; an unresolvable path is a silent zero-invocation return (void semantics).
 func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *IterableValue)) {
 	var data = iv.data
 
 	if path != "" && path != "." {
-		var err error
-		data, err = navigateToPathSimple(iv.data, path)
-		if err != nil {
+		var found bool
+		data, found = iv.lookup(path)
+		if !found {
 			return
 		}
 	}
@@ -352,56 +362,28 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 // Release drops the value's data reference immediately, letting large parsed
 // payloads be garbage-collected before the iteration finishes.
 //
-// WHEN this matters: iterator.go's Foreach family pools every value as soon
-// as its callback returns, and the chunked JSONL APIs (StreamJSONLChunked,
-// ForeachFileChunked) pool after each BATCH callback — under those APIs the
-// values handed to callbacks are recycled and must not be retained past the
-// callback. The serial JSONL APIs (StreamJSONL and friends) do NOT pool:
-// their values are caller-owned and safe to retain.
+// WHEN this matters: iterator.go's Foreach family pools every value as soon as its callback
+// returns, and the chunked JSONL APIs (StreamJSONLChunked, ForeachFileChunked) pool
+// after each BATCH callback — under those APIs the values handed to callbacks are recycled
+// and must not be retained past the callback. The serial JSONL APIs (StreamJSONL and friends) do
+// NOT pool: their values are caller-owned and safe to retain.
 //
-// Release is mark-only — it does NOT return the object to the
-// pool. Under concurrent iteration a callback's Put could race another
-// goroutine's Get (resetting the pool guard), turning the owning loop's own
-// later put into a second Put of an object in active use. Instead the owning
-// loop alone recycles the value after the callback returns, with the data
-// already cleared. On the non-pooling serial APIs Release is safe too: it
-// simply clears the caller-owned value's data.
+// Release is mark-only — it does NOT return the object to the pool. Under concurrent iteration
+// a callback's Put could race another goroutine's Get (resetting the pool guard), turning
+// the owning loop's own later put into a second Put of an object in active use. Instead
+// the owning loop alone recycles the value after the callback returns, with the data already
+// cleared. On the non-pooling serial APIs Release is safe too: it simply clears
+// the caller-owned value's data.
 func (iv *IterableValue) Release() {
 	iv.data = nil
 }
 
-// navigateToPathSimple provides simple path navigation for IterableValue
-func navigateToPathSimple(data any, path string) (any, error) {
-	current := data
-	parts := strings.Split(path, ".")
-
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-
-		switch v := current.(type) {
-		case map[string]any:
-			var ok bool
-			current, ok = v[part]
-			if !ok {
-				return nil, newPathError(part, fmt.Sprintf("key not found: %s", part), ErrPathNotFound)
-			}
-		default:
-			return nil, newPathError(part, fmt.Sprintf("cannot access property '%s' on type %T", part, current), ErrTypeMismatch)
-		}
-	}
-
-	return current, nil
-}
-
-// isComplexPathIterator checks if the path contains array indices or other
-// complex syntax. This classifier recognizes only
-// '[' / ']' — NARROWER than internal.IsComplexPath (which also counts '{',
-// '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
-// like "{flat:field}" or "users[*]" is NOT treated as complex here and
-// degrades to a literal-key lookup; the full path language lives on
-// Processor.Get. Keep the two classifiers' scopes in mind when adding syntax.
+// isComplexPathIterator checks if the path contains array indices or other complex syntax.
+// This classifier recognizes only '[' / ']' — NARROWER than internal.IsComplexPath (which also
+// counts '{', '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
+// like "{flat:field}" or "users[*]" is NOT treated as complex here and degrades to a literal-key
+// lookup; the full path language lives on Processor.Get. Keep the two classifiers' scopes in mind
+// when adding syntax.
 func isComplexPathIterator(path string) bool {
 	return strings.ContainsAny(path, "[]")
 }

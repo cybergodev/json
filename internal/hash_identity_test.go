@@ -1,7 +1,7 @@
 package internal
 
-// SP-001 身份哈希基准与性质测试：HashStringIdentity（runtime memhash）对比
-// FNV-1a 逐块乘法链——缓存键全文档扫描的 CPU 主热点（pprof ~30%）。
+// SP-001 身份哈希基准与性质测试：HashStringIdentity（runtime memhash）
+// 对比 FNV-1a 逐块乘法链——缓存键全文档扫描的 CPU 主热点（pprof ~30%）。
 
 import (
 	"strings"

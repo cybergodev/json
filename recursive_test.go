@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// helperRP creates a Processor and its recursiveProcessor, returning both.
-// The caller must defer processor.Close().
+// helperRP creates a Processor and its recursiveProcessor, returning both. The caller
+// must defer processor.Close().
 func helperRP(t *testing.T) (*Processor, *recursiveProcessor) {
 	t.Helper()
 	processor, err := New()
@@ -245,8 +245,8 @@ func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
 			},
 		},
 		{
-			// GEN-001: root Set replaces the document; the new root arrives as
-			// the operation result (the in-place data cannot express it).
+			// GEN-001: root Set replaces the document; the new root arrives as the operation
+			// result (the in-place data cannot express it).
 			name:  "set root replaces document",
 			data:  map[string]any{"key": "value"},
 			path:  "",
@@ -501,10 +501,10 @@ func TestRecursiveProcessor_CreatePaths_Table(t *testing.T) {
 	}
 }
 
-// TestRecursiveProcessor_SliceSet_HonorsStep is a regression test for a bug where
-// the opSet branch of handleArraySliceSegmentUnified iterated with i++ and ignored
-// the slice step, diverging from opDelete (which honored step) and from the
-// dot-notation path. With the fix, arr[0:5:2]=v must mutate only indices 0,2,4.
+// TestRecursiveProcessor_SliceSet_HonorsStep is a regression test for a bug where the opSet
+// branch of handleArraySliceSegmentUnified iterated with i++ and ignored the slice step,
+// diverging from opDelete (which honored step) and from the dot-notation path. With the fix,
+// arr[0:5:2]=v must mutate only indices 0,2,4.
 func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 	processor, rp := helperRP(t)
 	defer processor.Close()
@@ -530,10 +530,9 @@ func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 // Wildcard segment operations
 // ============================================================================
 
-// TestRecursiveProcessor_Wildcard_Table was removed in the FIX-001 test
-// consolidation: the public-API TestRecursive_WildcardArray below pins the
-// same wildcard Get/Set behavior at the JSON level (plus Delete and nested
-// paths).
+// TestRecursiveProcessor_Wildcard_Table was removed in the FIX-001 test consolidation:
+// the public-API TestRecursive_WildcardArray below pins the same wildcard Get/Set behavior
+// at the JSON level (plus Delete and nested paths).
 
 // ============================================================================
 // Extract segment — multi-field extraction
@@ -1180,10 +1179,9 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("error: %v", err)
 		}
-		// Extraction collects the vals arrays; the slice applies to the
-		// COLLECTED array (selecting 2 of 2 here), not to each element. The
-		// DELETE counterpart (slice applied to each element's array) is pinned
-		// by TestRecursive_ExtractThenSlice.
+		// Extraction collects the vals arrays; the slice applies to the COLLECTED array
+		// (selecting 2 of 2 here), not to each element. The DELETE counterpart (slice applied
+		// to each element's array) is pinned by TestRecursive_ExtractThenSlice.
 		arr, ok := result.([]any)
 		if !ok {
 			t.Fatalf("result is %T, want []any", result)
@@ -1579,10 +1577,9 @@ func TestRecursiveProcessor_ExtractMultipleFieldsFromMap(t *testing.T) {
 // Property segment on non-object types
 // ============================================================================
 
-// TestRecursiveProcessor_SegmentOnNonContainer covers applying a property or
-// wildcard segment to a non-container value (an int): Get returns nil, Set
-// returns an error. Previously split across PropertySegmentNonContainer and
-// WildcardOnNonContainer; consolidated into one table.
+// TestRecursiveProcessor_SegmentOnNonContainer covers applying a property or wildcard segment
+// to a non-container value (an int): Get returns nil, Set returns an error. Previously split
+// across PropertySegmentNonContainer and WildcardOnNonContainer; consolidated into one table.
 func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 	_, rp := helperRP(t)
 
@@ -1687,7 +1684,8 @@ func compareResults(t *testing.T, want, got any) {
 // Additional recursive coverage tests — package-level Get/Set/Delete paths
 // ============================================================================
 
-// TestRecursiveProcessor_DistributedArrayIndex tests handleArrayIndexSegmentUnified distributed paths
+// TestRecursiveProcessor_DistributedArrayIndex tests
+// handleArrayIndexSegmentUnified distributed paths
 func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 	t.Run("get from array of arrays", func(t *testing.T) {
 		json := `{"matrix":[[1,2],[3,4],[5,6]]}`
@@ -1730,12 +1728,11 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 	})
 
 	t.Run("out of bounds in distributed", func(t *testing.T) {
-		// Every sub-array contains an object, so an index op on this shape is
-		// DISTRIBUTED for Get (shouldUseDistributedArrayOp): Get skips the
-		// sub-array whose index is out of bounds and keeps the in-bounds
-		// element. Set resolves the same simple "matrix[1]" path through the
-		// plain fast path instead — in-bounds outer index — and replaces the
-		// whole sub-array (Get distributes, Set plain-sets; pinned split).
+		// Every sub-array contains an object, so an index op on this shape is DISTRIBUTED for Get
+		// (shouldUseDistributedArrayOp): Get skips the sub-array whose index is out of bounds
+		// and keeps the in-bounds element. Set resolves the same simple "matrix[1]" path
+		// through the plain fast path instead — in-bounds outer index — and replaces the whole
+		// sub-array (Get distributes, Set plain-sets; pinned split).
 		json := `{"matrix":[[{"v":1}],[{"v":2},{"v":3}]]}`
 
 		result, err := Get(json, "matrix[1]")
@@ -1868,14 +1865,12 @@ func TestRecursiveProcessor_WildcardMap(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_ExtractThenSlice pins the DELETE semantics of the
-// {extract}[slice] pattern (handleExtractThenSliceDelete): the slice applies
-// to EACH element's extracted array — not to the collected array, which is the
-// Get semantics pinned in TestRecursiveProcessor_DistributedArrayOps. (The
-// former "extract and slice from array" Get row here was a len==2-only
-// duplicate of that collected-array pin.) A scalar extracted field is skipped
-// silently: the per-element delete only applies when the extracted value is an
-// array.
+// TestRecursiveProcessor_ExtractThenSlice pins the DELETE semantics of the {extract}[slice]
+// pattern (handleExtractThenSliceDelete): the slice applies to EACH element's extracted array —
+// not to the collected array, which is the Get semantics pinned
+// in TestRecursiveProcessor_DistributedArrayOps. (The former "extract and slice from array" Get
+// row here was a len==2-only duplicate of that collected-array pin.) A scalar extracted field
+// is skipped silently: the per-element delete only applies when the extracted value is an array.
 func TestRecursiveProcessor_ExtractThenSlice(t *testing.T) {
 	t.Run("delete slice removes the range from each extracted array", func(t *testing.T) {
 		json := `{"items":[{"tags":["a","b","c"]},{"tags":["d","e"]}]}`
@@ -1951,12 +1946,11 @@ func TestRecursiveProcessor_ArrayIndex_Boundary(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_SliceEdges pins PerformArraySlice-backed slice semantics on
-// the recursive engine: a negative start counts from the end, an inverted
-// (start>end) range yields an empty — but non-nil — array ("matched nothing",
-// distinct from a nil "path not found"), a step larger than the array visits
-// only the first index in range, and a wildcard on an empty array returns
-// that empty array without error.
+// TestRecursiveProcessor_SliceEdges pins PerformArraySlice-backed slice semantics
+// on the recursive engine: a negative start counts from the end, an inverted (start>end) range
+// yields an empty — but non-nil — array ("matched nothing", distinct from a nil "path not
+// found"), a step larger than the array visits only the first index in range, and a wildcard
+// on an empty array returns that empty array without error.
 func TestRecursiveProcessor_SliceEdges(t *testing.T) {
 	t.Run("negative start slice counts from the end", func(t *testing.T) {
 		result, err := Get(`{"a":[1,2,3,4,5]}`, "a[-2:]")
@@ -2067,9 +2061,9 @@ func TestRecursiveProcessor_Extract_Boundary(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_EmptyPath_Boundary exercises processRecursivelyWithOptions
-// empty-path handling (recursive.go): Set with an empty path replaces the
-// whole document (GEN-001); Delete with an empty path must still error.
+// TestRecursiveProcessor_EmptyPath_Boundary exercises processRecursivelyWithOptions empty-path
+// handling (recursive.go): Set with an empty path replaces the whole document (GEN-001); Delete
+// with an empty path must still error.
 func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 	result, err := Set(`{"a":1}`, "", 99)
 	if err != nil {
@@ -2081,12 +2075,12 @@ func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 	}
 }
 
-// TestRecursiveProcessor_WildcardSliceOps pins the distributed (wildcard-parented)
-// slice semantics of the recursive engine via the public API: Get collects a
-// slice per row, Set/Delete write per row, a property tail after the slice
-// resolves against the sliced rows, and an index tail fails on the sliced
-// element type. Complements TestAD002_R6_DistributedSliceSetDeleteRejected,
-// which pins the write-back rejection for the object-distributed shape.
+// TestRecursiveProcessor_WildcardSliceOps pins the distributed (wildcard-parented) slice
+// semantics of the recursive engine via the public API: Get collects a slice per row, Set/Delete
+// write per row, a property tail after the slice resolves against the sliced rows, and an index
+// tail fails on the sliced element type. Complements
+// TestAD002_R6_DistributedSliceSetDeleteRejected, which pins the write-back rejection
+// for the object-distributed shape.
 func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 	const doc = `{"m":[[1,2],[3,4]]}`
 	p, err := New()
@@ -2179,8 +2173,8 @@ func TestRecursiveProcessor_CreatePathLimits(t *testing.T) {
 
 	t.Run("negative index create clamps allocation to one element", func(t *testing.T) {
 		data := map[string]any{}
-		// a.[-2] allocates a 1-element array (requiredSize clamp), then the
-		// index itself is out of bounds for that array.
+		// a.[-2] allocates a 1-element array (requiredSize clamp), then the index itself is out
+		// of bounds for that array.
 		if _, err := rp.processRecursivelyWithOptions(data, "a.[-2]", opSet, "v", true); err == nil {
 			t.Fatal("expected out-of-bounds error after the clamped allocation")
 		}
@@ -2232,13 +2226,12 @@ func TestRecursiveProcessor_CreatePathLimits(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_DistributedContracts pins the distributed array-op
-// arms of handleArrayIndexSegmentUnified / handleArraySliceSegmentUnified for
-// the arrays-of-objects shape the engine classifies as an extraction result:
-// per-element writes, per-element error collection on writes, Get's
-// skip-misses contract, and the distributed slice Get/set-rejection split.
-// Write rows go through the engine directly: the processor-level fast path
-// intercepts simple write paths before the recursive engine sees them.
+// TestRecursiveProcessor_DistributedContracts pins the distributed array-op arms
+// of handleArrayIndexSegmentUnified / handleArraySliceSegmentUnified for the arrays-of-objects
+// shape the engine classifies as an extraction result: per-element writes, per-element error
+// collection on writes, Get's skip-misses contract, and the distributed slice Get/set-rejection
+// split. Write rows go through the engine directly: the processor-level fast path intercepts
+// simple write paths before the recursive engine sees them.
 func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 	processor, rp := helperRP(t)
 	defer processor.Close()
@@ -2351,10 +2344,10 @@ func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_FlatTwoPhase pins runFlatExtractTwoPhase, entered
-// when a {flat:...} extract is followed by more segments: phase-1 error
-// propagation, the non-array phase-1 result arm, the flat scalar append, and
-// cross-row array flattening before the post-flat segments apply.
+// TestRecursiveProcessor_FlatTwoPhase pins runFlatExtractTwoPhase, entered when a {flat:...}
+// extract is followed by more segments: phase-1 error propagation, the non-array phase-1 result
+// arm, the flat scalar append, and cross-row array flattening
+// before the post-flat segments apply.
 func TestRecursiveProcessor_FlatTwoPhase(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -2401,9 +2394,9 @@ func TestRecursiveProcessor_FlatTwoPhase(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_ExtractIndexedDelete pins the Delete contract for
-// {field}[index]: on an array-valued extracted field the index deletes from
-// the extracted array; on a scalar field the field itself is removed.
+// TestRecursiveProcessor_ExtractIndexedDelete pins the Delete contract for {field}[index]:
+// on an array-valued extracted field the index deletes from the extracted array; on a scalar
+// field the field itself is removed.
 func TestRecursiveProcessor_ExtractIndexedDelete(t *testing.T) {
 	p, err := New()
 	if err != nil {

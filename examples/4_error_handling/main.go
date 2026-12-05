@@ -87,9 +87,9 @@ func demonstrateErrorClassification() {
 	fmt.Println("\n2. Error Classification")
 	fmt.Println("-------------------------")
 
-	// Build the table from REAL operation errors — not bare sentinels — so the
-	// classification shows exactly what callers see in production. Each entry
-	// triggers one failure mode and records which sentinel the library wraps.
+	// Build the table from REAL operation errors — not bare sentinels — so the classification
+	// shows exactly what callers see in production. Each entry triggers one failure mode
+	// and records which sentinel the library wraps.
 	good := `{"user": {"name": "Alice"}}`
 
 	type op struct {
@@ -251,10 +251,10 @@ func demonstrateClientSafeErrors() {
 	fmt.Println("\n6. Client-Safe Errors (SafeError / RedactedPath)")
 	fmt.Println("--------------------------------------------------")
 
-	// A failed operation's Error() can embed the full path and internal
-	// structure — fine for logs, wrong for HTTP responses (CWE-209). Use a
-	// missing path so the operation actually fails; note how the full message
-	// quotes the path, while SafeError reduces it to the bare reason.
+	// A failed operation's Error() can embed the full path and internal structure — fine
+	// for logs, wrong for HTTP responses (CWE-209). Use a missing path so the operation actually
+	// fails; note how the full message quotes the path, while SafeError reduces it
+	// to the bare reason.
 	sensitiveJSON := `{"user": {"password": "hunter2"}}`
 	_, err := json.Get(sensitiveJSON, "user.payment.secret")
 	if err != nil {

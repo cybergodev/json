@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// TestHTMLEscape tests the HTMLEscape function
-// htmlEscapeViaTo exercises HTMLEscapeTo (the standalone string variant was
-// removed as production-dead; the buffer variant implements the same rules).
+// TestHTMLEscape tests the HTMLEscape function htmlEscapeViaTo exercises HTMLEscapeTo (the
+// standalone string variant was removed as production-dead; the buffer variant implements
+// the same rules).
 func htmlEscapeViaTo(s string) string {
 	var buf bytes.Buffer
 	HTMLEscapeTo(&buf, s)
@@ -167,10 +167,9 @@ func TestHTMLEscapeBytes(t *testing.T) {
 	}
 }
 
-// TestHTMLEscapeBytes_NoEscapeReturnsEqualCopy pins the SP-001r2 contract:
-// without the removed internal pre-check, clean data comes back as a
-// content-equal COPY (freshly allocated, never aliasing the input), so
-// pooling the result is always safe.
+// TestHTMLEscapeBytes_NoEscapeReturnsEqualCopy pins the SP-001r2 contract: without the removed
+// internal pre-check, clean data comes back as a content-equal COPY (freshly allocated, never
+// aliasing the input), so pooling the result is always safe.
 func TestHTMLEscapeBytes_NoEscapeReturnsEqualCopy(t *testing.T) {
 	input := []byte("no special chars")
 	result := HTMLEscapeBytes(input)
@@ -209,7 +208,8 @@ func TestPutHTMLEscapeBytes(t *testing.T) {
 	})
 }
 
-// --- SP-001-R2 audit benchmark + SSP-002 regression (consolidated from sp001r2_ab_test.go and ssp002_test.go) ---
+// --- SP-001-R2 audit benchmark + SSP-002 regression (consolidated from sp001r2_ab_test.go
+// and ssp002_test.go) ---
 
 // genHTMLDirtyBytes builds a ~4KB HTML-bearing encoded document.
 func genHTMLDirtyBytes() []byte {
@@ -258,12 +258,11 @@ func BenchmarkHTMLEscapeDirtyPath_AB(b *testing.B) {
 	})
 }
 
-// TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled pins the len>0 guard on
-// PutHTMLEscapeBytes: HTMLEscapeBytes returns the CALLER's own slice for empty
-// input (the documented alias), so pooling that result would let a later
-// escape on another call site write into caller-owned memory. With the guard,
-// the caller's backing array must stay untouched no matter how much pooling
-// pressure follows.
+// TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled pins the len>0 guard on PutHTMLEscapeBytes:
+// HTMLEscapeBytes returns the CALLER's own slice for empty input (the documented alias),
+// so pooling that result would let a later escape on another call site write into caller-owned
+// memory. With the guard, the caller's backing array must stay untouched no matter how much
+// pooling pressure follows.
 func TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled(t *testing.T) {
 	backing := make([]byte, 0, 512)
 	escaped := HTMLEscapeBytes(backing) // empty input → returns backing itself
@@ -286,8 +285,8 @@ func TestSSP002_PutHTMLEscapeBytesEmptyAliasNotPooled(t *testing.T) {
 }
 
 // TestHTMLEscapeBytesTo pins the buffer-writing HTML escaper to byte parity
-// with encoding/json.HTMLEscape for the mandatory escapes plus the U+2028 and
-// U+2029 line separators.
+// with encoding/json.HTMLEscape for the mandatory escapes plus the U+2028
+// and U+2029 line separators.
 func TestHTMLEscapeBytesTo(t *testing.T) {
 	inputs := []string{
 		``,

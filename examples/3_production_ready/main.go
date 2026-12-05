@@ -16,7 +16,7 @@ import (
 
 // Production-Ready Example
 //
-// This example demonstrates production-grade usage patterns including:
+// This example demonstrates production usage patterns including:
 // - Custom processor configuration for different scenarios
 // - Thread-safe concurrent operations
 // - Performance optimization with caching
@@ -89,9 +89,9 @@ func demonstrateConfigurations(testData string) {
 	perfConfig.CacheTTL = 30 * time.Minute
 	perfConfig.ParallelThreshold = 3
 	perfConfig.EnableMetrics = true
-	// Skip full security validation for trusted input (D-002/R10: the old
-	// EnableValidation=false here was a no-op — the field is deprecated and
-	// never consulted; SkipValidation is the knob that actually skips).
+	// Skip full security validation for trusted input (D-002/R10: the old EnableValidation=false
+	// here was a no-op — the field is deprecated and never consulted; SkipValidation is the knob
+	// that actually skips).
 	perfConfig.SkipValidation = true
 	perfProc, _ := json.New(perfConfig) // OK: DefaultConfig-derived, always valid
 	defer perfProc.Close()
@@ -262,8 +262,8 @@ func demonstrateResourceManagement(testData string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Using unified Config for operation (StrictMode was removed here: the
-	// field is deprecated and never consulted — D-002/R10)
+	// Using unified Config for operation (StrictMode was removed here: the field is deprecated
+	// and never consulted — D-002/R10)
 	cfg := json.DefaultConfig()
 	cfg.CacheResults = true
 
@@ -274,8 +274,8 @@ func demonstrateResourceManagement(testData string) {
 		fmt.Printf("   Context-aware operation succeeded: %v\n", result)
 	}
 
-	// The package-level mirror runs the same context-aware read on the
-	// shared global processor — no Processor instance needed.
+	// The package-level mirror runs the same context-aware read on the shared global processor —
+	// no Processor instance needed.
 	if _, err := json.GetWithContext(ctx, testData, "config.version"); err != nil {
 		fmt.Printf("   Package-level GetWithContext failed: %v\n", err)
 	} else {
@@ -335,10 +335,10 @@ func demonstrateGlobalProcessor(testData string) {
 	fmt.Println("\n6. Global Processor & Health")
 	fmt.Println("------------------------------")
 
-	// Inspect and adjust a live processor: GetConfig returns the effective
-	// Config (after defaults), SetLogger wires a *slog.Logger for internal
-	// diagnostics. io.Discard keeps the example output clean — point it at a
-	// real handler in production. EnableMetrics feeds the health checks below.
+	// Inspect and adjust a live processor: GetConfig returns the effective Config (after
+	// defaults), SetLogger wires a *slog.Logger for internal diagnostics. io.Discard keeps
+	// the example output clean — point it at a real handler in production. EnableMetrics feeds
+	// the health checks below.
 	monitorCfg := json.DefaultConfig()
 	monitorCfg.EnableMetrics = true
 	processor, _ := json.New(monitorCfg) // OK: DefaultConfig-derived, always valid
@@ -348,8 +348,8 @@ func demonstrateGlobalProcessor(testData string) {
 	processor.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	// Package-level functions (Get, Set, ...) run on a shared global processor.
-	// SetGlobalProcessor replaces it with your own — e.g. one whose Config is
-	// tuned for your workload. The previous global is closed automatically.
+	// SetGlobalProcessor replaces it with your own — e.g. one whose Config is tuned
+	// for your workload. The previous global is closed automatically.
 	json.SetGlobalProcessor(processor)
 	fmt.Println("   SetGlobalProcessor: package-level ops now use our processor")
 

@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// cacheConfigValues holds the cache configuration values extracted from
-// Config, so the public Config type need not carry exported accessor methods.
+// cacheConfigValues holds the cache configuration values extracted from Config, so the public
+// Config type need not carry exported accessor methods.
 type cacheConfigValues struct {
 	enableCache bool
 	cacheTTL    time.Duration
@@ -21,7 +21,8 @@ const (
 	// DefaultMaxCacheMemory is the default maximum memory for cache (256MB)
 	// This is more conservative than 2GB to work well on all systems including containers
 	DefaultMaxCacheMemory = 256 * 1024 * 1024
-	// CacheHighWatermarkPercent is the percentage of max memory at which proactive eviction begins
+	// CacheHighWatermarkPercent is the percentage of max memory
+	// at which proactive eviction begins
 	CacheHighWatermarkPercent = 80
 
 	// Memory bounds for cache size estimation
@@ -83,20 +84,19 @@ type CacheManager struct {
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 	wg         sync.WaitGroup
-	// lifecycleMu serializes the cleanup-spawn (closed check + wg.Add) against
-	// Close's (closed store + wg.Wait): without it, a spawn's wg.Add can race
-	// Close's Wait and panic with "WaitGroup misuse".
+	// lifecycleMu serializes the cleanup-spawn (closed check + wg.Add) against Close's (closed
+	// store + wg.Wait): without it, a spawn's wg.Add can race Close's Wait and panic
+	// with "WaitGroup misuse".
 	lifecycleMu sync.Mutex
 	closed      atomic.Bool // prevents wg.Add after Close
 }
 
-// CacheKey is the composite key for result-cache entries: which operation
-// produced the entry, on which source document (FNV-1a of the raw JSON), at
-// which path, under which configuration. OptHash 0 denotes the default
-// configuration.
+// CacheKey is the composite key for result-cache entries: which operation produced the entry,
+// on which source document (FNV-1a of the raw JSON), at which path, under which configuration.
+// OptHash 0 denotes the default configuration.
 //
-// PERFORMANCE: the comparable struct key is built without allocation and
-// shards off JSONHash; no key string is composed on the cache path.
+// PERFORMANCE: the comparable struct key is built without allocation and shards off JSONHash; no
+// key string is composed on the cache path.
 type CacheKey struct {
 	Op       string
 	JSONHash uint64
@@ -107,21 +107,17 @@ type CacheKey struct {
 // cacheShard represents a single cache shard with LRU eviction
 type cacheShard struct {
 	items map[CacheKey]*lruEntry
-	// byJSONHash is a secondary index over this shard's entries keyed by
-	// CacheKey.JSONHash, so mutation-path invalidation (DeleteByJSONHash,
-	// called on EVERY Set/Delete) is O(matching entries) instead of a full
-	// items range under the write lock (profiled at ~9% CPU on a
-	// populated-cache mutation workload).
-	// INVARIANT: every entry in items appears exactly once in
-	// byJSONHash[e.key.JSONHash]; bucket slices hold only live entries;
-	// indexRemove/indexRemoveHash must run BEFORE entry.reset() (reset
-	// clears e.key). Lazily allocated on first insert; Clear nils it.
-	// Sharding mixes JSONHash with OptHash/op, so one document's entries
-	// spread across ALL shards — a routing shortcut is not possible.
+	// byJSONHash is a secondary index over this shard's entries keyed by CacheKey.JSONHash,
+	// so mutation-path invalidation (DeleteByJSONHash, called on EVERY Set/Delete) is O(matching
+	// entries) instead of a full items range under the write lock (profiled at ~9% CPU
+	// on a populated-cache mutation workload). INVARIANT: every entry in items appears exactly
+	// once in byJSONHash[e.key.JSONHash]; bucket slices hold only live entries;
+	// indexRemove/indexRemoveHash must run BEFORE entry.reset() (reset clears e.key). Lazily
+	// allocated on first insert; Clear nils it. Sharding mixes JSONHash with OptHash/op, so one
+	// document's entries spread across ALL shards — a routing shortcut is not possible.
 	byJSONHash map[uint64][]*lruEntry
-	// lruHead/lruTail are the ends of the shard's intrusive LRU list
-	// (most-recently-used at head, eviction candidates at tail). The
-	// intrusive links avoid per-insert element allocations.
+	// lruHead/lruTail are the ends of the shard's intrusive LRU list (most-recently-used at head,
+	// eviction candidates at tail). The intrusive links avoid per-insert element allocations.
 	lruHead, lruTail *lruEntry
 	mu               sync.RWMutex
 	size             int64
@@ -136,8 +132,8 @@ type cacheShard struct {
 type lruEntry struct {
 	key   CacheKey
 	value any
-	// prev/next are the intrusive LRU links; both must be nil whenever the
-	// entry is not linked into a shard list (in particular when pooled).
+	// prev/next are the intrusive LRU links; both must be nil whenever the entry is not linked
+	// into a shard list (in particular when pooled).
 	prev, next *lruEntry
 	timestamp  int64
 	size       int32
@@ -204,10 +200,9 @@ func (s *cacheShard) indexAdd(e *lruEntry) {
 	s.byJSONHash[h] = append(s.byJSONHash[h], e)
 }
 
-// indexRemove drops e from the secondary index (linear scan + swap-remove; a
-// bucket only ever holds entries of one document, so it stays short). Must
-// run while e.key is still set — i.e. before entry.reset(). Caller holds the
-// shard write lock.
+// indexRemove drops e from the secondary index (linear scan + swap-remove; a bucket only ever
+// holds entries of one document, so it stays short). Must run while e.key is still set — i.e.
+// before entry.reset(). Caller holds the shard write lock.
 func (s *cacheShard) indexRemove(e *lruEntry) {
 	h := e.key.JSONHash
 	bucket := s.byJSONHash[h]
@@ -240,11 +235,10 @@ func (s *cacheShard) indexRemoveHash(h uint64) []*lruEntry {
 	return entries
 }
 
-// hasJSONHashEntries reports whether the shard holds at least one live entry
-// for h. Caller must hold NO shard lock (recursive RLock behind a held write
-// lock deadlocks). A true answer is a snapshot: entries inserted after the
-// probe are outside it (survivor semantics — see DeleteByJSONHash's
-// race-window note).
+// hasJSONHashEntries reports whether the shard holds at least one live entry for h. Caller must
+// hold NO shard lock (recursive RLock behind a held write lock deadlocks). A true answer
+// is a snapshot: entries inserted after the probe are outside it (survivor semantics — see
+// DeleteByJSONHash's race-window note).
 func (s *cacheShard) hasJSONHashEntries(h uint64) bool {
 	s.mu.RLock()
 	bucket := s.byJSONHash[h]
@@ -391,11 +385,10 @@ func (cm *CacheManager) Get(key CacheKey) (any, bool) {
 		return nil, false
 	}
 
-	// PERFORMANCE: defer time.Now() and the TTL computation until we know the
-	// entry exists. On a cache miss (above) the timestamp is never used, so this
-	// avoids a time.Now() call (~50-100ns on Windows) per miss. The check already
-	// holds the shared RLock, and readers do not block one another, so computing
-	// the timestamp here does not reduce read concurrency.
+	// PERFORMANCE: defer time.Now() and the TTL computation until we know the entry exists.
+	// On a cache miss (above) the timestamp is never used, so this avoids a time.Now() call
+	// (~50-100ns on Windows) per miss. The check already holds the shared RLock, and readers do
+	// not block one another, so computing the timestamp here does not reduce read concurrency.
 	now := time.Now().UnixNano()
 	ttlNanos := int64(0)
 	if cm.cacheConfig.cacheTTL > 0 {
@@ -407,10 +400,9 @@ func (cm *CacheManager) Get(key CacheKey) (any, bool) {
 		shard.mu.RUnlock()
 		// Entry is expired, need write lock to delete
 		shard.mu.Lock()
-		// Double-check after acquiring the write lock (the entry may have been
-		// updated). The TTL re-check still uses the pre-lock `now` — a
-		// slightly stale clock read only makes the verdict conservative,
-		// never unsafe.
+		// Double-check after acquiring the write lock (the entry may have been updated). The TTL
+		// re-check still uses the pre-lock `now` — a slightly stale clock read only makes
+		// the verdict conservative, never unsafe.
 		entry, exists = shard.items[key]
 		if exists {
 			// Re-check TTL after acquiring the write lock
@@ -460,13 +452,11 @@ func (cm *CacheManager) Get(key CacheKey) (any, bool) {
 
 	// PERFORMANCE: Adaptive LRU update intervals based on hit count.
 	//
-	// Profiling showed the periodic moveToFront write lock was the
-	// dominant source of reader stalls under concurrent hot-key access: every
-	// RWMutex writer arrival forces in-flight/blocked readers through the
-	// kernel semaphore (runtime.lock2/stdlib2 on Windows), which accounted for
-	// ~37% of CPU on BenchmarkConcurrent_Get. Raising the interval means a
-	// writer arrives far less often, so readers stay on the cheap atomic
-	// RLock fast path.
+	// Profiling showed the periodic moveToFront write lock was the dominant source of reader
+	// stalls under concurrent hot-key access: every RWMutex writer arrival forces
+	// in-flight/blocked readers through the kernel semaphore (runtime.lock2/stdlib2 on Windows),
+	// which accounted for ~37% of CPU on BenchmarkConcurrent_Get. Raising the interval means
+	// a writer arrives far less often, so readers stay on the cheap atomic RLock fast path.
 	//
 	// This is safe for eviction quality: entry.hits advances atomically
 	// (lock-free) on every access, so evictLRU still sees an accurate
@@ -514,12 +504,10 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	// Evict if needed. Probe the key FIRST — an in-place update does
-	// not grow shard.size, so evicting before the probe would drop one live
-	// entry (possibly the update target itself) on every update of a full
-	// shard.
-	// The memory watermark below still applies to updates: a growing value
-	// raises total usage.
+	// Evict if needed. Probe the key FIRST — an in-place update does not grow shard.size,
+	// so evicting before the probe would drop one live entry (possibly the update target itself)
+	// on every update of a full shard. The memory watermark below still applies to updates:
+	// a growing value raises total usage.
 	if _, exists := shard.items[key]; !exists && int(shard.size) >= shard.maxSize {
 		cm.evictLRU(shard)
 	}
@@ -536,9 +524,8 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 
 	// Store entry - OPTIMIZED: Update existing entry in-place to avoid pool churn
 	if oldEntry, exists := shard.items[key]; exists {
-		// Apply the delta with an atomic Add and clamp via CAS (same shape as
-		// decMemoryUsage) so a concurrent insert's accounting Add is not
-		// erased.
+		// Apply the delta with an atomic Add and clamp via CAS (same shape as decMemoryUsage)
+		// so a concurrent insert's accounting Add is not erased.
 		atomic.AddInt64(&cm.memoryUsage, int64(entrySize)-int64(oldEntry.size))
 		cm.clampMemoryUsage()
 		// Update existing entry in-place to avoid pool churn and race conditions
@@ -579,10 +566,9 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 				sem := getCleanupSem()
 				select {
 				case sem <- struct{}{}:
-					// Claim the slot under lifecycleMu: if Close() has begun, it
-					// cannot pass its own lifecycleMu section until we are done,
-					// so Wait can never observe a counter-0 waiter while this
-					// Add is in flight.
+					// Claim the slot under lifecycleMu: if Close() has begun, it cannot pass
+					// its own lifecycleMu section until we are done, so Wait can never observe
+					// a counter-0 waiter while this Add is in flight.
 					cm.lifecycleMu.Lock()
 					if cm.closed.Load() {
 						cm.lifecycleMu.Unlock()
@@ -611,13 +597,11 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 						}
 					}(shard)
 				default:
-					// Skip cleanup if semaphore is full (too many concurrent
-					// cleanups). The next Set does NOT retry within this
-					// window — lastCleanup was already advanced by the CAS
-					// above, so the TTL sweep is postponed up to one full
-					// interval. Correctness is unaffected (Get's lazy TTL
-					// check still expires stale entries); rolling the CAS back
-					// would introduce ABA risk.
+					// Skip cleanup if semaphore is full (too many concurrent cleanups). The next
+					// Set does NOT retry within this window — lastCleanup was already advanced
+					// by the CAS above, so the TTL sweep is postponed up to one full interval.
+					// Correctness is unaffected (Get's lazy TTL check still expires stale
+					// entries); rolling the CAS back would introduce ABA risk.
 				}
 			}
 		}
@@ -650,9 +634,9 @@ func (cm *CacheManager) Delete(key CacheKey) {
 	}
 }
 
-// EntryCount returns the total number of live entries across all shards.
-// It is the fast, lock-free probe used by mutation-path cache invalidation to
-// detect the empty case and skip a full per-shard scan.
+// EntryCount returns the total number of live entries across all shards. It is the fast,
+// lock-free probe used by mutation-path cache invalidation to detect the empty case and skip
+// a full per-shard scan.
 func (cm *CacheManager) EntryCount() int64 {
 	if !cm.cacheConfig.enableCache {
 		return 0
@@ -660,21 +644,19 @@ func (cm *CacheManager) EntryCount() int64 {
 	return atomic.LoadInt64(&cm.entryCount)
 }
 
-// DeleteByJSONHash removes every cache entry produced from the document with
-// the given FNV-1a hash (all ops, paths, and configs). Used by mutation
-// operations to invalidate everything derived from a JSON input.
+// DeleteByJSONHash removes every cache entry produced from the document with the given FNV-1a
+// hash (all ops, paths, and configs). Used by mutation operations to invalidate everything
+// derived from a JSON input.
 //
-// Matching is exact field equality on the struct key: no formatting cost and
-// no false positives.
+// Matching is exact field equality on the struct key: no formatting cost and no false positives.
 func (cm *CacheManager) DeleteByJSONHash(jsonHash uint64) {
 	if !cm.cacheConfig.enableCache {
 		return
 	}
 
-	// PERFORMANCE: skip the per-shard scan entirely when the cache holds no
-	// entries. Set/Delete call this on EVERY mutation; with an empty (or
-	// just-Clear'd) cache there is nothing to invalidate. entryCount is
-	// maintained atomically alongside shard.size.
+	// PERFORMANCE: skip the per-shard scan entirely when the cache holds no entries. Set/Delete
+	// call this on EVERY mutation; with an empty (or just-Clear'd) cache there is nothing
+	// to invalidate. entryCount is maintained atomically alongside shard.size.
 	if atomic.LoadInt64(&cm.entryCount) == 0 {
 		return
 	}
@@ -687,19 +669,18 @@ func (cm *CacheManager) DeleteByJSONHash(jsonHash uint64) {
 		// readers). The probe costs two shared-mode atomics
 		// per shard and blocks nothing.
 		//
-		// Race window: a fill landing after this probe but before the sweep
-		// survives — the probe is a snapshot. CacheKey.JSONHash is the
-		// document's content identity,
-		// so any survivor is exact for its key — invalidation under
-		// concurrency is memory hygiene, never a correctness mechanism (see
+		// Race window: a fill landing after this probe but before the sweep survives — the probe
+		// is a snapshot. CacheKey.JSONHash is the document's content identity, so any survivor
+		// is exact for its key — invalidation under concurrency is memory hygiene, never
+		// a correctness mechanism (see
 		// TestMutationInvalidatesPopulatedCache's correctness frame).
 		if !shard.hasJSONHashEntries(jsonHash) {
 			continue
 		}
 
 		shard.mu.Lock()
-		// The byJSONHash secondary index makes this O(matching) per
-		// shard instead of O(all entries).
+		// The byJSONHash secondary index makes this O(matching) per shard instead
+		// of O(all entries).
 		for _, entry := range shard.indexRemoveHash(jsonHash) {
 			cm.decMemoryUsage(int64(entry.size))
 			delete(shard.items, entry.key)
@@ -715,13 +696,11 @@ func (cm *CacheManager) DeleteByJSONHash(jsonHash uint64) {
 	}
 }
 
-// Clear removes all entries from the cache.
-// Returns all lruEntry objects to the pool to prevent memory leaks.
-// Disclosure: this ALSO resets the hit/miss/eviction statistics —
-// callers that only want entries gone lose their hit-ratio history as a side
-// effect. Kept as one operation because every current caller (Processor
-// ClearCache, Close, tests) expects the full reset; split into
-// ClearEntries/ResetStats if a caller ever needs them apart.
+// Clear removes all entries from the cache. Returns all lruEntry objects to the pool to prevent
+// memory leaks. Disclosure: this ALSO resets the hit/miss/eviction statistics — callers that only
+// want entries gone lose their hit-ratio history as a side effect. Kept as one operation because
+// every current caller (Processor ClearCache, Close, tests) expects the full reset; split
+// into ClearEntries/ResetStats if a caller ever needs them apart.
 func (cm *CacheManager) Clear() {
 	for _, shard := range cm.shards {
 		shard.mu.Lock()
@@ -749,9 +728,8 @@ func (cm *CacheManager) Clear() {
 		shard.size = 0
 		shard.mu.Unlock()
 	}
-	// Stats counters are best-effort resets: an Add racing these Stores can
-	// be lost. Benign for accounting — unlike entryCount/memoryUsage above,
-	// no correctness gate reads them.
+	// Stats counters are best-effort resets: an Add racing these Stores can be lost. Benign
+	// for accounting — unlike entryCount/memoryUsage above, no correctness gate reads them.
 	atomic.StoreInt64(&cm.hitCount, 0)
 	atomic.StoreInt64(&cm.missCount, 0)
 	atomic.StoreInt64(&cm.evictions, 0)
@@ -927,26 +905,22 @@ func (cm *CacheManager) evictLRU(shard *cacheShard) {
 // cleanupBatchSize is the number of entries to process before yielding the lock
 const cleanupBatchSize = 50
 
-// cleanupScanBound bounds the per-pass window cleanupShard walks from the
-// LRU tail. The tail is the least-recently USED entry, not the oldest-WRITTEN
-// one, so the pass cannot assume "unexpired tail ⇒ everything older is
-// unexpired" — it must look past hot entries to expire cold ones. The bound
-// keeps each pass O(window) under the shard lock.
+// cleanupScanBound bounds the per-pass window cleanupShard walks from the LRU tail. The tail
+// is the least-recently USED entry, not the oldest-WRITTEN one, so the pass cannot assume
+// "unexpired tail ⇒ everything older is unexpired" — it must look past hot entries to expire cold
+// ones. The bound keeps each pass O(window) under the shard lock.
 const cleanupScanBound = 64
 
-// cleanupShard removes expired entries from a shard
-// OPTIMIZED: Uses batched cleanup with lock release intervals to allow concurrent reads
-// Each pass holds the write lock only for a bounded window from the LRU tail
-// and releases it between passes, so concurrent reads are not blocked for the
-// whole traversal.
+// cleanupShard removes expired entries from a shard OPTIMIZED: Uses batched cleanup with lock
+// release intervals to allow concurrent reads Each pass holds the write lock only for a bounded
+// window from the LRU tail and releases it between passes, so concurrent reads are not blocked
+// for the whole traversal.
 //
-// The LRU order is a recency-of-USE order, so an unexpired tail
-// entry does NOT imply the rest of the list is unexpired (a hot entry read
-// recently sorts before a colder, older-written, long-expired one). Each pass
-// therefore scans a bounded window from the tail and removes everything
-// expired in it; correctness is unchanged (entries are only ever removed when
-// strictly past TTL) — Get's lazy TTL check remains the backstop between
-// passes.
+// The LRU order is a recency-of-USE order, so an unexpired tail entry does NOT imply the rest
+// of the list is unexpired (a hot entry read recently sorts before a colder, older-written,
+// long-expired one). Each pass therefore scans a bounded window from the tail and removes
+// everything expired in it; correctness is unchanged (entries are only ever removed when strictly
+// past TTL) — Get's lazy TTL check remains the backstop between passes.
 func (cm *CacheManager) cleanupShard(shard *cacheShard) {
 	if cm.cacheConfig.cacheTTL <= 0 {
 		return
@@ -1022,14 +996,12 @@ func safeAdd(a, b, maxVal int64) (int64, bool) {
 // estimateSize estimates the memory size of a value more accurately
 // Uses int64 for intermediate calculations to prevent overflow
 //
-// Containers are descended with a BOUNDED recursive walk — up to
-// estimateMaxDepth levels and estimateNodeBudget nodes — so key strings and
-// nested contents are accounted.
-// Portions beyond the depth/budget bounds fall back to the flat
-// per-entry charge, so worst-case cost is O(budget) per estimate while
-// typical documents are accounted to within a small factor. The ENTRY-COUNT
-// LRU bound (MaxCacheSize) remains the hard memory limit; the watermark is a
-// soft secondary bound.
+// Containers are descended with a BOUNDED recursive walk — up to estimateMaxDepth levels
+// and estimateNodeBudget nodes — so key strings and nested contents are accounted. Portions
+// beyond the depth/budget bounds fall back to the flat per-entry charge, so worst-case cost
+// is O(budget) per estimate while typical documents are accounted to within a small factor.
+// The ENTRY-COUNT LRU bound (MaxCacheSize) remains the hard memory limit; the watermark
+// is a soft secondary bound.
 func (cm *CacheManager) estimateSize(value any) int {
 	budget := estimateNodeBudget
 	return int(estimateValueSize(value, 0, &budget))
@@ -1043,9 +1015,8 @@ const (
 	estimateNodeBudget = 4096
 )
 
-// estimateValueSize is the recursive core of estimateSize. budget is
-// decremented per visited node; when it reaches zero, remaining siblings are
-// charged only the flat per-entry overhead.
+// estimateValueSize is the recursive core of estimateSize. budget is decremented per visited
+// node; when it reaches zero, remaining siblings are charged only the flat per-entry overhead.
 func estimateValueSize(value any, depth int, budget *int) int64 {
 	const maxEstimate int64 = 1 << 30 // 1GB max estimate to prevent overflow
 
@@ -1167,9 +1138,9 @@ func (cm *CacheManager) decMemoryUsage(delta int64) {
 	}
 }
 
-// clampMemoryUsage CAS-clamps memoryUsage to zero when it has gone negative
-// from estimation inaccuracies. Unlike a Load-then-Store pair, a
-// concurrent Add that lands between the observation and the clamp is kept.
+// clampMemoryUsage CAS-clamps memoryUsage to zero when it has gone negative from estimation
+// inaccuracies. Unlike a Load-then-Store pair, a concurrent Add that lands
+// between the observation and the clamp is kept.
 func (cm *CacheManager) clampMemoryUsage() {
 	for {
 		v := atomic.LoadInt64(&cm.memoryUsage)

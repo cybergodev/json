@@ -79,9 +79,9 @@ func demonstrateFormatValidation() {
 		fmt.Printf("   [%s] %s\n", tc.name, status)
 	}
 
-	// ValidWithConfig is the error-returning variant: it reports WHY a
-	// document was rejected instead of just false. Here a syntactically valid
-	// document is declined because it exceeds a per-call size limit.
+	// ValidWithConfig is the error-returning variant: it reports WHY a document was rejected
+	// instead of just false. Here a syntactically valid document is declined because it exceeds
+	// a per-call size limit.
 	valid, err := json.ValidWithConfig(`{"user": "John"}`, json.SecurityConfig())
 	if err != nil {
 		fmt.Printf("   ValidWithConfig (SecurityConfig): rejected -> %v\n", err)
@@ -103,12 +103,12 @@ func demonstratePathValidation() {
 
 	sampleJSON := `{"user": {"name": "test"}, "users": [{"name": "a"}], "data": [{"items": [1, 2]}]}`
 
-	// The package exposes no standalone path validator; path syntax is validated
-	// implicitly by operations. Issuing a Get against sample data classifies each
-	// path by the error it returns:
-	//   - nil                 => valid syntax AND the path exists in the sample
-	//   - ErrPathNotFound     => valid syntax, but the path is absent here
-	//   - any other error     => invalid path syntax (rejected by the parser)
+	// The package exposes no standalone path validator; path syntax is validated implicitly
+	// by operations. Issuing a Get against sample data classifies each path
+	// by the error it returns:
+	//   - nil => valid syntax AND the path exists in the sample
+	//   - ErrPathNotFound => valid syntax, but the path is absent here
+	//   - any other error => invalid path syntax (rejected by the parser)
 	testPaths := []string{
 		".",                // root
 		"user.name",        // simple property
@@ -252,16 +252,15 @@ func demonstrateSecurityValidation() {
 	valid, err := processor.Valid(normal)
 	fmt.Printf("   Normal JSON:               valid=%t err=%v\n", valid, err)
 
-	// SecurityConfig caps nesting depth at 30; a 50-level document is
-	// rejected before parsing, classifiable via errors.Is.
+	// SecurityConfig caps nesting depth at 30; a 50-level document is rejected before parsing,
+	// classifiable via errors.Is.
 	tooDeep := strings.Repeat(`{"a":`, 50) + `1` + strings.Repeat(`}`, 50)
 	valid, err = processor.Valid(tooDeep)
 	fmt.Printf("   Nesting depth 50 (max 30): valid=%t\n", valid)
 	fmt.Printf("     rejected: %v\n", err)
 	fmt.Printf("     classified as ErrDepthLimit: %t\n", errors.Is(err, json.ErrDepthLimit))
 
-	// Size cap works the same way — lower SecurityConfig's MaxJSONSize for a
-	// tighter processor.
+	// Size cap works the same way — lower SecurityConfig's MaxJSONSize for a tighter processor.
 	tightCfg := json.SecurityConfig()
 	tightCfg.MaxJSONSize = 512
 	tight, _ := json.New(tightCfg) // OK: SecurityConfig-derived, always valid
@@ -317,9 +316,8 @@ func demonstratePerCallConfigEnforcement() {
 	fmt.Println("\n6. Per-call Config Enforcement (Phase 2)")
 	fmt.Println("-------------------------------------------")
 
-	// The optional trailing Config on package-level functions (Get/Set/Delete/...)
-	// is now truly enforced — it used to be silently ignored. A deep-but-legal
-	// document is accepted under the default nesting limit (200) and rejected
+	// The optional trailing Config on package-level functions (Get/Set/Delete/...) is enforced:
+	// a deep-but-legal document is accepted under the default nesting limit (200) and rejected
 	// under a tighter per-call limit, with no Processor required.
 	deep := strings.Repeat(`{"a":`, 50) + `1` + strings.Repeat(`}`, 50)
 

@@ -16,9 +16,9 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// This file locks in the behavior fixes from task D-002 so they cannot regress.
-// Each test corresponds to a specific finding (C/M/F IDs) and would fail on the
-// pre-fix code. Sections are ordered by review round:
+// This file locks in the behavior fixes from task D-002 so they cannot regress. Each test
+// corresponds to a specific finding (C/M/F IDs) and would fail on the pre-fix code. Sections
+// are ordered by review round:
 //
 //	Round 1 — C1, M1–M9: slice steps, uint64 conversion, NaN/Inf, streaming
 //	          size limits, cache long-key round-trip.
@@ -44,12 +44,11 @@ import (
 //	          EncodeTime year-range guard, EncodeFloat NaN/Inf rejection.
 //
 // Formerly split across regression_test.go, d002_round2_regression_test.go,
-// d002_round4_verify_test.go, and d002_round6_regression_test.go; consolidated
-// into this single file on 2026-08-30 (test content preserved verbatim).
-// regression_round10_test.go and regression_round11_test.go were merged in on
-// 2026-10-04, likewise verbatim. asStr/d002fmt live in the shared-helpers
-// section because rounds 1 and 2 both use them; round-6 helpers stay inside
-// their section.
+// d002_round4_verify_test.go, and d002_round6_regression_test.go; consolidated into this single
+// file on 2026-08-30 (test content preserved verbatim). regression_round10_test.go
+// and regression_round11_test.go were merged in on 2026-10-04, likewise verbatim. asStr/d002fmt
+// live in the shared-helpers section because rounds 1 and 2 both use them; round-6 helpers stay
+// inside their section.
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -188,19 +187,17 @@ func TestD002_StreamingDecoder_EnforcesMaxBytes(t *testing.T) {
 // Round 2 — reverse slices, encoding/json compat, wildcards, struct encoding
 // ===========================================================================
 
-// This section locks in the behavior fixes from the D-002 round-2 review so
-// they cannot regress. Each subtest corresponds to a specific finding and
-// would fail on the pre-fix code.
+// This section locks in the behavior fixes from the D-002 round-2 review so they cannot regress.
+// Each subtest corresponds to a specific finding and would fail on the pre-fix code.
 //
-// Formerly split across d002_m5_verify_test.go, d002_f6_verify_test.go,
-// d002_f7_verify_test.go, and d002_f8_verify_test.go; consolidated by topic
-// (reverse slices, encoding compat, wildcards, path-creation override,
-// extract-then-slice, distributed null, and the F6/F7/F8 struct-encoding
-// fixes).
+// Formerly split across d002_m5_verify_test.go, d002_f6_verify_test.go, d002_f7_verify_test.go,
+// and d002_f8_verify_test.go; consolidated by topic (reverse slices, encoding compat, wildcards,
+// path-creation override, extract-then-slice, distributed null,
+// and the F6/F7/F8 struct-encoding fixes).
 
-// ---------------------------------------------------------------------------
-// Reverse / negative-step slices (C1/C2/C3, M1, M3) — previously panics or
-// silent no-ops because the opSet/opDelete loops assumed a positive step.
+// --------------------------------------------------------------------------- Reverse /
+// negative-step slices (C1/C2/C3, M1, M3) — previously panics or silent no-ops because
+// the opSet/opDelete loops assumed a positive step.
 // ---------------------------------------------------------------------------
 
 func TestD002R2_ReverseSlices(t *testing.T) {
@@ -309,8 +306,8 @@ func TestD002R2_EncodingCompat(t *testing.T) {
 		}
 	})
 
-	// F3 (small-magnitude floats use 'e' notation, matching encoding/json) is
-	// covered by TestFloatEncoding_MatchesStdlib in encoding_test.go (incl. 9e-7).
+	// F3 (small-magnitude floats use 'e' notation, matching encoding/json) is covered
+	// by TestFloatEncoding_MatchesStdlib in encoding_test.go (incl. 9e-7).
 
 	// F4: Decoder.Token returns float64 for numbers (not int64).
 	t.Run("F4_token_float64", func(t *testing.T) {
@@ -348,9 +345,8 @@ func TestD002R2_EncodingCompat(t *testing.T) {
 // distributed null (M5/M7/M4/M2/M6) — formerly d002_m5_verify_test.go.
 // ---------------------------------------------------------------------------
 
-// M5: bare '*' must be a wildcard for Set/Delete too (Get already treats it as
-// one). Pre-fix, Set created a literal "*" key and Delete failed "path not
-// found: *".
+// M5: bare '*' must be a wildcard for Set/Delete too (Get already treats it as one). Pre-fix, Set
+// created a literal "*" key and Delete failed "path not found: *".
 func TestD002R2_M5_BareWildcard(t *testing.T) {
 	// Set *.v distributes over all object values.
 	t.Run("set_wildcard_prop", func(t *testing.T) {
@@ -411,9 +407,9 @@ func TestD002R2_M5_BareWildcard(t *testing.T) {
 	})
 }
 
-// M7: a per-call cfg.CreatePaths=false must be honored even when the processor
-// (default, CreatePaths=true) would otherwise enable it. Pre-fix the OR
-// (options.CreatePaths || p.config.CreatePaths) forced it back on.
+// M7: a per-call cfg.CreatePaths=false must be honored even when the processor (default,
+// CreatePaths=true) would otherwise enable it. Pre-fix the OR (options.CreatePaths ||
+// p.config.CreatePaths) forced it back on.
 func TestD002R2_M7_PerCallCreatePaths(t *testing.T) {
 	p, _ := New(DefaultConfig()) // CreatePaths=true (default)
 	defer p.Close()
@@ -474,9 +470,9 @@ func TestD002R2_M2_ReverseStepSet(t *testing.T) {
 	}
 }
 
-// M6: distributed Get must preserve explicit JSON null values (previously
-// dropped). Top-level/mid-path access on a non-container still returns nil with
-// no error (that contract is unchanged).
+// M6: distributed Get must preserve explicit JSON null values (previously dropped).
+// Top-level/mid-path access on a non-container still returns nil with no error (that
+// contract is unchanged).
 func TestD002R2_M6_DistributedGetKeepsNull(t *testing.T) {
 	v, err := Get(`[{"a":null},{"a":1}]`, "a")
 	if err != nil {
@@ -691,32 +687,29 @@ func TestD002R4_CompiledPathReverseSlice(t *testing.T) {
 // Round 6 — deterministic map-value ordering + scan-window security
 // ===========================================================================
 
-// D-002 round 6 regression tests: map-value collection must be deterministic.
-// Go randomizes map iteration order per iteration, so any loop that collects
-// results or drives callbacks in `range` order over a map[string]any produced
-// a different order on every call (empirically 293 distinct orderings in 300
-// runs on a 12-key object before the fix). These tests pin the guarantee that
-// Get results, ForEach callback order, and Iterator traversal over objects are
-// stable across calls and equal to sorted-key order.
+// D-002 round 6 regression tests: map-value collection must be deterministic. Go randomizes map
+// iteration order per iteration, so any loop that collects results or drives callbacks in `range`
+// order over a map[string]any produced a different order on every call (empirically 293 distinct
+// orderings in 300 runs on a 12-key object before the fix). These tests pin the guarantee
+// that Get results, ForEach callback order, and Iterator traversal over objects are stable
+// across calls and equal to sorted-key order.
 
-// TestD002Round6_CustomPatternStraddlesWindowBoundary guards the rolling-window
-// security scan: the window overlap must cover Config.AdditionalDangerousPatterns
-// lengths, not just the built-in patterns. A custom pattern longer than the
-// built-in overlap that starts inside the pre-boundary gap ((b-L, b-o) for
-// boundary b, pattern length L, overlap o) was contained in NO window and
-// evaded detection entirely.
+// TestD002Round6_CustomPatternStraddlesWindowBoundary guards the rolling-window security scan:
+// the window overlap must cover Config.AdditionalDangerousPatterns lengths, not just the built-in
+// patterns. A custom pattern longer than the built-in overlap that starts inside the pre-boundary
+// gap ((b-L, b-o) for boundary b, pattern length L, overlap o) was contained in NO window
+// and evaded detection entirely.
 func TestD002Round6_CustomPatternStraddlesWindowBoundary(t *testing.T) {
 	const pattern = "ZZcustom_malicious_marker_string_abcdefghijklmnop" // 48 bytes > overlap (24)
 
-	// Place the pattern to start 27 bytes before the first 32KB window
-	// boundary: start = b-27 lies in (b-48, b-24), the detection gap for a
-	// 48-byte pattern under the pre-fix 24-byte overlap.
+	// Place the pattern to start 27 bytes before the first 32KB window boundary: start = b-27
+	// lies in (b-48, b-24), the detection gap for a 48-byte pattern
+	// under the pre-fix 24-byte overlap.
 	const boundary = 32768
 	const offset = boundary - 27
 
-	// The pattern is space-delimited on both sides so the dangerous-context
-	// check (word-boundary heuristic) evaluates it — a mid-word pattern is
-	// deliberately not flagged by any scan mode.
+	// The pattern is space-delimited on both sides so the dangerous-context check (word-boundary
+	// heuristic) evaluates it — a mid-word pattern is deliberately not flagged by any scan mode.
 	prefix := `{"a":"` + strings.Repeat("p", offset-len(`{"a":"`)-1) + " "
 	// Padding stays inside the string value so the document stays valid JSON,
 	// and the total length exceeds 2×32KB to select the rolling-window path.
@@ -745,8 +738,8 @@ func TestD002Round6_CustomPatternStraddlesWindowBoundary(t *testing.T) {
 const d002r6MultiKeyObject = `{"k01":1,"k02":2,"k03":3,"k04":4,"k05":5,"k06":6,"k07":7,"k08":8,"k09":9,"k10":10,"k11":11,"k12":12}`
 const d002r6ArraysPerKey = `{"a":[1,2],"b":[3,4],"c":[5,6],"d":[7,8],"e":[9,10],"f":[11,12],"g":[13,14],"h":[15,16]}`
 
-// runStable asserts that fn produces the identical JSON-serialized result on
-// every call across many iterations.
+// runStable asserts that fn produces the identical JSON-serialized result on every call
+// across many iterations.
 func runStable(t *testing.T, name string, n int, fn func() (any, error)) {
 	t.Helper()
 	var first string
@@ -795,8 +788,8 @@ func TestD002Round6_GetMapValueOrderDeterministic(t *testing.T) {
 	})
 }
 
-// TestD002Round6_GetWildcardOrderIsSortedKeys verifies the stabilized order is
-// ascending key order, not merely self-consistent.
+// TestD002Round6_GetWildcardOrderIsSortedKeys verifies the stabilized order is ascending key
+// order, not merely self-consistent.
 func TestD002Round6_GetWildcardOrderIsSortedKeys(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -909,11 +902,10 @@ func TestD002Round6_IteratorOrderDeterministic(t *testing.T) {
 	}
 }
 
-// TestD002Round6_SetMultipleOrderDeterministic covers SetMultiple: updates are
-// applied sequentially to one copy, so with overlapping keys the final document
-// previously depended on randomized map iteration order. Sorted application
-// must be stable across calls, and the first reported invalid path must be the
-// sorted-smallest one, not a random one.
+// TestD002Round6_SetMultipleOrderDeterministic covers SetMultiple: updates are applied
+// sequentially to one copy, so with overlapping keys the final document previously depended
+// on randomized map iteration order. Sorted application must be stable across calls,
+// and the first reported invalid path must be the sorted-smallest one, not a random one.
 func TestD002Round6_SetMultipleOrderDeterministic(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -922,8 +914,8 @@ func TestD002Round6_SetMultipleOrderDeterministic(t *testing.T) {
 	defer p.Close()
 
 	const doc = `{"a":{"x":1}}`
-	// Sorted order applies "a" first (replacing the object), then "a.b" into
-	// the fresh container — the deterministic outcome.
+	// Sorted order applies "a" first (replacing the object), then "a.b" into the fresh container
+	// — the deterministic outcome.
 	updates := map[string]any{
 		"a":   map[string]any{"y": 2},
 		"a.b": 3,
@@ -972,9 +964,9 @@ func TestD002Round6_SetMultipleOrderDeterministic(t *testing.T) {
 	}
 }
 
-// TestD002Round6_GetCompiledWildcardOrderDeterministic covers CompiledPath
-// navigation (public via CompilePath/GetCompiled): wildcard values from an
-// object must come back in ascending key order, stably across runs.
+// TestD002Round6_GetCompiledWildcardOrderDeterministic covers CompiledPath navigation (public
+// via CompilePath/GetCompiled): wildcard values from an object must come back in ascending key
+// order, stably across runs.
 func TestD002Round6_GetCompiledWildcardOrderDeterministic(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1016,9 +1008,8 @@ func TestD002Round6_GetCompiledWildcardOrderDeterministic(t *testing.T) {
 	}
 }
 
-// TestD002Round6_SchemaErrorOrderDeterministic covers validateObject: the
-// validation-error list must be deterministic (sorted by property key), not
-// shuffled by randomized map iteration order.
+// TestD002Round6_SchemaErrorOrderDeterministic covers validateObject: the validation-error list
+// must be deterministic (sorted by property key), not shuffled by randomized map iteration order.
 func TestD002Round6_SchemaErrorOrderDeterministic(t *testing.T) {
 	schema := &Schema{
 		Type:                 "object",
@@ -1060,12 +1051,12 @@ func TestD002Round6_SchemaErrorOrderDeterministic(t *testing.T) {
 // Round 7 — operation metrics coverage + cache Delete long-key parity
 //
 // D-002 round 7 regression tests: Stats.OperationCount/ErrorCount must reflect
-// Set/SetMultiple/Delete (previously only Get incremented them), and
-// CacheManager.Delete must truncate long keys the same way Get/Set do.
+// Set/SetMultiple/Delete (previously only Get incremented them), and CacheManager.Delete must
+// truncate long keys the same way Get/Set do.
 
-// TestD002Round7_MutationOpsCounted pins the metrics fix: Set/SetMultiple/
-// Delete increment OperationCount (and failures increment ErrorCount), so
-// GetStats reports all primary operations, not just reads.
+// TestD002Round7_MutationOpsCounted pins the metrics fix: Set/SetMultiple/ Delete increment
+// OperationCount (and failures increment ErrorCount), so GetStats reports all primary operations,
+// not just reads.
 func TestD002Round7_MutationOpsCounted(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
@@ -1106,15 +1097,15 @@ func TestD002Round7_MutationOpsCounted(t *testing.T) {
 	}
 }
 
-// TestD002Round7_CacheDeleteLongKey pins the long-key Delete contract. With
-// struct keys (P-001) there is no truncation, so Set/Get/Delete share one
-// exact key and the pre-fix truncation-mismatch leak is structurally gone;
-// this test pins the invariant the original fix established.
+// TestD002Round7_CacheDeleteLongKey pins the long-key Delete contract. With struct keys (P-001)
+// there is no truncation, so Set/Get/Delete share one exact key and the pre-fix
+// truncation-mismatch leak is structurally gone; this test pins the invariant
+// the original fix established.
 func TestD002Round7_CacheDeleteLongKey(t *testing.T) {
 	cm := internal.NewCacheManager(true, 16, 0)
 	defer cm.Close()
 
-	longKey := internal.CacheKey{Op: "get", JSONHash: 42, Path: strings.Repeat("k", 2048)} // > MaxCacheKeyLength (1024)
+	longKey := internal.CacheKey{Op: "get", JSONHash: 42, Path: strings.Repeat("k", 2048)} // oversized key: far beyond the historical 1024 string-key cap
 	cm.Set(longKey, "v")
 	if v, ok := cm.Get(longKey); !ok || v != "v" {
 		t.Fatal("setup: long-key Set/Get round trip failed")
@@ -1221,12 +1212,11 @@ func TestD002Round7_NumberNoCfgRoundTrip(t *testing.T) {
 		t.Error("Marshal(Number(\"1_0\")): expected error for invalid literal")
 	}
 
-	// Fast-vs-custom asymmetry mirrors the existing stdlib stdjson.Number design:
-	// without custom opts the (config-less) fast path honors the literal's
-	// self-description (1e3 stays 1e3, 1.10 stays 1.10); the custom encoder,
-	// which has config context, normalizes when PreserveNumbers=false
-	// (stdjson.Number 1e3→1000, Number 1.10→1.1 — pinned by
-	// TestEncodeJSONNumber_NonPreserve for the stdlib type).
+	// Fast-vs-custom asymmetry mirrors the existing stdlib stdjson.Number design: without custom
+	// opts the (config-less) fast path honors the literal's self-description (1e3 stays 1e3, 1.10
+	// stays 1.10); the custom encoder, which has config context, normalizes
+	// when PreserveNumbers=false (stdjson.Number 1e3→1000, Number 1.10→1.1 — pinned
+	// by TestEncodeJSONNumber_NonPreserve for the stdlib type).
 	if s, err := p.EncodeWithConfig(Number("1.10"), DefaultConfig()); err != nil || s != `1.10` {
 		t.Errorf("fast-path literal = %s, %v; want 1.10", s, err)
 	}
@@ -1237,10 +1227,9 @@ func TestD002Round7_NumberNoCfgRoundTrip(t *testing.T) {
 	}
 }
 
-// TestD002Round7_DecoderTokenPathSizeLimits pins the parseString/parseNumber
-// maxBytes guards on the Token() path (self-review follow-up: round 7
-// initially only guarded parseString; parseNumber streamed digits from a
-// never-ending reader without bound).
+// TestD002Round7_DecoderTokenPathSizeLimits pins the parseString/parseNumber maxBytes guards
+// on the Token() path (self-review follow-up: round 7 initially only guarded parseString;
+// parseNumber streamed digits from a never-ending reader without bound).
 func TestD002Round7_DecoderTokenPathSizeLimits(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxJSONSize = 256
@@ -1423,9 +1412,9 @@ func TestD002Round7_CustomEncoderStdlibCompat(t *testing.T) {
 	}
 }
 
-// TestD002Round7_PrettyAllNullMap pins the encodeMap closing-indent fix: with
-// IncludeNulls=false filtering out every value, a pretty map must render {}
-// (previously a dangling indent-only line appeared inside the braces).
+// TestD002Round7_PrettyAllNullMap pins the encodeMap closing-indent fix: with IncludeNulls=false
+// filtering out every value, a pretty map must render {} (previously a dangling indent-only line
+// appeared inside the braces).
 func TestD002Round7_PrettyAllNullMap(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
@@ -1445,11 +1434,10 @@ func TestD002Round7_PrettyAllNullMap(t *testing.T) {
 	}
 }
 
-// TestD002Round7_MarshalRespectsSizeLimit pins the Marshal no-cfg fix: the
-// fast path must enforce the processor's MaxJSONSize like every other encode
-// path (previously only the with-cfg form rejected oversized output). The
-// per-call-cfg replaces-the-baked-limit contract is pinned separately by
-// TestD002Round8_MarshalPerCallMaxJSONSize.
+// TestD002Round7_MarshalRespectsSizeLimit pins the Marshal no-cfg fix: the fast path must enforce
+// the processor's MaxJSONSize like every other encode path (previously only the with-cfg form
+// rejected oversized output). The per-call-cfg replaces-the-baked-limit contract is pinned
+// separately by TestD002Round8_MarshalPerCallMaxJSONSize.
 func TestD002Round7_MarshalRespectsSizeLimit(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxJSONSize = 10
@@ -1465,9 +1453,9 @@ func TestD002Round7_MarshalRespectsSizeLimit(t *testing.T) {
 	}
 }
 
-// TestD002Round7_SchemaPreserveNumbers pins the schema fixes: with
-// PreserveNumbers on, numbers must pass "number" type checks, honor
-// minimum/maximum, and enum values must compare equal across numeric kinds.
+// TestD002Round7_SchemaPreserveNumbers pins the schema fixes: with PreserveNumbers on, numbers
+// must pass "number" type checks, honor minimum/maximum, and enum values must compare equal
+// across numeric kinds.
 func TestD002Round7_SchemaPreserveNumbers(t *testing.T) {
 	pcfg := DefaultConfig()
 	pcfg.PreserveNumbers = true
@@ -1515,9 +1503,8 @@ func TestD002Round7_SchemaPreserveNumbers(t *testing.T) {
 	}
 }
 
-// TestD002Round7_SchemaUniqueItemsTypeAware pins the UniqueItems key fix:
-// values that differ in JSON type ([1, "1"]) must not be reported as
-// duplicates.
+// TestD002Round7_SchemaUniqueItemsTypeAware pins the UniqueItems key fix: values that differ
+// in JSON type ([1, "1"]) must not be reported as duplicates.
 func TestD002Round7_SchemaUniqueItemsTypeAware(t *testing.T) {
 	schema := &Schema{Type: "array", UniqueItems: true}
 	verrs, err := ValidateSchema(`[1,"1",true,"true"]`, schema)
@@ -1676,15 +1663,15 @@ func TestA2EncoderEquivalence(t *testing.T) {
 
 // ===========================================================================
 // Round 8 — [D-002 第八轮] 回归测试:锁定本轮 C1/C2/M1/M3/M4/m2 修复。
-// 移除任一修复,对应用例应失败。m1(Number 免拷贝)由 Round 8 C1 用例的
-// 缓存命中路径隐式覆盖(类型保真即所守卫的行为)。
+// 移除任一修复,对应用例应失败。
+// m1(Number 免拷贝)由 Round 8 C1 用例的缓存命中路径隐式覆盖，
+// (类型保真即所守卫的行为)。
 // ===========================================================================
 
-// TestD002Round8_NoCfgPreserveNumbers pins C1: with no per-call cfg, the
-// processor's baked PreserveNumbers must govern parsing (D-006 rule). Before
-// the fix the default singleton's PreserveNumbers=false won every no-cfg
-// call: Get/ParseAny returned float64, and Set rewrote untouched big integers
-// as floats.
+// TestD002Round8_NoCfgPreserveNumbers pins C1: with no per-call cfg, the processor's baked
+// PreserveNumbers must govern parsing (D-006 rule). Before the fix the default singleton's
+// PreserveNumbers=false won every no-cfg call: Get/ParseAny returned float64, and Set rewrote
+// untouched big integers as floats.
 func TestD002Round8_NoCfgPreserveNumbers(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PreserveNumbers = true
@@ -1735,8 +1722,8 @@ func TestD002Round8_NoCfgPreserveNumbers(t *testing.T) {
 		t.Fatalf("C1 ParseAny(big) = %T, want Number", anyv.(map[string]any)["big"])
 	}
 
-	// Replace semantics preserved: a per-call cfg with PreserveNumbers=false on
-	// the SAME processor must parse to float64 (cfg wins, D-006).
+	// Replace semantics preserved: a per-call cfg with PreserveNumbers=false on the SAME
+	// processor must parse to float64 (cfg wins, D-006).
 	noPreserve := DefaultConfig()
 	rv, err := p.Get(in, "big", noPreserve)
 	if err != nil {
@@ -1839,9 +1826,9 @@ func TestD002Round8_JSONLMemLimitSentinel(t *testing.T) {
 	}
 }
 
-// TestD002Round8_MaxOperationsPerSecond pins M3 wiring: the rate limiter is
-// reachable via Config.MaxOperationsPerSecond — the second back-to-back op is
-// rejected — while 0 (the default) keeps it disabled.
+// TestD002Round8_MaxOperationsPerSecond pins M3 wiring: the rate limiter is reachable
+// via Config.MaxOperationsPerSecond — the second back-to-back op is rejected — while 0 (the
+// default) keeps it disabled.
 func TestD002Round8_MaxOperationsPerSecond(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxOperationsPerSecond = 1 // max 1 op/sec
@@ -1872,9 +1859,9 @@ func TestD002Round8_MaxOperationsPerSecond(t *testing.T) {
 	}
 }
 
-// TestD002Round8_MaxConcurrencyZeroUsesDefault pins M4: a zero/negative
-// MaxConcurrency resolves to the default (50), not the minimum (1) — a
-// partially-filled Config must not serialize concurrent operations.
+// TestD002Round8_MaxConcurrencyZeroUsesDefault pins M4: a zero/negative MaxConcurrency resolves
+// to the default (50), not the minimum (1) — a partially-filled Config must not
+// serialize concurrent operations.
 func TestD002Round8_MaxConcurrencyZeroUsesDefault(t *testing.T) {
 	cfg := Config{} // zero value: only the clamps fill it in
 	cfg.ValidateWithWarnings()
@@ -1908,12 +1895,11 @@ func TestD002Round8_MaxConcurrencyZeroUsesDefault(t *testing.T) {
 	}
 }
 
-// TestD005Phase3_LimitFieldsZeroUsesDefault locks Phase 3.3 (option A): the
-// five live acceptance limits treat 0 (unset) as "use the default", extending
-// the M4 MaxConcurrency precedent. A partially-filled Config no longer
-// imposes surprising minimums (e.g. the old 1MB input cap). Explicit
-// below-minimum values still up-clamp and over-maximum values still
-// down-clamp — only the zero-value semantics changed.
+// TestD005Phase3_LimitFieldsZeroUsesDefault locks Phase 3.3 (option A): the five live acceptance
+// limits treat 0 (unset) as "use the default", extending the M4 MaxConcurrency precedent.
+// A partially-filled Config no longer imposes surprising minimums (e.g. the old 1MB input cap).
+// Explicit below-minimum values still up-clamp and over-maximum values still down-clamp — only
+// the zero-value semantics changed.
 func TestD005Phase3_LimitFieldsZeroUsesDefault(t *testing.T) {
 	cfg := Config{}
 	warnings := cfg.ValidateWithWarnings()
@@ -1977,16 +1963,15 @@ func TestD005Phase3_LimitFieldsZeroUsesDefault(t *testing.T) {
 }
 
 // ===========================================================================
-// Round 9 — [D-002 第九轮] 回归测试:锁定 m3/m4/m10/m12 修复。m9 为竞态窗口
-// 修复(读侧 CAS 的写侧镜像),无法确定性复现,由 internal 包测试与注释锚定;
-// m11 为签名收敛,由既有缓存行为测试覆盖。
+// Round 9 — [D-002 第九轮] 回归测试:锁定 m3/m4/m10/m12 修复。
+// m9 为竞态窗口修复(读侧 CAS 的写侧镜像),无法确定性复现,
+// 由 internal 包测试与注释锚定;m11 为签名收敛,由既有缓存行为测试覆盖。
 // ===========================================================================
 
 // TestD002Round9_GovernedOpsNoSelfReject pins m3: the newly governed ops
-// (Parse/Valid/PreParse/GetFromParsed/SetFromParsed/Prettify/Compact/
-// ValidateSchema, plus CompareJSON via the p.Marshal encode funnel) must not
-// nest their beginGovernedOp acquisition — under MaxConcurrency=1 a nested
-// acquire would self-reject with ErrConcurrencyLimit.
+// (Parse/Valid/PreParse/GetFromParsed/SetFromParsed/Prettify/Compact/ ValidateSchema, plus
+// CompareJSON via the p.Marshal encode funnel) must not nest their beginGovernedOp acquisition —
+// under MaxConcurrency=1 a nested acquire would self-reject with ErrConcurrencyLimit.
 func TestD002Round9_GovernedOpsNoSelfReject(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxConcurrency = 1 // tightest legal limit: any nested acquire fails
@@ -2045,9 +2030,9 @@ func TestD002Round9_GovernedOpsNoSelfReject(t *testing.T) {
 	}
 }
 
-// TestD002Round9_JSONLPreserveNumbers pins m4: the JSONL engines honor the
-// effective PreserveNumbers setting (Number literals survive) while the
-// default keeps stdlib float64 semantics.
+// TestD002Round9_JSONLPreserveNumbers pins m4: the JSONL engines honor the effective
+// PreserveNumbers setting (Number literals survive) while the default keeps
+// stdlib float64 semantics.
 func TestD002Round9_JSONLPreserveNumbers(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -2160,8 +2145,8 @@ func TestD002Round9_RootArraySetExtensionExplicitError(t *testing.T) {
 	}
 }
 
-// TestD002Round9_JSONLWriterSingleWrite pins m10: JSONLWriter.Write emits the
-// exact same bytes and accounting after combining data+newline into one Write.
+// TestD002Round9_JSONLWriterSingleWrite pins m10: JSONLWriter.Write emits the exact same bytes
+// and accounting after combining data+newline into one Write.
 func TestD002Round9_JSONLWriterSingleWrite(t *testing.T) {
 	var buf strings.Builder
 	w := NewJSONLWriter(&buf)
@@ -2185,10 +2170,9 @@ func TestD002Round9_JSONLWriterSingleWrite(t *testing.T) {
 // Round 10 — D-002 第十轮·回查 (consolidated from regression_round10_test.go)
 // ===========================================================================
 
-// TestD002Round10_NoCfgBakedEncodeLimits pins the R10 fix of the M1 regression:
-// MarshalIndent / SaveToWriter / CompareJSON no longer fabricate a
-// DefaultConfig-valued cfg for no-cfg calls (which routed M1's
-// effectiveEncodeMaxSize to the 100MB default and bypassed the processor's
+// TestD002Round10_NoCfgBakedEncodeLimits pins the R10 fix of the M1 regression: MarshalIndent /
+// SaveToWriter / CompareJSON no longer fabricate a DefaultConfig-valued cfg for no-cfg calls
+// (which routed M1's effectiveEncodeMaxSize to the 100MB default and bypassed the processor's
 // baked MaxJSONSize). No-cfg now resolves the baked configuration (D-006).
 func TestD002Round10_NoCfgBakedEncodeLimits(t *testing.T) {
 	cfg := DefaultConfig()
@@ -2230,9 +2214,9 @@ func TestD002Round10_NoCfgBakedEncodeLimits(t *testing.T) {
 	}
 }
 
-// TestD002Round10_NumberConversions pins the R10 conversion fix: the
-// convertTo* family handles the library's Number like stdjson.Number. Before the
-// fix, PreserveNumbers JSONL made item.GetInt return 0 for every number.
+// TestD002Round10_NumberConversions pins the R10 conversion fix: the convertTo* family handles
+// the library's Number like stdjson.Number. Before the fix, PreserveNumbers JSONL made
+// item.GetInt return 0 for every number.
 func TestD002Round10_NumberConversions(t *testing.T) {
 	if n, ok := convertToInt(Number("42")); !ok || n != 42 {
 		t.Fatalf("R10 convertToInt(Number) = %d,%v want 42,true", n, ok)
@@ -2305,9 +2289,9 @@ func TestD002Round10_JSONLParallelChunkedPreserveAndMemCap(t *testing.T) {
 	data := "{\"big\":12345678901234567890123}\n{\"b\":2}\n"
 	want := "12345678901234567890123"
 
-	// Chunked engine: preserved literal visible to the batch callback. The
-	// TYPE is asserted (not just the literal): the previous `ok &&` guard
-	// passed silently when "big" arrived as float64 with PreserveNumbers on.
+	// Chunked engine: preserved literal visible to the batch callback. The TYPE is asserted (not
+	// just the literal): the previous `ok &&` guard passed silently when "big" arrived as float64
+	// with PreserveNumbers on.
 	sawNumber := false
 	err = p.StreamJSONLChunked(strings.NewReader(data), 10, func(chunk []*IterableValue) error {
 		for _, item := range chunk {
@@ -2380,13 +2364,11 @@ func TestD002Round10_SetMultipleRateLimit(t *testing.T) {
 	}
 }
 
-// TestD002Round10_SetFromParsedBakedCreatePaths pins the R10 D-006 fix:
-// SetFromParsed no-cfg resolves CreatePaths from the baked config — the
-// singleton's true previously re-enabled path creation on a processor built
-// with CreatePaths=false.
-// TestD002Round10_BakedCacheResults pins the R10 D-006 fix: with no cfg, the
-// processor's baked CacheResults governs result caching (previously the
-// singleton's true cached anyway). The parse cache (setCachedResultInternal)
+// TestD002Round10_SetFromParsedBakedCreatePaths pins the R10 D-006 fix: SetFromParsed no-cfg
+// resolves CreatePaths from the baked config — the singleton's true previously re-enabled path
+// creation on a processor built with CreatePaths=false. TestD002Round10_BakedCacheResults pins
+// the R10 D-006 fix: with no cfg, the processor's baked CacheResults governs result caching
+// (previously the singleton's true cached anyway). The parse cache (setCachedResultInternal)
 // is intentionally unaffected.
 func TestD002Round10_BakedCacheResults(t *testing.T) {
 	off := DefaultConfig()
@@ -2425,25 +2407,23 @@ func TestD002Round10_BakedCacheResults(t *testing.T) {
 // ============================================================================
 // D-002 Round 11 regression tests (2026-10-04)
 //
-//   C1  decoder-based (number-preserving) paths reject trailing garbage
-//   M1  GetMultiple concurrency governance (Close-drain + MaxConcurrency)
-//   M2  mutation output honors the effective MaxJSONSize (option A)
-//   M3  FastEncoder.EncodeTime year-range guard
-//   m4  FastEncoder.EncodeFloat rejects NaN/Inf
+//   C1 decoder-based (number-preserving) paths reject trailing garbage M1 GetMultiple concurrency
+//   governance (Close-drain + MaxConcurrency) M2 mutation output honors the effective MaxJSONSize
+//   (option A) M3 FastEncoder.EncodeTime year-range guard m4
+//   FastEncoder.EncodeFloat rejects NaN/Inf
 // ============================================================================
 
 // ---------------------------------------------------------------------------
 // C1: trailing garbage
 // ---------------------------------------------------------------------------
 
-// compareJSONCore decodes with the preserving decoder unconditionally; before
-// C1 the Decoder-based single-value read silently ignored the trailing "zzz"
-// and reported the two different documents EQUAL.
-// TestD002Round11_TrailingGarbage consolidates the six former per-entry-point
-// trailing-garbage tests (CompareJSON, MergeJSON, the PreserveNumbers decode
-// family, whitespace baseline, preserving/disallow struct decoders, and the
-// JSONL line engine) into one table: every entry point must reject a trailing
-// document; trailing whitespace alone stays legal.
+// compareJSONCore decodes with the preserving decoder unconditionally; before C1
+// the Decoder-based single-value read silently ignored the trailing "zzz" and reported the two
+// different documents EQUAL. TestD002Round11_TrailingGarbage consolidates the six former
+// per-entry-point trailing-garbage tests (CompareJSON, MergeJSON, the PreserveNumbers decode
+// family, whitespace baseline, preserving/disallow struct decoders, and the JSONL line engine)
+// into one table: every entry point must reject a trailing document; trailing whitespace
+// alone stays legal.
 func TestD002Round11_TrailingGarbage(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PreserveNumbers = true
@@ -2608,8 +2588,8 @@ func TestD002Round11_GetMultipleGovernance_MaxConcurrency(t *testing.T) {
 
 	<-entered // the first GetMultiple is inside its Before hook => governance slot held
 
-	// A second GetMultiple on the same MaxConcurrency=1 processor must be
-	// rejected with ErrConcurrencyLimit — exactly like a second Get (M1).
+	// A second GetMultiple on the same MaxConcurrency=1 processor must be rejected
+	// with ErrConcurrencyLimit — exactly like a second Get (M1).
 	_, err = p.GetMultiple(`{"a":1}`, []string{"a"})
 	if !errors.Is(err, ErrConcurrencyLimit) {
 		t.Fatalf("second GetMultiple was not concurrency-limited: %v", err)
@@ -2636,10 +2616,10 @@ func TestD002Round11_GetMultipleGovernance_ClosedProcessor(t *testing.T) {
 // M2: mutation output size limit
 // ---------------------------------------------------------------------------
 
-// TestD002Round11_MutationOutputSizeLimit consolidates the three former
-// per-operation tests (Set, SetMultiple, ForeachReturn) into one table: an
-// output past the baked MaxJSONSize cap fails with ErrSizeLimit and returns
-// the ORIGINAL document; unchanged-size mutations stay byte-identical.
+// TestD002Round11_MutationOutputSizeLimit consolidates the three former per-operation tests (Set,
+// SetMultiple, ForeachReturn) into one table: an output past the baked MaxJSONSize cap fails
+// with ErrSizeLimit and returns the ORIGINAL document; unchanged-size
+// mutations stay byte-identical.
 func TestD002Round11_MutationOutputSizeLimit(t *testing.T) {
 	rows := []struct {
 		name string
@@ -2750,12 +2730,11 @@ func TestD002Round11_EncodeTimeYearRange(t *testing.T) {
 // Each test names the finding it pins.
 // ============================================================================
 
-// C4: a near-MaxInt slice step overflows the `i += step` loops into negative
-// indices. Governed entry points reject such paths in ValidatePath (pinned by
-// GovernedEntryPoints below); the clamps added at parse time and in the index
-// helper are defense in depth for routes that bypass validation (e.g. a
-// CustomPathParser producing segments directly). A step >= segment width must
-// behave exactly like "visit the first element only".
+// C4: a near-MaxInt slice step overflows the `i += step` loops into negative indices. Governed
+// entry points reject such paths in ValidatePath (pinned by GovernedEntryPoints
+// below); the clamps added at parse time and in the index helper are defense in depth for routes
+// that bypass validation (e.g. a CustomPathParser producing segments directly). A step >= segment
+// width must behave exactly like "visit the first element only".
 func TestSliceStepOverflowDoesNotPanic_C4(t *testing.T) {
 	maxStep := "9223372036854775807"
 
@@ -2786,11 +2765,10 @@ func TestSliceStepOverflowDoesNotPanic_C4(t *testing.T) {
 	})
 }
 
-// C6: a typed-nil map injected as a SetMultiple value used to panic the
-// navigation of a later update in the same batch ("assignment to entry in nil
-// map") — on all three route shapes below, across both navigation engines.
-// Values now behave exactly like JSON null: navigation into them produces the
-// same clean error as a single Set over a null mid-path (which errors even
+// C6: a typed-nil map injected as a SetMultiple value used to panic the navigation of a later
+// update in the same batch ("assignment to entry in nil map") — on all three route shapes
+// below, across both navigation engines. Values now behave exactly like JSON null: navigation
+// into them produces the same clean error as a single Set over a null mid-path (which errors even
 // with CreatePaths — the pre-existing null-navigation contract).
 func TestSetMultipleNilMapValues_C6(t *testing.T) {
 	// Control: a single Set over a JSON null mid-path errors (pre-existing).
@@ -2896,10 +2874,9 @@ type AuditC5B struct {
 	*AuditC5A
 }
 
-// C5: a self-referential anonymous embedded struct used to recurse forever in
-// flattenStructFields (custom-encoder path) and exhaust the goroutine stack —
-// an unrecoverable process crash. With type dedup it must encode like
-// encoding/json, which terminates on the same input.
+// C5: a self-referential anonymous embedded struct used to recurse forever in flattenStructFields
+// (custom-encoder path) and exhaust the goroutine stack — an unrecoverable process crash.
+// With type dedup it must encode like encoding/json, which terminates on the same input.
 func TestFlattenStructFieldsCycle_C5(t *testing.T) {
 	type Node struct {
 		Name string
@@ -2939,12 +2916,11 @@ func TestFlattenStructFieldsCycle_C5(t *testing.T) {
 	}
 }
 
-// C2: with a panicking worker callback, the old engine could deadlock forever
-// — the recover defer exits the worker goroutine WITHOUT consuming another
-// job (unlike the error path), so once every worker died with the jobs buffer
-// full, the feed's send blocked on a channel nobody would drain while
-// ctx==Background. The abort signal must release the feed and the panic must
-// surface as an error; the governed slot must be freed afterwards.
+// C2: with a panicking worker callback, the old engine could deadlock forever — the recover defer
+// exits the worker goroutine WITHOUT consuming another job (unlike the error path), so once every
+// worker died with the jobs buffer full, the feed's send blocked on a channel nobody would drain
+// while ctx==Background. The abort signal must release the feed and the panic must surface
+// as an error; the governed slot must be freed afterwards.
 func TestStreamJSONLParallelWorkerPanicReturns_C2(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -2972,18 +2948,17 @@ func TestStreamJSONLParallelWorkerPanicReturns_C2(t *testing.T) {
 		t.Fatal("StreamJSONLParallel deadlocked after a worker panic (AD-002 C2)")
 	}
 
-	// The governed op must have been released: a follow-up op succeeds and
-	// Close() below does not take the CloseTimedOut path (which would stall
-	// ~5s and leak resources).
+	// The governed op must have been released: a follow-up op succeeds and Close() below does not
+	// take the CloseTimedOut path (which would stall ~5s and leak resources).
 	if _, err := p.Get(`{"k":1}`, "k"); err != nil {
 		t.Errorf("processor unusable after the panic run: %v", err)
 	}
 }
 
-// C3: the per-allocation maxArrayExtension cap bounded ONE make(), but the
-// wildcard dispatch repeated it per element — `items[*].y[999999]` on an
-// N-element document requested N×1e6 elements. The operation-wide budget must
-// stop the fan-out with a clean ErrSizeLimit while small fan-outs keep working.
+// C3: the per-allocation maxArrayExtension cap bounded ONE make(), but the wildcard dispatch
+// repeated it per element — `items[*].y[999999]` on an N-element document requested N×1e6
+// elements. The operation-wide budget must stop the fan-out with a clean ErrSizeLimit while small
+// fan-outs keep working.
 func TestWildcardCreatePathAggregateBudget_C3(t *testing.T) {
 	t.Run("FanOutRejected", func(t *testing.T) {
 		items := make([]string, 64)
@@ -3012,17 +2987,15 @@ func TestWildcardCreatePathAggregateBudget_C3(t *testing.T) {
 	})
 }
 
-// M3: the global pattern registry promises live scanning, but a document
-// already sitting in a processor's validation cache skipped every scan —
-// patterns registered after the fact never applied to it. The generation
-// counter must make such cached entries stale.
-// S4 (observable proxy, folded from TestAD002_P1_S4_RegistrationInvalidatesValidationCache):
-// a pattern registered after a successful validation is enforced on the next
-// validation of the same document — the validation cache must never serve an
-// entry whose claimed pattern-generation is stale. (The store-time race window
-// itself is closed by the pre-scan generation snapshot in
-// validateJSONInputWithKey; the registration happens during the scan there,
-// and a mismatch discards the entry.)
+// M3: the global pattern registry promises live scanning, but a document already sitting
+// in a processor's validation cache skipped every scan — patterns registered after the fact never
+// applied to it. The generation counter must make such cached entries stale. S4 (observable
+// proxy, folded from TestAD002_P1_S4_RegistrationInvalidatesValidationCache): a pattern
+// registered after a successful validation is enforced on the next validation of the same
+// document — the validation cache must never serve an entry whose claimed pattern-generation
+// is stale. (The store-time race window itself is closed by the pre-scan generation snapshot
+// in validateJSONInputWithKey; the registration happens during the scan there, and a mismatch
+// discards the entry.)
 func TestRegisterPatternInvalidatesValidationCache_M3(t *testing.T) {
 	p, err := New(SecurityConfig())
 	if err != nil {
@@ -3053,9 +3026,8 @@ func TestRegisterPatternInvalidatesValidationCache_M3(t *testing.T) {
 
 // M8/M9/M13/M10/M17: behavior-contract fixes from the audit, pinned together.
 func TestAuditBehaviorContracts_M8_M9_M13_M10_M17(t *testing.T) {
-	// M13: unterminated / stray brackets must be rejected at validation, not
-	// silently written as literal keys (Set used to write key "[0" for
-	// "a[0" while Get on the same path errored).
+	// M13: unterminated / stray brackets must be rejected at validation, not silently written
+	// as literal keys (Set used to write key "[0" for "a[0" while Get on the same path errored).
 	t.Run("M13_UnbalancedBrackets", func(t *testing.T) {
 		if _, err := Set(`{"a":{"[0":1}}`, "a[0", 9); err == nil {
 			t.Error(`Set with path "a[0" must be rejected (unterminated bracket)`)
@@ -3095,10 +3067,9 @@ func TestAuditBehaviorContracts_M8_M9_M13_M10_M17(t *testing.T) {
 		}
 	})
 
-	// M17: a per-call Config replaces (not OR-merges) CleanupNulls — a
-	// processor baked with CleanupNulls=true must allow disabling per call.
-	// The doc has a STANDALONE null ("b") that survives the deletion itself,
-	// so the cleanup flag's effect is observable on it.
+	// M17: a per-call Config replaces (not OR-merges) CleanupNulls — a processor baked
+	// with CleanupNulls=true must allow disabling per call. The doc has a STANDALONE null ("b")
+	// that survives the deletion itself, so the cleanup flag's effect is observable on it.
 	t.Run("M17_PerCallCleanupOverride", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.CleanupNulls = true
@@ -3169,15 +3140,14 @@ func TestPerformArraySliceIndicesBounds_C4(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// M20 convergence pins (folded from m20_convergence_test.go in the FIX-001 consolidation)
-// ============================================================================
-// M20: splitPath (the Set/Delete mutation engine's parser) now delegates to
-// the single canonical parser internal.ParsePath — the former
-// SplitPathIntoSegments chain was a second, diverging parser. These tests pin
-// the convergence: identical segments for every ValidatePath-accepted shape,
-// and the two DECIDED behavior alignments (step-0 slices and empty extraction
-// keys now error on Set exactly like Get always did).
+// ============================================================================ M20 convergence
+// pins (folded from m20_convergence_test.go in the FIX-001 consolidation)
+// ============================================================================ M20: splitPath
+// (the Set/Delete mutation engine's parser) now delegates to the single canonical parser
+// internal.ParsePath — the former SplitPathIntoSegments chain was a second, diverging parser.
+// These tests pin the convergence: identical segments for every ValidatePath-accepted shape,
+// and the two DECIDED behavior alignments (step-0 slices and empty extraction keys now error
+// on Set exactly like Get always did).
 
 // m20Corpus covers every path shape the mutation routing can legally deliver
 // to splitPath (see setValueAdvancedPath's gates: dot notation, [index],
@@ -3254,8 +3224,8 @@ func TestSplitPathAlignsRejectedShapes_M20(t *testing.T) {
 		t.Error("Set on step-0 slice must error like Get (M20 alignment)")
 	}
 
-	// empty extraction key: ParsePath rejects; the old chain produced an
-	// extract("") segment that matched nothing.
+	// empty extraction key: ParsePath rejects; the old chain produced an extract("") segment
+	// that matched nothing.
 	if _, serr := p.Set(`{"a":{"x":1}}`, "{}.x", 9); serr == nil {
 		t.Error("Set with empty extraction key must error like Get (M20 alignment)")
 	}
@@ -3279,9 +3249,9 @@ func TestSplitPathDoesNotAliasParseCache_M20(t *testing.T) {
 		t.Fatalf("Get errored: %v", err)
 	}
 
-	// splitPath on the same (now cached) path: the returned slice must NOT
-	// share the cache's backing array — an append-happy walker would then
-	// clobber cached entries for every other consumer of the same path.
+	// splitPath on the same (now cached) path: the returned slice must NOT share the cache's
+	// backing array — an append-happy walker would then clobber cached entries for every other
+	// consumer of the same path.
 	scratch := make([]internal.PathSegment, 0, 8)
 	got, serr := p.splitPath(path, scratch)
 	if serr != nil {
@@ -3343,13 +3313,12 @@ func normalizeForCompare(t *testing.T, v any) string {
 	return string(b)
 }
 
+// ============================================================================ Float
+// stdlib-parity pins (folded from float_compat_test.go in the FIX-001 consolidation)
 // ============================================================================
-// Float stdlib-parity pins (folded from float_compat_test.go in the FIX-001 consolidation)
-// ============================================================================
-// TestMarshalFloatStdlibParity guards the default encode path against silent
-// numeric corruption: the internal float lookup table once encoded 2.2 as
-// 2.4 on this exact path (AD-002 C1) — visible only when comparing bytes with
-// encoding/json, invisible to roundtrip-only tests.
+// TestMarshalFloatStdlibParity guards the default encode path against silent numeric corruption:
+// the internal float lookup table once encoded 2.2 as 2.4 on this exact path (AD-002 C1) —
+// visible only when comparing bytes with encoding/json, invisible to roundtrip-only tests.
 func TestMarshalFloatStdlibParity(t *testing.T) {
 	values := []any{
 		2.1, 2.2, 2.25, 2.4, 3.1, 3.25, 3.3,
@@ -3375,9 +3344,9 @@ func TestMarshalFloatStdlibParity(t *testing.T) {
 	}
 }
 
-// TestSetPreservesUnrelatedFloats pins the Set round-trip: re-encoding a
-// document must not rewrite float values the operation never touched (the
-// AD-002 C1 symptom: {"x":2.2} came back as {"x":2.4}).
+// TestSetPreservesUnrelatedFloats pins the Set round-trip: re-encoding a document must not
+// rewrite float values the operation never touched (the AD-002 C1 symptom: {"x":2.2} came
+// back as {"x":2.4}).
 func TestSetPreservesUnrelatedFloats(t *testing.T) {
 	result, err := Set(`{"x":2.2,"y":1}`, "y", 9)
 	if err != nil {

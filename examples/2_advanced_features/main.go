@@ -18,7 +18,6 @@ import (
 // - Complex path queries and nested extraction
 // - Multi-field extraction (subset objects)
 // - Flat extraction from deeply nested structures
-// - Iteration and transformation
 // - Working with deeply nested data
 // - Batch modifications
 //

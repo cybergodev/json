@@ -113,10 +113,10 @@ func (hc *HealthChecker) checkMemoryUsage(snapshot Metrics) CheckResult {
 		alloc = snapshot.RuntimeMemStats.Alloc
 	}
 	if alloc == 0 {
-		// Fallback: direct read when no metrics collector is available, or
-		// when the collector exists but has not recorded an operation yet
-		// (RuntimeMemStats is only refreshed inside RecordOperation) — the
-		// cached zero would otherwise report Healthy regardless of actual usage.
+		// Fallback: direct read when no metrics collector is available, or when the collector
+		// exists but has not recorded an operation yet (RuntimeMemStats is only refreshed
+		// inside RecordOperation) — the cached zero would otherwise report Healthy regardless
+		// of actual usage.
 		var memStats runtime.MemStats
 		runtime.ReadMemStats(&memStats)
 		alloc = memStats.Alloc
@@ -188,8 +188,7 @@ type CheckResult struct {
 
 // GetSummary returns a formatted summary of the health status
 //
-// Currently test-only: the root package converts internal.HealthStatus to
-// its own type.
+// Currently test-only: the root package converts internal.HealthStatus to its own type.
 func (hs *HealthStatus) GetSummary() string {
 	status := "HEALTHY"
 	if !hs.Healthy {

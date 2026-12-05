@@ -70,10 +70,9 @@ func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool
 	if memoryUsed > 0 {
 		atomic.AddInt64(&mc.totalMemoryAllocated, memoryUsed)
 		atomic.AddInt64(&mc.cumulativeMemoryUsage, memoryUsed)
-		// Peak tracks the per-operation memoryUsed high-water mark, NOT the
-		// monotone CUMULATIVE counter — a cumulative maximum always equals
-		// its current value, so "Peak" would carry no independent signal and
-		// would always equal CurrentMemoryUsage.
+		// Peak tracks the per-operation memoryUsed high-water mark, NOT the monotone CUMULATIVE
+		// counter — a cumulative maximum always equals its current value, so "Peak" would carry
+		// no independent signal and would always equal CurrentMemoryUsage.
 		updateMax(&mc.peakMemoryUsage, memoryUsed)
 	}
 
@@ -139,9 +138,9 @@ func (mc *MetricsCollector) GetMetrics() Metrics {
 		avgProcessingTime = time.Duration(totalTime / totalOps)
 	}
 
-	// Acquire read lock for consistent snapshot of errorsByType.
-	// Reset() replaces the entire sync.Map under write lock, so without
-	// this we could iterate over a stale/partial map during a reset.
+	// Acquire read lock for consistent snapshot of errorsByType. Reset() replaces the entire
+	// sync.Map under write lock, so without this we could iterate over a stale/partial map
+	// during a reset.
 	mc.errorsMu.RLock()
 	errorsByType := make(map[string]int64)
 	mc.errorsByType.Range(func(key, value any) bool {
@@ -198,14 +197,13 @@ func (mc *MetricsCollector) Reset() {
 	atomic.StoreInt64(&mc.totalMemoryAllocated, 0)
 	atomic.StoreInt64(&mc.peakMemoryUsage, 0)
 	atomic.StoreInt64(&mc.cumulativeMemoryUsage, 0)
-	// activeConcurrentOps is deliberately NOT reset: it tracks LIVE in-flight
-	// operations, not a cumulative total. Resetting it to 0 while operations
-	// are still running would push the counter negative on every subsequent
-	// EndConcurrentOperation.
+	// activeConcurrentOps is deliberately NOT reset: it tracks LIVE in-flight operations, not
+	// a cumulative total. Resetting it to 0 while operations are still running would push
+	// the counter negative on every subsequent EndConcurrentOperation.
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
-	// Replace errorsByType and startTime atomically. GetMetrics() reads both
-	// under errorsMu.RLock(), so the writes must occur under the matching Lock
-	// to avoid a torn read of the multi-word time.Time (DATA RACE).
+	// Replace errorsByType and startTime atomically. GetMetrics() reads
+	// both under errorsMu.RLock(), so the writes must occur under the matching Lock to avoid
+	// a torn read of the multi-word time.Time (DATA RACE).
 	mc.errorsMu.Lock()
 	mc.errorsByType = sync.Map{}
 	mc.startTime = time.Now()
@@ -305,10 +303,9 @@ func updateMax(target *int64, value int64) {
 func updateMin(target *int64, value int64) {
 	for {
 		current := atomic.LoadInt64(target)
-		// Update when the sentinel (-1, "not yet recorded") is present OR when
-		// value is a new minimum. Short-circuiting on `current < 0` without
-		// updating would leave the sentinel in place and report
-		// MinProcessingTime as 0 forever.
+		// Update when the sentinel (-1, "not yet recorded") is present OR when value is a new
+		// minimum. Short-circuiting on `current < 0` without updating would leave the sentinel
+		// in place and report MinProcessingTime as 0 forever.
 		if current >= 0 && value >= current {
 			return
 		}

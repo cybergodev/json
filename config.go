@@ -16,17 +16,17 @@ const (
 	// Cache Sizes - Balanced for performance and memory (internal)
 	defaultCacheSize = 128
 
-	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB).
-	// JSON documents larger than this will be rejected with ErrSizeLimit.
-	// Config.MaxJSONSize can TIGHTEN this limit; values above it are
-	// down-clamped back to this default during Validate —
-	// it is a ceiling, not an adjustable knob.
+	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB). JSON documents larger
+	// than this will be rejected with ErrSizeLimit. Config.MaxJSONSize can TIGHTEN this limit;
+	// values above it are down-clamped back to this default during Validate — it is a ceiling,
+	// not an adjustable knob.
 	DefaultMaxJSONSize = 100 * 1024 * 1024
 
 	// DefaultMaxNestingDepth is the maximum allowed JSON nesting depth (200).
 	// Deeply nested JSON may indicate malicious input.
 	// Adjust via Config.MaxNestingDepthSecurity if needed.
-	DefaultMaxNestingDepth = 200
+	// Aliases internal.MaxNestingDepth so the two policies cannot silently diverge.
+	DefaultMaxNestingDepth = internal.MaxNestingDepth
 
 	// DefaultMaxPathDepth is the seed value for Config.MaxPathDepth (50).
 	//
@@ -36,24 +36,23 @@ const (
 	DefaultMaxPathDepth = 50
 
 	// DefaultMaxDepth is the default JSON encoding/decoding nesting depth (100).
-	// Used by Config.MaxDepth. Aligns with the internal.ValidatePath array-index
-	// cap so that path-derived allocations stay bounded.
+	// Used by Config.MaxDepth. Aligns with the internal path-parse depth cap
+	// (MaxPathParseDepth) so that path-derived allocations stay bounded.
 	DefaultMaxDepth = 100
 
 	// maxArrayExtension is the largest array length that Set/CreatePaths may
 	// allocate in a single extension (e.g. Set(`{"a":[]}`, "a/99999999", v)).
 	// SECURITY/STABILITY: bounds memory amplification from user-supplied indices
 	// on paths that bypass full validation (SkipValidation, *FromParsed).
-	// Matches internal.ValidatePath's maxArrayIndex policy.
-	maxArrayExtension = 1000000
+	// Aliases internal.MaxArrayIndex so the two policies cannot silently diverge.
+	maxArrayExtension = internal.MaxArrayIndex
 
 	// DefaultMaxConcurrency is the maximum concurrent operations (50).
 	// Limits parallel operations to prevent resource exhaustion.
 	// Adjust via Config.MaxConcurrency for high-throughput scenarios.
 	DefaultMaxConcurrency = 50
 
-	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize
-	// (10MB).
+	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize (10MB).
 	//
 	// Deprecated: the config field it seeds is dead — the rolling
 	// window scan covers 100% of documents at any size.
@@ -104,8 +103,8 @@ func DefaultConfig() Config {
 		EnableCache:  true,
 		CacheResults: true,
 
-		// CacheSharedResults defaults to false: cache-hit reads return an
-		// independent deep copy so callers can freely mutate results.
+		// CacheSharedResults defaults to false: cache-hit reads return an independent deep copy
+		// so callers can freely mutate results.
 		CacheSharedResults: false,
 
 		// Size Limits
@@ -173,7 +172,7 @@ func DefaultConfig() Config {
 		// JSONL (JSON Lines) Configuration
 		JSONLBufferSize:    64 * 1024,         // 64KB buffer
 		JSONLMaxLineSize:   1024 * 1024,       // 1MB max line
-		JSONLSkipEmpty:     true,              // Skip empty lines by default
+		JSONLSkipEmpty:     true,              // Deprecated: no effect — blank lines are always skipped
 		JSONLSkipComments:  false,             // Don't skip comments by default
 		JSONLContinueOnErr: false,             // Stop on errors by default
 		JSONLWorkers:       4,                 // 4 parallel workers
@@ -205,11 +204,10 @@ func getConfigOrDefault(cfg ...Config) Config {
 // Performs a deep copy of reference types (maps, slices).
 // Returns a pointer to avoid unnecessary copying of the large Config struct.
 //
-// NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied
-// as they typically contain stateless or singleton implementations.
-// CustomTypeEncoders, CustomValidators, AdditionalDangerousPatterns,
-// AllowedFileDirs, and Hooks are deep-copied as they may be modified
-// independently.
+// NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied as they typically
+// contain stateless or singleton implementations. CustomTypeEncoders, CustomValidators,
+// AdditionalDangerousPatterns, AllowedFileDirs, and Hooks are deep-copied as they may
+// be modified independently.
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil
@@ -240,8 +238,8 @@ func (c *Config) Clone() *Config {
 		copy(clone.AdditionalDangerousPatterns, c.AdditionalDangerousPatterns)
 	}
 
-	// Deep copy AllowedFileDirs slice (this field gates file access, so the
-	// clone must not share the original's backing array).
+	// Deep copy AllowedFileDirs slice (this field gates file access, so the clone must not share
+	// the original's backing array).
 	if c.AllowedFileDirs != nil {
 		clone.AllowedFileDirs = make([]string, len(c.AllowedFileDirs))
 		copy(clone.AllowedFileDirs, c.AllowedFileDirs)
@@ -273,8 +271,7 @@ func (c *Config) Validate() error {
 type ConfigWarning struct {
 	// Field is the name of the config field that was adjusted.
 	Field string
-	// OldValue is the value before adjustment (may be nil for invalid
-	// values).
+	// OldValue is the value before adjustment (may be nil for invalid values).
 	OldValue any
 	// NewValue is the adjusted value now in effect.
 	NewValue any
@@ -282,14 +279,13 @@ type ConfigWarning struct {
 	Reason string
 }
 
-// ValidateWithWarnings validates the configuration and returns warnings for any
-// modifications made. This is useful for debugging configuration issues or
-// informing users about automatic adjustments.
+// ValidateWithWarnings validates the configuration and returns warnings for any modifications
+// made. This is useful for debugging configuration issues or informing users
+// about automatic adjustments.
 //
-// The acceptance-limit fields (MaxJSONSize, MaxObjectKeys,
-// MaxArrayElements, MaxBatchSize, MaxNestingDepthSecurity) treat 0 as
-// "unset → default"; other size/buffer knobs keep the clamp-to-minimum
-// semantics. See docs/MIGRATION.md §5.
+// The acceptance-limit fields (MaxJSONSize, MaxObjectKeys, MaxArrayElements, MaxBatchSize,
+// MaxNestingDepthSecurity) treat 0 as "unset → default"; other size/buffer knobs keep
+// the clamp-to-minimum semantics. See docs/MIGRATION.md §5.
 //
 // Example:
 //
@@ -305,118 +301,20 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	var warnings []ConfigWarning
+	// record feeds the shared checkClamp/checkDefault helpers below (one closure instead
+	// of four type-paired copies of the same append logic).
+	record := func(w ConfigWarning) { warnings = append(warnings, w) }
 
-	// Helper to record clamped int64 values
-	// SEMANTIC: Values <= 0 are considered invalid and set to minimum
-	// This is appropriate for fields where 0 has no meaningful interpretation
-	// (e.g., sizes, counts, limits that must be positive)
-	checkInt64Clamp := func(ptr *int64, minVal, maxVal int64, fieldName string) {
-		original := *ptr
-		if original <= 0 {
-			*ptr = minVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: minVal,
-				Reason:   "value was invalid, set to minimum",
-			})
-		} else if original > maxVal {
-			*ptr = maxVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: maxVal,
-				Reason:   "value exceeded maximum",
-			})
-		}
-	}
+	// Size and depth limits. The five LIVE acceptance limits treat 0 (unset) as "use
+	// the default"; buffer knobs below keep the minimum-clamp (smaller is safer for resources).
+	// MaxPathDepth is a dead field — its clamp is retained only for v1 field stability.
+	checkDefault(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize", record)
+	checkClamp(&c.MaxPathDepth, 10, 200, "MaxPathDepth", record)
+	checkDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity", record)
 
-	// Helper to record clamped int values
-	// SEMANTIC: Values <= 0 are considered invalid and set to minimum
-	// This is appropriate for fields where 0 has no meaningful interpretation
-	checkIntClamp := func(ptr *int, minVal, maxVal int, fieldName string) {
-		original := *ptr
-		if original <= 0 {
-			*ptr = minVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: minVal,
-				Reason:   "value was invalid, set to minimum",
-			})
-		} else if original > maxVal {
-			*ptr = maxVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: maxVal,
-				Reason:   "value exceeded maximum",
-			})
-		}
-	}
-
-	// Helpers for the live ACCEPTANCE LIMIT fields.
-	// Zero (unset) resolves to the default — mirroring the MaxConcurrency
-	// precedent — so a partially-filled Config does not impose surprising
-	// minimums (e.g. a 1MB input cap). Explicit positive values are kept
-	// as-is, including tight limits well below the default; only
-	// above-maximum values still down-clamp.
-	checkInt64Default := func(ptr *int64, defaultVal, maxVal int64, fieldName string) {
-		original := *ptr
-		switch {
-		case original <= 0:
-			*ptr = defaultVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: defaultVal,
-				Reason:   "value was unset or invalid, set to default",
-			})
-		case original > maxVal:
-			*ptr = maxVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: maxVal,
-				Reason:   "value exceeded maximum",
-			})
-		}
-	}
-
-	checkIntDefault := func(ptr *int, defaultVal, maxVal int, fieldName string) {
-		original := *ptr
-		switch {
-		case original <= 0:
-			*ptr = defaultVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: defaultVal,
-				Reason:   "value was unset or invalid, set to default",
-			})
-		case original > maxVal:
-			*ptr = maxVal
-			warnings = append(warnings, ConfigWarning{
-				Field:    fieldName,
-				OldValue: original,
-				NewValue: maxVal,
-				Reason:   "value exceeded maximum",
-			})
-		}
-	}
-
-	// Size and depth limits. The five LIVE acceptance
-	// limits treat 0 (unset) as "use the default"; buffer knobs below keep the
-	// minimum-clamp (smaller is safer for resources). MaxPathDepth is a dead
-	// field — its clamp is retained only for v1 field stability.
-	checkInt64Default(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize")
-	checkIntClamp(&c.MaxPathDepth, 10, 200, "MaxPathDepth")
-	checkIntDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity")
-
-	// MaxConcurrency <= 0 means "use the default (50)", not the
-	// minimum (1). Zero is the struct zero value, so the default is the
-	// friendly interpretation; explicit [1,200] values and the >200 clamp
-	// apply as-is.
+	// MaxConcurrency <= 0 means "use the default (50)", not the minimum (1). Zero is the struct
+	// zero value, so the default is the friendly interpretation; explicit [1,200] values
+	// and the >200 clamp apply as-is.
 	if c.MaxConcurrency <= 0 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxConcurrency",
@@ -435,7 +333,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.MaxConcurrency = 200
 	}
 
-	checkIntClamp(&c.ParallelThreshold, 1, 50, "ParallelThreshold")
+	checkClamp(&c.ParallelThreshold, 1, 50, "ParallelThreshold", record)
 
 	// Rate-limit wiring. 0 (the default) stays 0 = disabled;
 	// negative is invalid → disabled; the 1,000,000 cap keeps checkRateLimit's
@@ -456,16 +354,14 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	// Security limits
-	checkIntDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, 100000, "MaxObjectKeys")
-	checkIntDefault(&c.MaxArrayElements, DefaultMaxArrayElements, 100000, "MaxArrayElements")
-	checkInt64Clamp(&c.MaxSecurityValidationSize, 1024*1024, 100*1024*1024, "MaxSecurityValidationSize")
+	checkDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, 100000, "MaxObjectKeys", record)
+	checkDefault(&c.MaxArrayElements, DefaultMaxArrayElements, 100000, "MaxArrayElements", record)
+	checkClamp(&c.MaxSecurityValidationSize, 1024*1024, 100*1024*1024, "MaxSecurityValidationSize", record)
 
-	// Cache settings
-	// SEMANTIC: MaxCacheSize uses a < 0 check because 0 is valid: EnableCache
-	// is the on/off switch, and with it on a zero MaxCacheSize keeps a
-	// minimal default-sized cache (hand-built Configs like
-	// Config{EnableCache: true} rely on this). Only a negative value forces
-	// EnableCache=false.
+	// Cache settings SEMANTIC: MaxCacheSize uses a < 0 check because 0 is valid: EnableCache
+	// is the on/off switch, and with it on a zero MaxCacheSize keeps a minimal default-sized
+	// cache (hand-built Configs like Config{EnableCache: true} rely on this). Only a negative
+	// value forces EnableCache=false.
 	if c.MaxCacheSize < 0 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxCacheSize",
@@ -497,9 +393,8 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.CacheTTL = DefaultCacheTTL
 	}
 
-	// Encoding options
-	// MaxDepth=0 falls back to the package encoding cap (MaxNestingDepth, 200) like
-	// the fast encoder; positive values set a hard cap; negative is invalid
+	// Encoding options MaxDepth=0 falls back to the package encoding cap (MaxNestingDepth, 200)
+	// like the fast encoder; positive values set a hard cap; negative is invalid
 	if c.MaxDepth < 0 || c.MaxDepth > 1000 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxDepth",
@@ -522,25 +417,24 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	}
 
 	// Batch size limits
-	checkIntDefault(&c.MaxBatchSize, DefaultMaxBatchSize, 10000, "MaxBatchSize")
+	checkDefault(&c.MaxBatchSize, DefaultMaxBatchSize, 10000, "MaxBatchSize", record)
 
 	// Large file processing limits
-	checkInt64Clamp(&c.ChunkSize, 64*1024, 100*1024*1024, "ChunkSize")
-	checkInt64Clamp(&c.MaxMemory, 10*1024*1024, 1024*1024*1024, "MaxMemory")
-	checkIntClamp(&c.BufferSize, 4*1024, 1024*1024, "BufferSize")
-	checkIntClamp(&c.SampleSize, 100, 10000, "SampleSize")
+	checkClamp(&c.ChunkSize, 64*1024, 100*1024*1024, "ChunkSize", record)
+	checkClamp(&c.MaxMemory, 10*1024*1024, 1024*1024*1024, "MaxMemory", record)
+	checkClamp(&c.BufferSize, 4*1024, 1024*1024, "BufferSize", record)
+	checkClamp(&c.SampleSize, 100, 10000, "SampleSize", record)
 
 	// JSONL configuration limits
-	checkIntClamp(&c.JSONLBufferSize, 4*1024, 1024*1024, "JSONLBufferSize")
-	checkIntClamp(&c.JSONLMaxLineSize, 1024, 100*1024*1024, "JSONLMaxLineSize")
-	checkIntClamp(&c.JSONLWorkers, 1, 64, "JSONLWorkers")
-	checkIntClamp(&c.JSONLChunkSize, 100, 10000, "JSONLChunkSize")
-	checkInt64Clamp(&c.JSONLMaxMemory, 10*1024*1024, 1024*1024*1024, "JSONLMaxMemory")
+	checkClamp(&c.JSONLBufferSize, 4*1024, 1024*1024, "JSONLBufferSize", record)
+	checkClamp(&c.JSONLMaxLineSize, 1024, 100*1024*1024, "JSONLMaxLineSize", record)
+	checkClamp(&c.JSONLWorkers, 1, 64, "JSONLWorkers", record)
+	checkClamp(&c.JSONLChunkSize, 100, 10000, "JSONLChunkSize", record)
+	checkClamp(&c.JSONLMaxMemory, 10*1024*1024, 1<<40, "JSONLMaxMemory", record)
 
-	// File access allowlist: entries must be absolute so the
-	// restriction cannot silently shift with the working directory. Relative
-	// entries are resolved to absolute (with a warning) rather than dropped —
-	// dropping would widen the allowlist. Empty entries are removed.
+	// File access allowlist: entries must be absolute so the restriction cannot silently shift
+	// with the working directory. Relative entries are resolved to absolute (with a warning)
+	// rather than dropped — dropping would widen the allowlist. Empty entries are removed.
 	if len(c.AllowedFileDirs) > 0 {
 		cleaned := make([]string, 0, len(c.AllowedFileDirs))
 		for _, dir := range c.AllowedFileDirs {
@@ -572,9 +466,9 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.AllowedFileDirs = cleaned
 	}
 
-	// SaveFileMode: permission bits only. Masking (rather than
-	// rejecting) matches the clamp-and-warn semantics of this method; a stray
-	// os.ModeDir etc. in the value cannot alter file creation.
+	// SaveFileMode: permission bits only. Masking (rather than rejecting) matches
+	// the clamp-and-warn semantics of this method; a stray os.ModeDir etc. in the value cannot
+	// alter file creation.
 	if c.SaveFileMode&^0777 != 0 {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "SaveFileMode",
@@ -585,13 +479,12 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.SaveFileMode &= 0777
 	}
 
-	// CustomEscapes: the escape text is written verbatim into a
-	// quoted JSON string, so a mapping whose KEY is '"' or '\' (or a control
-	// rune), or whose VALUE contains '"' or a backslash that does not start a
-	// complete JSON escape sequence, can silently produce invalid JSON — the
-	// encoder's own well-formedness floor forbids exactly these. Drop such
-	// entries with a warning (clamp-and-warn, like SaveFileMode above)
-	// rather than erroring; escapeRune keeps a second hard guard.
+	// CustomEscapes: the escape text is written verbatim into a quoted JSON string, so a mapping
+	// whose KEY is '"' or '\' (or a control rune), or whose VALUE contains '"', a raw control
+	// rune, or a backslash that does not start a complete JSON escape sequence, would silently
+	// produce invalid JSON (escapeRune only consults the mapping for key runes >= 0x20 and
+	// writes the replacement unchecked). Drop such entries with a warning (clamp-and-warn, like
+	// SaveFileMode above) rather than erroring; escapeRune keeps a second hard guard.
 	if len(c.CustomEscapes) > 0 {
 		cleaned := make(map[rune]string, len(c.CustomEscapes))
 		for r, replacement := range c.CustomEscapes {
@@ -603,11 +496,11 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 				})
 				continue
 			}
-			if strings.ContainsRune(replacement, '"') || !validEscapeText(replacement) {
+			if strings.ContainsRune(replacement, '"') || strings.ContainsFunc(replacement, isControlRune) || !validEscapeText(replacement) {
 				warnings = append(warnings, ConfigWarning{
 					Field:    "CustomEscapes",
 					OldValue: string(r) + " => " + replacement,
-					Reason:   `escape text containing '"' or a stray backslash would produce invalid JSON; entry dropped`,
+					Reason:   `escape text containing '"', a control rune or a stray backslash would produce invalid JSON; entry dropped`,
 				})
 				continue
 			}
@@ -619,10 +512,74 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	return warnings
 }
 
-// validEscapeText reports whether every backslash in s starts one of JSON's
-// escape sequences (\" \\ \/ \b \f \n \r \t \uXXXX). CustomEscapes text is
-// written verbatim into a quoted string, so any other backslash would
-// produce invalid JSON; sequences like é or \\ are legitimate and pass.
+// configCheckKind bounds the shared config-validation helpers to the two integer widths
+// Config fields actually use.
+type configCheckKind interface {
+	int | int64
+}
+
+// checkClamp clamps *ptr into [minVal, maxVal], treating <= 0 as invalid (set to minimum) —
+// the semantics for buffer knobs where 0 has no meaningful interpretation (sizes, counts,
+// limits that must be positive). Shared int/int64 implementation for ValidateWithWarnings;
+// every adjustment is reported through record.
+func checkClamp[T configCheckKind](ptr *T, minVal, maxVal T, fieldName string, record func(ConfigWarning)) {
+	original := *ptr
+	if original <= 0 {
+		*ptr = minVal
+		record(ConfigWarning{
+			Field:    fieldName,
+			OldValue: original,
+			NewValue: minVal,
+			Reason:   "value was invalid, set to minimum",
+		})
+	} else if original > maxVal {
+		*ptr = maxVal
+		record(ConfigWarning{
+			Field:    fieldName,
+			OldValue: original,
+			NewValue: maxVal,
+			Reason:   "value exceeded maximum",
+		})
+	}
+}
+
+// checkDefault resolves *ptr <= 0 (unset) to defaultVal — the live ACCEPTANCE LIMIT
+// semantics, so a partially-filled Config does not impose surprising minimums — and
+// down-clamps above-maximum values. Explicit positive values are kept as-is, including
+// tight limits well below the default. Shared int/int64 implementation for
+// ValidateWithWarnings; every adjustment is reported through record.
+func checkDefault[T configCheckKind](ptr *T, defaultVal, maxVal T, fieldName string, record func(ConfigWarning)) {
+	original := *ptr
+	switch {
+	case original <= 0:
+		*ptr = defaultVal
+		record(ConfigWarning{
+			Field:    fieldName,
+			OldValue: original,
+			NewValue: defaultVal,
+			Reason:   "value was unset or invalid, set to default",
+		})
+	case original > maxVal:
+		*ptr = maxVal
+		record(ConfigWarning{
+			Field:    fieldName,
+			OldValue: original,
+			NewValue: maxVal,
+			Reason:   "value exceeded maximum",
+		})
+	}
+}
+
+// isControlRune reports whether r is a C0 control character (< 0x20). Replacement text
+// carrying one would be written verbatim into a quoted JSON string, which RFC 8259 forbids.
+func isControlRune(r rune) bool {
+	return r < 0x20
+}
+
+// validEscapeText reports whether every backslash in s starts one of JSON's escape sequences (\"
+// \\ \/ \b \f \n \r \t \uXXXX). CustomEscapes text is written verbatim into a quoted string,
+// so any other backslash would produce invalid JSON; sequences like é or \\
+// are legitimate and pass.
 func validEscapeText(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] != '\\' {
@@ -658,7 +615,7 @@ func validEscapeText(s string) bool {
 // SecurityConfig returns a configuration with enhanced security settings
 // for processing untrusted input from external sources.
 //
-// This is the recommended configuration for:
+// This is the recommended configuration for these scenarios:
 //   - Public APIs and web services
 //   - User-submitted data
 //   - External webhooks
@@ -667,8 +624,7 @@ func validEscapeText(s string) bool {
 //
 // Key characteristics:
 //   - Full security scan enabled for all input
-//   - Strict mode enabled for predictable parsing
-//   - Conservative limits for untrusted payloads
+//   - Conservative limits for untrusted payloads (tighter size/depth/key caps)
 //   - Caching enabled for repeated operations
 //
 // This function provides a single entry point for security-focused configuration.
@@ -676,7 +632,7 @@ func SecurityConfig() Config {
 	config := DefaultConfig()
 	// Security settings - conservative limits for untrusted input
 	config.MaxNestingDepthSecurity = 30
-	config.MaxSecurityValidationSize = 10 * 1024 * 1024 // 10MB
+	config.MaxSecurityValidationSize = 10 * 1024 * 1024 // 10MB — dead setting (see types.go); participates in the config cache key only
 	config.MaxObjectKeys = 5000
 	config.MaxArrayElements = 5000
 	config.MaxJSONSize = 10 * 1024 * 1024 // 10MB max payload
@@ -685,8 +641,8 @@ func SecurityConfig() Config {
 	// only mislead readers into thinking it tightens anything.
 	// Security features enabled
 	config.FullSecurityScan = true
-	config.StrictMode = true
-	config.EnableValidation = true
+	config.StrictMode = true       // dead setting (see types.go); cache key only
+	config.EnableValidation = true // dead setting (see types.go); cache key only
 	// Performance settings
 	config.EnableCache = true
 	config.MaxCacheSize = 256

@@ -83,34 +83,42 @@ func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config
 		}
 	}
 
-	// Parse JSON. parseJSON (not p.Parse): the input was validated above, so
-	// the sentinel-dereferencing p.Parse call would re-validate through a
-	// transient securityValidator on every schema check.
+	// Parse JSON. parseJSON (not p.Parse): the input was validated
+	// above, so the sentinel-dereferencing p.Parse call would re-validate through a transient
+	// securityValidator on every schema check.
 	data, err := p.parseJSON(jsonStr, "validate_schema", "", options)
 	if err != nil {
 		return nil, err
 	}
 
-	// Valid against schema
+	// Valid against schema. The recursion cap follows the per-call config
+	// (options.MaxNestingDepthSecurity, resolved+clamped by prepareOptions)
+	// instead of a hardcoded constant — the document decoder already rejects
+	// nesting beyond the same limit, so a fixed 200 here made the schema walk
+	// silently more permissive than the parse gate under a tightened cfg.
+	maxDepth := options.MaxNestingDepthSecurity
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxNestingDepth
+	}
 	var errors []ValidationError
-	p.validateValue(data, schema, "", &errors, 0)
+	p.validateValue(data, schema, "", &errors, 0, maxDepth)
 
 	return errors, nil
 }
 
-// validateValue validates a value against a schema with improved performance.
-// depth bounds the schema recursion: Schema is a recursive type, so a
-// self-referential schema (s.Items = s) would otherwise recurse until the
-// goroutine stack is exhausted — a fatal, unrecoverable crash.
-func (p *Processor) validateValue(value any, schema *Schema, path string, errors *[]ValidationError, depth int) {
+// validateValue validates a value against a schema with improved performance. depth bounds
+// the schema recursion: Schema is a recursive type, so a self-referential schema (s.Items = s)
+// would otherwise recurse until the goroutine stack is exhausted — a fatal, unrecoverable crash.
+// maxDepth is the effective per-call cap (see ValidateSchema).
+func (p *Processor) validateValue(value any, schema *Schema, path string, errors *[]ValidationError, depth int, maxDepth int) {
 	if schema == nil {
 		return
 	}
 
-	if depth > DefaultMaxNestingDepth {
+	if depth > maxDepth {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("schema nesting exceeds maximum depth %d", DefaultMaxNestingDepth),
+			Message: fmt.Sprintf("schema nesting exceeds maximum depth %d", maxDepth),
 		})
 		return
 	}
@@ -159,19 +167,19 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 	switch schema.Type {
 	case "object":
 		if obj, ok := value.(map[string]any); ok {
-			p.validateObject(obj, schema, path, errors, depth)
+			p.validateObject(obj, schema, path, errors, depth, maxDepth)
 		}
 	case "array":
 		if arr, ok := value.([]any); ok {
-			p.validateArray(arr, schema, path, errors, depth)
+			p.validateArray(arr, schema, path, errors, depth, maxDepth)
 		}
 	case "string":
 		if str, ok := value.(string); ok {
 			p.validateString(str, schema, path, errors)
 		}
 	case "number", "integer":
-		// "integer" values passed validateType above (integral only); their
-		// numeric range constraints share validateNumber with "number".
+		// "integer" values passed validateType above (integral only); their numeric range
+		// constraints share validateNumber with "number".
 		p.validateNumber(value, schema, path, errors)
 	}
 }
@@ -194,18 +202,17 @@ func (p *Processor) validateType(value any, expectedType string) bool {
 			uint, uint8, uint16, uint32, uint64,
 			float32, float64,
 			Number, json.Number:
-			// Number/json.Number appear when the document is parsed with
-			// PreserveNumbers; without these cases every number under that
-			// config fails type checks ("expected type number, got
-			// json.Number").
+			// Number/json.Number appear when the document is parsed with PreserveNumbers;
+			// without these cases every number under that config fails type checks ("expected
+			// type number, got json.Number").
 			return true
 		}
 		return false
 	case "integer":
-		// JSON Schema semantics: any mathematically integral value qualifies
-		// (1, 1.0, and 1e2 are all valid integers), so floats are accepted when
-		// they carry no fractional part. Number literals are checked by value
-		// via Float64, mirroring validateNumber's PreserveNumbers handling.
+		// JSON Schema semantics: any mathematically integral value qualifies (1, 1.0, and 1e2
+		// are all valid integers), so floats are accepted when they carry no fractional part.
+		// Number literals are checked by value via Float64, mirroring
+		// validateNumber's PreserveNumbers handling.
 		switch v := value.(type) {
 		case int, int8, int16, int32, int64,
 			uint, uint8, uint16, uint32, uint64:
@@ -233,7 +240,7 @@ func (p *Processor) validateType(value any, expectedType string) bool {
 }
 
 // validateObject validates an object against a schema with type safety
-func (p *Processor) validateObject(obj map[string]any, schema *Schema, path string, errors *[]ValidationError, depth int) {
+func (p *Processor) validateObject(obj map[string]any, schema *Schema, path string, errors *[]ValidationError, depth int, maxDepth int) {
 	// Required properties validation
 	for _, required := range schema.Required {
 		if _, exists := obj[required]; !exists {
@@ -244,13 +251,13 @@ func (p *Processor) validateObject(obj map[string]any, schema *Schema, path stri
 		}
 	}
 
-	// Valid properties — in sorted key order so the reported error list is
-	// deterministic (map iteration order is randomized per call, which
-	// would shuffle the order of "additional property" and nested errors).
+	// Valid properties — in sorted key order so the reported error list is deterministic (map
+	// iteration order is randomized per call, which would shuffle the order of "additional
+	// property" and nested errors).
 	for _, key := range slices.Sorted(maps.Keys(obj)) {
 		val := obj[key]
 		if propSchema, exists := schema.Properties[key]; exists {
-			p.validateValue(val, propSchema, p.joinPath(path, key), errors, depth+1)
+			p.validateValue(val, propSchema, p.joinPath(path, key), errors, depth+1, maxDepth)
 		} else if !schema.AdditionalProperties {
 			*errors = append(*errors, ValidationError{
 				Path:    p.joinPath(path, key),
@@ -261,7 +268,7 @@ func (p *Processor) validateObject(obj map[string]any, schema *Schema, path stri
 }
 
 // validateArray validates an array against a schema with type safety
-func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors *[]ValidationError, depth int) {
+func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors *[]ValidationError, depth int, maxDepth int) {
 	arrLen := len(arr)
 
 	// Array length validation
@@ -283,9 +290,8 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 	if schema.UniqueItems {
 		seen := make(map[string]bool)
 		for i, item := range arr {
-			// Include the dynamic type in the key: %v alone collides across
-			// JSON types ([1, "1"] both render "1"), producing spurious
-			// "duplicate item" errors for distinct values.
+			// Include the dynamic type in the key: %v alone collides across JSON types ([1, "1"]
+			// both render "1"), producing spurious "duplicate item" errors for distinct values.
 			itemStr := fmt.Sprintf("%T:%v", item, item)
 			if seen[itemStr] {
 				*errors = append(*errors, ValidationError{
@@ -301,7 +307,7 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 	if schema.Items != nil {
 		for i, item := range arr {
 			itemPath := fmt.Sprintf("%s[%d]", path, i)
-			p.validateValue(item, schema.Items, itemPath, errors, depth+1)
+			p.validateValue(item, schema.Items, itemPath, errors, depth+1, maxDepth)
 		}
 	}
 }
@@ -324,11 +330,10 @@ func (p *Processor) validateString(str string, schema *Schema, path string, erro
 		})
 	}
 
-	// Pattern validation (regular expression)
-	// Lazily compile and cache the regex via sync.Once so a shared *Schema is safe
-	// for concurrent validation. (*regexp.Regexp).MatchString is itself goroutine-safe,
-	// so only the one-time compile needs guarding. A compile error is cached and
-	// re-reported on every validation rather than silently passing.
+	// Pattern validation (regular expression) Lazily compile and cache the regex via sync.Once
+	// so a shared *Schema is safe for concurrent validation. (*regexp.Regexp).MatchString
+	// is itself goroutine-safe, so only the one-time compile needs guarding. A compile error
+	// is cached and re-reported on every validation rather than silently passing.
 	if schema.Pattern != "" {
 		schema.patternOnce.Do(func() {
 			schema.compiledPattern, schema.patternErr = regexp.Compile(schema.Pattern)
@@ -357,8 +362,8 @@ func (p *Processor) validateString(str string, schema *Schema, path string, erro
 // validateNumber validates a number against a schema
 func (p *Processor) validateNumber(value any, schema *Schema, path string, errors *[]ValidationError) {
 	var num float64
-	// Cover every numeric kind validateType accepts for "number"; skipping a
-	// kind here would silently skip the range constraints for that type.
+	// Cover every numeric kind validateType accepts for "number"; skipping a kind here would
+	// silently skip the range constraints for that type.
 	switch v := value.(type) {
 	case int:
 		num = float64(v)
@@ -385,10 +390,9 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	case float64:
 		num = v
 	case Number:
-		// PreserveNumbers parses yield the library's Number; without these
-		// cases validateNumber falls through to `default: return` and
-		// silently skips minimum/maximum/multipleOf for every number in the
-		// document.
+		// PreserveNumbers parses yield the library's Number; without these cases validateNumber
+		// falls through to `default: return` and silently skips minimum/maximum/multipleOf
+		// for every number in the document.
 		f, err := v.Float64()
 		if err != nil {
 			return
@@ -450,11 +454,10 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 		quotient := num / schema.MultipleOf
 		roundedQuotient := math.Round(quotient)
 		remainder := num - schema.MultipleOf*roundedQuotient
-		// Scale the tolerance with the operand magnitude — the
-		// fixed 1e-9 absolute epsilon mis-rejects mathematically exact
-		// multiples at |num| ≳ 1e7 (the float64 representation error of
-		// 1.11e7 alone is ~2e-9). 1e-12 relative stays far below any
-		// meaningful step while absorbing representation error at any scale.
+		// Scale the tolerance with the operand magnitude — the fixed 1e-9 absolute epsilon
+		// mis-rejects mathematically exact multiples at |num| ≳ 1e7 (the float64 representation
+		// error of 1.11e7 alone is ~2e-9). 1e-12 relative stays far below any meaningful step
+		// while absorbing representation error at any scale.
 		epsilon := math.Max(1e-9, math.Abs(num)*1e-12)
 		if remainder < -epsilon || remainder > epsilon {
 			*errors = append(*errors, ValidationError{
@@ -465,9 +468,8 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	}
 }
 
-// validateStringFormat validates string format (email, date, etc.).
-// Void signature — the whole family reports violations by appending to
-// *errors.
+// validateStringFormat validates string format (email, date, etc.). Void signature — the whole
+// family reports violations by appending to *errors.
 func (p *Processor) validateStringFormat(str, format, path string, errors *[]ValidationError) {
 	switch format {
 	case "email":
@@ -654,9 +656,9 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 	}
 
 	for _, part := range parts {
-		// Reject leading zeros ("1.2.3.010") — ambiguous with
-		// octal interpretation elsewhere and inconsistent with the IPv6
-		// path's net.ParseIP strictness (Go's parser rejects them too).
+		// Reject leading zeros ("1.2.3.010") — ambiguous with octal interpretation elsewhere
+		// and inconsistent with the IPv6 path's net.ParseIP strictness (Go's parser
+		// rejects them too).
 		if len(part) > 1 && part[0] == '0' {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
@@ -693,11 +695,10 @@ func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationErro
 
 // valuesEqual compares two values for equality.
 //
-// Const/Enum constraints are `any` and routinely hold objects or arrays, so
-// a bare `a == b` is unsafe: comparing two interface values with identical
-// non-comparable dynamic types (e.g. two map[string]any) panics at runtime.
-// Primitives are compared with == only when both sides are comparably typed;
-// everything else falls through to a structural comparison.
+// Const/Enum constraints are `any` and routinely hold objects or arrays, so a bare `a == b`
+// is unsafe: comparing two interface values with identical non-comparable dynamic types (e.g. two
+// map[string]any) panics at runtime. Primitives are compared with == only when both sides
+// are comparably typed; everything else falls through to a structural comparison.
 func (p *Processor) valuesEqual(a, b any) bool {
 	// Handle nil cases
 	if a == nil && b == nil {
@@ -717,9 +718,8 @@ func (p *Processor) valuesEqual(a, b any) bool {
 		return true
 	}
 
-	// Handle numeric type conversions: an enum constant held as int64/uint/
-	// float32 must compare equal to the parsed float64 document value, so
-	// normalize both sides to float64 first.
+	// Handle numeric type conversions: an enum constant held as int64/uint/ float32 must compare
+	// equal to the parsed float64 document value, so normalize both sides to float64 first.
 	fa, aok := numericAsFloat(a)
 	fb, bok := numericAsFloat(b)
 	if aok && bok {
@@ -767,8 +767,8 @@ func numericAsFloat(v any) (float64, bool) {
 	return 0, false
 }
 
-// isComparableValue reports whether v's dynamic type supports == without a
-// runtime panic (maps, slices, and funcs are not comparable).
+// isComparableValue reports whether v's dynamic type supports == without a runtime panic (maps,
+// slices, and funcs are not comparable).
 func isComparableValue(v any) bool {
 	switch v.(type) {
 	case map[string]any, []any:
@@ -785,9 +785,8 @@ func (p *Processor) joinPath(parent, child string) string {
 	return parent + "." + child
 }
 
-// parseInt is a simple integer parser for validation.
-// Rejects empty strings, lone signs, non-digit characters, and values that
-// overflow int.
+// parseInt is a simple integer parser for validation. Rejects empty strings, lone signs,
+// non-digit characters, and values that overflow int.
 func parseInt(s string) (int, error) {
 	if s == "" {
 		return 0, fmt.Errorf("invalid integer: empty string")

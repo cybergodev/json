@@ -10,7 +10,7 @@ import (
 
 // Iterator Functions Example
 //
-// This example demonstrates powerful iteration capabilities for JSON data.
+// This example demonstrates iteration capabilities for JSON data.
 // Learn about different iteration patterns and the IterableValue API.
 //
 // Topics covered:
@@ -296,9 +296,9 @@ func demonstrateTransformation(data string) {
 		}
 		for _, role := range item.GetArray("roles") {
 			if roleStr, ok := role.(string); ok && roleStr == "developer" {
-				// This break only exits the inner range — it avoids printing the
-				// same user twice if they hold "developer" more than once. It does
-				// NOT stop the outer iteration. For early termination, see below.
+				// This break only exits the inner range — it avoids printing the same user twice
+				// if they hold "developer" more than once. It does NOT stop the outer iteration.
+				// For early termination, see below.
 				fmt.Printf("   - %s (%s) is an active developer\n",
 					item.GetString("name"), item.GetString("email"))
 				break
@@ -310,10 +310,10 @@ func demonstrateTransformation(data string) {
 	}
 
 	// Find the FIRST active developer and stop early with IteratorBreak.
-	// ForeachWithPathAndControl hands the callback a flow-control return value:
-	// IteratorBreak stops iteration entirely (unlike `break`, which would only
-	// exit an inner loop). The callback receives the raw value (not an
-	// IterableValue), so we type-assert the user map directly.
+	// ForeachWithPathAndControl hands the callback a flow-control return value: IteratorBreak
+	// stops iteration entirely (unlike `break` , which would only exit an inner loop).
+	// The callback receives the raw value (not an IterableValue), so we type-assert
+	// the user map directly.
 	fmt.Println("\n   Finding first active developer (early exit with IteratorBreak):")
 	err = json.ForeachWithPathAndControl(data, "users", func(key any, value any) json.IteratorControl {
 		m, ok := value.(map[string]any)
@@ -343,11 +343,10 @@ func demonstrateMutation(data string) {
 	fmt.Println("\n6. Mutation with ForeachReturn")
 	fmt.Println("----------------------------------")
 
-	// ForeachReturn re-marshals the iterated data after the callback, so
-	// mutations made through item.GetData() — a reference to the working
-	// copy — show up in the returned JSON. IterableValue itself is read-only
-	// (no Set), so the pattern is: assert GetData() to map/slice and write
-	// through it. Replacing a top-level scalar in place is not possible.
+	// ForeachReturn re-marshals the iterated data after the callback, so mutations made
+	// through item.GetData() — a reference to the working copy — show up in the returned JSON.
+	// IterableValue itself is read-only (no Set), so the pattern is: assert GetData()
+	// to map/slice and write through it. Replacing a top-level scalar in place is not possible.
 	result, err := json.ForeachReturn(data, func(key any, item *json.IterableValue) {
 		switch key {
 		case "settings": // flip a nested map entry
@@ -405,9 +404,9 @@ func demonstratePathIteration(data string) {
 	fmt.Println("\n8. Per-Element Paths (ForeachWithPathAndIterator)")
 	fmt.Println("---------------------------------------------------")
 
-	// Like ForeachWithPathAndControl, but the callback receives an
-	// IterableValue AND the path of the current element (relative to the
-	// iterated path — "[0]", "[1]", ... for arrays), plus IteratorControl.
+	// Like ForeachWithPathAndControl, but the callback receives an IterableValue AND the path
+	// of the current element (relative to the iterated path — "[0]", "[1]", ... for arrays),
+	// plus IteratorControl.
 	count := 0
 	err := json.ForeachWithPathAndIterator(data, "users", func(key any, item *json.IterableValue, currentPath string) json.IteratorControl {
 		fmt.Printf("   - path %-4s name=%-8s (active=%t)\n",

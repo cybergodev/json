@@ -2,18 +2,16 @@ package json
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
 )
 
 func (p *Processor) deleteValueAtPath(data any, path string) error {
-	// Custom path syntax routes through the recursive engine
-	// exclusively — the dot-notation walker below assumes standard
-	// '.'-separated keys and would mis-split custom syntax. The existence
-	// pre-check preserves the "delete missing path → error" contract for
-	// precise custom paths (batch-style custom paths tolerate misses, same
+	// Custom path syntax routes through the recursive engine exclusively — the dot-notation
+	// walker below assumes standard '.'-separated keys and would mis-split custom syntax.
+	// The existence pre-check preserves the "delete missing path → error" contract for precise
+	// custom paths (batch-style custom paths tolerate misses, same
 	// as built-in wildcard/extract paths).
 	if p.config.CustomPathParser != nil {
 		if _, err := p.recursiveProcessor.processRecursively(data, path, opGet, nil); err != nil {
@@ -28,15 +26,14 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 		return p.deleteValueJSONPointer(data, path)
 	}
 
-	// Complex paths go through the unified recursive processor — the same engine
-	// used by Get/Set — which fully supports wildcard, slice, extract, and index
-	// segments.
+	// Complex paths go through the unified recursive processor — the same engine used by Get/Set
+	// — which fully supports wildcard, slice, extract, and index segments.
 	if p.isComplexPath(path) {
-		// Precise complex paths (property/index only, no wildcard/extract/slice)
-		// must keep the "delete non-existent path → error" public contract.
-		// Pre-check existence via Get. Batch paths (containing * / { / :) carry
-		// tolerant semantics where missing targets are skipped, so they skip the
-		// pre-check; out-of-bounds indices are still caught by opDelete itself.
+		// Precise complex paths (property/index only, no wildcard/extract/slice) must keep
+		// the "delete non-existent path → error" public contract. Pre-check existence via Get.
+		// Batch paths (containing * / { / :) carry tolerant semantics where missing targets
+		// are skipped, so they skip the pre-check; out-of-bounds indices are still caught
+		// by opDelete itself.
 		if p.isPreciseComplexPath(path) {
 			if _, err := p.recursiveProcessor.processRecursively(data, path, opGet, nil); err != nil {
 				return err
@@ -55,11 +52,29 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 // wildcard (*), extraction ({}), or slice (:) carry batch semantics where missing
 // targets are tolerated; precise paths require an existence pre-check to preserve
 // the "delete missing path → error" public contract.
+// Slice syntax only lives inside an unclosed [...]: a colon in a key name
+// ("ns:key[0]") is a literal property character and must keep the precise
+// contract, not silently downgrade a missing-path delete to a no-op success.
 func (p *Processor) isPreciseComplexPath(path string) bool {
+	bracketDepth := 0
 	for i := 0; i < len(path); i++ {
-		switch path[i] {
-		case '*', '{', '}', ':':
+		switch c := path[i]; c {
+		case '\\':
+			if i+1 < len(path) {
+				i++ // escaped char is data — never slice syntax
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '*', '{', '}':
 			return false
+		case ':':
+			if bracketDepth > 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -144,7 +159,10 @@ func (p *Processor) deleteValueJSONPointer(data any, path string) error {
 func (p *Processor) deletePropertyValue(current any, property string) error {
 	switch current.(type) {
 	case []any:
-		if _, err := strconv.Atoi(property); err == nil {
+		// internal.ParseArrayIndex, not strconv.Atoi — RFC 6901 indices are unsigned
+		// digits, so "+5" is a property key here, and a lone Atoi pre-gate would accept
+		// it only for deleteArrayElement's identical parse to reject it one call later.
+		if _, ok := internal.ParseArrayIndex(property); ok {
 			return p.deleteArrayElement(current, property)
 		}
 		// Get distributes property reads across array

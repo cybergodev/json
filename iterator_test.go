@@ -17,13 +17,12 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// equalValues is the consolidated comparator for decoded-JSON test values
-// across this package's tests (it replaces the former per-file compareValues /
-// compareResults / numericEqual trio): numeric leaves compare by value across
-// all Go numeric types (int, float32/64, json.Number, Number — so a parsed
-// Number("1") equals 1.0), composites compare with reflect.DeepEqual (which
-// never panics on nested composites, unlike the old map branch's == on
-// interface values), and every other scalar requires identical type and value.
+// equalValues is the consolidated comparator for decoded-JSON test values across this package's
+// tests (it replaces the former per-file compareValues / compareResults / numericEqual trio):
+// numeric leaves compare by value across all Go numeric types (int, float32/64, json.Number,
+// Number — so a parsed Number("1") equals 1.0), composites compare with reflect.DeepEqual (which
+// never panics on nested composites, unlike the old map branch's == on interface values),
+// and every other scalar requires identical type and value.
 func equalValues(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -35,8 +34,8 @@ func equalValues(a, b any) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// numericValue widens any Go numeric leaf (including the library's Number and
-// json.Number) to float64; non-numeric values report false.
+// numericValue widens any Go numeric leaf (including the library's Number and json.Number)
+// to float64; non-numeric values report false.
 func numericValue(v any) (float64, bool) {
 	switch n := v.(type) {
 	case int:
@@ -121,20 +120,18 @@ func TestIsSimplePropertyAccess(t *testing.T) {
 	}
 }
 
-// TestIterableValueExists tests Exists method
-// asAny adapts a typed IterableValue method to the uniform func(...) any
-// shape used by TestIterableValueTypedGetters' table.
+// TestIterableValueExists tests Exists method asAny adapts a typed IterableValue method
+// to the uniform func(...) any shape used by TestIterableValueTypedGetters' table.
 func asAny[A any](f func(*IterableValue, string) A) func(*IterableValue, string) any {
 	return func(iv *IterableValue, key string) any { return f(iv, key) }
 }
 
 // TestIterableValueTypedGetters consolidates the per-method tables
-// (Exists/Get/GetArray/GetBool/GetFloat64/GetInt/GetObject/GetString/IsEmpty/
-// IsNull, plus the *WithDefault fallback rows from the former TestDefaultValues
-// and TestIterableValueWithDefaultComplexPath) into one table-driven test over
-// a single fixture. Rows are prefixed with the method they exercise; want is
-// compared with the shared equalValues helper so maps/slices assert by full
-// value.
+// (Exists/Get/GetArray/GetBool/GetFloat64/GetInt/GetObject/GetString/IsEmpty/ IsNull, plus
+// the *WithDefault fallback rows from the former TestDefaultValues
+// and TestIterableValueWithDefaultComplexPath) into one table-driven test over a single fixture.
+// Rows are prefixed with the method they exercise; want is compared with the shared equalValues
+// helper so maps/slices assert by full value.
 func TestIterableValueTypedGetters(t *testing.T) {
 	data := map[string]any{
 		"name":     "Alice",
@@ -233,10 +230,10 @@ func TestIterableValueTypedGetters(t *testing.T) {
 		{"IsNull/null value", "email", asAny((*IterableValue).IsNull), true},
 		{"IsNull/nested null", "user.deleted", asAny((*IterableValue).IsNull), true},
 		{"IsNull/missing key", "missing", asAny((*IterableValue).IsNull), true},
-		// *WithDefault fallback rows (from the former TestDefaultValues and
-		// TestIterableValueWithDefaultComplexPath): an existing, convertible
-		// value wins; a missing key or non-convertible value returns the
-		// caller's default. The default is captured per-row in the closure.
+		// *WithDefault fallback rows (from the former TestDefaultValues
+		// and TestIterableValueWithDefaultComplexPath): an existing, convertible value wins;
+		// a missing key or non-convertible value returns the caller's default. The default
+		// is captured per-row in the closure.
 		{"GetStringWithDefault/existing value", "name", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "Unknown") }, "Alice"},
 		{"GetStringWithDefault/missing key", "missing", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "N/A") }, "N/A"},
 		{"GetStringWithDefault/nested missing path", "user.missing", func(iv *IterableValue, key string) any { return iv.GetStringWithDefault(key, "N/A") }, "N/A"},
@@ -262,9 +259,9 @@ func TestIterableValueTypedGetters(t *testing.T) {
 		})
 	}
 
-	// Nil contracts live OUTSIDE the table: compareValues cannot distinguish a
-	// typed nil slice/map from an empty one, but the original per-method tests
-	// asserted exactly that (nil, never an empty allocation).
+	// Nil contracts live OUTSIDE the table: compareValues cannot distinguish a typed nil
+	// slice/map from an empty one, but the original per-method tests asserted exactly that (nil,
+	// never an empty allocation).
 	t.Run("GetArray returns typed nil, not empty slice", func(t *testing.T) {
 		if got := iv.GetArray("user"); got != nil {
 			t.Errorf("GetArray(non-array key) = %#v, want nil", got)
@@ -353,11 +350,10 @@ func TestIterableValue_EdgeCases(t *testing.T) {
 	})
 }
 
-// TestIterableValue_ForeachNestedWithPath was removed in the FIX-001 test
-// consolidation: its "ForeachOverArray" subtest was a plain Go range loop
-// (misnamed — not a Foreach API at all) and "ForeachNestedRecursive" duplicated
-// TestIterableValueForeachNested below, which also carries the ForeachNested
-// boundary rows.
+// TestIterableValue_ForeachNestedWithPath was removed in the FIX-001 test consolidation:
+// its "ForeachOverArray" subtest was a plain Go range loop (misnamed — not a Foreach API
+// at all) and "ForeachNestedRecursive" duplicated TestIterableValueForeachNested
+// below, which also carries the ForeachNested boundary rows.
 
 // TestIterableValue_MixedPathAndKeyAccess tests mixing path and key access
 func TestIterableValue_MixedPathAndKeyAccess(t *testing.T) {
@@ -400,11 +396,10 @@ func TestIterableValue_MixedPathAndKeyAccess(t *testing.T) {
 	}
 }
 
-// TestIterableValue_PathNavigation pins dotted navigation over objects and
-// arrays, including positive and Python-style negative indices. The duplicated
-// getter/default/Exists coverage that used to live in this test's subtests
-// moved to TestIterableValueTypedGetters; the rows here are the unique
-// navigation shapes.
+// TestIterableValue_PathNavigation pins dotted navigation over objects and arrays, including
+// positive and Python-style negative indices. The duplicated getter/default/Exists coverage
+// that used to live in this test's subtests moved to TestIterableValueTypedGetters; the rows here
+// are the unique navigation shapes.
 func TestIterableValue_PathNavigation(t *testing.T) {
 	jsonStr := `{
 		"user": {
@@ -626,10 +621,9 @@ func TestNewIterableValue(t *testing.T) {
 			if iv == nil {
 				t.Fatal("Expected non-nil IterableValue")
 			}
-			// newIterableValue must wrap exactly the caller's data (identity,
-			// not a copy): every reader method navigates this reference.
-			// Containers compare by header pointer (a plain != panics on
-			// map/slice dynamic types); scalars compare by value.
+			// newIterableValue must wrap exactly the caller's data (identity, not a copy): every
+			// reader method navigates this reference. Containers compare by header pointer (a
+			// plain != panics on map/slice dynamic types); scalars compare by value.
 			if !wrapsSameData(iv.data, tt.data) {
 				t.Errorf("iv.data = %v, want the identical %v value", iv.data, tt.data)
 			}
@@ -637,8 +631,8 @@ func TestNewIterableValue(t *testing.T) {
 	}
 }
 
-// wrapsSameData reports whether got is the same reference as want for
-// container data (map/slice header identity) and the same value for scalars.
+// wrapsSameData reports whether got is the same reference as want for container data (map/slice
+// header identity) and the same value for scalars.
 func wrapsSameData(got, want any) bool {
 	switch w := want.(type) {
 	case map[string]any:
@@ -730,9 +724,8 @@ func TestIterableValueForeachNested(t *testing.T) {
 	})
 
 	// Boundary rows (absorbing the removed TestIterableValue_ForeachNestedWithPath):
-	// navigateToPathSimple only descends maps by word segments, so a path that
-	// resolves to a scalar yields no callbacks, and bracket syntax ("users[0]")
-	// is a literal-key miss that also yields no callbacks.
+	// a path that resolves to a scalar yields no callbacks (only arrays/maps are walked);
+	// bracket syntax resolves via the full Get grammar since the AD-002 remainder batch.
 	t.Run("path resolving to a scalar yields no callbacks", func(t *testing.T) {
 		iv := newIterableValue(map[string]any{"users": []any{map[string]any{"name": "Alice"}}})
 
@@ -745,7 +738,7 @@ func TestIterableValueForeachNested(t *testing.T) {
 		}
 	})
 
-	t.Run("array-index path is not supported yields no callbacks", func(t *testing.T) {
+	t.Run("bracket path resolves like Get", func(t *testing.T) {
 		iv := newIterableValue(map[string]any{
 			"users": []any{map[string]any{"name": "Alice"}, map[string]any{"name": "Bob"}},
 		})
@@ -754,8 +747,8 @@ func TestIterableValueForeachNested(t *testing.T) {
 		iv.ForeachNested("users[0]", func(key any, item *IterableValue) {
 			count++
 		})
-		if count != 0 {
-			t.Errorf("bracket path: got %d callbacks, want 0 (navigateToPathSimple has no bracket syntax)", count)
+		if count != 1 {
+			t.Errorf("bracket path: got %d callbacks, want 1 (full Get grammar since the AD-002 remainder batch)", count)
 		}
 	})
 }
@@ -764,8 +757,7 @@ func TestIterableValueForeachNested(t *testing.T) {
 // Foreach WRAPPER MATRIX
 // ============================================================================
 
-// foreachWrapper identifies which package-level Foreach wrapper a matrix row
-// exercises.
+// foreachWrapper identifies which package-level Foreach wrapper a matrix row exercises.
 type foreachWrapper int
 
 const (
@@ -775,8 +767,8 @@ const (
 	foreachWithPathControlWrapper
 )
 
-// TestForeachWrappers consolidates the four former per-wrapper tests into one
-// error/break/continue matrix.
+// TestForeachWrappers consolidates the four former per-wrapper tests
+// into one error/break/continue matrix.
 func TestForeachWrappers(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -888,9 +880,9 @@ func TestForeachWrappers(t *testing.T) {
 	}
 }
 
-// TestParallelIteratorCloseCoverage was removed in the FIX-001 test
-// consolidation: lifecycle_test.go's TestParallelIteratorClose survives and
-// now asserts the zero-delivery-after-Close contract as well.
+// TestParallelIteratorCloseCoverage was removed in the FIX-001 test consolidation:
+// lifecycle_test.go's TestParallelIteratorClose survives and now asserts
+// the zero-delivery-after-Close contract as well.
 
 // TestStreamIteratorSingleValue tests StreamIterator.Next with non-array input.
 func TestStreamIteratorSingleValue(t *testing.T) {
@@ -1006,8 +998,8 @@ func TestGetBoolWithDefault(t *testing.T) {
 		})
 	}
 
-	// Dotted-path missing/existing rows are covered by
-	// TestIterableValueTypedGetters's GetBoolWithDefault rows.
+	// Dotted-path missing/existing rows are covered
+	// by TestIterableValueTypedGetters's GetBoolWithDefault rows.
 }
 
 // TestForeachWithPathAndControl tests break and continue control flow.
@@ -1320,11 +1312,10 @@ func TestParallelIteratorForEachBatch(t *testing.T) {
 	})
 }
 
-// TestParallelIteratorPanicRecovery verifies SEC-003: a panic inside a
-// user-provided callback is recovered and surfaced as an error rather than
-// crashing the process. Mirrors the guarantee already provided by the JSONL
-// worker (see processor_streamjsonl.go). If the recover guard is removed, the
-// panic propagates and the test binary aborts — so this test pins the guard.
+// TestParallelIteratorPanicRecovery verifies SEC-003: a panic inside a user-provided callback
+// is recovered and surfaced as an error rather than crashing the process. Mirrors the guarantee
+// already provided by the JSONL worker (see processor_streamjsonl.go). If the recover guard
+// is removed, the panic propagates and the test binary aborts — so this test pins the guard.
 func TestParallelIteratorPanicRecovery(t *testing.T) {
 	data := make([]any, 10)
 	for i := range data {
@@ -1372,10 +1363,9 @@ func TestParallelIteratorPanicRecovery(t *testing.T) {
 	})
 }
 
-// TestParallelIteratorBatchErrorAndEmpty pins the plain (non-panic) callback
-// error propagation of ForEachBatch — the panic path is covered by
-// TestParallelIteratorPanicRecovery above — and Map/Filter on empty data
-// (zero workers short-circuit to a nil error and an empty result).
+// TestParallelIteratorBatchErrorAndEmpty pins the plain (non-panic) callback error propagation
+// of ForEachBatch — the panic path is covered by TestParallelIteratorPanicRecovery above —
+// and Map/Filter on empty data (zero workers short-circuit to a nil error and an empty result).
 func TestParallelIteratorBatchErrorAndEmpty(t *testing.T) {
 	t.Run("ForEachBatch propagates callback error", func(t *testing.T) {
 		iter := NewParallelIterator([]any{1, 2, 3})
@@ -1530,12 +1520,11 @@ func TestStreamIterator(t *testing.T) {
 	})
 }
 
-// TestStreamIteratorMalformedInput pins StreamIterator behavior on truncated
-// and trailing-garbage array streams (stdlib decoder semantics): truncation
-// mid-stream surfaces as an error on the NEXT call AFTER the already-valid
-// elements were delivered (partial delivery, then Err() != nil), while garbage
-// after the closing bracket is never read — iteration ends cleanly with
-// Err() == nil, so trailing garbage is NOT detected by this iterator.
+// TestStreamIteratorMalformedInput pins StreamIterator behavior on truncated and trailing-garbage
+// array streams (stdlib decoder semantics): truncation mid-stream surfaces as an error
+// on the NEXT call AFTER the already-valid elements were delivered (partial delivery, then Err()
+// != nil), while garbage after the closing bracket is never read — iteration ends cleanly
+// with Err() == nil, so trailing garbage is NOT detected by this iterator.
 func TestStreamIteratorMalformedInput(t *testing.T) {
 	t.Run("truncated after valid elements delivers them then errors", func(t *testing.T) {
 		iter := NewStreamIterator(strings.NewReader(`[1,2,`))
@@ -1891,13 +1880,11 @@ func TestIteratorResetWith(t *testing.T) {
 	}
 }
 
-// TestForeach_ScalarRootSplitContract pins the documented scalar-root split
-// across the Foreach family (processor_iterate.go doc): the bare Foreach
-// variants (ForeachWithError / ForeachWithPath) silently no-op with zero
-// callbacks and nil error, while the Path-and-* variants
-// (ForeachWithPathAndIterator / ForeachWithPathAndControl) return
-// ErrTypeMismatch for the same input — callers who need a scalar root to be
-// an error must pick the Path variants.
+// TestForeach_ScalarRootSplitContract pins the documented scalar-root split across the Foreach
+// family (processor_iterate.go doc): the bare Foreach variants (ForeachWithError /
+// ForeachWithPath) silently no-op with zero callbacks and nil error, while the Path-and-*
+// variants (ForeachWithPathAndIterator / ForeachWithPathAndControl) return ErrTypeMismatch
+// for the same input — callers who need a scalar root to be an error must pick the Path variants.
 func TestForeach_ScalarRootSplitContract(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1954,10 +1941,9 @@ func TestForeach_ScalarRootSplitContract(t *testing.T) {
 	})
 }
 
-// TestForeachReturn covers the package-level ForeachReturn wrapper: iteration
-// over top-level keys, the documented contract that mutations to an item's
-// underlying data are reflected in the returned string, and the invalid-JSON
-// error path.
+// TestForeachReturn covers the package-level ForeachReturn wrapper: iteration over top-level
+// keys, the documented contract that mutations to an item's underlying data are reflected
+// in the returned string, and the invalid-JSON error path.
 func TestForeachReturn(t *testing.T) {
 	jsonStr := `{"items":[1,2,3],"meta":{"name":"list"}}`
 
@@ -2066,9 +2052,8 @@ func TestForeachReturn(t *testing.T) {
 	})
 }
 
-// TestIterableValueReleaseDoubleGuard covers Release's double-put guard: a
-// second Release on an already-released value must be a no-op, not a second
-// pool.Put of the same instance.
+// TestIterableValueReleaseDoubleGuard covers Release's double-put guard: a second Release
+// on an already-released value must be a no-op, not a second pool.Put of the same instance.
 func TestIterableValueReleaseDoubleGuard(t *testing.T) {
 	iv := newIterableValue(map[string]any{"a": 1})
 	iv.Release()
@@ -2079,11 +2064,11 @@ func TestIterableValueReleaseDoubleGuard(t *testing.T) {
 	iv2.Release()
 }
 
-// TestBatchIterator_TotalBatches merges the NewBatchIterator-level table with
-// the former in-package TestBatchIterator_TotalBatchesEdges degenerate rows:
-// TotalBatches is ceiling division of data length by batch size, and 0 for a
-// non-positive size. NewBatchIterator clamps non-positive sizes to 100, so the
-// <=0 branch is reachable only via in-package construction (direct=true).
+// TestBatchIterator_TotalBatches merges the NewBatchIterator-level table with the former
+// in-package TestBatchIterator_TotalBatchesEdges degenerate rows: TotalBatches is ceiling
+// division of data length by batch size, and 0 for a non-positive size. NewBatchIterator clamps
+// non-positive sizes to 100, so the <=0 branch is reachable only
+// via in-package construction (direct=true).
 func TestBatchIterator_TotalBatches(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -2122,10 +2107,9 @@ func TestBatchIterator_TotalBatches(t *testing.T) {
 	}
 }
 
-// TestStreamIterator_TopLevelShapes pins the top-level document shapes of
-// StreamIterator: an object document (or any non-array delimiter) is rejected
-// with the expects-a-JSON-array error, and a bare scalar is yielded once as a
-// single element.
+// TestStreamIterator_TopLevelShapes pins the top-level document shapes of StreamIterator:
+// an object document (or any non-array delimiter) is rejected with the expects-a-JSON-array
+// error, and a bare scalar is yielded once as a single element.
 func TestStreamIterator_TopLevelShapes(t *testing.T) {
 	t.Run("objectDocumentRejected", func(t *testing.T) {
 		it := NewStreamIterator(strings.NewReader(`{"a":1}`))
@@ -2177,11 +2161,10 @@ func (e *errAfterNReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestStreamIterators_EmptyAndTruncatedContracts pins the documented
-// end-of-stream contracts: StreamIterator ends an EMPTY stream cleanly with
-// Err()==nil while StreamObjectIterator reports io.EOF for the same input
-// (check per-type, not cross-engine); truncation inside both shapes surfaces
-// as an error, never a clean end; and a non-positive BufferSize falls back
+// TestStreamIterators_EmptyAndTruncatedContracts pins the documented end-of-stream contracts:
+// StreamIterator ends an EMPTY stream cleanly with Err()==nil while StreamObjectIterator reports
+// io.EOF for the same input (check per-type, not cross-engine); truncation inside both shapes
+// surfaces as an error, never a clean end; and a non-positive BufferSize falls back
 // to the engine default.
 func TestStreamIterators_EmptyAndTruncatedContracts(t *testing.T) {
 	t.Run("empty array stream ends cleanly with nil error", func(t *testing.T) {

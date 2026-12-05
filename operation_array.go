@@ -3,7 +3,6 @@ package json
 import (
 	"fmt"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
@@ -21,12 +20,10 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 	return index, nil
 }
 
-// resolveParentArrayIndex normalizes a segment's raw index against the parent
-// array it will be written back into. The three container
-// write-back sites in operation_set.go (append / extend-index / extend-slice)
-// all funnel through this single helper, which also carries the
-// RAW index in the error (reporting only the normalized value would read as
-// "pass -5, got -2").
+// resolveParentArrayIndex normalizes a segment's raw index against the parent array it will
+// be written back into. The three container write-back sites in operation_set.go (append /
+// extend-index / extend-slice) all funnel through this single helper, which also carries the RAW
+// index in the error (reporting only the normalized value would read as "pass -5, got -2").
 func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	idx, err := normalizeNegativeIndex(raw, parentLen)
 	if err != nil {
@@ -50,60 +47,11 @@ func normalizeNegativeIndexAllowExtend(index, length int) (int, error) {
 	return index, nil
 }
 
-func (p *Processor) handleArrayAccess(data any, segment internal.PathSegment) propertyAccessResult {
-	var arrayData = data
-	if segment.Key != "" {
-		propResult := p.handlePropertyAccess(data, segment.Key)
-		if !propResult.exists {
-			return propertyAccessResult{value: nil, exists: false}
-		}
-		arrayData = propResult.value
-	}
-
-	if arr, ok := arrayData.([]any); ok {
-		index, err := normalizeNegativeIndex(segment.Index, len(arr))
-		if err != nil {
-			return propertyAccessResult{value: nil, exists: false}
-		}
-		return propertyAccessResult{value: arr[index], exists: true}
-	}
-
-	return propertyAccessResult{value: nil, exists: false}
-}
-
 func (p *Processor) parseArrayIndex(indexStr string) int {
 	if idx, ok := internal.ParseArrayIndex(indexStr); ok {
 		return idx
 	}
 	return -1
-}
-
-func (p *Processor) handleArraySlice(data any, segment internal.PathSegment) propertyAccessResult {
-	arr, ok := data.([]any)
-	if !ok {
-		return propertyAccessResult{value: nil, exists: false}
-	}
-
-	// Extract slice parameters from segment
-	var start, end, step *int
-	var startVal, endVal, stepVal int
-
-	if segment.HasStart() {
-		startVal = segment.Index // Index stores start for slices
-		start = &startVal
-	}
-	if segment.HasEnd() {
-		endVal = segment.End
-		end = &endVal
-	}
-	if segment.HasStep() {
-		stepVal = segment.Step
-		step = &stepVal
-	}
-
-	// Use unified implementation from internal package
-	result := internal.PerformArraySlice(arr, start, end, step)
-	return propertyAccessResult{value: result, exists: true}
 }
 
 func (p *Processor) isArrayIndex(segment string) bool {
@@ -112,14 +60,17 @@ func (p *Processor) isArrayIndex(segment string) bool {
 		segment = segment[1 : len(segment)-1]
 	}
 
-	// Check if it's a valid integer
-	_, err := strconv.Atoi(segment)
-	return err == nil
+	// Parse via ParseArrayIndex, not strconv.Atoi — Atoi accepts "+5", but a "+N" segment
+	// is a property key everywhere (RFC 6901 indices are digits without sign), so treating it
+	// as an index here would build an array container that the following navigation
+	// step then rejects.
+	_, ok := internal.ParseArrayIndex(segment)
+	return ok
 }
 
-// navigateToArrayIndexWithNegative resolves one array-index segment during
-// path traversal. It rejects mid-path extension
-// unconditionally (no parent write-back exists in a navigation helper).
+// navigateToArrayIndexWithNegative resolves one array-index segment during path traversal. It
+// rejects mid-path extension unconditionally (no parent write-back exists
+// in a navigation helper).
 func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (any, error) {
 	switch v := current.(type) {
 	case []any:
@@ -149,10 +100,9 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 		return fmt.Errorf("step must be positive: %d", step)
 	}
 
-	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past
-	// MinInt and indexes the array out of range. A step >= the
-	// range width writes only position start, so the clamp is semantically
-	// identical.
+	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past MinInt and indexes
+	// the array out of range. A step >= the range width writes only position start, so the clamp
+	// is semantically identical.
 	if step > end-start {
 		step = end - start
 	}
@@ -227,111 +177,6 @@ func (p *Processor) cleanupDeletedMarkers(data any) any {
 
 	default:
 		return data
-	}
-}
-
-func (p *Processor) handleExtraction(data any, segment internal.PathSegment) (any, error) {
-	field := segment.Key
-	if field == "" {
-		return nil, fmt.Errorf("invalid extraction syntax: %s", segment.String())
-	}
-
-	// Check for multi-field extraction (comma-separated fields)
-	if strings.Contains(field, ",") {
-		return p.handleMultiFieldExtraction(data, field, segment.IsFlatExtract())
-	}
-
-	// Handle array extraction with pre-allocated results slice and flattening
-	if arr, ok := data.([]any); ok {
-		results := make([]any, 0, len(arr)) // Pre-allocate with array length
-
-		for _, item := range arr {
-			// Use the existing handlePropertyAccessValue function for consistent field extraction
-			if value := p.handlePropertyAccessValue(item, field); value != nil {
-				if segment.IsFlatExtract() {
-					// For flat extraction, always flatten arrays recursively
-					p.flattenValue(value, &results)
-				} else {
-					// For regular extraction, add the field value directly
-					results = append(results, value)
-				}
-			}
-		}
-		return results, nil
-	}
-
-	// Handle single object extraction
-	if obj, ok := data.(map[string]any); ok {
-		if value := p.handlePropertyAccessValue(obj, field); value != nil {
-			return value, nil
-		}
-	}
-
-	// For non-extractable types (strings, numbers, etc.), return nil without error
-	// This matches the expected behavior in tests
-	return nil, nil
-}
-
-// handleMultiFieldExtraction handles extraction of multiple fields from an object or array
-// Returns a new object (or array of objects) containing only the specified fields
-func (p *Processor) handleMultiFieldExtraction(data any, fieldsStr string, isFlat bool) (any, error) {
-	fields := strings.Split(fieldsStr, ",")
-
-	// Handle array extraction
-	if arr, ok := data.([]any); ok {
-		results := make([]any, 0, len(arr))
-		for _, item := range arr {
-			extracted := p.extractFieldsFromObject(item, fields)
-			if extracted != nil {
-				if isFlat {
-					// For flat extraction, flatten nested arrays
-					p.flattenValue(extracted, &results)
-				} else {
-					results = append(results, extracted)
-				}
-			}
-		}
-		return results, nil
-	}
-
-	// Handle single object extraction
-	return p.extractFieldsFromObject(data, fields), nil
-}
-
-// extractFieldsFromObject extracts specified fields from a single object
-// Returns a new map containing only the specified fields that exist in the source
-func (p *Processor) extractFieldsFromObject(data any, fields []string) map[string]any {
-	obj, ok := data.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	result := make(map[string]any, len(fields))
-	for _, field := range fields {
-		field = strings.TrimSpace(field)
-		if field == "" {
-			continue
-		}
-		if value, exists := obj[field]; exists {
-			result[field] = value
-		}
-	}
-
-	if len(result) == 0 {
-		return nil
-	}
-	return result
-}
-
-func (p *Processor) flattenValue(value any, results *[]any) {
-	if arr, ok := value.([]any); ok {
-		// If it's an array, recursively flatten each element
-		for _, item := range arr {
-			p.flattenValue(item, results)
-		}
-	} else {
-		// If it's not an array, add it directly to results
-		*results = append(*results, value)
 	}
 }
 

@@ -93,9 +93,9 @@ func TestAddHook(t *testing.T) {
 			},
 		})
 
-		// The hook must fire during a REAL Get. Direct chain-level behavior is
-		// covered by TestHookChainOrdering (ordering) and
-		// TestExecuteAfterStringHookResultCoercion (string coercion).
+		// The hook must fire during a REAL Get. Direct chain-level behavior is covered
+		// by TestHookChainOrdering (ordering)
+		// and TestExecuteAfterStringHookResultCoercion (string coercion).
 		if _, err := p.Get(`{"key":"value"}`, "key"); err != nil {
 			t.Fatalf("Get error: %v", err)
 		}
@@ -116,9 +116,9 @@ func TestAddHook(t *testing.T) {
 }
 
 // TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
-// and TestHookChainExecution/ExecuteAfterReverseOrder (FIX-001 consolidation):
-// with three hooks installed on one processor, a single REAL Get must run the
-// Before hooks in installation order and the After hooks in reverse order.
+// and TestHookChainExecution/ExecuteAfterReverseOrder (FIX-001 consolidation): with three hooks
+// installed on one processor, a single REAL Get must run the Before hooks in installation order
+// and the After hooks in reverse order.
 func TestHookChainOrdering(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -257,8 +257,8 @@ func TestLoggingHook(t *testing.T) {
 		if entry.msg != "operation completed" {
 			t.Errorf("expected msg 'operation completed', got %q", entry.msg)
 		}
-		// GEN-001 P1: the error is logged SANITIZED (as a string, like the
-		// library's own logError redaction), not as the raw error value.
+		// GEN-001 P1: the error is logged SANITIZED (as a string, like the library's own logError
+		// redaction), not as the raw error value.
 		found := false
 		for i := 0; i < len(entry.args)-1; i++ {
 			if entry.args[i] == "error" && entry.args[i+1] == testErr.Error() {
@@ -272,9 +272,8 @@ func TestLoggingHook(t *testing.T) {
 	})
 
 	t.Run("SensitivePathRedacted", func(t *testing.T) {
-		// GEN-001 P1: LoggingHook must sanitize the path exactly like the
-		// library's own logging — a path through a credential field must not
-		// reach logs verbatim.
+		// GEN-001 P1: LoggingHook must sanitize the path exactly like the library's own logging —
+		// a path through a credential field must not reach logs verbatim.
 		logger := &mockLogger{}
 		hook := LoggingHook(logger)
 
@@ -566,10 +565,10 @@ func TestErrorHook(t *testing.T) {
 // TestHookChainExecution
 // ============================================================================
 
-// TestHookChainExecution pins the HookFunc nil-field contract. It is the sole
-// surviving owner of that coverage: the duplicate TestHookFunc rows in
-// coverage_test.go were removed in the FIX-001 consolidation. (The former
-// ExecuteBeforeStopsAtFirstError / ExecuteAfterReverseOrder subtests merged
+// TestHookChainExecution pins the HookFunc nil-field contract. It is the sole surviving owner
+// of that coverage: the duplicate TestHookFunc rows in coverage_test.go were removed
+// in the FIX-001 consolidation. (The former ExecuteBeforeStopsAtFirstError /
+// ExecuteAfterReverseOrder subtests merged
 // into TestValidationHookAbortsBeforeOtherHooks and TestHookChainOrdering.)
 func TestHookChainExecution(t *testing.T) {
 	t.Run("HookFuncNilBeforeFnReturnsNil", func(t *testing.T) {
@@ -615,9 +614,9 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 			t.Fatalf("expected 3 hooks, got %d", len(p.hooks))
 		}
 
-		// ONE real operation proves the mixed hook types actually fire on the
-		// before and after paths (the former manual hookChain drive discarded
-		// its results and proved nothing about the processor path).
+		// ONE real operation proves the mixed hook types actually fire
+		// on the before and after paths (the former manual hookChain drive discarded its results
+		// and proved nothing about the processor path).
 		if _, err := p.Get(`{"test":1}`, "test"); err != nil {
 			t.Fatalf("Get error: %v", err)
 		}
@@ -664,9 +663,8 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 	})
 }
 
-// mustParseMap lives in test_helpers_test.go; assertContains was removed in
-// the FIX-001 consolidation (its only caller strengthened to exact-JSON
-// equality in operation_test.go).
+// mustParseMap lives in test_helpers_test.go; assertContains was removed in the FIX-001
+// consolidation (its only caller strengthened to exact-JSON equality in operation_test.go).
 
 // ============================================================================
 // Hook result coercion (folded from coverage_gaps_test.go in the FIX-001 consolidation)
@@ -753,13 +751,11 @@ func TestAddHookNilPin(t *testing.T) {
 	}
 }
 
-// TestAfterHookPanicRecovered drives a panicking After hook through a REAL
-// p.Get: the chain's recover (interfaces.go executeAfter) logs the panic and
-// passes the raw result through, so the operation must complete normally —
-// no process crash and no fabricated error for the caller.
-// NOTE: the consolidation brief anticipated the op returning an error; the
-// actual executeAfter contract is recover-and-log with result/err unchanged.
-// Pinned as implemented.
+// TestAfterHookPanicRecovered drives a panicking After hook through a REAL p.Get: the chain's
+// recover (interfaces.go executeAfter) logs the panic and passes the raw result
+// through, so the operation must complete normally — no process crash and no fabricated error
+// for the caller. NOTE: the consolidation brief anticipated the op returning an error; the actual
+// executeAfter contract is recover-and-log with result/err unchanged. Pinned as implemented.
 func TestAfterHookPanicRecovered(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -782,12 +778,12 @@ func TestAfterHookPanicRecovered(t *testing.T) {
 	}
 }
 
-// TestHookResultTransformOnOps pins the op-level hook result-transform paths
-// end-to-end through REAL operations (the direct hookChain variant lives in
-// TestExecuteAfterStringHookResultCoercion above):
+// TestHookResultTransformOnOps pins the op-level hook result-transform paths end-to-end
+// through REAL operations (the direct hookChain variant
+// lives in TestExecuteAfterStringHookResultCoercion):
 //   - Get (any result): the After hook's transformed value is what the caller sees.
-//   - Set (string result): executeAfterString uses a string transform verbatim;
-//     a non-string After result is a no-op on the result (original kept).
+//   - Set (string result): executeAfterString uses a string transform verbatim; a non-string
+//     After result is a no-op on the result (original kept).
 func TestHookResultTransformOnOps(t *testing.T) {
 	t.Run("GetResultTransformed", func(t *testing.T) {
 		p, err := New()
@@ -858,11 +854,11 @@ func TestHookResultTransformOnOps(t *testing.T) {
 	})
 }
 
-// TestAddHookRaceWithOps is the -race regression for the hook-snapshot read
-// path: AddHook's write side (hooksMu + hasHooks store) must serialize against
-// the snapshotHooks read inside concurrent Get calls. Correctness assertions
-// (every Get returns the expected value) hold under any interleaving, so the
-// plain run is deterministic; the race detector is the memory-ordering oracle.
+// TestAddHookRaceWithOps is the -race regression for the hook-snapshot read path: AddHook's write
+// side (hooksMu + hasHooks store) must serialize against the snapshotHooks read inside concurrent
+// Get calls. Correctness assertions (every Get returns the expected value) hold
+// under any interleaving, so the plain run is deterministic; the race detector
+// is the memory-ordering oracle.
 func TestAddHookRaceWithOps(t *testing.T) {
 	p, err := New()
 	if err != nil {

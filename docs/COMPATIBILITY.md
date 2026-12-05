@@ -26,6 +26,16 @@ The no-config calls to `Unmarshal` and `Valid` (and the output cap in `Marshal`)
 
 Pass `SkipValidation: true` in a `Config` for stdlib-exact behavior on trusted input.
 
+### Streaming / JSONL Divergences (D-003)
+
+The JSONL streaming engines (`StreamJSONL` / `StreamJSONLParallel` / `StreamJSONLChunked` / `StreamJSONLFile`, `StreamLinesInto`, the deprecated `NDJSONProcessor`, and `StreamJSONLFileSegmented`) treat each line as a stream element, not a document:
+
+- Always enforced per line: syntax parse, nesting-depth cap (`MaxNestingDepthSecurity`), line-size cap (`JSONLMaxLineSize`), and the cumulative memory budget (`JSONLMaxMemory`, per segment for `StreamJSONLFileSegmented`).
+- NOT applied by default: the dangerous-pattern and strict UTF-8 scans from D-002. Invalid UTF-8 inside a line is silently replaced with U+FFFD by the standard library decoder, exactly like `encoding/json`.
+- Opt-in: set `Config.JSONLLineSecurityScan = true` to strict-UTF-8 check (failure: `ErrInvalidJSON`) and pattern-scan (failure: `ErrSecurityViolation`) every non-skipped line, honoring `DisableDefaultPatterns` / `AdditionalDangerousPatterns` / `FullSecurityScan`. `SkipValidation: true` wins over the opt-in. Under `JSONLContinueOnErr` scan failures downgrade to skips, matching the depth gate.
+- `StreamJSONLFileSegmented` applies the `JSONLMaxMemory` budget PER SEGMENT, not to the whole file — that is its purpose (files larger than the limit); a single line longer than the budget still fails with `ErrSizeLimit`, matching the serial engine. `JSONLMaxMemory` is validated to [10MB, 1TiB]; only values <= 0 or above 1TiB are clamped.
+- Neither file-stream entry (`StreamJSONLFile` nor `StreamJSONLFileSegmented`) applies the document APIs' whole-file `MaxJSONSize` gate — the input bound for file streaming is `JSONLMaxMemory` alone (the deprecated `NDJSONProcessor.ProcessFile` never applied the size gate either).
+
 ### Path-Operation Differences (GEN-001)
 
 - `Set` with a root path (`""`, `"."`, or the JSON Pointer root `"/"`) replaces the entire document with the value. It previously failed with "cannot set root value". Code that relied on the error should check the path before calling. Root `Delete` is still rejected — replace the document via `Set` instead.
@@ -75,7 +85,7 @@ These are backward-compatible: existing call sites compile without changes. Howe
 | `(*Encoder).SetIndent(prefix, indent string)` | ✅      | Same indentation control   |
 | `(*Decoder).Decode(v any) error`              | ✅      | Same decoding behavior     |
 | `(*Decoder).UseNumber()`                      | ✅      | Same number handling       |
-| `(*Decoder).DisallowUnknownFields()`          | ⚠️      | Known limitation: enforced only on the `UseNumber()` path; on the default decode path it is currently a no-op (`Config.DisallowUnknown` is not consumed by `Processor.Unmarshal`) |
+| `(*Decoder).DisallowUnknownFields()`          | ✅      | Same unknown-field rejection — enforced on both the `UseNumber()` and default decode paths (struct targets, like `encoding/json`; `Config.DisallowUnknown` flows through `Processor.Unmarshal` → `Parse`) |
 | `(*Decoder).More() bool`                      | ✅      | Same stream state checking |
 | `(*Decoder).Token() (Token, error)`           | ✅      | Same token parsing         |
 | `(*Decoder).Buffered() io.Reader`             | ✅      | Same buffer access         |
@@ -192,7 +202,7 @@ if err != nil {
 }
 ```
 
-> **Warning:** Do not target this package's `*json.SyntaxError` when matching decode errors — **no decode path returns it today**. Both the top-level `Unmarshal` and the `Processor.Unmarshal` method return `*JsonsError` (precheck failures) or the standard library's `*encoding/json.SyntaxError` (syntax errors in input that passes the precheck); `Decoder.Decode` also returns the stdlib type for syntax errors. Only top-level `Parse` reports syntax failures as `*JsonsError`. The package's own `*SyntaxError` type is retained for v1 API compatibility but is currently produced by no operation.
+> **Warning:** Do not target this package's `*json.SyntaxError` when matching decode errors. Current decode entry points return `*JsonsError` (precheck failures, and all syntax failures on `Parse`) or the standard library's `*encoding/json.SyntaxError` (syntax errors in input that passes the precheck on `Unmarshal` / `Processor.Unmarshal` / `Decoder.Decode`). The package's own `*SyntaxError` type is retained for v1 API compatibility and is not produced by any documented decode path.
 
 ## Bonus Features
 
@@ -200,7 +210,7 @@ Beyond standard compatibility, our library also provides:
 
 - **Advanced Path Operations**: `json.Get()`, `json.Set()`, `json.Delete()`
 - **Type-Safe Generics**: `json.GetTyped[T]()`, `json.SafeGet()`
-- **Performance Optimizations**: Caching, memory pools, string interning
+- **Performance Optimizations**: Caching, memory pools
 - **Thread Safety**: Concurrent-safe operations with atomic operations
 - **Rich Query Syntax**: Dot notation, array slicing, batch extraction
 - **JSONL Support**: `json.ParseJSONL()`, `json.ToJSONL()`, `json.StreamLinesInto[T]()`
@@ -217,7 +227,7 @@ We guarantee:
 2. **Behavioral Compatibility**: Semantically equivalent output for same input (JSON object key ordering may differ, which is compliant with JSON specification), except for the documented security-hardening differences (see [Security-Hardening Differences](#security-hardening-differences-d-002))
 3. **Error Compatibility**: Same error types; messages are semantically equivalent (minor formatting details may differ). Note that top-level `Unmarshal` returns this package's `*JsonsError` when the structure/security precheck fails, and the standard library's `*encoding/json.SyntaxError` for syntax errors in input that passes the precheck — use `errors.As` with the stdlib types for portable matching. `Marshal` does not produce `SyntaxError` (syntax errors are a decode concern); for unsupported types it returns a wrapped `*JsonsError` whose leaf error is the standard library's `*UnsupportedTypeError` / `*MarshalerError` (this package's same-named types appear only on custom-encoder paths).
 4. **Performance Compatibility**: Same or better performance
-5. **Version Compatibility**: Requires Go 1.25.0+ (as specified in `go.mod`)
+5. **Version Compatibility**: Requires Go 1.26.0+ (as specified in `go.mod`)
 
 **Important Notes**:
 - **Key Ordering**: JSON object key ordering is not guaranteed by the JSON specification (RFC 7159). While our library may produce different key ordering than `encoding/json` for map serialization, the output is semantically equivalent and fully compliant with JSON standards.

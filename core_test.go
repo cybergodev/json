@@ -24,14 +24,6 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// getProp gets a property from a map
-func getProp(data any, key string) any {
-	if m, ok := data.(map[string]any); ok {
-		return m[key]
-	}
-	return nil
-}
-
 // slicesEqual compares two slices for equality
 func slicesEqual(a, b []any) bool {
 	if len(a) != len(b) {
@@ -85,26 +77,6 @@ func TestSafeGetAPI(t *testing.T) {
 // ============================================================================
 // Benchmark Tests
 // ============================================================================
-
-func BenchmarkHandleArrayAccess(b *testing.B) {
-	processor, _ := New()
-	defer processor.Close()
-
-	arr := make([]any, 1000)
-	for i := 0; i < 1000; i++ {
-		arr[i] = i
-	}
-
-	segment := internal.PathSegment{
-		Type:  internal.ArrayIndexSegment,
-		Index: 500,
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = processor.handleArrayAccess(arr, segment)
-	}
-}
 
 func BenchmarkHandlePropertyAccess(b *testing.B) {
 	processor, _ := New()
@@ -515,8 +487,7 @@ func TestBoundaryConditions(t *testing.T) {
 		falseVal := GetBool(testData, "false", true)
 		helper.AssertFalse(falseVal)
 
-		// convertToBool's truthiness matrix lives in types_test.go
-		// TestConvertToBool (FIX-001).
+		// convertToBool's truthiness matrix lives in types_test.go TestConvertToBool (FIX-001).
 	})
 
 	t.Run("TimestampEdgeCases", func(t *testing.T) {
@@ -669,9 +640,9 @@ func TestConfiguration(t *testing.T) {
 
 }
 
-// TestConfigValidate_Clamps consolidates the Validate() clamp scenarios from
-// the former TestConfiguration/NegativeCacheSize, ClampValues and
-// TestConfigurationEdgeCases into one input-to-expected table.
+// TestConfigValidate_Clamps consolidates the Validate() clamp scenarios from the former
+// TestConfiguration/NegativeCacheSize, ClampValues and TestConfigurationEdgeCases
+// into one input-to-expected table.
 func TestConfigValidate_Clamps(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -803,8 +774,8 @@ func TestConfigurationIntegration(t *testing.T) {
 		processor, _ := New(SecurityConfig())
 		defer processor.Close()
 
-		// SecurityConfig caps nesting at 30, so a 50-level document must be
-		// rejected (a 30-level document stays within the limit and must not).
+		// SecurityConfig caps nesting at 30, so a 50-level document must be rejected (a 30-level
+		// document stays within the limit and must not).
 		_, err := processor.Get(genNestedJSON(50, "deep"), "a")
 		helper.AssertError(err)
 		var jsonErr *JsonsError
@@ -1105,9 +1076,9 @@ func TestEncoderDecoder(t *testing.T) {
 		}
 	})
 
-	// The former "Decoder.Decode" subtest (object into map) was removed in the
-	// FIX-001 consolidation: identical input and assertions are covered by
-	// TestDecodeEdgeCases/DecodeIntoInterface in coverage_test.go.
+	// The former "Decoder.Decode" subtest (object into map) was removed in the FIX-001
+	// consolidation: identical input and assertions are covered
+	// by TestDecodeEdgeCases/DecodeIntoInterface in coverage_test.go.
 
 	t.Run("Decoder.DisallowUnknownFields", func(t *testing.T) {
 		r := strings.NewReader(`{"unknown": "field"}`)
@@ -1454,9 +1425,8 @@ func TestMultiFieldExtraction(t *testing.T) {
 	})
 }
 
-// TestPerformArraySlice pins internal.PerformArraySlice forward and reverse
-// slicing on the same 5-element array (FIX-001 merge of TestForwardSlice and
-// TestReverseSlice).
+// TestPerformArraySlice pins internal.PerformArraySlice forward and reverse slicing on the same
+// 5-element array (FIX-001 merge of TestForwardSlice and TestReverseSlice).
 func TestPerformArraySlice(t *testing.T) {
 	arr := []any{0.0, 1.0, 2.0, 3.0, 4.0}
 
@@ -1558,11 +1528,10 @@ func TestPerformArraySlice(t *testing.T) {
 	}
 }
 
-// TestGetOrSlice tests GetTyped[[]any] function
-// TestGetTypedDefaults consolidates the former GetOr/GetOrGeneric/GetOrSlice/
-// GetOrBool/GetOrFloat64/GetOrMap tests. GetTyped[T] returns the stored value
-// when found (with best-effort numeric conversion) and the default when the
-// path is missing or the value is type-incompatible.
+// TestGetOrSlice tests GetTyped[[]any] function TestGetTypedDefaults consolidates the former
+// GetOr/GetOrGeneric/GetOrSlice/ GetOrBool/GetOrFloat64/GetOrMap tests. GetTyped[T] returns
+// the stored value when found (with best-effort numeric conversion) and the default when the path
+// is missing or the value is type-incompatible.
 func TestGetTypedDefaults(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1707,8 +1676,8 @@ func TestGetMultiple(t *testing.T) {
 	}
 }
 
-// TestGetStats pins a known OperationCount delta across N known operations on
-// the default (global) processor: each Get increments the counter exactly once.
+// TestGetStats pins a known OperationCount delta across N known operations on the default
+// (global) processor: each Get increments the counter exactly once.
 func TestGetStats(t *testing.T) {
 	// Reset so the delta below is measured from a fresh default processor.
 	ShutdownGlobalProcessor()
@@ -1989,7 +1958,8 @@ func TestGlobalProcessor_ThreadSafety(t *testing.T) {
 	ShutdownGlobalProcessor()
 }
 
-// TestGlobalProcessor_WithPackageFunctions tests that package functions work with global processor
+// TestGlobalProcessor_WithPackageFunctions tests that package functions work
+// with global processor
 func TestGlobalProcessor_WithPackageFunctions(t *testing.T) {
 	// Reset state
 	ShutdownGlobalProcessor()
@@ -2047,9 +2017,9 @@ func TestHTMLEscape(t *testing.T) {
 		t.Errorf("HTMLEscape should escape HTML, got: %s", result)
 	}
 
-	// BufferCompatibility (folded in from TestBufferCompatibility, whose
-	// conditional expected-path asserted nothing): the escaper emits the
-	// </>/& markers for every <, >, & in the input.
+	// BufferCompatibility (folded in from TestBufferCompatibility, whose conditional
+	// expected-path asserted nothing): the escaper emits the </>/& markers for every <, >, &
+	// in the input.
 	t.Run("BufferCompatibility", func(t *testing.T) {
 		var escapeBuf bytes.Buffer
 		HTMLEscape(&escapeBuf, []byte(`{"html": "<div>Content & more</div>"}`))
@@ -2064,214 +2034,6 @@ func TestHTMLEscape(t *testing.T) {
 			t.Errorf("HTMLEscape should escape & to \\u0026, got: %s", escaped)
 		}
 	})
-}
-
-// TestHandleArrayAccess tests array access handling
-func TestHandleArrayAccess(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	jsonStr := `{
-		"items": [10, 20, 30, 40, 50],
-		"nested": {
-			"arr": [1, 2, 3]
-		}
-	}`
-
-	var data any
-	if err := processor.Parse(jsonStr, &data); err != nil {
-		t.Fatalf("Failed to parse test data: %v", err)
-	}
-
-	tests := []struct {
-		name        string
-		data        any
-		segment     internal.PathSegment
-		expectedVal any
-		shouldExist bool
-	}{
-		{
-			name: "valid positive index",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 2,
-			},
-			expectedVal: 30.0,
-			shouldExist: true,
-		},
-		{
-			name: "negative index",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: -1,
-			},
-			expectedVal: 50.0,
-			shouldExist: true,
-		},
-		{
-			name: "out of bounds positive",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 10,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-		{
-			name: "out of bounds negative",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: -10,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-		{
-			name: "with property key",
-			data: getProp(getProp(data, "nested"), "arr"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 1,
-				Key:   "",
-			},
-			expectedVal: 2.0,
-			shouldExist: true,
-		},
-		{
-			name: "invalid data type",
-			data: "not an array",
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 0,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := processor.handleArrayAccess(tt.data, tt.segment)
-			if result.exists != tt.shouldExist {
-				t.Errorf("handleArrayAccess() existence = %v; want %v", result.exists, tt.shouldExist)
-			}
-			if tt.shouldExist && result.value != tt.expectedVal {
-				t.Errorf("handleArrayAccess() value = %v; want %v", result.value, tt.expectedVal)
-			}
-		})
-	}
-}
-
-// TestHandleExtraction tests field extraction from objects/arrays
-func TestHandleExtraction(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	tests := []struct {
-		name        string
-		data        any
-		segment     internal.PathSegment
-		expectedLen int
-		expectError bool
-	}{
-		{
-			name: "extract from array",
-			data: []any{
-				map[string]any{"name": "Alice", "age": 30},
-				map[string]any{"name": "Bob", "age": 25},
-				map[string]any{"name": "Charlie", "age": 35},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 3,
-			expectError: false,
-		},
-		{
-			name: "extract from single object",
-			data: map[string]any{
-				"name": "Alice",
-				"age":  30,
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 0, // Single value, not an array
-			expectError: false,
-		},
-		{
-			name: "extract missing field",
-			data: []any{
-				map[string]any{"age": 30},
-				map[string]any{"age": 25},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 0,
-			expectError: false,
-		},
-		{
-			name: "flat extraction",
-			data: []any{
-				map[string]any{"items": []any{1, 2}},
-				map[string]any{"items": []any{3, 4}},
-			},
-			segment: internal.PathSegment{
-				Type:  internal.ExtractSegment,
-				Key:   "items",
-				Flags: internal.FlagIsFlat,
-			},
-			expectedLen: 4, // Flattened: [1, 2, 3, 4]
-			expectError: false,
-		},
-		{
-			name:        "invalid data type",
-			data:        "not extractable",
-			segment:     internal.PathSegment{Type: internal.ExtractSegment, Key: "name"},
-			expectedLen: 0,
-			expectError: false,
-		},
-		{
-			name: "empty key",
-			data: []any{
-				map[string]any{"name": "Alice"},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "",
-			},
-			expectedLen: 0,
-			expectError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := processor.handleExtraction(tt.data, tt.segment)
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error, but got none")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if tt.expectedLen > 0 {
-				arr, ok := result.([]any)
-				if !ok {
-					t.Errorf("Expected []any result, got %T", result)
-				} else if len(arr) != tt.expectedLen {
-					t.Errorf("Result length = %d; want %d", len(arr), tt.expectedLen)
-				}
-			}
-		})
-	}
 }
 
 // TestHandlePropertyAccess tests property access handling
@@ -2394,8 +2156,7 @@ func TestNullAndMissingFields(t *testing.T) {
 // its 3-row table is a strict subset of TestParseArrayIndex_Internal
 // (internal/more_test.go), which tests the same internal.ParseArrayIndex.
 
-// TestIsValidJSON pins the unexported fast validity check behind
-// Valid/ValidBytes (helpers.go).
+// TestIsValidJSON pins the unexported fast validity check behind Valid/ValidBytes (helpers.go).
 func TestIsValidJSON(t *testing.T) {
 	cases := []struct {
 		name string
@@ -2416,10 +2177,9 @@ func TestIsValidJSON(t *testing.T) {
 	}
 }
 
-// TestPathParsing pins parsePath acceptance across simple and boundary path
-// forms (FIX-001 merge of TestPathParsingBasic and
-// TestPathParsingBoundaryConditions; the never-asserted description column is
-// dropped). Production code uses the richer internal path parser.
+// TestPathParsing pins parsePath acceptance across simple and boundary path forms (FIX-001 merge
+// of TestPathParsingBasic and TestPathParsingBoundaryConditions; the never-asserted description
+// column is dropped). Production code uses the richer internal path parser.
 func TestPathParsing(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
@@ -2608,10 +2368,9 @@ func TestProcessBatch(t *testing.T) {
 	}
 }
 
-// The former TestProcessor_BatchOperations was removed in the FIX-001
-// consolidation: SetMultiple is superseded by TestSetMultiple, GetMultiple by
-// TestGetMultiple, and SetMultipleWithCreatePaths by operation_test.go's
-// TestSetMultipleAndCreate.
+// The former TestProcessor_BatchOperations was removed in the FIX-001 consolidation: SetMultiple
+// is superseded by TestSetMultiple, GetMultiple by TestGetMultiple,
+// and SetMultipleWithCreatePaths by operation_test.go's TestSetMultipleAndCreate.
 
 func TestProcessor_CompiledPath(t *testing.T) {
 	processor, _ := New()
@@ -3017,8 +2776,8 @@ func TestProcessor_PreParse(t *testing.T) {
 		}
 	})
 
-	// Double release after normal use must not panic (from the former
-	// TestPreParseAndRelease, coverage_test.go).
+	// Double release after normal use must not panic (from the former TestPreParseAndRelease,
+	// coverage_test.go).
 	t.Run("DoubleRelease", func(t *testing.T) {
 		jsonStr := `{"key": "value"}`
 		parsed, err := processor.PreParse(jsonStr)
@@ -3033,9 +2792,9 @@ func TestProcessor_PreParse(t *testing.T) {
 	})
 }
 
-// The former TestProcessor_SafeGet was removed in the FIX-001 consolidation:
-// TestSafeGetAPI is a 10-row superset, and the closed-processor case is pinned
-// in TestProcessor_ClosedGuard_Table.
+// The former TestProcessor_SafeGet was removed in the FIX-001 consolidation: TestSafeGetAPI
+// is a 10-row superset, and the closed-processor case
+// is pinned in TestProcessor_ClosedGuard_Table.
 
 func TestProcessor_State(t *testing.T) {
 	t.Run("GetConfig", func(t *testing.T) {
@@ -3400,44 +3159,6 @@ func TestMultiFieldPathParsing(t *testing.T) {
 	}
 }
 
-// TestMultiFieldExtractionDebug drives handleExtraction directly with a
-// pre-parsed map and an extract segment. This map-input path reaches
-// array-extraction branches in operation_array.go that the Get("...{...}")
-// JSON-string path does not exercise, so it is retained for coverage.
-func TestMultiFieldExtractionDebug(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	data := map[string]any{
-		"id":   float64(1001),
-		"name": "Alice",
-	}
-
-	segment := internal.PathSegment{
-		Type: internal.ExtractSegment,
-		Key:  "id,name",
-	}
-
-	result, err := processor.handleExtraction(data, segment)
-	if err != nil {
-		t.Fatalf("handleExtraction error: %v", err)
-	}
-
-	obj, ok := result.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map[string]any, got %T (%v)", result, result)
-	}
-	if len(obj) != 2 {
-		t.Errorf("expected 2 fields, got %d: %v", len(obj), obj)
-	}
-	if v, exists := obj["id"]; !exists || v != float64(1001) {
-		t.Errorf(`obj["id"] = %v (exists=%v), want 1001`, v, exists)
-	}
-	if v, exists := obj["name"]; !exists || v != "Alice" {
-		t.Errorf(`obj["name"] = %v (exists=%v), want Alice`, v, exists)
-	}
-}
-
 // TestPathEscapeIntegration tests the escape functionality with real JSON data
 func TestPathEscapeIntegration(t *testing.T) {
 	processor, _ := New()
@@ -3580,8 +3301,8 @@ func TestBareIndexSetGuard(t *testing.T) {
 	}
 }
 
-// TestBareIndexUserScenario is the exact case from the bug report: getting an
-// array element via a bare numeric index.
+// TestBareIndexUserScenario is the exact case from the bug report: getting an array element
+// via a bare numeric index.
 func TestBareIndexUserScenario(t *testing.T) {
 	jsonStr := `[` +
 		`{"name_cn":"万国数据","name_en":"GDS Holdings Limited","name_hk":"万国数据","symbol":"GDS.US"},` +
@@ -3635,9 +3356,9 @@ func TestGet_DefaultCacheCopiesOnHit(t *testing.T) {
 	}
 }
 
-// TestGet_SharedCacheReturnsSameReference verifies that with
-// CacheSharedResults enabled, cache-hit Gets skip the defensive deep copy and
-// return the shared cached value directly (pointer identity).
+// TestGet_SharedCacheReturnsSameReference verifies that with CacheSharedResults enabled,
+// cache-hit Gets skip the defensive deep copy and return the shared cached value
+// directly (pointer identity).
 func TestGet_SharedCacheReturnsSameReference(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.CacheSharedResults = true
@@ -3696,8 +3417,7 @@ func TestGet_SharedCacheStillReturnsCorrectValue(t *testing.T) {
 	}
 }
 
-// TestGetFromParsed_SharedCacheSkipsCopy mirrors the Get behavior for the
-// pre-parsed read path.
+// TestGetFromParsed_SharedCacheSkipsCopy mirrors the Get behavior for the pre-parsed read path.
 func TestGetFromParsed_SharedCacheSkipsCopy(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.CacheSharedResults = true
@@ -3726,10 +3446,10 @@ func TestGetFromParsed_SharedCacheSkipsCopy(t *testing.T) {
 	}
 }
 
-// TestCacheSharedResults_InConfigFieldRegistry guards against the
-// maintainability hazard of forgetting to register a new Config field in
-// configFieldList: two configs differing only in CacheSharedResults must
-// compare unequal and hash differently, so their cache keys never collide.
+// TestCacheSharedResults_InConfigFieldRegistry guards against the maintainability hazard
+// of forgetting to register a new Config field in configFieldList: two configs differing only
+// in CacheSharedResults must compare unequal and hash differently, so their cache
+// keys never collide.
 func TestCacheSharedResults_InConfigFieldRegistry(t *testing.T) {
 	a := DefaultConfig()
 	b := DefaultConfig()
@@ -3832,8 +3552,7 @@ func TestProcessor_ClosedGuard_Table(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Lifecycle edges: nil receiver, double Close (idempotent), and the
-	// swallow-error surfaces.
+	// Lifecycle edges: nil receiver, double Close (idempotent), and the swallow-error surfaces.
 	t.Run("nil", func(t *testing.T) {
 		var np *Processor
 		if err := np.Close(); err != nil {
@@ -3954,11 +3673,10 @@ func TestProcessor_ClosedGuard_Table(t *testing.T) {
 // CONTEXT / WARMUP / HEALTH / PARSED-JSON BOUNDARY (FIX-001 gap fill)
 // ============================================================================
 
-// TestGetWithContext_CtxPhases pins GetWithContext's context discipline:
-// an already-expired deadline fails before any work (DeadlineExceeded), an
-// already-cancelled context fails with Canceled, and a live context passes
-// the result through. (A nil ctx panics on ctx.Done() — same as passing nil
-// to stdlib context consumers; programming error, not a guarded contract.)
+// TestGetWithContext_CtxPhases pins GetWithContext's context discipline: an already-expired
+// deadline fails before any work (DeadlineExceeded), an already-cancelled context fails
+// with Canceled, and a live context passes the result through. (A nil ctx panics on ctx.Done() —
+// same as passing nil to stdlib context consumers; programming error, not a guarded contract.)
 func TestGetWithContext_CtxPhases(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -4007,10 +3725,10 @@ func TestGetWithContext_CtxPhases(t *testing.T) {
 	})
 }
 
-// TestWarmupCache_BoundaryPaths pins WarmupCache's non-happy paths: a
-// cache-disabled processor rejects the warmup, an empty path list is a
-// successful no-op with a 100% success rate, invalid JSON is rejected, and an
-// invalid path inside the list lands in FailedPaths without failing the call.
+// TestWarmupCache_BoundaryPaths pins WarmupCache's non-happy paths: a cache-disabled processor
+// rejects the warmup, an empty path list is a successful no-op with a 100% success rate, invalid
+// JSON is rejected, and an invalid path inside the list lands in FailedPaths
+// without failing the call.
 func TestWarmupCache_BoundaryPaths(t *testing.T) {
 	t.Run("cacheDisabled", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -4052,8 +3770,8 @@ func TestWarmupCache_BoundaryPaths(t *testing.T) {
 	})
 
 	t.Run("invalidAndMissingPathsCountedFailed", func(t *testing.T) {
-		// Warmup semantics: any per-path Get error counts as failed — both the
-		// invalid path ("a[0") and the not-found path ("b") land in FailedPaths
+		// Warmup semantics: any per-path Get error counts as failed — both the invalid path
+		// ("a[0") and the not-found path ("b") land in FailedPaths
 		// while the call itself succeeds.
 		res, err := p.WarmupCache(`{"a":1}`, []string{"a", "a[0", "b"})
 		if err != nil {
@@ -4099,9 +3817,9 @@ func TestGetHealthStatus_UnconfiguredProcessor(t *testing.T) {
 	})
 }
 
-// TestGetFromParsed_NilParsed pins the argument precedence on an ACTIVE
-// processor: a nil ParsedJSON is rejected with a structured "parsed JSON is
-// nil" error before the path is touched (no panic, no ErrPathNotFound).
+// TestGetFromParsed_NilParsed pins the argument precedence on an ACTIVE processor: a nil
+// ParsedJSON is rejected with a structured "parsed JSON is nil" error before the path is touched
+// (no panic, no ErrPathNotFound).
 func TestGetFromParsed_NilParsed(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -4116,9 +3834,9 @@ func TestGetFromParsed_NilParsed(t *testing.T) {
 	}
 }
 
-// TestUnmarshal_DisallowUnknownFields pins the strict-decode contract: with
-// Config.DisallowUnknown set, an unknown struct field is an error; without it,
-// the same input decodes (drop-in encoding/json behavior).
+// TestUnmarshal_DisallowUnknownFields pins the strict-decode contract:
+// with Config.DisallowUnknown set, an unknown struct field is an error; without it, the same
+// input decodes (drop-in encoding/json behavior).
 func TestUnmarshal_DisallowUnknownFields(t *testing.T) {
 	type target struct {
 		A int `json:"a"`
@@ -4145,18 +3863,17 @@ func TestUnmarshal_DisallowUnknownFields(t *testing.T) {
 // GetMultiple delegation, rate limit, hooks, metrics, root rows)
 // ============================================================================
 
-// passthroughPathParser delegates to the canonical parser; it exists so the
-// per-call CustomPathParser delegation branches have a real parser to run.
+// passthroughPathParser delegates to the canonical parser; it exists so the per-call
+// CustomPathParser delegation branches have a real parser to run.
 type passthroughPathParser struct{}
 
 func (passthroughPathParser) ParsePath(path string) ([]PathSegment, error) {
 	return internal.ParsePath(path)
 }
 
-// TestMutationPrologue_Branches covers the shared Set/SetMultiple/Delete/
-// GetMultiple prologue branches the happy paths skip: per-call parser
-// delegation (AD-002 M16), the write-side rate limiter, hooks around
-// mutations and batch reads, metrics accounting on writes, the per-call
+// TestMutationPrologue_Branches covers the shared Set/SetMultiple/Delete/ GetMultiple prologue
+// branches the happy paths skip: per-call parser delegation (AD-002 M16), the write-side rate
+// limiter, hooks around mutations and batch reads, metrics accounting on writes, the per-call
 // CreatePaths override, and Set's root-replacement forms.
 func TestMutationPrologue_Branches(t *testing.T) {
 	doc := `{"a":1}`
@@ -4337,8 +4054,8 @@ func TestMutationPrologue_Branches(t *testing.T) {
 	})
 }
 
-// abortBeforeHook aborts every operation whose name matches op, proving the
-// hooks actually run on that operation.
+// abortBeforeHook aborts every operation whose name matches op, proving the hooks actually run
+// on that operation.
 type abortBeforeHook struct{ op string }
 
 func (h *abortBeforeHook) Before(ctx HookContext) error {
@@ -4356,8 +4073,7 @@ func (h *abortBeforeHook) After(ctx HookContext, result any, err error) (any, er
 // DELETE / SET-MULTIPLE / LIFECYCLE PINS (FIX-001 gap fill)
 // ============================================================================
 
-// TestDelete_BranchPins covers Delete's fast-path miss, hook abort, and
-// metrics accounting.
+// TestDelete_BranchPins covers Delete's fast-path miss, hook abort, and metrics accounting.
 func TestDelete_BranchPins(t *testing.T) {
 	t.Run("fastPathMissingKey", func(t *testing.T) {
 		p, _ := New()
@@ -4448,10 +4164,10 @@ func TestSetMultiple_BranchPins(t *testing.T) {
 	})
 }
 
-// TestLifecycle_HelperPins covers the nil-safe lifecycle helpers directly:
-// SetLogger(nil) falls back to the default logger, getLogger never returns
-// nil (including on a nil receiver), GetConfig on a nil receiver returns the
-// zero Config, and delegateForPerCallParser's no-delegation branches.
+// TestLifecycle_HelperPins covers the nil-safe lifecycle helpers directly: SetLogger(nil) falls
+// back to the default logger, getLogger never returns nil (including on a nil receiver),
+// GetConfig on a nil receiver returns the zero Config,
+// and delegateForPerCallParser's no-delegation branches.
 func TestLifecycle_HelperPins(t *testing.T) {
 	t.Run("loggerFallbacks", func(t *testing.T) {
 		p, _ := New()
@@ -4639,8 +4355,8 @@ func TestMaybeEvictConfigCache(t *testing.T) {
 			}
 		}
 
-		// A closed processor must never be served again: re-requesting the
-		// closed config yields a different, live instance.
+		// A closed processor must never be served again: re-requesting the closed config yields
+		// a different, live instance.
 		p2, err := getProcessorWithConfig(cfg)
 		if err != nil {
 			t.Fatalf("getProcessorWithConfig re-request error: %v", err)
@@ -4682,24 +4398,21 @@ func TestParseEdgeCases(t *testing.T) {
 	})
 }
 
-// ============================================================================
-// HELPER FUNCTION TESTS
-// ============================================================================
-// The former TestHelperFunctions was removed in the FIX-001 consolidation:
-// its isValidJSON rows live in TestIsValidJSON (core_test.go), its
-// ValidatePath row is covered by internal/path_test.go, and its CompareJSON
-// happy path by merge_test.go.
+// ============================================================================ HELPER FUNCTION
+// TESTS ============================================================================ The former
+// TestHelperFunctions was removed in the FIX-001 consolidation: its isValidJSON rows live
+// in TestIsValidJSON (core_test.go), its ValidatePath row is covered by internal/path_test.go,
+// and its CompareJSON happy path by merge_test.go.
 
 // The former TestPatternLevel was removed in the FIX-001 consolidation:
 // its rows live in TestStringers_Table (types_test.go).
 
-// ============================================================================
-// FILE LOW-COVERAGE TESTS
-// Target: validateUnixPath, containsConsecutiveDots,
+// ============================================================================ FILE LOW-COVERAGE
+// TESTS Target: validateUnixPath, containsConsecutiveDots,
 //         validatePathSymlinks, validatePathPlatform
-// ============================================================================
-// The former TestHasPrefixIgnoreCase was moved to security_test.go in the
-// FIX-001 consolidation (hasPrefixIgnoreCase backs the path-traversal checks).
+// ============================================================================ The former
+// TestHasPrefixIgnoreCase was moved to security_test.go in the FIX-001 consolidation
+// (hasPrefixIgnoreCase backs the path-traversal checks).
 
 // TestAPI_UnmarshalFromFile tests the top-level UnmarshalFromFile function
 // Note: LoadFromFile, SaveToFile, MarshalToFile are tested in file_test.go
@@ -5131,17 +4844,17 @@ func TestGetExtraction(t *testing.T) {
 	})
 }
 
-// ============================================================================
-// White-box coverage of operation_set.go / operation_array.go handlers that
-// the PUBLIC Get/Set API bypasses.
+// ============================================================================ White-box coverage
+// of operation_set.go / operation_array.go handlers that the PUBLIC Get/Set API bypasses.
 //
-// The library ships TWO parallel path engines: path.go + operation_*.go, and
-// recursive.go. The public Get/Set default to recursive.go, so the
-// extraction handlers in operation_set.go (setValueForExtract family) and
-// operation_array.go (handleMultiFieldExtraction, handleStructAccess) are
-// never reached through the public API. They are pure handler functions, so
-// calling them directly — exactly as core_test.go does for handleExtraction —
-// is the only way to cover them.
+// The library ships TWO parallel path engines: path.go + operation_*.go, and recursive.go.
+// The public Get/Set default to recursive.go, so the extraction writers in operation_set.go
+// (setValueForExtract family) and operation_array.go's handleStructAccess are never reached
+// through the public API. They are pure handler functions, so calling them directly is the
+// only way to cover them. (The divergent dead-extraction cluster that used to live in
+// operation_array.go — handleArrayAccess/handleArraySlice/handleExtraction/
+// handleMultiFieldExtraction — was removed in the AD-002 P2 round; live extraction semantics
+// are pinned through the public API in TestAD002_P2_M8_ExtractionLiveEngineSemantics.)
 // ============================================================================
 
 func TestSetExtractHandlers(t *testing.T) {
@@ -5212,9 +4925,8 @@ func TestSetExtractHandlers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("navigateToExtraction: %v", err)
 		}
-		// Array extraction is delegated to distributed operations: the current
-		// array is returned unchanged (slices are not comparable, so check by
-		// identity of contents).
+		// Array extraction is delegated to distributed operations: the current array is returned
+		// unchanged (slices are not comparable, so check by identity of contents).
 		out, ok := got.([]any)
 		if !ok || len(out) != 2 || out[0] != 1 || out[1] != 2 {
 			t.Errorf("array navigation should return current unchanged, got %v", got)
@@ -5246,52 +4958,14 @@ func TestSetExtractHandlers(t *testing.T) {
 	})
 }
 
-// TestArrayExtractHandlers directly exercises operation_array.go's
-// multi-field extraction and struct-access handlers (bypassed by the public
-// recursive engine).
+// TestArrayExtractHandlers directly exercises operation_array.go's multi-field extraction
+// and struct-access handlers (bypassed by the public recursive engine).
 func TestArrayExtractHandlers(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer p.Close()
-
-	t.Run("handleMultiFieldExtraction on object", func(t *testing.T) {
-		data := map[string]any{"id": 1, "name": "n", "extra": "x"}
-		got, err := p.handleMultiFieldExtraction(data, "id,name", false)
-		if err != nil {
-			t.Fatalf("handleMultiFieldExtraction: %v", err)
-		}
-		m, ok := got.(map[string]any)
-		if !ok {
-			t.Fatalf("expected map, got %T (%v)", got, got)
-		}
-		if m["id"] != 1 || m["name"] != "n" {
-			t.Errorf("multi-field object extract = %v", got)
-		}
-		if _, ok := m["extra"]; ok {
-			t.Errorf("unrequested field leaked into result: %v", m)
-		}
-	})
-
-	t.Run("handleMultiFieldExtraction on array (flat and non-flat)", func(t *testing.T) {
-		data := []any{
-			map[string]any{"id": 1, "name": "a"},
-			map[string]any{"id": 2, "name": "b"},
-		}
-		// Non-flat: each item becomes a sub-map.
-		got, err := p.handleMultiFieldExtraction(data, "id,name", false)
-		if err != nil {
-			t.Fatalf("handleMultiFieldExtraction: %v", err)
-		}
-		if arr, ok := got.([]any); !ok || len(arr) != 2 {
-			t.Errorf("non-flat array extract = %v", got)
-		}
-		// Flat flag exercises the flattenValue branch for completeness.
-		if _, err := p.handleMultiFieldExtraction(data, "id,name", true); err != nil {
-			t.Fatalf("handleMultiFieldExtraction flat: %v", err)
-		}
-	})
 
 	t.Run("handleStructAccess direct, case-insensitive, nil, pointer", func(t *testing.T) {
 		type sample struct {
@@ -5325,16 +4999,16 @@ func TestArrayExtractHandlers(t *testing.T) {
 }
 
 // ============================================================================
-// Number.UnmarshalJSON kind errors (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Number.UnmarshalJSON kind errors (folded from coverage_gaps_test.go
+// in the FIX-001 consolidation)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // Number.UnmarshalJSON / jsonKindOfLiteral (encoding.go)
 // -----------------------------------------------------------------------------
 
-// TestDeleteFastPathErrorBranches covers the fast-path error branches of
-// Delete (invalid JSON, missing key), reached only when caching is disabled —
-// the default config enables the cache, so these branches (and the
-// newOperationPathError context they build) were never exercised.
+// TestDeleteFastPathErrorBranches covers the fast-path error branches of Delete (invalid JSON,
+// missing key), reached only when caching is disabled — the default config enables the cache,
+// so these branches (and the newOperationPathError context they build) were never exercised.
 func TestDeleteFastPathErrorBranches(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.EnableCache = false

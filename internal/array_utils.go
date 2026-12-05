@@ -23,8 +23,8 @@ func ParseArrayIndex(property string) (int, bool) {
 // ParseSliceComponents parses a slice expression like "1:5:2" into start, end, step pointers.
 // Missing components are returned as nil.
 //
-// This delegates to parseSliceAccess — the single parser for the
-// [start:end:step] syntax. Error wording comes from the shared parser.
+// This delegates to parseSliceAccess — the single parser for the [start:end:step] syntax. Error
+// wording comes from the shared parser.
 func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 	seg, err := parseSliceAccess(slicePart)
 	if err != nil {
@@ -49,11 +49,11 @@ func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 func PerformArraySlice(arr []any, start, end, step *int) []any {
 	length := len(arr)
 
-	// Fast path: unit step (step == nil or *step == 1). This is the common case
-	// (e.g. [0:50], [:10], [5:]) and avoids allocating a temporary []int index
-	// slice — a contiguous subslice is copied directly via copy (memmove).
-	// Behavior is identical to the general path for unit step; verified against
-	// PerformArraySliceIndices (same normalization, same non-nil empty result).
+	// Fast path: unit step (step == nil or *step == 1). This is the common case (e.g. [0:50],
+	// [:10], [5:]) and avoids allocating a temporary []int index slice — a contiguous subslice
+	// is copied directly via copy (memmove). Behavior is identical to the general path for unit
+	// step; verified against PerformArraySliceIndices (same normalization, same
+	// non-nil empty result).
 	if step == nil || *step == 1 {
 		startIdx, endIdx := 0, length
 		if start != nil {
@@ -85,13 +85,12 @@ func PerformArraySlice(arr []any, start, end, step *int) []any {
 		return result
 	}
 
-	// General path: non-unit step (e.g. [0:10:2], [::-1]) must walk indices to
-	// honor stride and direction.
+	// General path: non-unit step (e.g. [0:10:2], [::-1]) must walk indices to honor
+	// stride and direction.
 	indices := PerformArraySliceIndices(length, start, end, step)
-	// Return a non-nil empty slice (not nil) for empty results so that a
-	// zero-element slice serializes to JSON `[]` (matching Python and the
-	// forward dot-notation path) rather than `null`. Distinguishes "slice
-	// matched nothing" from "path not found".
+	// Return a non-nil empty slice (not nil) for empty results so that a zero-element slice
+	// serializes to JSON `[]` (matching Python and the forward dot-notation path) rather
+	// than `null` . Distinguishes "slice matched nothing" from "path not found".
 	result := make([]any, 0, len(indices))
 	for _, i := range indices {
 		result = append(result, arr[i])
@@ -99,12 +98,11 @@ func PerformArraySlice(arr []any, start, end, step *int) []any {
 	return result
 }
 
-// PerformArraySliceIndices returns the ordered list of indices that
-// PerformArraySlice would visit, honoring both positive and negative step
-// (Python-style reverse slicing, e.g. [::-1]).
+// PerformArraySliceIndices returns the ordered list of indices that PerformArraySlice would
+// visit, honoring both positive and negative step (Python-style reverse slicing, e.g. [::-1]).
 //
-// It exists so that opSet/opDelete can apply a value to — or mark for
-// deletion — every element a slice touches without hand-rolling a
+// It exists so that opSet/opDelete can apply a value to — or mark for deletion — every element
+// a slice touches without hand-rolling a
 // step-direction-dependent loop. A naive `for i := start; i < end; i += step`
 // panics on negative step (i decrements below 0 and indexes container[-1]);
 // routing through this helper keeps reverse slices safe.
@@ -159,12 +157,11 @@ func PerformArraySliceIndices(length int, start, end, step *int) []int {
 		}
 
 		rangeSize := endIdx - startIdx
-		// SECURITY: clamp an oversized step before `i += stepVal` — a
-		// near-MaxInt step wraps past MinInt on the first addition and the
-		// loop then yields out-of-range indices that panic consumers. A
-		// step >= rangeSize visits only startIdx, so clamping to
-		// rangeSize is semantically identical; the parse-time clamp in
-		// parseSliceAccess is the first line of defense, this is the second.
+		// SECURITY: clamp an oversized step before `i += stepVal` — a near-MaxInt step wraps past
+		// MinInt on the first addition and the loop then yields out-of-range indices that panic
+		// consumers. A step >= rangeSize visits only startIdx, so clamping to rangeSize
+		// is semantically identical; the parse-time clamp in parseSliceAccess is the first line
+		// of defense, this is the second.
 		if stepVal > rangeSize {
 			stepVal = rangeSize
 		}
@@ -188,10 +185,9 @@ func PerformArraySliceIndices(length int, start, end, step *int) []int {
 		return nil
 	}
 	if endIdx < -1 {
-		// An end that wraps past the array start (e.g. [4:-10:-1] on length 5
-		// resolves to -5) means "stop at the beginning" — the same clamp
-		// applySlice (compiled_path.go) applies. Without it the loop below
-		// runs past 0 and callers index with negative values (panic).
+		// An end that wraps past the array start (e.g. [4:-10:-1] on length 5 resolves to -5)
+		// means "stop at the beginning" — the same clamp applySlice (compiled_path.go) applies.
+		// Without it the loop below runs past 0 and callers index with negative values (panic).
 		endIdx = -1
 	}
 

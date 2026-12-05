@@ -185,9 +185,8 @@ func demonstrateParallelIterator() {
 	iter := json.NewParallelIterator(data, cfg)
 	defer iter.Close()
 
-	// ForEach - process all items concurrently.
-	// The callback runs on multiple worker goroutines, so the counter MUST be
-	// atomic — a plain `count++` here is a data race.
+	// ForEach - process all items concurrently. The callback runs on multiple worker goroutines,
+	// so the counter MUST be atomic — a plain `count++` here is a data race.
 	fmt.Println("   ForEach (concurrent, 4 workers):")
 	var count atomic.Int64
 	err := iter.ForEach(func(idx int, item any) error {
@@ -294,9 +293,8 @@ func demonstrateMemoryIterator() {
 	}
 	fmt.Printf("   Sum: %d\n", sum)
 
-	// Reset() clears the iterator and releases the data; ResetWith(data)
-	// re-arms it with new data so the iterator can be reused without a fresh
-	// allocation.
+	// Reset() clears the iterator and releases the data; ResetWith(data) re-arms it with new data
+	// so the iterator can be reused without a fresh allocation.
 	iter.ResetWith([]any{"x", "y"})
 	fmt.Println("   After ResetWith (new array):")
 	for iter.HasNext() {

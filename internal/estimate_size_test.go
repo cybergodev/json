@@ -1,9 +1,8 @@
 package internal
 
-// GEN-001: tests for the bounded-recursive cache size estimator. The flat
-// estimator undercounted tree values by 2-3 orders of magnitude, leaving the
-// memory high-watermark unable to bind; the recursive core must account
-// nested content while staying bounded on deep/wide inputs.
+// GEN-001: tests for the bounded-recursive cache size estimator. The flat estimator undercounted
+// tree values by 2-3 orders of magnitude, leaving the memory high-watermark unable to bind;
+// the recursive core must account nested content while staying bounded on deep/wide inputs.
 
 import (
 	"fmt"
@@ -53,8 +52,8 @@ func TestEstimateSizeDepthBounded(t *testing.T) {
 func TestEstimateSizeBudgetBounded(t *testing.T) {
 	cm := NewCacheManager(true, 16, time.Minute)
 
-	// 5000 entries exceeds the 4096-node budget: unvisited entries get the
-	// flat per-entry charge. The result must stay positive and finite.
+	// 5000 entries exceeds the 4096-node budget: unvisited entries get the flat per-entry charge.
+	// The result must stay positive and finite.
 	big := make(map[string]any, 5000)
 	for i := range 5000 {
 		big[strconv.Itoa(i)] = i

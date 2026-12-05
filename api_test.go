@@ -16,13 +16,13 @@ import (
 // ============================================================================
 // [D-005] Phase 1 — API Unification: package-level cfg passthrough
 //
-// These tests lock in the Phase 1 change: Marshal / Unmarshal / MarshalIndent /
-// Valid / CompareJSON now accept an optional trailing Config, making the
-// package-level API a true mirror of the Processor API.
+// These tests lock in the Phase 1 change: Marshal / Unmarshal / MarshalIndent / Valid /
+// CompareJSON now accept an optional trailing Config, making the package-level API a true mirror
+// of the Processor API.
 //
 // Two invariants are guarded:
-//   1. Backward compatibility — calling without cfg behaves exactly as before
-//      (drop-in encoding/json compatible).
+//   1. Backward compatibility — calling without cfg behaves exactly
+//      as before (drop-in encoding/json compatible).
 //   2. Mirror — package Foo(v, cfg) produces the same result as p.Foo(v, cfg).
 //
 // Notes on test data:
@@ -210,12 +210,11 @@ func TestUnify_PerCallConfig_Effect(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_Valid_WithConfig_AcceptsCfg confirms Valid accepts an
-			// optional Config and collapses validation/parse errors to false
-			// (its bool return type cannot surface them). Per-call options are
-			// honored: Processor.Valid resolves options from cfg and validates
-			// input via validateInputForOptions, so a caller-supplied
-			// MaxJSONSize / FullSecurityScan / etc. is enforced.
+			// TestUnify_Valid_WithConfig_AcceptsCfg confirms Valid accepts an optional Config
+			// and collapses validation/parse errors to false (its bool return type cannot surface
+			// them). Per-call options are honored: Processor.Valid resolves options from cfg
+			// and validates input via validateInputForOptions, so a caller-supplied MaxJSONSize /
+			// FullSecurityScan / etc. is enforced.
 			name: "Valid_WithConfig_AcceptsCfg",
 			run: func(t *testing.T) {
 				if !Valid([]byte(`{"a":1}`), DefaultConfig()) {
@@ -247,9 +246,9 @@ func TestUnify_PerCallConfig_Effect(t *testing.T) {
 // ============================================================================
 // [D-006] follow-up — Processor method mirrors for CompareJSON / MergeJSON / MergeMany
 //
-// These three previously existed only at package level, leaving a symmetry gap
-// in the mirror principle. The mirrors are verified for correctness and for
-// parity with the package-level functions (json.Foo(args, cfg) == p.Foo(args, cfg)).
+// These three previously existed only at package level, leaving a symmetry gap in the mirror
+// principle. The mirrors are verified for correctness and for parity with the package-level
+// functions (json.Foo(args, cfg) == p.Foo(args, cfg)).
 //
 // Map outputs are compared by parsed value (reflect.DeepEqual), never by bytes:
 // the library defaults SortKeys=false, so map key order is not byte-stable.
@@ -457,14 +456,13 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 			},
 		},
 		{
-			// Merged from the former CompactString_MirrorsProcessor +
-			// CompactString_Mirror rows (FIX-001 round 2). Guards both the
-			// cfg'd mirror json.CompactString(s, cfg) ≡ p.Compact(s, cfg) and
-			// the D-005 Phase 2 alias json.CompactString(s) ≡ p.CompactString(s)
-			// ≡ p.Compact(s). Byte-compare is safe here: the input is a
-			// single-key object, so the compacted output has deterministic
-			// token order (compaction strips whitespace, it does not re-order
-			// keys — unlike re-encoding a multi-key map).
+			// Merged from the former CompactString_MirrorsProcessor + CompactString_Mirror rows
+			// (FIX-001 round 2). Guards both the cfg'd mirror json.CompactString(s, cfg) ≡
+			// p.Compact(s, cfg) and the D-005 Phase 2 alias json.CompactString(s) ≡
+			// p.CompactString(s) ≡ p.Compact(s). Byte-compare is safe here: the input
+			// is a single-key object, so the compacted output has deterministic token order
+			// (compaction strips whitespace, it does not re-order keys — unlike re-encoding
+			// a multi-key map).
 			name: "CompactString_Mirror",
 			run: func(t *testing.T) {
 				src := "{\n  \"name\": \"Alice\"\n}\n"
@@ -637,11 +635,10 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 // ============================================================================
 // [D-005] Phase 2 — per-call Config is now actually enforced
 //
-// Phase 1 made package-level functions ACCEPT cfg; Phase 2 closes the gap that
-// cfg was silently ignored for security limits. validateInput previously used
-// the processor's baked-in config; validateInputForOptions now honors a
-// caller-supplied cfg across Get/Set/Delete/Valid/Parse/GetMultiple/
-// SetMultiple/Prettify/Compact/ValidateSchema/PreParse/WarmupCache.
+// Phase 1 made package-level functions ACCEPT cfg; Phase 2 closes the gap that cfg was silently
+// ignored for security limits. validateInput previously used the processor's baked-in config;
+// validateInputForOptions now honors a caller-supplied cfg
+// across Get/Set/Delete/Valid/Parse/GetMultiple/ SetMultiple/Prettify/Compact/ValidateSchema/PreParse/WarmupCache.
 //
 // These tests assert the enforcement end-to-end via the package-level API,
 // using MaxNestingDepthSecurity as the signal (its valid range [10,200] allows
@@ -664,9 +661,9 @@ func perCallNestingCfg() Config {
 	return cfg
 }
 
-// TestUnify_PerCallCfg_Enforced asserts Phase 2 enforcement end-to-end via the
-// package-level API (MaxNestingDepthSecurity as the signal): the no-cfg path
-// accepts a 50-deep payload, the per-call cfg{nesting:15} rejects it.
+// TestUnify_PerCallCfg_Enforced asserts Phase 2 enforcement end-to-end via the package-level API
+// (MaxNestingDepthSecurity as the signal): the no-cfg path accepts a 50-deep payload,
+// the per-call cfg{nesting:15} rejects it.
 func TestUnify_PerCallCfg_Enforced(t *testing.T) {
 	tests := []struct {
 		name string
@@ -765,9 +762,8 @@ func TestUnify_PerCallCfg_Enforced(t *testing.T) {
 				if err := StreamJSONL(strings.NewReader(stream), func(lineNum int, item *IterableValue) error { return nil }); err != nil {
 					t.Errorf("StreamJSONL without cfg should accept 50-deep line: %v", err)
 				}
-				// Same stream with a per-call cfg (nesting 15): the config-cached
-				// processor rejects the line — confirming cfg flows into
-				// processor selection.
+				// Same stream with a per-call cfg (nesting 15): the config-cached processor
+				// rejects the line — confirming cfg flows into processor selection.
 				if err := StreamJSONL(strings.NewReader(stream), func(lineNum int, item *IterableValue) error { return nil }, perCallNestingCfg()); err == nil {
 					t.Error("StreamJSONL(nested, cfg{nesting:15}) should reject; per-call cfg was not enforced")
 				}
@@ -811,8 +807,8 @@ func TestUnify_PerCallCfg_Enforced(t *testing.T) {
 				}
 
 				// A per-call cfg REPLACES the baked config — a processor baked
-				// with JSONLSkipComments still rejects the line when the
-				// per-call cfg leaves it off.
+				// with JSONLSkipComments still rejects the line when the per-call cfg
+				// leaves it off.
 				baked, err := New(skip)
 				if err != nil {
 					t.Fatalf("New(skip): %v", err)
@@ -837,21 +833,19 @@ func TestUnify_PerCallCfg_Enforced(t *testing.T) {
 // ============================================================================
 // [D-005] Phase 3 — Compact naming divergence resolved
 //
-// Phase 3 closes the one place the mirror principle was broken: package-level
-// Compact (buffer form, encoding/json-compatible) and Processor.Compact (string
-// form) shared a name but differed in signature AND behavior — json.Compact was
-// the mirror of p.CompactBuffer, while p.Compact had no package-level mirror.
+// Phase 3 closes the one place the mirror principle was broken: package-level Compact (buffer
+// form, encoding/json-compatible) and Processor.Compact (string form) shared a name but differed
+// in signature AND behavior — json.Compact was the mirror of p.CompactBuffer, while p.Compact had
+// no package-level mirror.
 //
-// Fix (additive): CompactString is introduced as the package-level mirror of
-// Processor.Compact (json.CompactString(s) ↔ p.Compact(s)), symmetric with
-// Prettify mirroring p.Prettify. json.Compact(dst, src) still mirrors
-// p.CompactBuffer. No existing symbol changed.
+// Fix (additive): CompactString is introduced as the package-level mirror of Processor.Compact
+// (json.CompactString(s) ↔ p.Compact(s)), symmetric with Prettify mirroring p.Prettify.
+// json.Compact(dst, src) still mirrors p.CompactBuffer. No existing symbol changed.
 // ============================================================================
 
-// TestUnify_NoCfg_IndependentOfProcessorCfg locks the no-cfg path's
-// independence: a processor's own baked limits still apply on method calls
-// without cfg, the deprecated Encode alias stays byte-identical to its
-// replacement on both layers, and the Compact buffer/string split coexists
+// TestUnify_NoCfg_IndependentOfProcessorCfg locks the no-cfg path's independence: a processor's
+// own baked limits still apply on method calls without cfg, the deprecated Encode alias stays
+// byte-identical to its replacement on both layers, and the Compact buffer/string split coexists
 // under the resolved naming.
 func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 	tests := []struct {
@@ -876,10 +870,9 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_Encode_DeprecatedStillWorks locks in that Encode
-			// (deprecated in Phase 2 as identical to EncodeWithConfig) still
-			// functions and stays a mirror of EncodeWithConfig. Removal is
-			// deferred to a future major version.
+			// TestUnify_Encode_DeprecatedStillWorks locks in that Encode (deprecated in Phase 2
+			// as identical to EncodeWithConfig) still functions and stays a mirror
+			// of EncodeWithConfig. Removal is deferred to a future major version.
 			name: "Encode_DeprecatedStillWorks",
 			run: func(t *testing.T) {
 				v := unifyUser{Name: "Alice", Age: 30}
@@ -924,11 +917,10 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_Compact_BufferVsString_Distinct locks in that the
-			// buffer form (json.Compact, mirror of p.CompactBuffer) and the
-			// string form (json.CompactString, mirror of p.Compact) coexist
-			// without colliding — the original divergence is resolved by
-			// naming, not by repurposing either symbol.
+			// TestUnify_Compact_BufferVsString_Distinct locks in that the buffer form
+			// (json.Compact, mirror of p.CompactBuffer) and the string form (json.CompactString,
+			// mirror of p.Compact) coexist without colliding — the original divergence
+			// is resolved by naming, not by repurposing either symbol.
 			name: "Compact_BufferVsString_Distinct",
 			run: func(t *testing.T) {
 				src := []byte(`{ "a": 1 }`)
@@ -951,8 +943,7 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 		},
 		{
 			// TestUnify_Encode_Canonical locks decision D1: Encode is canonical
-			// and EncodeWithConfig (now deprecated) stays byte-identical on
-			// both layers.
+			// and EncodeWithConfig (now deprecated) stays byte-identical on both layers.
 			name: "Encode_Canonical",
 			run: func(t *testing.T) {
 				v := unifyUser{Name: "Alice", Age: 30, Active: true}
@@ -1013,10 +1004,9 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 // uniform. cfg flows to Get, so per-call security limits apply (Phase 2 semantics).
 // ============================================================================
 
-// TestUnify_Foreach_Family guards the iterate family: the package wrapper
-// forwards cfg, every formerly-cfg-less wrapper accepts cfg without changing
-// no-cfg behavior, and the *WithError replacements surface failures the
-// deprecated void forms cannot (decision D2).
+// TestUnify_Foreach_Family guards the iterate family: the package wrapper forwards cfg, every
+// formerly-cfg-less wrapper accepts cfg without changing no-cfg behavior, and the *WithError
+// replacements surface failures the deprecated void forms cannot (decision D2).
 func TestUnify_Foreach_Family(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1031,20 +1021,18 @@ func TestUnify_Foreach_Family(t *testing.T) {
 				if err := ForeachWithError(nested, ".", func(key any, item *IterableValue) error { return nil }); err != nil {
 					t.Errorf("package ForeachWithError without cfg should accept 50-deep JSON: %v", err)
 				}
-				// Package-level, per-call cfg (limit 15): rejected — confirms
-				// the wrapper forwards cfg into the method (and thus into Get's
-				// per-call validation).
+				// Package-level, per-call cfg (limit 15): rejected — confirms the wrapper
+				// forwards cfg into the method (and thus into Get's per-call validation).
 				if err := ForeachWithError(nested, ".", func(key any, item *IterableValue) error { return nil }, perCallNestingCfg()); err == nil {
 					t.Error("package ForeachWithError(nested, cfg{nesting:15}) should reject; cfg was not forwarded")
 				}
 			},
 		},
 		{
-			// TestUnify_Foreach_FamilyAcceptsCfg is a compile-time/behavior
-			// guard that every package-level iterate function now accepts a
-			// trailing cfg without changing the no-cfg behavior. It exercises
-			// one representative of each formerly-cfg-less wrapper plus a
-			// formerly-cfg-accepting one.
+			// TestUnify_Foreach_FamilyAcceptsCfg is a compile-time/behavior guard that every
+			// package-level iterate function now accepts a trailing cfg without changing
+			// the no-cfg behavior. It exercises one representative of each formerly-cfg-less
+			// wrapper plus a formerly-cfg-accepting one.
 			name: "Foreach_FamilyAcceptsCfg",
 			run: func(t *testing.T) {
 				data := `{"a":1,"b":2}`
@@ -1069,17 +1057,15 @@ func TestUnify_Foreach_Family(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_ForeachDeprecated_VariantsSurfaceErrors locks decision
-			// D2: the *WithError replacements visit the same items and, unlike
-			// the void forms, surface failures.
+			// TestUnify_ForeachDeprecated_VariantsSurfaceErrors locks decision D2: the *WithError
+			// replacements visit the same items and, unlike the void forms, surface failures.
 			name: "ForeachDeprecated_VariantsSurfaceErrors",
 			run: func(t *testing.T) {
 				valid := `{"users":[{"n":1},{"n":2}]}`
 				invalid := `{"users":[}`
 
-				// Same visit count as the deprecated void form: Foreach
-				// iterates the root container, so the exact replacement is
-				// ForeachWithError(jsonStr, ".", fn).
+				// Same visit count as the deprecated void form: Foreach iterates the root
+				// container, so the exact replacement is ForeachWithError(jsonStr, ".", fn).
 				voidCount := 0
 				Foreach(valid, func(_ any, _ *IterableValue) { voidCount++ }) //nolint:staticcheck // deprecated form under test
 
@@ -1145,15 +1131,15 @@ func TestUnify_Foreach_Family(t *testing.T) {
 // reflect cfg.
 //
 // The behavioral signal is MaxNestingDepthSecurity: Processor.StreamJSONL reads
-// p.config.MaxNestingDepthSecurity and rejects lines deeper than it
-// (processor_streamjsonl.go), so a cfg-cached processor with nesting=15 rejects a
-// 50-deep line that the default processor (limit 200) accepts.
+// p.config.MaxNestingDepthSecurity and rejects lines deeper than it (processor_streamjsonl.go),
+// so a cfg-cached processor with nesting=15 rejects a 50-deep line that the default processor
+// (limit 200) accepts.
 // ============================================================================
 
-// TestUnify_JSONL_Family guards the JSONL wrapper family: no-cfg behavior is
-// unchanged, formerly-cfg-less wrappers accept cfg, empty input short-circuits
-// before any processor interaction, and the chunked engine actually APPLIES a
-// per-call cfg (not just accepts the parameter).
+// TestUnify_JSONL_Family guards the JSONL wrapper family: no-cfg behavior is unchanged,
+// formerly-cfg-less wrappers accept cfg, empty input short-circuits before any processor
+// interaction, and the chunked engine actually APPLIES a per-call cfg (not just
+// accepts the parameter).
 func TestUnify_JSONL_Family(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1208,10 +1194,9 @@ func TestUnify_JSONL_Family(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_ToJSONL_EmptyData_NoProcessorInteraction locks the
-			// re-review fix: empty input returns before any processor
-			// interaction (the pre-Phase-2 package contract), so even a closed
-			// processor yields an empty result, not an error.
+			// TestUnify_ToJSONL_EmptyData_NoProcessorInteraction locks the re-review fix: empty
+			// input returns before any processor interaction (the pre-Phase-2 package contract),
+			// so even a closed processor yields an empty result, not an error.
 			name: "ToJSONL_EmptyData_NoProcessorInteraction",
 			run: func(t *testing.T) {
 				for _, data := range [][]any{nil, {}} {
@@ -1235,8 +1220,8 @@ func TestUnify_JSONL_Family(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_StreamJSONLChunked_PerCallCfgEffect verifies the
-			// chunked engine actually applies a per-call Config.
+			// TestUnify_StreamJSONLChunked_PerCallCfgEffect verifies the chunked engine actually
+			// applies a per-call Config.
 			name: "StreamJSONLChunked_PerCallCfgEffect",
 			run: func(t *testing.T) {
 				data := "// c\n" + `{"n":1}` + "\n" + `{"n":2}` + "\n"
@@ -1277,10 +1262,10 @@ func TestUnify_JSONL_Family(t *testing.T) {
 // ============================================================================
 // JSONL family cfg parity (FIX-001 round 2)
 //
-// TestJSONLFamilyCfgParity merges the former JSONL_Family_ProcessorPerCallCfg
-// row (processor layer, lived in TestUnify_PackageMirrorsProcessor) and the
-// JSONL_FamilyAcceptsCfg row (package layer, lived in TestUnify_JSONL_Family)
-// into one table: every JSONL wrapper × both API layers, with a runner column.
+// TestJSONLFamilyCfgParity merges the former JSONL_Family_ProcessorPerCallCfg row (processor
+// layer, lived in TestUnify_PackageMirrorsProcessor) and the JSONL_FamilyAcceptsCfg row (package
+// layer, lived in TestUnify_JSONL_Family) into one table: every JSONL wrapper × both API layers,
+// with a runner column.
 //
 // Each row drives one wrapper with a per-call cfg that enables
 // JSONLSkipComments over a fixture containing a comment line: only a wrapper
@@ -1499,12 +1484,11 @@ func TestJSONLFamilyCfgParity(t *testing.T) {
 // ============================================================================
 // [D-005] Phase 2 — mirror completion
 //
-// The JSONL/stream Processor methods now accept the same trailing cfg as
-// their package-level counterparts; p.CompactString / p.ToJSONL /
-// p.ToJSONLString / p.ParseJSONL join the mirror set; NewSchema replaces
-// NewSchemaWithConfig; Encode becomes the canonical encoder (EncodeWithConfig
-// deprecated, decision D1); the void Foreach/ForeachNested forms are
-// deprecated in favor of the *WithError variants (decision D2).
+// The JSONL/stream Processor methods now accept the same trailing cfg as their package-level
+// counterparts; p.CompactString / p.ToJSONL / p.ToJSONLString / p.ParseJSONL join the mirror set;
+// NewSchema replaces NewSchemaWithConfig; Encode becomes the canonical encoder (EncodeWithConfig
+// deprecated, decision D1); the void Foreach/ForeachNested forms are deprecated in favor
+// of the *WithError variants (decision D2).
 // ============================================================================
 
 // unifyLine captures one JSONL callback visit for mirror comparisons.
@@ -1527,18 +1511,16 @@ func collectUnifyStream(t *testing.T, stream func(fn func(lineNum int, item *Ite
 }
 
 // ============================================================================
-// [D-006] Dual-layer consistency — the no-cfg path honors the processor's
-// baked configuration, making json.Foo(args, cfg) and New(cfg).Foo(args)
-// interchangeable for option-derived behavior (MergeMode, encoding options,
-// MaxBatchSize). Previously these read the default-config singleton, so a
-// custom-built processor silently ignored its own settings — the exact
-// divergence class the D-006 audit flagged (P1/P2/P5).
+// [D-006] Dual-layer consistency — the no-cfg path honors the processor's baked configuration,
+// making json.Foo(args, cfg) and New(cfg).Foo(args) interchangeable for option-derived behavior
+// (MergeMode, encoding options, MaxBatchSize). Previously these read the default-config
+// singleton, so a custom-built processor silently ignored its own settings — the exact divergence
+// class the D-006 audit flagged (P1/P2/P5).
 // ============================================================================
 
-// TestUnify_D006_BakedConfigWins guards the no-cfg path honoring the
-// processor's baked configuration per API: MergeJSON/MergeMany (MergeMode),
-// the Encode family (encoding options), ProcessBatch and SetMultiple
-// (MaxBatchSize).
+// TestUnify_D006_BakedConfigWins guards the no-cfg path honoring the processor's baked
+// configuration per API: MergeJSON/MergeMany (MergeMode), the Encode family (encoding options),
+// ProcessBatch and SetMultiple (MaxBatchSize).
 func TestUnify_D006_BakedConfigWins(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1697,17 +1679,15 @@ func TestUnify_D006_BakedConfigWins(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// [D-007] Regression round — locks the two directions of the no-cfg/cfg rule
-// separately, so neither the baked fallback nor the replace semantics can
-// silently drift:
+// ============================================================================ [D-007] Regression
+// round — locks the two directions of the no-cfg/cfg rule separately, so neither the baked
+// fallback nor the replace semantics can silently drift:
 //   1. Per-call cfg REPLACES the baked setting (including loosening it).
 //   2. EncodePretty does not force Pretty on an explicit cfg (historical
 //      contract; Pretty is forced only on the no-cfg path).
 // ============================================================================
 
-// TestUnify_D007_CfgOverridesBaked locks the replace direction of the
-// no-cfg/cfg rule per API.
+// TestUnify_D007_CfgOverridesBaked locks the replace direction of the no-cfg/cfg rule per API.
 func TestUnify_D007_CfgOverridesBaked(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1797,28 +1777,25 @@ func TestUnify_D007_CfgOverridesBaked(t *testing.T) {
 // ============================================================================
 // [D-005] Phase 3 — mirror completion (3.1/3.2)
 //
-// GetTypedWithProcessor and StreamLinesIntoWithProcessor are the
-// Processor-layer forms of the generic package functions (Go methods cannot
-// declare type parameters, so the receiver is an explicit first parameter).
-// PreParse / GetFromParsed / SetFromParsed / CompilePath / GetCompiled close
-// the remaining package-level mirror gaps.
+// GetTypedWithProcessor and StreamLinesIntoWithProcessor are the Processor-layer forms
+// of the generic package functions (Go methods cannot declare type parameters, so the receiver
+// is an explicit first parameter). PreParse / GetFromParsed / SetFromParsed / CompilePath /
+// GetCompiled close the remaining package-level mirror gaps.
 // ============================================================================
 
-// TestUnify_Mirror_Composites locks the Phase 3 mirror completions whose
-// fixtures are multi-part: the generic-with-processor pairs (GetTypedWith-
-// Processor, StreamLinesIntoWithProcessor incl. per-call cfg, error parity,
-// closed-processor surface and the AD-006 F1 baked-config rule) and the
-// PreParse/GetFromParsed/SetFromParsed/CompilePath/GetCompiled mirror set.
+// TestUnify_Mirror_Composites locks the Phase 3 mirror completions whose fixtures are multi-part:
+// the generic-with-processor pairs (GetTypedWith- Processor, StreamLinesIntoWithProcessor incl.
+// per-call cfg, error parity, closed-processor surface and the AD-006 F1 baked-config rule)
+// and the PreParse/GetFromParsed/SetFromParsed/CompilePath/GetCompiled mirror set.
 func TestUnify_Mirror_Composites(t *testing.T) {
 	tests := []struct {
 		name string
 		run  func(t *testing.T)
 	}{
 		{
-			// TestUnify_GetTypedWithProcessor_Mirror locks Phase 3.1:
-			// GetTypedWithProcessor behaves identically to the package-level
-			// GetTyped for hit, miss-with-default, miss-zero, null, and
-			// conversion-failure paths, and tolerates a nil processor.
+			// TestUnify_GetTypedWithProcessor_Mirror locks Phase 3.1: GetTypedWithProcessor
+			// behaves identically to the package-level GetTyped for hit, miss-with-default,
+			// miss-zero, null, and conversion-failure paths, and tolerates a nil processor.
 			name: "GetTypedWithProcessor_Mirror",
 			run: func(t *testing.T) {
 				p, err := New()
@@ -1882,9 +1859,9 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 		},
 		{
 			// TestUnify_StreamLinesIntoWithProcessor_Mirror locks Phase 3.1:
-			// StreamLinesIntoWithProcessor mirrors the package function on
-			// identical input, including per-call cfg (skip flags), callback
-			// ordering, error parity, and the closed-processor surface.
+			// StreamLinesIntoWithProcessor mirrors the package function on identical input,
+			// including per-call cfg (skip flags), callback ordering, error parity,
+			// and the closed-processor surface.
 			name: "StreamLinesIntoWithProcessor_Mirror",
 			run: func(t *testing.T) {
 				p, err := New()
@@ -1910,8 +1887,8 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 					t.Errorf("mirror mismatch: pkg=%v proc=%v (want 2 decoded lines)", pkgResults, procResults)
 				}
 
-				// Default cfg keeps the comment as data, so the unmarshal fails on both
-				// layers with equal error parity.
+				// Default cfg keeps the comment as data, so the unmarshal fails on both layers
+				// with equal error parity.
 				_, pkgErr := StreamLinesInto[map[string]any](strings.NewReader(input), nil)
 				_, procErr := StreamLinesIntoWithProcessor[map[string]any](p, strings.NewReader(input), nil)
 				if (pkgErr == nil) != (procErr == nil) {
@@ -1927,8 +1904,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 					t.Errorf("callback order: seen=%v err=%v", seen, err)
 				}
 
-				// Closed processor surfaces ErrProcessorClosed like every other
-				// Processor form.
+				// Closed processor surfaces ErrProcessorClosed like every other Processor form.
 				p2, err := New()
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -1996,11 +1972,10 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_PreParseAndCompiledPath_Mirror locks Phase 3.2: the
-			// package-level PreParse / GetFromParsed / SetFromParsed /
-			// CompilePath / GetCompiled forms mirror their Processor methods,
-			// including per-call cfg acceptance and the nil-compiled-path
-			// error surface.
+			// TestUnify_PreParseAndCompiledPath_Mirror locks Phase 3.2: the package-level
+			// PreParse / GetFromParsed / SetFromParsed / CompilePath / GetCompiled forms mirror
+			// their Processor methods, including per-call cfg acceptance
+			// and the nil-compiled-path error surface.
 			name: "PreParseAndCompiledPath_Mirror",
 			run: func(t *testing.T) {
 				data := `{"user":{"name":"Alice","age":30},"tags":[1,2]}`
@@ -2096,12 +2071,11 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 // HASH CUSTOM ESCAPES TESTS
 // ============================================================================
 
-// TestHashCustomEscapes tests the hashCustomEscapes function
-// TestHashCustomEscapes pins the config-hash discipline over CustomEscapes:
-// determinism, seed sensitivity for every non-empty map, and pairwise
-// distinctness across the fixture set (nil and {} legitimately share the
-// "no escapes" hash). Merged from the former TestHashCustomEscapes and
-// TestHashCustomEscapes_DifferentMaps.
+// TestHashCustomEscapes tests the hashCustomEscapes function TestHashCustomEscapes pins
+// the config-hash discipline over CustomEscapes: determinism, seed sensitivity for every
+// non-empty map, and pairwise distinctness across the fixture set (nil and {} legitimately share
+// the "no escapes" hash). Merged from the former
+// TestHashCustomEscapes and TestHashCustomEscapes_DifferentMaps.
 func TestHashCustomEscapes(t *testing.T) {
 	maps := []struct {
 		name string
@@ -2465,9 +2439,9 @@ func TestConfigFieldListCoverage(t *testing.T) {
 	}
 }
 
-// TestReleaseConfigCoversAllReferenceFields verifies that releaseConfig and
-// prepareOptions clear all reference-type fields in Config. If a new reference
-// field is added but not cleared, pooled Config objects leak data between operations.
+// TestReleaseConfigCoversAllReferenceFields verifies that releaseConfig and prepareOptions clear
+// all reference-type fields in Config. If a new reference field is added but not cleared, pooled
+// Config objects leak data between operations.
 func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 	configType := reflect.TypeOf(Config{})
 
@@ -2512,24 +2486,20 @@ func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 	}
 }
 
-// --- Typed getter default-value branches ---
-// The former TestTypedGetters_Defaults was removed in the FIX-001
-// consolidation: its GetInt type-mismatch row is a row of
-// TestTypedGetters_DefaultContract (coverage_test.go).
+// --- Typed getter default-value branches --- The former TestTypedGetters_Defaults was removed
+// in the FIX-001 consolidation: its GetInt type-mismatch row is a row
+// of TestTypedGetters_DefaultContract (coverage_test.go).
 
-// --- getProcessorWithConfig cache paths ---
-// The former TestGetProcessorWithConfig_CacheBehavior was removed in the
-// FIX-001 consolidation: both of its subtests (same-config cache hit,
-// different-config miss) are subsumed by TestGetProcessorWithConfig in
-// coverage_test.go.
+// --- getProcessorWithConfig cache paths --- The former TestGetProcessorWithConfig_CacheBehavior
+// was removed in the FIX-001 consolidation: both of its subtests (same-config cache hit,
+// different-config miss) are subsumed by TestGetProcessorWithConfig in coverage_test.go.
 
-// TestPackageHelpers_ErrorPathsAndConfigHashArms pins the package-level
-// helper arms the main suites miss: every withProcessor/withTypedGetter
-// wrapper must fail (or fall back to the default) when the global processor
-// is shut down, the config hash/equal arms for func-typed fields
-// (CustomEncoder, CustomTypeEncoders, AdditionalDangerousPatterns) must be
-// exercised, and HTMLEscape must still escape via the internal fallback when
-// no default processor exists.
+// TestPackageHelpers_ErrorPathsAndConfigHashArms pins the package-level helper arms the main
+// suites miss: every withProcessor/withTypedGetter wrapper must fail (or fall back
+// to the default) when the global processor is shut down, the config hash/equal arms
+// for func-typed fields (CustomEncoder, CustomTypeEncoders, AdditionalDangerousPatterns) must
+// be exercised, and HTMLEscape must still escape via the internal fallback when no
+// default processor exists.
 func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 	t.Run("globalProcessorAutoRevives", func(t *testing.T) {
 		ShutdownGlobalProcessor()
@@ -2601,8 +2571,8 @@ func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 	})
 }
 
-// noopCustomEncoder / noopTypeEncoder satisfy the encoder interfaces with
-// inert bodies; only their presence/absence in Config is under test here.
+// noopCustomEncoder / noopTypeEncoder satisfy the encoder interfaces with inert bodies; only
+// their presence/absence in Config is under test here.
 type noopCustomEncoder struct{}
 
 func (noopCustomEncoder) Encode(v any) (string, error) { return "", nil }
@@ -2611,11 +2581,10 @@ type noopTypeEncoder struct{}
 
 func (noopTypeEncoder) Encode(v reflect.Value) (string, error) { return "", nil }
 
-// TestProcessor_PerCallParserDelegateErrorArms pins the two per-call error
-// arms that sit outside the happy-path suites: a per-call CustomPathParser
-// whose delegated one-shot processor fails construction surfaces the
-// validation error (delegateForPerCallParser's error arm), and an iteration
-// whose root Get fails propagates that error to the ForeachReturn caller
+// TestProcessor_PerCallParserDelegateErrorArms pins the two per-call error arms that sit outside
+// the happy-path suites: a per-call CustomPathParser whose delegated one-shot processor fails
+// construction surfaces the validation error (delegateForPerCallParser's error arm),
+// and an iteration whose root Get fails propagates that error to the ForeachReturn caller
 // (iterRoot's error arm).
 func TestProcessor_PerCallParserDelegateErrorArms(t *testing.T) {
 	p, err := New()
@@ -2625,8 +2594,8 @@ func TestProcessor_PerCallParserDelegateErrorArms(t *testing.T) {
 	defer func() { _ = p.Close() }()
 
 	t.Run("per-call parser with invalid config fails construction", func(t *testing.T) {
-		// MaxConcurrency: -1 makes New's config validation fail inside the
-		// delegation; the error must surface to the Delete caller.
+		// MaxConcurrency: -1 makes New's config validation fail inside the delegation; the error
+		// must surface to the Delete caller.
 		cfg := Config{CustomPathParser: &fixedKeyParser{}, MaxConcurrency: -1}
 		if _, err := p.Delete(`{"a":1}`, "a", cfg); err == nil {
 			t.Fatal("Delete with a delegating config that cannot construct must error")

@@ -6,8 +6,8 @@
 ## 1. Audit Conclusion (AD-005 status)
 
 The unification direction specified by AD-005 is **already implemented** in the
-current code (D-005 Phase 1–2, with D-006/D-007 follow-ups, locked by
-`api_unify_test.go`):
+current code (D-005 Phase 1–2, with D-006/D-007 follow-ups, locked by the
+`TestUnify_*` family in `api_test.go`):
 
 | AD-005 direction item | Status | Evidence |
 |---|---|---|
@@ -149,7 +149,7 @@ and are removed at the next major version.
 | `ForeachNested(s, fn, cfg...)` (void) | `ForeachNestedWithError(s, fn, cfg...)` | Same rationale |
 | `NDJSONProcessor` type, `NewNDJSONProcessor`, `(*NDJSONProcessor).ProcessFile / .ProcessReader` | `StreamJSONLFile` / `StreamJSONL` (+ the StreamJSONL family) | Legacy layer; not allowlist-aware (`Config.AllowedFileDirs`), fixed `map[string]any` decode |
 | `Config.AddValidator(v)` | `Config.AddHook(ValidationHook(fn))` | `CustomValidators` are never executed |
-| Dead `Config` fields: `MaxPathDepth`, `MaxSecurityValidationSize`, `EnableValidation`, `StrictMode`, `AllowComments`, `ValidateInput`, `EnableHealthCheck`, `ChunkSize`, `SamplingEnabled`, `SampleSize` | Delete the assignment | No code path reads them (v2 removal); see §6.3 for the validated replacements |
+| Dead `Config` fields: `MaxPathDepth`, `MaxSecurityValidationSize`, `EnableValidation`, `StrictMode`, `AllowComments`, `ValidateInput`, `ValidateFilePath`, `ValidateUTF8`, `EnableHealthCheck`, `ChunkSize`, `SamplingEnabled`, `SampleSize`, `JSONLSkipEmpty` | Delete the assignment | No code path reads them (v2 removal); see §6.3 for the validated replacements |
 | Dead extension points: `Config.CustomEncoder`, `Config.CustomTypeEncoders`, `Config.CustomValidators`; interfaces `CustomEncoder`, `TypeEncoder`, `Validator` | `json.Marshaler` / `encoding.TextMarshaler` on your types; `Config.AddHook` for pre-op checks | Never wired into the pipeline |
 | Constants `DefaultMaxPathDepth`, `DefaultMaxSecuritySize` | — | Seeds of dead fields; deprecated alongside |
 
@@ -384,12 +384,15 @@ cfg.EnableValidation = true      // validation always runs unless SkipValidation
 cfg.StrictMode = true            // no parser consults it
 cfg.AllowComments = true         // no parser supports comments
 cfg.ValidateInput = true         // not consulted
+cfg.ValidateFilePath = true      // file-path checks always run (platform blocklists + AllowedFileDirs)
+cfg.ValidateUTF8 = true          // UTF-8 validation always runs as part of input validation
 cfg.EnableHealthCheck = true     // GetStats/GetHealthStatus work regardless
 cfg.ChunkSize = 1 << 20          // not read; streaming uses BufferSize
 cfg.SamplingEnabled = true       // scanning switches to rolling-window automatically
 cfg.SampleSize = 1000            // not read
 cfg.MaxPathDepth = 30            // fixed internal limits enforce path depth
 cfg.MaxSecurityValidationSize = 10 << 20  // rolling window covers 100% anyway
+cfg.JSONLSkipEmpty = false       // blank lines are unconditionally skipped
 
 // Former custom validators never ran; use a Before hook:
 cfg.AddHook(json.ValidationHook(func(jsonStr, path string) error {
@@ -449,7 +452,7 @@ cfg.MaxJSONSize = 64 // kept as-is
 | 4.1 | Remove all §3 deprecated symbols: `EncodeWithConfig`, `NewSchemaWithConfig`, `Foreach`, `ForeachNested`, the `NDJSONProcessor` family, `Config.AddValidator` | Promised v1-lifetime deprecation |
 | 4.2 | Remove dead `Config` fields (10), dead extension fields (3), interfaces `CustomEncoder` / `TypeEncoder` / `Validator`, constants `DefaultMaxPathDepth` / `DefaultMaxSecuritySize` | Never wired; slim the Config struct |
 | 4.3 | — (dropped: the 3.3(A) zero-value alignment landed in v1.x on 2026-11-30) | — |
-| 4.4 | Naming alignment: remove `Processor.Compact` (string form, alias of the canonical `Processor.CompactString`) — the residual `json.Compact` ↔ `p.CompactBuffer` buffer crossover is structural (stdlib name lock + Go's no-overloading) and stays documented; no rename can eliminate it | Simplifies the Compact surface; crossover permanent by design |
+| 4.4 | Naming alignment: remove `Processor.Compact` (string form — `Processor.CompactString`, the same-named mirror of `json.CompactString`, currently delegates to it) — the residual `json.Compact` ↔ `p.CompactBuffer` buffer crossover is structural (stdlib name lock + Go's no-overloading) and stays documented; no rename can eliminate it | Simplifies the Compact surface; crossover permanent by design |
 | 4.5 | Re-review the iterator cfg contract (`NewIterator` reserved param): either wire a relevant option or drop the parameter in v2 | API honesty |
 | 4.6 | Align `IterableValue` getters with root naming: `GetFloat64` → `GetFloat`, `GetXxxWithDefault(key, def)` → variadic-default `GetXxx(key, def ...T)`, drop `GetWithDefault(key, def any)` | Consistency with the §2.1 migration pattern; breaking, v2-only |
 

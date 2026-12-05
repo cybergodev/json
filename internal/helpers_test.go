@@ -140,9 +140,9 @@ func TestDeepMerge_Arrays(t *testing.T) {
 	}
 }
 
-// TestDeepMix_MixedTypes (len==3-only, typo'd name) was deleted in the
-// FIX-001 cleanup: TestDeepMerge_Arrays and the DeepMergeWithMode union table
-// below pin the exact deduplicated array content.
+// TestDeepMix_MixedTypes (len==3-only, typo'd name) was deleted in the FIX-001 cleanup:
+// TestDeepMerge_Arrays and the DeepMergeWithMode union table below pin the exact
+// deduplicated array content.
 
 func TestDeepMerge_DeepNesting(t *testing.T) {
 	base := map[string]any{
@@ -350,11 +350,10 @@ func TestIndexIgnoreCase(t *testing.T) {
 // IsMatchPatternIgnoreCase TESTS
 // ============================================================================
 
-// TestIsMatchPatternIgnoreCase: IsMatchPatternIgnoreCase is a one-line
-// delegation to matchPatternIgnoreCaseFast, whose gates and loops are covered
-// by TestMatchPatternIgnoreCaseFast in coverage_gaps_test.go — only the
-// delegation itself (and the both-sides case folding it promises) is pinned
-// here.
+// TestIsMatchPatternIgnoreCase: IsMatchPatternIgnoreCase is a one-line delegation
+// to matchPatternIgnoreCaseFast, whose gates and loops are covered
+// by TestMatchPatternIgnoreCaseFast in coverage_gaps_test.go — only the delegation itself (and
+// the both-sides case folding it promises) is pinned here.
 func TestIsMatchPatternIgnoreCase(t *testing.T) {
 	tests := []struct {
 		s        string
@@ -483,9 +482,8 @@ func BenchmarkIndexIgnoreCase(b *testing.B) {
 // ============================================================================
 
 // TestDeepMergeWithMode merges the former six per-mode per-container tests
-// (TestDeepMergeWithMode_{Union,Intersection,Difference}_{Objects,Arrays})
-// into one {mode, base, override, expected} table.
-// TestMergeMode_String pins the human-readable names consumed by error
+// (TestDeepMergeWithMode_{Union,Intersection,Difference}_{Objects,Arrays}) into one {mode, base,
+// override, expected} table. TestMergeMode_String pins the human-readable names consumed by error
 // messages and diagnostics, including the unknown-value fallback.
 func TestMergeMode_String(t *testing.T) {
 	tests := []struct {
@@ -579,10 +577,9 @@ func TestDeepMergeWithMode(t *testing.T) {
 // ============================================================================
 
 // BenchmarkDeepMergeWithMode merges the former per-mode benchmarks
-// (BenchmarkDeepMergeWithMode_{Union,Intersection,Difference}) into one
-// function with a b.Run per mode. Note: these cover scalar arrays; the
-// map-element dedup cost (ArrayItemKey JSON-encoding every element) is
-// measured separately by BenchmarkArrayMerge_Union_Objects below.
+// (BenchmarkDeepMergeWithMode_{Union,Intersection,Difference}) into one function with a b.Run
+// per mode. Note: these cover scalar arrays; the map-element dedup cost (ArrayItemKey
+// JSON-encoding every element) is measured separately by BenchmarkArrayMerge_Union_Objects below.
 func BenchmarkDeepMergeWithMode(b *testing.B) {
 	base := map[string]any{
 		"a": 1,
@@ -620,11 +617,10 @@ func BenchmarkDeepMergeWithMode(b *testing.B) {
 // cost on unchanged vs changed trees (C2), and the wide-map encode steady
 // state of SortedEntries (B1/B2).
 
-// BenchmarkArrayMerge_Union_Objects measures union merging over arrays of
-// map elements — the path where ArrayItemKey checks out an encoder and
-// JSON-encodes each element into a dedup key string. BenchmarkDeepMergeWithMode
-// only covers scalar arrays (cheap primitive keys), so this cost is invisible
-// to that benchmark.
+// BenchmarkArrayMerge_Union_Objects measures union merging over arrays of map elements — the path
+// where ArrayItemKey checks out an encoder and JSON-encodes each element into a dedup key string.
+// BenchmarkDeepMergeWithMode only covers scalar arrays (cheap primitive keys), so this cost
+// is invisible to that benchmark.
 func BenchmarkArrayMerge_Union_Objects(b *testing.B) {
 	mkArray := func(offset int) []any {
 		arr := make([]any, 50)
@@ -712,7 +708,8 @@ func TestCleanupNullValues(t *testing.T) {
 	})
 }
 
-// --- SP-001-R2 / AD-002-R6 audit regressions (consolidated from sp001r2_merge_test.go, sp001r2_ab_test.go and sp001r2_bench_test.go) ---
+// --- SP-001-R2 / AD-002-R6 audit regressions (consolidated from sp001r2_merge_test.go,
+// sp001r2_ab_test.go and sp001r2_bench_test.go) ---
 
 // TestCleanupNullValuesUnchangedTree pins the C2 unchanged fast path: a tree
 // with nothing to clean returns a result that deeply equals the input (it may
@@ -796,10 +793,9 @@ func TestCleanupNullValuesDirtyTrees(t *testing.T) {
 	})
 }
 
-// TestCleanupNullValuesUnchangedZeroAlloc pins the SP-001r2 boxing fix: an
-// unchanged subtree must return the ORIGINAL interface — re-boxing the
-// unboxed []any slice header cost a 24B heap allocation per unchanged array
-// (measured 200 allocs/op on a 200-key clean tree before the fix).
+// TestCleanupNullValuesUnchangedZeroAlloc pins the SP-001r2 boxing fix: an unchanged subtree must
+// return the ORIGINAL interface — re-boxing the unboxed []any slice header cost a 24B heap
+// allocation per unchanged array (measured 200 allocs/op on a 200-key clean tree before the fix).
 func TestCleanupNullValuesUnchangedZeroAlloc(t *testing.T) {
 	shapes := []map[string]any{
 		{"a": "x", "b": "y"},
@@ -861,8 +857,8 @@ func cleanupNullValuesLegacy(data any, compactArrays bool) any {
 	}
 }
 
-// genCleanupTree builds a 200-key tree with no nulls (NoChange) or with a
-// null label every 10th key (Dirty).
+// genCleanupTree builds a 200-key tree with no nulls (NoChange) or with a null label every
+// 10th key (Dirty).
 func genCleanupTree(dirty bool) map[string]any {
 	root := make(map[string]any, 200)
 	for i := 0; i < 200; i++ {
@@ -879,8 +875,8 @@ func genCleanupTree(dirty bool) map[string]any {
 	return root
 }
 
-// BenchmarkCleanupNullValues_AB: C2 — copy-on-write vs rebuild-always on
-// clean (nothing to remove) and dirty (~10% nulls) 200-key trees.
+// BenchmarkCleanupNullValues_AB: C2 — copy-on-write vs rebuild-always on clean (nothing
+// to remove) and dirty (~10% nulls) 200-key trees.
 func BenchmarkCleanupNullValues_AB(b *testing.B) {
 	clean := genCleanupTree(false)
 	dirty := genCleanupTree(true)
@@ -942,42 +938,6 @@ func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
 	if _, changed := cleanupNullValuesCOW(dirty, false); !changed {
 		t.Fatal("array with cleanable content must diverge")
 	}
-}
-
-// TestConvertNumbersToFloat tests ConvertNumbersToFloat function
-func TestConvertNumbersToFloat(t *testing.T) {
-	t.Run("basic conversion", func(t *testing.T) {
-		input := map[string]any{"int": 42, "float": 3.14, "str": "hello"}
-		result := ConvertNumbersToFloat(input)
-		m := result.(map[string]any)
-		if m["str"] != "hello" {
-			t.Error("string should be preserved")
-		}
-	})
-
-	t.Run("nested conversion", func(t *testing.T) {
-		input := map[string]any{
-			"data": map[string]any{
-				"val": 100,
-			},
-		}
-		result := ConvertNumbersToFloat(input)
-		m := result.(map[string]any)
-		data := m["data"].(map[string]any)
-		// Non-json.Number values are returned as-is
-		if data["val"] != 100 {
-			t.Errorf("nested int should be preserved, got %v", data["val"])
-		}
-	})
-
-	t.Run("array conversion", func(t *testing.T) {
-		input := []any{1, 2, 3}
-		result := ConvertNumbersToFloat(input)
-		arr := result.([]any)
-		if len(arr) != 3 {
-			t.Errorf("array length = %d, want 3", len(arr))
-		}
-	})
 }
 
 // TestMatchBytesIgnoreCase tests matchBytesIgnoreCase function
@@ -1095,8 +1055,7 @@ func TestIsValidJSONPrimitive(t *testing.T) {
 	}
 }
 
-// TestIsSpaceAndDigit merges the former TestIsSpace and TestIsDigit into one
-// char-class table.
+// TestIsSpaceAndDigit merges the former TestIsSpace and TestIsDigit into one char-class table.
 func TestIsSpaceAndDigit(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1146,8 +1105,8 @@ func TestDeepMerge_NonObjectOverride(t *testing.T) {
 	})
 }
 
-// TestMatchPatternIgnoreCaseFast covers the length gate plus the 8-byte and
-// tail loops of the case-folding pattern matcher.
+// TestMatchPatternIgnoreCaseFast covers the length gate plus the 8-byte and tail loops
+// of the case-folding pattern matcher.
 func TestMatchPatternIgnoreCaseFast(t *testing.T) {
 	cases := []struct {
 		s, pattern string

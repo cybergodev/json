@@ -39,24 +39,16 @@ func TestJSONLConfigDefaults(t *testing.T) {
 }
 
 func TestShouldSkipJSONLLineFromConfig(t *testing.T) {
+	// Whitespace-only lines are NOT decided here: skipJSONLLine (the only production caller)
+	// unconditionally skips them before this runs — a blank line can never decode as a JSONL
+	// record, so Config.JSONLSkipEmpty has no effect (see types.go). The blank-line contract
+	// is anchored on the production gate in TestSkipJSONLLineAlwaysSkipsBlanks below.
 	tests := []struct {
 		name     string
 		line     []byte
 		config   Config
 		expected bool
 	}{
-		{
-			name:     "empty_line_skip_true",
-			line:     []byte{},
-			config:   Config{JSONLSkipEmpty: true},
-			expected: true,
-		},
-		{
-			name:     "empty_line_skip_false",
-			line:     []byte{},
-			config:   Config{JSONLSkipEmpty: false},
-			expected: false,
-		},
 		{
 			name:     "hash_comment_skip",
 			line:     []byte("# this is a comment"),
@@ -99,6 +91,19 @@ func TestShouldSkipJSONLLineFromConfig(t *testing.T) {
 	}
 }
 
+// TestSkipJSONLLineAlwaysSkipsBlanks anchors the production gate: blank lines are skipped
+// regardless of Config.JSONLSkipEmpty (the field is deprecated — a blank line can never decode
+// as a JSONL record, so the engines must never deliver one).
+func TestSkipJSONLLineAlwaysSkipsBlanks(t *testing.T) {
+	cfgTrue := Config{JSONLSkipEmpty: true}
+	cfgFalse := Config{JSONLSkipEmpty: false}
+	for _, line := range [][]byte{[]byte(""), []byte("   "), []byte("\t"), []byte(" \r\n")} {
+		if !skipJSONLLine(line, &cfgTrue) || !skipJSONLLine(line, &cfgFalse) {
+			t.Errorf("skipJSONLLine(%q) must always skip blank lines, both flag settings", line)
+		}
+	}
+}
+
 // ============================================================================
 // PROCESSOR.StreamJSONL TESTS
 // ============================================================================
@@ -134,9 +139,9 @@ func TestProcessor_StreamJSONL(t *testing.T) {
 	}
 }
 
-// TestProcessor_StreamJSONL_RejectsDeepNesting was removed in the FIX-001
-// consolidation: TestProcessor_StreamJSONL_NestingLimit below is the
-// configurable superset of the same per-line nesting guard.
+// TestProcessor_StreamJSONL_RejectsDeepNesting was removed in the FIX-001 consolidation:
+// TestProcessor_StreamJSONL_NestingLimit below is the configurable superset of the same
+// per-line nesting guard.
 
 func TestProcessor_StreamJSONL_EarlyStop(t *testing.T) {
 	processor, err := New()
@@ -386,15 +391,13 @@ func TestProcessor_FirstJSONL(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// JSONL WRITER TESTS
-// ============================================================================
-// The former TestNewJSONLWriter (nil-check only) and TestJSONLWriter_Err
-// (Err() nil after a successful write — the error path was never reached)
-// were removed in the FIX-001 consolidation: constructor and error-surface
-// coverage lives in TestJSONLWriter_Write/WriteAll/WriteRaw/Stats below and
-// in TestJSONLWriter_NilReceiver_Boundary / TestJSONLWriter_WriteErrors_Boundary
-// (boundary_test.go).
+// ============================================================================ JSONL WRITER TESTS
+// ============================================================================ The former
+// TestNewJSONLWriter (nil-check only) and TestJSONLWriter_Err (Err() nil after a successful write
+// — the error path was never reached) were removed in the FIX-001 consolidation: constructor
+// and error-surface coverage lives in TestJSONLWriter_Write/WriteAll/WriteRaw/Stats
+// below and in TestJSONLWriter_NilReceiver_Boundary
+// / TestJSONLWriter_WriteErrors_Boundary (boundary_test.go).
 
 func TestJSONLWriter_Write(t *testing.T) {
 	// All rows use single-key containers, so each wire form is deterministic
@@ -648,9 +651,9 @@ func TestToJSONL(t *testing.T) {
 	}
 }
 
-// TestToJSONLString covers the PACKAGE-LEVEL ToJSONLString function (the
-// processor method is byte-checked by TestUnify_ToJSONL_Mirror in
-// api_unify_test.go); this row pins the wrapper's delegation output.
+// TestToJSONLString covers the PACKAGE-LEVEL ToJSONLString function (the processor method
+// is byte-checked by TestUnify_ToJSONL_Mirror in api_unify_test.go); this row pins
+// the wrapper's delegation output.
 func TestToJSONLString(t *testing.T) {
 	data := []any{
 		map[string]any{"name": "Alice"},
@@ -767,14 +770,12 @@ func TestStreamJSONL_IterableValueMethods(t *testing.T) {
 	}
 }
 
-// TestProcessor_FirstJSONL_NotFound was removed in the FIX-001 consolidation:
-// the "FirstJSONL not found" row of TestPackageLevel_JSONLDelegation below
-// covers the no-match path.
+// TestProcessor_FirstJSONL_NotFound was removed in the FIX-001 consolidation: the "FirstJSONL not
+// found" row of TestPackageLevel_JSONLDelegation below covers the no-match path.
 
-// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods. The
-// "malformed JSON returns error" subtest was removed in the FIX-001
-// consolidation: TestProcessor_StreamJSONL_InvalidLine below pins the same
-// parse-error path plus the line-number annotation.
+// TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods. The "malformed JSON returns
+// error" subtest was removed in the FIX-001 consolidation: TestProcessor_StreamJSONL_InvalidLine
+// below pins the same parse-error path plus the line-number annotation.
 func TestProcessor_JSONLEdgeCases(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -1095,10 +1096,9 @@ func TestProcessor_StreamJSONL_InvalidLine(t *testing.T) {
 // STREAMJSONL BOUNDARY TESTS (merged from processor_boundary_test.go)
 // ============================================================================
 
-// TestStreamJSONLParallelWithContext_Cancel exercises the
-// StreamJSONLParallelWithContext context-cancellation path
-// (processor_streamjsonl.go): a pre-cancelled context must surface a context
-// error without processing any item.
+// TestStreamJSONLParallelWithContext_Cancel exercises the StreamJSONLParallelWithContext
+// context-cancellation path (processor_streamjsonl.go): a pre-cancelled context must surface
+// a context error without processing any item.
 func TestStreamJSONLParallelWithContext_Cancel(t *testing.T) {
 	p, _ := New()
 	defer p.Close()
@@ -1178,8 +1178,7 @@ func (f *flakyReader) Read(p []byte) (int, error) {
 	return f.r.Read(p)
 }
 
-// errReader always fails with a fixed error, exercising the non-EOF probe
-// error branch.
+// errReader always fails with a fixed error, exercising the non-EOF probe error branch.
 type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
@@ -1190,8 +1189,7 @@ func smallStreamCfg(max int64) Config {
 	return cfg
 }
 
-// collectStream drains a StreamIterator, returning the error it terminated
-// with.
+// collectStream drains a StreamIterator, returning the error it terminated with.
 func collectStream(si *StreamIterator) error {
 	for si.Next() {
 	}
@@ -1243,8 +1241,8 @@ func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
 	})
 }
 
-// TestStreamObjectIteratorEmptyInput covers the first-Token error path: an
-// empty document surfaces io.EOF through Err() instead of a silent clean end.
+// TestStreamObjectIteratorEmptyInput covers the first-Token error path: an empty document
+// surfaces io.EOF through Err() instead of a silent clean end.
 func TestStreamObjectIteratorEmptyInput(t *testing.T) {
 	soi := NewStreamObjectIterator(strings.NewReader(""))
 	if soi.Next() {
@@ -1271,11 +1269,10 @@ func TestStreamObjectIterator_NextBranches(t *testing.T) {
 	})
 
 	t.Run("nonStringKey", func(t *testing.T) {
-		// Disclosed: encoding/json's decoder rejects non-string member names at
-		// the Token level ("object member name must be a string"), so the
-		// iterator's own non-string-key branch (iterator_stream.go) is
-		// unreachable through the public constructor — reported as suspected
-		// dead code in the FIX-001 report.
+		// Disclosed: encoding/json's decoder rejects non-string member names at the Token level
+		// ("object member name must be a string"), so the iterator's own non-string-key branch
+		// (iterator_stream.go) is unreachable through the public constructor — reported
+		// as suspected dead code in the FIX-001 report.
 		it := NewStreamObjectIterator(strings.NewReader(`{{}:1}`))
 		if it.Next() {
 			t.Fatal("Next on a non-string key must return false")
@@ -1342,9 +1339,8 @@ func TestStreamObjectIterator_NextBranches(t *testing.T) {
 	})
 }
 
-// TestForeachFile_WrapperErrors covers the package-level ForeachFile* wrapper
-// error paths: missing files, invalid (security-rejected) paths, and
-// non-positive chunk sizes.
+// TestForeachFile_WrapperErrors covers the package-level ForeachFile* wrapper error paths:
+// missing files, invalid (security-rejected) paths, and non-positive chunk sizes.
 func TestForeachFile_WrapperErrors(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist.json")
 	itemFn := func(key any, item *IterableValue) error { return nil }
@@ -1368,8 +1364,8 @@ func TestForeachFile_WrapperErrors(t *testing.T) {
 	})
 
 	t.Run("nonPositiveChunkSizeClamped", func(t *testing.T) {
-		// Disclosed contract: non-positive chunk sizes are silently clamped to
-		// 100 (file.go ForeachFileChunked), not rejected.
+		// Disclosed contract: non-positive chunk sizes are silently clamped to 100 (file.go
+		// ForeachFileChunked), not rejected.
 		f := filepath.Join(t.TempDir(), "ok.json")
 		if err := os.WriteFile(f, []byte(`[1,2,3]`), 0o644); err != nil {
 			t.Fatalf("write fixture: %v", err)
@@ -1467,8 +1463,8 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 	})
 
 	t.Run("scannerLineTooLong", func(t *testing.T) {
-		// json.go StreamLinesIntoWithProcessor: bufio.ErrTooLong is wrapped with
-		// the stream op name.
+		// json.go StreamLinesIntoWithProcessor: bufio.ErrTooLong is wrapped
+		// with the stream op name.
 		p, err := New()
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1485,9 +1481,8 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 	})
 }
 
-// TestJSONL_StreamEngines pins StreamJSONL/StreamJSONLChunked/
-// StreamJSONLParallelWithContext guards and callback-error arms
-// (processor_streamjsonl.go).
+// TestJSONL_StreamEngines pins StreamJSONL/StreamJSONLChunked/ StreamJSONLParallelWithContext
+// guards and callback-error arms (processor_streamjsonl.go).
 func TestJSONL_StreamEngines(t *testing.T) {
 	good := "{\"a\":1}\n{\"a\":2}\n"
 
@@ -1537,8 +1532,7 @@ func TestJSONL_StreamEngines(t *testing.T) {
 	})
 
 	t.Run("chunkedCallbackError", func(t *testing.T) {
-		// processor_streamjsonl.go StreamJSONLChunked: plain callback errors
-		// propagate.
+		// processor_streamjsonl.go StreamJSONLChunked: plain callback errors propagate.
 		p, err := New()
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1579,8 +1573,7 @@ func TestJSONL_StreamEngines(t *testing.T) {
 	})
 }
 
-// TestJSONL_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches
-// (json.go).
+// TestJSONL_ToJSONLArms pins ToJSONL/ParseJSONL/JSONLWriter branches (json.go).
 func TestJSONL_ToJSONLArms(t *testing.T) {
 	t.Run("parseJSONLClosed", func(t *testing.T) {
 		// json.go Processor.ParseJSONL: closed-processor rejection.
@@ -1607,8 +1600,8 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 	})
 
 	t.Run("toJSONLGovernanceExhausted", func(t *testing.T) {
-		// json.go Processor.ToJSONL: beginGovernedOp rejection when the
-		// concurrency slot is already held.
+		// json.go Processor.ToJSONL: beginGovernedOp rejection when the concurrency slot
+		// is already held.
 		p, err := New(Config{MaxConcurrency: 1})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1674,8 +1667,8 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 	})
 
 	t.Run("ndjsonProcessFileArms", func(t *testing.T) {
-		// file.go NDJSONProcessor.ProcessFile: nil receiver, parse errors, and
-		// callback errors on a real temp file.
+		// file.go NDJSONProcessor.ProcessFile: nil receiver, parse errors, and callback errors
+		// on a real temp file.
 		var nilNP *NDJSONProcessor
 		if err := nilNP.ProcessFile("", func(int, map[string]any) error { return nil }); err == nil {
 			t.Fatal("expected nil-processor error")
@@ -1720,8 +1713,8 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 			t.Fatal("expected missing-file error")
 		}
 
-		// ForeachFileChunked treats the file as ONE JSON array document and
-		// walks it in chunks, so the fixture is an array, not JSONL.
+		// ForeachFileChunked treats the file as ONE JSON array document and walks it in chunks,
+		// so the fixture is an array, not JSONL.
 		good := filepath.Join(t.TempDir(), "good.json")
 		if err := os.WriteFile(good, []byte("[{\"a\":1},{\"a\":2}]"), 0o600); err != nil {
 			t.Fatalf("WriteFile: %v", err)
@@ -1744,8 +1737,7 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 	})
 
 	t.Run("streamJSONLFileArms", func(t *testing.T) {
-		// processor_streamjsonl.go StreamJSONLFile: missing file and callback
-		// error arms.
+		// processor_streamjsonl.go StreamJSONLFile: missing file and callback error arms.
 		p, err := New()
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1769,11 +1761,10 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 	})
 }
 
-// TestJSONL_ScanLimitDefaults pins the JSONL limit fallbacks: a non-positive
-// JSONLBufferSize / JSONLMaxLineSize resolves to the engine defaults, the
-// scanner-buf clamp still enforces a smaller line cap, and the per-line
-// nesting cap defaults to DefaultMaxNestingDepth when the config does not
-// set one.
+// TestJSONL_ScanLimitDefaults pins the JSONL limit fallbacks: a non-positive JSONLBufferSize /
+// JSONLMaxLineSize resolves to the engine defaults, the scanner-buf clamp still enforces
+// a smaller line cap, and the per-line nesting cap defaults to DefaultMaxNestingDepth
+// when the config does not set one.
 func TestJSONL_ScanLimitDefaults(t *testing.T) {
 	t.Run("non-positive limits resolve to engine defaults", func(t *testing.T) {
 		bufCap, maxToken := jsonlScanLimits(&Config{JSONLBufferSize: -1, JSONLMaxLineSize: -1})
@@ -1820,4 +1811,421 @@ func TestJSONL_ScanLimitDefaults(t *testing.T) {
 			t.Errorf("processed %v, want both lines", lineNums)
 		}
 	})
+}
+
+// TestDecodeJSONLLineBytes_PreserveParity pins byte/string decode-path parity after JSONL-001
+// F5a: the bytes variants must reproduce the string variants' results exactly, including Number
+// literal preservation and trailing-content rejection.
+func TestDecodeJSONLLineBytes_PreserveParity(t *testing.T) {
+	dec := newNumberPreservingDecoder(true)
+	lines := []string{
+		`{"price":1.50,"count":3}`,
+		`{"big":123456789012345678901234567890,"neg":-0.0001}`,
+		`[1.0,2.50,{"k":7.00}]`,
+		`"scalar"`,
+	}
+	for _, line := range lines {
+		viaStr, errStr := dec.decodeToAny(line)
+		viaBytes, errBytes := dec.decodeToAnyBytes([]byte(line))
+		if (errStr == nil) != (errBytes == nil) {
+			t.Fatalf("line %q: err mismatch: string=%v bytes=%v", line, errStr, errBytes)
+		}
+		if errStr != nil {
+			continue
+		}
+		if got := fmt.Sprintf("%#v", viaStr); got != fmt.Sprintf("%#v", viaBytes) {
+			t.Errorf("line %q: decode mismatch:\n string=%s\n bytes =%s", line, got, fmt.Sprintf("%#v", viaBytes))
+		}
+	}
+
+	// Number literals survive identically on both paths.
+	obj, err := dec.decodeToAnyBytes([]byte(`{"price":1.50}`))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	m := obj.(map[string]any)
+	num, ok := m["price"].(Number)
+	if !ok {
+		t.Fatalf("price is %T, want Number", m["price"])
+	}
+	if string(num) != "1.50" {
+		t.Errorf("Number literal = %q, want 1.50", string(num))
+	}
+
+	// Trailing content is rejected on both paths (decodeSingleValue parity).
+	for _, bad := range []string{`{"a":1}{"b":2}`, `{"a":1} trailing`} {
+		if _, err := dec.decodeToAny(bad); err == nil {
+			t.Errorf("string path accepted trailing content: %q", bad)
+		}
+		if _, err := dec.decodeToAnyBytes([]byte(bad)); err == nil {
+			t.Errorf("bytes path accepted trailing content: %q", bad)
+		}
+	}
+
+	// decodePreservingTyped parity through the public typed entry point. Pre-existing semantics
+	// (verified against the pre-F5a tree): non-*any targets re-encode through the custom encoder,
+	// so map values decode as float64 — the bytes variant must reproduce exactly that.
+	var target map[string]any
+	if err := decodePreservingTypedBytes([]byte(`{"x":1.50}`), &target, false); err != nil {
+		t.Fatalf("typed bytes decode: %v", err)
+	}
+	if f, ok := target["x"].(float64); !ok || f != 1.5 {
+		t.Errorf("typed x = %#v, want float64 1.5", target["x"])
+	}
+	var asAny any
+	if err := decodePreservingTypedBytes([]byte(`{"x":1.50}`), &asAny, false); err != nil {
+		t.Fatalf("typed *any decode: %v", err)
+	}
+	if n, ok := asAny.(map[string]any)["x"].(Number); !ok || string(n) != "1.50" {
+		t.Errorf("typed *any x = %#v, want Number 1.50", asAny.(map[string]any)["x"])
+	}
+}
+
+// TestJSONL_LineSecurityScan pins the opt-in per-line security scan: default off, pattern/UTF-8
+// rejection with line numbers when on, ContinueOnErr downgrade, SkipValidation precedence,
+// pattern-config honors, per-call cfg plumbing, and engine coverage.
+func TestJSONL_LineSecurityScan(t *testing.T) {
+	good := `{"id":1,"name":"ok"}`
+	evil := `{"x":"__proto__"}`
+	invalidUTF8 := "{\"x\":\"" + "\xC3\x28" + "\"}"
+
+	scanCfg := func() Config {
+		c := DefaultConfig()
+		c.JSONLLineSecurityScan = true
+		return c
+	}
+
+	t.Run("defaultOff", func(t *testing.T) {
+		p, _ := New()
+		defer p.Close()
+		var n int
+		err := p.StreamJSONL(strings.NewReader(good+"\n"+evil+"\n"), func(_ int, _ *IterableValue) error {
+			n++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (scan is opt-in)", err)
+		}
+		if n != 2 {
+			t.Errorf("processed %d lines, want 2", n)
+		}
+	})
+
+	t.Run("patternHit", func(t *testing.T) {
+		p, _ := New(scanCfg())
+		defer p.Close()
+		var first int
+		err := p.StreamJSONL(strings.NewReader(good+"\n"+evil+"\n"), func(lineNum int, _ *IterableValue) error {
+			if first == 0 {
+				first = lineNum
+			}
+			return nil
+		})
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("err = %v, want ErrSecurityViolation", err)
+		}
+		if !strings.Contains(err.Error(), "line 2") {
+			t.Errorf("err = %v, want line-2 prefix", err)
+		}
+		if first != 1 {
+			t.Errorf("first delivered line = %d, want 1 (good line first)", first)
+		}
+	})
+
+	t.Run("invalidUTF8", func(t *testing.T) {
+		p, _ := New(scanCfg())
+		defer p.Close()
+		err := p.StreamJSONL(strings.NewReader(invalidUTF8+"\n"), func(_ int, _ *IterableValue) error { return nil })
+		if !errors.Is(err, ErrInvalidJSON) {
+			t.Fatalf("err = %v, want ErrInvalidJSON", err)
+		}
+		if !strings.Contains(err.Error(), "line 1") {
+			t.Errorf("err = %v, want line-1 prefix", err)
+		}
+	})
+
+	t.Run("continueOnErrDowngrade", func(t *testing.T) {
+		cfg := scanCfg()
+		cfg.JSONLContinueOnErr = true
+		p, _ := New(cfg)
+		defer p.Close()
+		var lines []int
+		err := p.StreamJSONL(strings.NewReader(good+"\n"+evil+"\n"+good+"\n"), func(lineNum int, _ *IterableValue) error {
+			lines = append(lines, lineNum)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (downgraded)", err)
+		}
+		if len(lines) != 2 || lines[0] != 1 || lines[1] != 3 {
+			t.Errorf("delivered lines = %v, want [1 3]", lines)
+		}
+	})
+
+	t.Run("skipValidationWins", func(t *testing.T) {
+		cfg := scanCfg()
+		cfg.SkipValidation = true
+		p, _ := New(cfg)
+		defer p.Close()
+		var n int
+		err := p.StreamJSONL(strings.NewReader(good+"\n"+evil+"\n"), func(_ int, _ *IterableValue) error {
+			n++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (SkipValidation wins)", err)
+		}
+		if n != 2 {
+			t.Errorf("processed %d lines, want 2", n)
+		}
+	})
+
+	t.Run("disableDefaultPatternsHonored", func(t *testing.T) {
+		// __proto__ is a CRITICAL pattern (always enforced); use a warning-level built-in
+		// to observe the disable flag.
+		warning := `{"x":"<script>alert(1)</script>"}`
+		cfg := scanCfg()
+		cfg.DisableDefaultPatterns = true
+		p, _ := New(cfg)
+		defer p.Close()
+		var n int
+		err := p.StreamJSONL(strings.NewReader(good+"\n"+warning+"\n"), func(_ int, _ *IterableValue) error {
+			n++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (defaults disabled)", err)
+		}
+		if n != 2 {
+			t.Errorf("processed %d lines, want 2", n)
+		}
+		// Same line with defaults ENABLED must be rejected.
+		p2, _ := New(scanCfg())
+		defer p2.Close()
+		err = p2.StreamJSONL(strings.NewReader(warning+"\n"), func(_ int, _ *IterableValue) error { return nil })
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("err = %v, want ErrSecurityViolation with defaults on", err)
+		}
+	})
+
+	t.Run("additionalPatternsHonored", func(t *testing.T) {
+		cfg := scanCfg()
+		cfg.DisableDefaultPatterns = true
+		cfg.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "SECRET-token", Name: "custom secret"}}
+		p, _ := New(cfg)
+		defer p.Close()
+		err := p.StreamJSONL(strings.NewReader(`{"x":"SECRET-token"}`+"\n"), func(_ int, _ *IterableValue) error { return nil })
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("err = %v, want ErrSecurityViolation for custom pattern", err)
+		}
+	})
+
+	t.Run("perCallCfgApplies", func(t *testing.T) {
+		p, _ := New()
+		defer p.Close()
+		err := p.StreamJSONL(strings.NewReader(evil+"\n"), func(_ int, _ *IterableValue) error { return nil }, scanCfg())
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("per-call cfg err = %v, want ErrSecurityViolation", err)
+		}
+	})
+
+	t.Run("parallelEngine", func(t *testing.T) {
+		p, _ := New()
+		defer p.Close()
+		err := p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(evil+"\n"), 2,
+			func(_ int, _ *IterableValue) error { return nil }, scanCfg())
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("parallel err = %v, want ErrSecurityViolation", err)
+		}
+	})
+
+	t.Run("chunkedEngine", func(t *testing.T) {
+		p, _ := New()
+		defer p.Close()
+		err := p.StreamJSONLChunked(strings.NewReader(evil+"\n"), 1,
+			func(_ []*IterableValue) error { return nil }, scanCfg())
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("chunked err = %v, want ErrSecurityViolation", err)
+		}
+	})
+
+	t.Run("streamLinesInto", func(t *testing.T) {
+		_, err := StreamLinesInto[map[string]any](strings.NewReader(evil+"\n"), nil, scanCfg())
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("StreamLinesInto err = %v, want ErrSecurityViolation", err)
+		}
+	})
+
+	t.Run("packageLevel", func(t *testing.T) {
+		err := StreamJSONL(strings.NewReader(evil+"\n"), func(_ int, _ *IterableValue) error { return nil }, scanCfg())
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("package-level err = %v, want ErrSecurityViolation", err)
+		}
+	})
+}
+
+// TestJSONLConfig_JSONLMaxMemoryClamp pins the [10MB, 1TiB] clamp range:
+// only values <= 0 or above 1TiB are adjusted (JSONL-001 F1).
+func TestJSONLConfig_JSONLMaxMemoryClamp(t *testing.T) {
+	over := Config{JSONLMaxMemory: 1 << 50}
+	if err := over.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if over.JSONLMaxMemory != 1<<40 {
+		t.Errorf("over-max = %d, want clamp to 1<<40", over.JSONLMaxMemory)
+	}
+	warned := Config{JSONLMaxMemory: 1 << 50}
+	found := false
+	for _, w := range warned.ValidateWithWarnings() {
+		if w.Field == "JSONLMaxMemory" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("clamp produced no warning entry")
+	}
+
+	neg := Config{JSONLMaxMemory: -5}
+	_ = neg.Validate()
+	if neg.JSONLMaxMemory != 10*1024*1024 {
+		t.Errorf("negative = %d, want 10MB floor", neg.JSONLMaxMemory)
+	}
+
+	inRange := Config{JSONLMaxMemory: 123456789}
+	_ = inRange.Validate()
+	if inRange.JSONLMaxMemory != 123456789 {
+		t.Errorf("in-range value = %d, want untouched", inRange.JSONLMaxMemory)
+	}
+}
+
+// TestProcessor_StreamJSONLParallel_DecodeErrorPropagates pins the F3 move of the decode
+// into workers: a malformed line surfaces with its line number and the underlying stdlib error,
+// via the same firstErr channel as callback errors.
+func TestProcessor_StreamJSONLParallel_DecodeErrorPropagates(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+
+	input := `{"a":1}` + "\n" + `notjson` + "\n" + `{"c":3}` + "\n"
+	var delivered int
+	err := p.StreamJSONLParallel(strings.NewReader(input), 2, func(_ int, _ *IterableValue) error {
+		delivered++
+		return nil
+	})
+	if err == nil {
+		t.Fatal("want error for malformed line")
+	}
+	if !strings.Contains(err.Error(), "line 2") {
+		t.Errorf("err = %v, want line-2 attribution", err)
+	}
+	var syn *json.SyntaxError
+	if !errors.As(err, &syn) {
+		t.Errorf("err = %v (%T), want wrapped *json.SyntaxError", err, err)
+	}
+	if delivered > 3 {
+		t.Errorf("delivered = %d, want <= 3", delivered)
+	}
+}
+
+// TestProcessor_StreamJSONLParallel_ContinueOnErrSkipsBadLines pins the worker-side ContinueOnErr
+// downgrade of decode errors.
+func TestProcessor_StreamJSONLParallel_ContinueOnErrSkipsBadLines(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.JSONLContinueOnErr = true
+	p, _ := New(cfg)
+	defer p.Close()
+
+	var sb strings.Builder
+	var wantLines []int
+	for i := 1; i <= 55; i++ {
+		if i%11 == 0 {
+			sb.WriteString("BROKEN\n")
+			continue
+		}
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+		wantLines = append(wantLines, i)
+	}
+
+	var mu sync.Mutex
+	got := make(map[int]bool)
+	err := p.StreamJSONLParallel(strings.NewReader(sb.String()), 4, func(lineNum int, item *IterableValue) error {
+		mu.Lock()
+		got[item.GetInt("i")] = lineNum >= 1
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("err = %v, want nil (bad lines skipped)", err)
+	}
+	if len(got) != len(wantLines) {
+		t.Fatalf("collected %d ids, want %d", len(got), len(wantLines))
+	}
+	for _, i := range wantLines {
+		if !got[i] {
+			t.Errorf("missing id %d", i)
+		}
+	}
+}
+
+// TestProcessor_StreamJSONLParallel_LineCoverageLarge pins full coverage and payload integrity
+// across 10k lines with 8 workers — a missing line clone would surface as corrupted payloads
+// or duplicate/missing ids here (and as a race under -race).
+func TestProcessor_StreamJSONLParallel_LineCoverageLarge(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+
+	const n = 10000
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sb, "{\"id\":%d,\"name\":\"user-%d\"}\n", i, i)
+	}
+
+	var mu sync.Mutex
+	ids := make(map[int]string)
+	err := p.StreamJSONLParallel(strings.NewReader(sb.String()), 8, func(_ int, item *IterableValue) error {
+		mu.Lock()
+		ids[item.GetInt("id")] = item.GetString("name")
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(ids) != n {
+		t.Fatalf("collected %d unique ids, want %d", len(ids), n)
+	}
+	for i := 1; i <= n; i++ {
+		if got := ids[i]; got != fmt.Sprintf("user-%d", i) {
+			t.Fatalf("id %d payload = %q (clone aliasing?)", i, got)
+		}
+	}
+}
+
+// TestProcessor_StreamJSONLParallel_BreakCleanStop pins item.Break() on the parallel engine: nil
+// error, bounded callbacks, stream terminated.
+func TestProcessor_StreamJSONLParallel_BreakCleanStop(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+
+	const n = 5000
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+	}
+
+	var count int64
+	err := p.StreamJSONLParallel(strings.NewReader(sb.String()), 4, func(_ int, item *IterableValue) error {
+		atomic.AddInt64(&count, 1)
+		if item.GetInt("i") == 3 {
+			return item.Break()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("err = %v, want nil (clean Break)", err)
+	}
+	// In-flight jobs already queued may still deliver after the break, but the stream must stop
+	// far short of the full 5000 lines.
+	if c := atomic.LoadInt64(&count); c >= n {
+		t.Errorf("delivered %d lines, want early stop", c)
+	}
 }

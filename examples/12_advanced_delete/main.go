@@ -34,8 +34,8 @@ func deleteAndShow(data, path string) {
 	fmt.Printf("\n   After deleting %s:\n   %s\n", path, result)
 }
 
-// deleteAll applies Delete for every path, threading each result into the
-// next call. Errors are reported per path and skipped so the demo continues.
+// deleteAll applies Delete for every path, threading each result into the next call. Errors
+// are reported per path and skipped so the demo continues.
 func deleteAll(data string, paths []string) string {
 	for _, field := range paths {
 		updated, err := json.Delete(data, field)
@@ -157,8 +157,8 @@ func demonstrateDeleteWithCleanup() {
 	fmt.Println("\n   After regular Delete (user.email):")
 	fmt.Println("   " + regularDelete)
 
-	// DeleteClean = Delete with CleanupNulls+CompactArrays: removes the key AND
-	// sweeps up null/empty values left behind. No manual Config needed.
+	// DeleteClean = Delete with CleanupNulls+CompactArrays: removes the key AND sweeps up
+	// null/empty values left behind. No manual Config needed.
 	cleanDelete, err := json.DeleteClean(data, "user.phone")
 	if err != nil {
 		fmt.Printf("   Error: %v\n", err)
@@ -343,9 +343,8 @@ func demonstratePracticalUseCases() {
 	fmt.Println("   Form submission (unset fields as null):")
 	fmt.Println("   " + formData)
 
-	// Remove specific optional fields one by one with plain Delete. Unlike
-	// DeleteClean (use case 2), this removes only the listed fields and leaves
-	// any other nulls untouched.
+	// Remove specific optional fields one by one with plain Delete. Unlike DeleteClean (use case
+	// 2), this removes only the listed fields and leaves any other nulls untouched.
 	cleanedForm := deleteAll(formData, []string{"user.bio", "user.website", "user.twitter"})
 
 	fmt.Println("\n   Cleaned (only provided fields):")

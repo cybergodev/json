@@ -27,22 +27,20 @@ const (
 // than the allocation it avoids (see SortedEntries).
 const smallKeysBufSize = 8
 
-// maxPooledKeysCap bounds the key-slice capacity retained by the pool. Wider
-// maps allocate directly and are dropped after use, so one huge map cannot pin
-// a huge buffer in the pool. At 256 keys a retained buffer costs at most ~4KB,
-// which keeps even the wide-map steady state (reused exact-cap buffer) inside
-// the pool while bounding pinned memory.
+// maxPooledKeysCap bounds the key-slice capacity retained by the pool. Wider maps allocate
+// directly and are dropped after use, so one huge map cannot pin a huge buffer in the pool.
+// At 256 keys a retained buffer costs at most ~4KB, which keeps even the wide-map steady state
+// (reused exact-cap buffer) inside the pool while bounding pinned memory.
 const maxPooledKeysCap = 256
 
-// sortedKeysPool pools []string buffers used to collect map keys before
-// sorting (SortedEntries' multi-key path). Profiling showed that
-// allocation was ~30% of ALL allocated objects on the Set/Delete path, where
-// every result encode sorts the keys of a multi-key map.
+// sortedKeysPool pools []string buffers used to collect map keys before sorting (SortedEntries'
+// multi-key path). Profiling showed that allocation was ~30% of ALL allocated objects
+// on the Set/Delete path, where every result encode sorts the keys of a multi-key map.
 //
-// New hands out a small buffer deliberately: GetSortedKeysSlice swaps in an
-// exact-capacity buffer whenever the pooled one is smaller than the caller's
-// hint, so buffers in circulation are gradually sized to actual workloads
-// instead of every first-time Get pinning a max-size (4KB) buffer per P.
+// New hands out a small buffer deliberately: GetSortedKeysSlice swaps in an exact-capacity buffer
+// whenever the pooled one is smaller than the caller's hint, so buffers in circulation
+// are gradually sized to actual workloads instead of every first-time Get pinning a max-size
+// (4KB) buffer per P.
 var sortedKeysPool = sync.Pool{
 	New: func() any {
 		s := make([]string, 0, 16)
@@ -60,10 +58,9 @@ func GetSortedKeysSlice(hint int) *[]string {
 	}
 	s := sortedKeysPool.Get().(*[]string)
 	if cap(*s) < hint {
-		// The pooled buffer is smaller than needed: appending would regrow it
-		// through several copy rounds, and after every GC pool clear that
-		// churn repeats (it measurably slows 100-key map encodes).
-		// Swap in one exact-sized buffer instead.
+		// The pooled buffer is smaller than needed: appending would regrow it through several
+		// copy rounds, and after every GC pool clear that churn repeats (it measurably slows
+		// 100-key map encodes). Swap in one exact-sized buffer instead.
 		ns := make([]string, 0, hint)
 		s = &ns
 	} else {
@@ -117,11 +114,10 @@ var (
 
 // GetPathSegmentSlice retrieves a pooled []PathSegment slice
 func GetPathSegmentSlice(hint int) *[]PathSegment {
-	// SECURITY: For hints larger than pool capacity, allocate directly — a
-	// pooled cap-16 slice would immediately regrow and be dropped at Put
-	// (cap > 32 is not pooled), churning allocations for deep paths. Hints in
-	// (16, largeSliceSize] still take the cap-16 large pool and may regrow by
-	// append; the threshold trades that churn against extra pooling (the
+	// SECURITY: For hints larger than pool capacity, allocate directly — a pooled cap-16 slice
+	// would immediately regrow and be dropped at Put (cap > 32 is not pooled), churning
+	// allocations for deep paths. Hints in (16, largeSliceSize] still take the cap-16 large pool
+	// and may regrow by append; the threshold trades that churn against extra pooling (the
 	// Processor-level getPathSegments wrapper passes 8).
 	if hint > largeSliceSize {
 		s := make([]PathSegment, 0, hint)

@@ -368,9 +368,154 @@ func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
 	}
 }
 
-// TestNeedsEscape was deleted together with the dead needsEscape production
-// function in the FIX-001 cleanup (zero non-test callers; isSafeString is the
-// live combined escape+UTF-8 check).
+// TestNeedsEscape was deleted together with the dead needsEscape production function
+// in the FIX-001 cleanup (zero non-test callers; isSafeString is the live
+// combined escape+UTF-8 check).
+
+// testRawNumber is a test stand-in for the root package's Number (internal cannot import it):
+// a string-kind literal holder registered via RegisterRawNumberType.
+type testRawNumber string
+
+// TestFastEncoder_RegisterRawNumberType pins the raw-literal registration contract: valid
+// literals emit verbatim (unquoted), invalid literals fail with Number.MarshalJSON's exact error
+// text, and a non-string-kind (or nil) registration is ignored — the type degrades
+// to the encodeSlow fallback and the extractor must never run.
+func TestFastEncoder_RegisterRawNumberType(t *testing.T) {
+	RegisterRawNumberType(reflect.TypeFor[testRawNumber](), func(v any) string {
+		return string(v.(testRawNumber))
+	})
+
+	// Valid literals: verbatim, unquoted, inside containers and at root.
+	e := GetEncoder()
+	if err := e.EncodeValue(map[string]any{"a": testRawNumber("1e3"), "b": testRawNumber("-0.5")}); err != nil {
+		t.Fatalf("EncodeValue: %v", err)
+	}
+	if got := string(e.buf); got != `{"a":1e3,"b":-0.5}` {
+		t.Errorf("valid literals = %s, want {\"a\":1e3,\"b\":-0.5}", got)
+	}
+	PutEncoder(e)
+
+	// Invalid literal: Number.MarshalJSON's exact error text.
+	e2 := GetEncoder()
+	err := e2.EncodeValue([]any{testRawNumber("1_0")})
+	PutEncoder(e2)
+	if err == nil {
+		t.Fatal("invalid literal: expected error")
+	}
+	if want := `json: invalid number literal "1_0"`; err.Error() != want {
+		t.Errorf("invalid literal error = %q, want %q", err.Error(), want)
+	}
+
+	// Non-string-kind registration is ignored: the extractor must never run
+	// (a panicking extractor converts a bug into a test failure).
+	type notAString struct{}
+	RegisterRawNumberType(reflect.TypeOf(notAString{}), func(v any) string {
+		panic("raw path must not run for non-string-kind registrations")
+	})
+	RegisterRawNumberType(nil, func(v any) string { panic("nil type must be ignored") })
+
+	e3 := GetEncoder()
+	if err := e3.EncodeValue(notAString{}); err != nil {
+		t.Fatalf("ignored registration fallback: %v", err)
+	}
+	if got := string(e3.buf); got != "{}" {
+		t.Errorf("ignored registration encodeSlow output = %s, want {}", got)
+	}
+	PutEncoder(e3)
+}
+
+// TestFastEncoder_FusedHTMLEscapeParity pins the fused HTML-escape contract:
+// EncodeString under SetHTMLEscape(true) must be byte-identical to the raw
+// encode followed by the NeedsHTMLEscapeBytes/HTMLEscapeBytes post-pass it
+// replaces (SP-001 fusion). Covers plain, HTML-carrying, quote/backslash,
+// control-char, U+2028/29, invalid-UTF-8, and mixed shapes, plus the pool
+// contract (checkout-side resetState clears the flag).
+func TestFastEncoder_FusedHTMLEscapeParity(t *testing.T) {
+	inputs := []string{
+		"",
+		"plain ascii text",
+		"<b>bold</b>",
+		"a & b > c < d",
+		`quote " and backslash \ here`,
+		"control \x00\x1f mixed",
+		"ab",
+		"ab",
+		"tab\tnew\nline",
+		"bad\xffutf8",
+		"<tag> & \x01 �",
+		"overflow &amp; entity text with a longer body to exercise the batch path",
+	}
+
+	for _, in := range inputs {
+		// Fused: single pass, HTML escape on.
+		e := GetEncoder()
+		e.SetHTMLEscape(true)
+		e.EncodeString(in)
+		fused := string(e.buf)
+		PutEncoder(e)
+
+		// Reference: raw encode + the post-pass the callers used to run.
+		e2 := GetEncoder()
+		e2.EncodeString(in)
+		raw := append([]byte(nil), e2.buf...)
+		PutEncoder(e2)
+		var want []byte
+		if NeedsHTMLEscapeBytes(raw) {
+			var buf bytes.Buffer
+			HTMLEscapeBytesTo(&buf, raw)
+			want = buf.Bytes()
+		} else {
+			want = raw
+		}
+
+		if fused != string(want) {
+			t.Errorf("fused EncodeString(%q) = %q, want post-pass parity %q", in, fused, want)
+		}
+	}
+
+	// Pool contract: checkout-side reset must clear the fused flag.
+	e := GetEncoder()
+	e.SetHTMLEscape(true)
+	PutEncoder(e)
+	e2 := GetEncoder()
+	if e2.htmlEscape {
+		t.Error("htmlEscape flag leaked across PutEncoder/GetEncoder")
+	}
+	e2.EncodeString("<raw>")
+	if got := string(e2.buf); got != `"<raw>"` {
+		t.Errorf("default (flag off) = %q, want raw < preserved", got)
+	}
+	PutEncoder(e2)
+}
+
+// TestFastEncoder_HTMLFixupNeeded pins the RawMessage fixup flag: a session
+// that appends a json.RawMessage carrying raw HTML bytes must report
+// HTMLFixupNeeded so the caller can run the whole-output post-pass; clean
+// sessions must not.
+func TestFastEncoder_HTMLFixupNeeded(t *testing.T) {
+	e := GetEncoder()
+	e.SetHTMLEscape(true)
+	if e.HTMLFixupNeeded() {
+		t.Fatal("clean session must not need fixup")
+	}
+	if err := e.EncodeValue(map[string]any{"k": json.RawMessage(`{"x":"<b>"}`)}); err != nil {
+		t.Fatalf("EncodeValue: %v", err)
+	}
+	if !e.HTMLFixupNeeded() {
+		t.Error("RawMessage with raw < must set the fixup flag")
+	}
+	PutEncoder(e)
+
+	e2 := GetEncoder()
+	e2.SetHTMLEscape(true)
+	if err := e2.EncodeValue(map[string]any{"k": json.RawMessage(`{"x":"safe"}`)}); err != nil {
+		t.Fatalf("EncodeValue: %v", err)
+	}
+	if e2.HTMLFixupNeeded() {
+		t.Error("clean RawMessage must not set the fixup flag")
+	}
+	PutEncoder(e2)
+}
 
 // ============================================================================
 // EncodeInt TESTS
@@ -545,12 +690,11 @@ func TestFastEncoder_EncodeFloat(t *testing.T) {
 	}
 }
 
-// TestCommonFloatsTableIntegrity pins every commonFloats entry to its exact
-// IEEE 754 roundtrip: the table previously shipped hand-written 2.x/3.x blocks
-// whose keys were built with a wrong exponent, silently encoding 2.2 as 2.4 on
-// the default encode path (AD-002 C1). The table is now generated from
-// commonFloatValues via AppendJSONFloat; this test keeps any regression to
-// hand-written keys impossible to miss, including against stdlib.
+// TestCommonFloatsTableIntegrity pins every commonFloats entry to its exact IEEE 754 roundtrip:
+// the table previously shipped hand-written 2.x/3.x blocks whose keys were built with a wrong
+// exponent, silently encoding 2.2 as 2.4 on the default encode path (AD-002 C1). The table is now
+// generated from commonFloatValues via AppendJSONFloat; this test keeps any regression
+// to hand-written keys impossible to miss, including against stdlib.
 func TestCommonFloatsTableIntegrity(t *testing.T) {
 	if len(commonFloats) != len(commonFloatValues) {
 		t.Fatalf("commonFloats has %d entries, commonFloatValues lists %d", len(commonFloats), len(commonFloatValues))
@@ -585,10 +729,10 @@ func TestCommonFloatsTableIntegrity(t *testing.T) {
 	}
 }
 
-// TestFastEncoder_FloatCrossCheckStdlib cross-checks EncodeFloat against
-// encoding/json over seeded pseudo-random magnitudes, float32-widened values
-// and every table value. Roundtrip-only tests cannot see silent numeric
-// corruption (the AD-002 C1 failure mode: "2.4" parses back to a valid float).
+// TestFastEncoder_FloatCrossCheckStdlib cross-checks EncodeFloat against encoding/json over
+// seeded pseudo-random magnitudes, float32-widened values and every table value. Roundtrip-only
+// tests cannot see silent numeric corruption (the AD-002 C1 failure mode: "2.4" parses back
+// to a valid float).
 func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
 	rng := rand.New(rand.NewSource(1)) // deterministic
 	values := make([]float64, 0, 2000)
@@ -962,9 +1106,9 @@ func TestFastEncoder_EncodeTime(t *testing.T) {
 }
 
 func TestFastEncoder_EncodeTime_YearOutOfRange(t *testing.T) {
-	// D-002/R11 (M3): RFC3339 cannot represent years outside [0,9999];
-	// encoding/json errors for them, so the fast path must too instead of
-	// emitting an invalid 5-digit-year timestamp with a nil error.
+	// D-002/R11 (M3): RFC3339 cannot represent years outside [0,9999]; encoding/json errors
+	// for them, so the fast path must too instead of emitting an invalid 5-digit-year timestamp
+	// with a nil error.
 	for _, tc := range []struct {
 		name string
 		tm   time.Time
@@ -1307,10 +1451,6 @@ func TestPutFastBuffer(t *testing.T) {
 }
 
 // ============================================================================
-// float64ToBits TESTS
-// ============================================================================
-
-// ============================================================================
 // isIntegerFloat TESTS
 // ============================================================================
 
@@ -1516,15 +1656,14 @@ func BenchmarkStdlibMarshal(b *testing.B) {
 // POOL STATE-LEAK REGRESSION
 // ============================================================================
 
-// TestFastEncoderPoolStateNeverLeaks locks the pool's no-leak invariant:
-// neither a per-instance depth cap nor a residual nesting depth (elevated
-// when an encode fails mid-container and skips its leaveContainer pairs)
-// may survive a pool round-trip. Checkout (GetEncoder/GetEncoderWithSize)
-// and return (PutEncoder) both run resetState; this test fails if either
-// side regresses.
+// TestFastEncoderPoolStateNeverLeaks locks the pool's no-leak invariant: neither a per-instance
+// depth cap nor a residual nesting depth (elevated when an encode fails mid-container and skips
+// its leaveContainer pairs) may survive a pool round-trip. Checkout
+// (GetEncoder/GetEncoderWithSize) and return (PutEncoder) both run resetState; this test fails
+// if either side regresses.
 //
-// The assertions inspect the pointer AFTER PutEncoder returns it to the
-// pool, so they do not depend on sync.Pool's LIFO identity guarantees.
+// The assertions inspect the pointer AFTER PutEncoder returns it to the pool, so they do not
+// depend on sync.Pool's LIFO identity guarantees.
 func TestFastEncoderPoolStateNeverLeaks(t *testing.T) {
 	t.Run("return clears cap and depth", func(t *testing.T) {
 		e := GetEncoder()
@@ -1562,8 +1701,8 @@ func TestFastEncoderPoolStateNeverLeaks(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected encode error for chan value")
 		}
-		// e.depth may legitimately be elevated here (the error skips the
-		// leaveContainer pairs). The pool round-trip must clear it.
+		// e.depth may legitimately be elevated here (the error skips the leaveContainer pairs).
+		// The pool round-trip must clear it.
 		PutEncoder(e)
 		if e.depth != 0 {
 			t.Errorf("depth = %d after PutEncoder, want 0", e.depth)
@@ -1698,9 +1837,8 @@ func TestFastEncoder_EncodeArray_ErrorPropagation(t *testing.T) {
 
 // --- GetStructEncoder + getEncodeFn (fast_encoder.go:1385/1444, 5% coverage) ---
 //
-// GetStructEncoder is exported public API; calling it builds per-field
-// encoders via getEncodeFn for every field type, and populates the cache that
-// ClearStructEncoderCache empties.
+// GetStructEncoder is exported public API; calling it builds per-field encoders via getEncodeFn
+// for every field type, and populates the cache that ClearStructEncoderCache empties.
 
 func TestGetStructEncoder_DiverseFields(t *testing.T) {
 	type nested struct {
@@ -1827,12 +1965,11 @@ func TestFastEncoder_EncodeBase64_Large(t *testing.T) {
 
 // --- getEncodeFn closure bodies (fast_encoder.go:1678, 24% coverage) ---
 //
-// GetStructEncoder builds per-field encoders via getEncodeFn, but the closures
-// only execute when the field is encoded. Encode every field kind directly —
-// populated AND zero values (nil pointer/map/slice/[]byte hit the "null"
-// branches) — and compare against encoding/json. Types without a specialized
-// encoder get nil EncodeFn; the caller then uses EncodeValue, mirroring the
-// reflect.Struct consumer.
+// GetStructEncoder builds per-field encoders via getEncodeFn, but the closures only execute
+// when the field is encoded. Encode every field kind directly — populated AND zero values (nil
+// pointer/map/slice/[]byte hit the "null" branches) — and compare against encoding/json. Types
+// without a specialized encoder get nil EncodeFn; the caller then uses EncodeValue, mirroring
+// the reflect.Struct consumer.
 
 func TestGetEncodeFn_FieldClosures(t *testing.T) {
 	type inner struct {
@@ -1909,10 +2046,9 @@ func TestGetEncodeFn_FieldClosures(t *testing.T) {
 	}
 }
 
-// M6: GetStructEncoder/getEncodeFn used to recurse infinitely on a
-// self-referential struct (cache write happened after field construction, and
-// the pointer/struct branches resolved children eagerly). Deferred resolution
-// must make the chain terminate and produce sane output.
+// M6: GetStructEncoder/getEncodeFn used to recurse infinitely on a self-referential struct (cache
+// write happened after field construction, and the pointer/struct branches resolved children
+// eagerly). Deferred resolution must make the chain terminate and produce sane output.
 func TestGetStructEncoderRecursiveType_M6(t *testing.T) {
 	type Node struct {
 		Name string
@@ -1948,10 +2084,9 @@ func TestGetStructEncoderRecursiveType_M6(t *testing.T) {
 
 // --- AD-002 P2 audit regression (consolidated from ad002_p2_test.go) ---
 
-// AD-002 P2: GetEncoder rotates across all three pool tiers, so buffers that
-// PutEncoder routed into medium/large are reachable again — previously those
-// pools had no production exit and grown encoders accumulated there unreusable
-// while every GetEncoder allocated a fresh small object.
+// AD-002 P2: GetEncoder rotates across all three pool tiers, so buffers that PutEncoder routed
+// into medium/large are reachable again — previously those pools had no production exit and grown
+// encoders accumulated there unreusable while every GetEncoder allocated a fresh small object.
 func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
 	big := &FastEncoder{buf: make([]byte, 0, 8192)}
 	PutEncoder(big) // cap 8192 → largeEncoderPool
@@ -1984,7 +2119,8 @@ func TestR6_GetStructEncoderOptionOnlyTag(t *testing.T) {
 	}
 }
 
-// --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go) ---
+// --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
+// ---
 
 // ============================================================================
 // SP-001 round 2 in-process A/B benchmarks.
@@ -1995,8 +2131,8 @@ func TestR6_GetStructEncoderOptionOnlyTag(t *testing.T) {
 // shares machine state, mirroring the BenchmarkScanWindow_AB precedent.
 // ============================================================================
 
-// BenchmarkEncodeTime_AB isolates B3: t.Format (one throwaway string per
-// timestamp) vs t.AppendFormat straight into the encoder buffer.
+// BenchmarkEncodeTime_AB isolates B3: t.Format (one throwaway string per timestamp) vs
+// t.AppendFormat straight into the encoder buffer.
 func BenchmarkEncodeTime_AB(b *testing.B) {
 	t := time.Date(2026, 11, 30, 12, 34, 56, 789000000, time.UTC)
 
@@ -2025,9 +2161,9 @@ func BenchmarkEncodeTime_AB(b *testing.B) {
 	})
 }
 
-// TestEncodeTimeAppendFormatParity pins byte-identical output between the
-// retired t.Format shape and the AppendFormat shape across zone/precision
-// variants (the layout constant is shared, but the contract is machine-checked).
+// TestEncodeTimeAppendFormatParity pins byte-identical output between the retired t.Format shape
+// and the AppendFormat shape across zone/precision variants (the layout constant is shared,
+// but the contract is machine-checked).
 func TestEncodeTimeAppendFormatParity(t *testing.T) {
 	times := []time.Time{
 		time.Date(2026, 11, 30, 12, 34, 56, 0, time.UTC),
@@ -2051,8 +2187,8 @@ func TestEncodeTimeAppendFormatParity(t *testing.T) {
 	}
 }
 
-// BenchmarkFastEncoder_WideMap100 covers the >8-key SortedEntries branch with
-// a 100-key map: pooled key buffer + sort.Strings on every encode.
+// BenchmarkFastEncoder_WideMap100 covers the >8-key SortedEntries branch with a 100-key map:
+// pooled key buffer + sort.Strings on every encode.
 func BenchmarkFastEncoder_WideMap100(b *testing.B) {
 	e := GetEncoder()
 	defer PutEncoder(e)

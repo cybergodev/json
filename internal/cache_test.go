@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// testKey builds a CacheKey from a plain string, hashing the string into
-// JSONHash so distinct strings stay distinct keys (the shape the previous
-// string-key API gave tests for free).
+// testKey builds a CacheKey from a plain string, hashing the string into JSONHash so distinct
+// strings stay distinct keys (the shape the previous string-key API gave tests for free).
 func testKey(s string) CacheKey {
 	return CacheKey{JSONHash: HashStringFNV1a(s), Path: s}
 }
@@ -147,12 +146,10 @@ func TestCacheManager(t *testing.T) {
 		}
 	})
 
-	// "MultipleValues" (dup of TestCacheManager_VariousTypes), "Sharding"
-	// (real spread assertion lives in TestR6_CacheShardSpreadAcrossPaths) and
-	// "NilConfig" (re-run of DisabledCache under a misleading name) were
-	// deleted in the FIX-001 cleanup. The former TestCacheEntry
-	// "AccessTracking" was covered by the "CacheHit" subtest above and
-	// TestCacheManager_GetStats.
+	// "MultipleValues" (dup of TestCacheManager_VariousTypes), "Sharding" (real spread assertion
+	// lives in TestR6_CacheShardSpreadAcrossPaths) and "NilConfig" (re-run of DisabledCache
+	// under a misleading name) were deleted in the FIX-001 cleanup. The former TestCacheEntry
+	// "AccessTracking" was covered by the "CacheHit" subtest above and TestCacheManager_GetStats.
 }
 
 // TestCacheManager_ZeroMaxSize pins the shardSize clamp (cache.go:283-284):
@@ -179,12 +176,11 @@ func TestCacheManager_ZeroMaxSize(t *testing.T) {
 	}
 }
 
-// TestCacheManager_PostClose pins the post-Close contract (cache.go:308-319):
-// Close only stops background cleanup — the cache config stays enabled, so
-// entries survive and Set/Get keep working; Set's periodic-cleanup spawn must
-// take the closed-flag suppression path instead of wg.Add-ing after Wait (the
-// AD-002 M1 fix — a missed suppression would panic the second Close with
-// WaitGroup misuse).
+// TestCacheManager_PostClose pins the post-Close contract (cache.go:308-319): Close only stops
+// background cleanup — the cache config stays enabled, so entries survive and Set/Get keep
+// working; Set's periodic-cleanup spawn must take the closed-flag suppression path instead
+// of wg.Add-ing after Wait (the AD-002 M1 fix — a missed suppression would panic the second Close
+// with WaitGroup misuse).
 func TestCacheManager_PostClose(t *testing.T) {
 	cm := NewCacheManager(true, 10, time.Minute) // TTL > 0 arms the spawn path
 
@@ -212,13 +208,12 @@ func TestCacheManager_PostClose(t *testing.T) {
 	cm.Close()
 }
 
-// TestCacheEntryCountAccuracy verifies the atomic entryCount maintained in
-// CacheManager stays in lock-step with the authoritative per-shard size sum
-// (GetStats().Entries) across every mutation path. entryCount drives the
-// empty-cache fast-exit in DeleteByJSONHash, so a drift here would either miss
-// the optimization (over-count) or, worse, skip invalidation of live entries
-// (under-count → stale reads). Cross-checking against GetStats().Entries, which
-// sums shard.size under read locks, catches any missed ++/-- site.
+// TestCacheEntryCountAccuracy verifies the atomic entryCount maintained in CacheManager stays
+// in lock-step with the authoritative per-shard size sum (GetStats().Entries) across every
+// mutation path. entryCount drives the empty-cache fast-exit in DeleteByJSONHash, so a drift here
+// would either miss the optimization (over-count) or, worse, skip invalidation of live entries
+// (under-count → stale reads). Cross-checking against GetStats().Entries, which sums shard.size
+// under read locks, catches any missed ++/-- site.
 func TestCacheEntryCountAccuracy(t *testing.T) {
 	// A small maxSize forces eviction, exercising the evictLRU decrement path.
 	cm := NewCacheManager(true, 8, 0)
@@ -287,8 +282,8 @@ func TestCacheEntryCountAccuracy(t *testing.T) {
 	}
 }
 
-// TestCacheEntryCountConcurrent hammers Set/Delete from many goroutines and
-// confirms entryCount never drifts below zero and converges to the shard sum.
+// TestCacheEntryCountConcurrent hammers Set/Delete from many goroutines and confirms entryCount
+// never drifts below zero and converges to the shard sum.
 func TestCacheEntryCountConcurrent(t *testing.T) {
 	cm := NewCacheManager(true, 10000, 0)
 	var wg sync.WaitGroup
@@ -597,17 +592,16 @@ func TestNextPowerOf2(t *testing.T) {
 
 // --- SP-001-R2 JSON-hash secondary-index invariant (consolidated from sp001r2_cache_test.go) ---
 
-// checkJSONHashIndexInvariant asserts, under each shard's read lock, that
-// items and byJSONHash describe the exact same live entry set in both
-// directions. It is the machine guard for the SP-001r2 secondary-index
-// invariant documented on cacheShard.byJSONHash: a missed index update
-// surfaces here either as a dangling pooled entry (reverse check) or a stale
-// live entry the mutation invalidation would miss (forward check).
+// checkJSONHashIndexInvariant asserts, under each shard's read lock, that items and byJSONHash
+// describe the exact same live entry set in both directions. It is the machine guard
+// for the SP-001r2 secondary-index invariant documented on cacheShard.byJSONHash: a missed index
+// update surfaces here either as a dangling pooled entry (reverse check) or a stale live entry
+// the mutation invalidation would miss (forward check).
 //
-// checkTotals additionally asserts the global entryCount against the summed
-// shard sizes — meaningful only at quiescence: under concurrent mutation the
-// per-shard reads form a skewed snapshot while entryCount is a single atomic
-// read, so strict equality is a test artifact, not an invariant.
+// checkTotals additionally asserts the global entryCount against the summed shard sizes —
+// meaningful only at quiescence: under concurrent mutation the per-shard reads form a skewed
+// snapshot while entryCount is a single atomic read, so strict equality is a test artifact,
+// not an invariant.
 func checkJSONHashIndexInvariant(cm *CacheManager, checkTotals bool) error {
 	live := 0
 	for si, shard := range cm.shards {
@@ -687,8 +681,8 @@ func TestJSONHashIndexInvariant(t *testing.T) {
 	}
 	assertJSONHashIndexInvariant(t, cm)
 
-	// TTL expiry via Get (the RLock→write-lock expiry path) and via
-	// CleanExpiredCache (cleanupShard path)
+	// TTL expiry via Get (the RLock→write-lock expiry path)
+	// and via CleanExpiredCache (cleanupShard path)
 	time.Sleep(5 * time.Millisecond)
 	for i := 0; i < 40; i++ {
 		_, _ = cm.Get(key(i))
@@ -712,10 +706,10 @@ func TestJSONHashIndexInvariant(t *testing.T) {
 	assertJSONHashIndexInvariant(t, cm)
 }
 
-// TestJSONHashIndexInvariantConcurrent runs a checker goroutine against the
-// live index while workers interleave Set/Get/Delete/DeleteByJSONHash — the
-// -race build plus the interleaved checker catch missed index updates as
-// transient dangling or stale entries, not just post-hoc state.
+// TestJSONHashIndexInvariantConcurrent runs a checker goroutine against the live index
+// while workers interleave Set/Get/Delete/DeleteByJSONHash — the -race build plus the interleaved
+// checker catch missed index updates as transient dangling or stale entries, not
+// just post-hoc state.
 func TestJSONHashIndexInvariantConcurrent(t *testing.T) {
 	cm := NewCacheManager(true, 16, 0)
 	defer cm.Close()
@@ -771,8 +765,8 @@ func TestJSONHashIndexInvariantConcurrent(t *testing.T) {
 
 // --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
 
-// R6 (M2): same-document entries with different paths must spread across
-// shards (the canonical Get(sameDoc, manyPaths) workload).
+// R6 (M2): same-document entries with different paths must spread across shards (the canonical
+// Get(sameDoc, manyPaths) workload).
 func TestR6_CacheShardSpreadAcrossPaths(t *testing.T) {
 	cm := NewCacheManager(true, 1024, 0)
 	base := CacheKey{JSONHash: 42, Op: "get"}
@@ -789,14 +783,12 @@ func TestR6_CacheShardSpreadAcrossPaths(t *testing.T) {
 
 // --- SSP-002 concurrency-safety regression (consolidated from ssp002_test.go) ---
 
-// TestSSP002_ClearVsSetCounterInvariant pins the Clear lost-update fix: Clear
-// previously Store(0)'d entryCount/memoryUsage AFTER releasing every shard
-// lock, erasing a concurrent Set's Add — entryCount could read 0 while entries
-// existed, silently disabling the mutation-invalidation fast path (the
-// EntryCount()==0 gate in the root package). Clear now decrements under each
-// shard's lock, so at quiesce the counter must equal the sum of live shard
-// entries exactly. The churn races Set against Clear the way the original
-// interleaving requires.
+// TestSSP002_ClearVsSetCounterInvariant pins the Clear lost-update fix: Clear previously
+// Store(0)'d entryCount/memoryUsage AFTER releasing every shard lock, erasing a concurrent Set's
+// Add — entryCount could read 0 while entries existed, silently disabling
+// the mutation-invalidation fast path (the EntryCount()==0 gate in the root package). Clear now
+// decrements under each shard's lock, so at quiesce the counter must equal the sum of live shard
+// entries exactly. The churn races Set against Clear the way the original interleaving requires.
 func TestSSP002_ClearVsSetCounterInvariant(t *testing.T) {
 	cm := NewCacheManager(true, 1000, 0)
 	defer cm.Close()
@@ -882,10 +874,9 @@ func jsonHashSurvivors(t *testing.T, cm *CacheManager) map[CacheKey]bool {
 }
 
 // TestDeleteByJSONHash_SweepEquivalence pins single-threaded sweep semantics
-// against an independently computed expectation: sweeping a document hash
-// must remove exactly the entries whose JSONHash matches — survivors (by
-// full CacheKey), entryCount — and hold the index invariant. Covers both the
-// miss (hash absent) and hit (entries swept) paths.
+// against an independently computed expectation: sweeping a document hash must remove exactly
+// the entries whose JSONHash matches — survivors (by full CacheKey), entryCount — and hold
+// the index invariant. Covers both the miss (hash absent) and hit (entries swept) paths.
 func TestDeleteByJSONHash_SweepEquivalence(t *testing.T) {
 	expected := func(docs int, target uint64) map[CacheKey]bool {
 		want := make(map[CacheKey]bool)

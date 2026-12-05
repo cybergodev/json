@@ -32,10 +32,9 @@ func TestSecurityValidation(t *testing.T) {
 
 		testData := `{"user": {"name": "Alice", "email": "alice@example.com"}}`
 
-		// Every traversal-shaped path must be rejected outright by the path
-		// validator - none may resolve to document data. (The former version
-		// of this subtest scanned for "passwd"/"secret" in a fixture that
-		// contains neither, so it could not fail.)
+		// Every traversal-shaped path must be rejected outright by the path validator - none may
+		// resolve to document data. (The former version of this subtest scanned
+		// for "passwd"/"secret" in a fixture that contains neither, so it could not fail.)
 		traversalPaths := []string{
 			"../../../etc/passwd",
 			"../secret",
@@ -203,8 +202,8 @@ func TestSecurityValidation(t *testing.T) {
 			},
 			{
 				name: "InvalidSequence",
-				// Interpreted literal: real invalid UTF-8 bytes, not the
-				// four ASCII characters \xFF\xFE.
+				// Interpreted literal: real invalid UTF-8 bytes, not the four
+				// ASCII characters \xFF\xFE.
 				json: "{\"invalid\": \"test\xFF\xFE\"}",
 				path: "invalid",
 			},
@@ -275,8 +274,8 @@ func TestSecurityEdgeCases(t *testing.T) {
 		defer processor.Close()
 
 		testData := `{"arr": [1, 2, 3]}`
-		// The index is beyond the reasonable-range guard and is rejected as
-		// an invalid path rather than silently resolving to nil.
+		// The index is beyond the reasonable-range guard and is rejected as an invalid path
+		// rather than silently resolving to nil.
 		v, err := processor.Get(testData, "arr[999999999]")
 		if err == nil {
 			t.Error("massive array index: expected rejection, got nil error")
@@ -328,10 +327,9 @@ func TestSecurityEdgeCases(t *testing.T) {
 // Boundary values pinned through the public pipeline, probe-verified.
 // ============================================================================
 
-// TestPathLengthBoundary_Get pins the maxPathLength (internal.MaxPathLength,
-// 5000) boundary through the public Get: a single-property path of exactly
-// 5000 characters is accepted and resolves; 5001 characters is rejected as an
-// invalid path before any navigation.
+// TestPathLengthBoundary_Get pins the maxPathLength (internal.MaxPathLength, 5000) boundary
+// through the public Get: a single-property path of exactly 5000 characters is accepted
+// and resolves; 5001 characters is rejected as an invalid path before any navigation.
 func TestPathLengthBoundary_Get(t *testing.T) {
 	atLimit := strings.Repeat("a", maxPathLength)
 	doc := `{"` + atLimit + `":1}`
@@ -350,9 +348,9 @@ func TestPathLengthBoundary_Get(t *testing.T) {
 	}
 }
 
-// TestPathSecurityWiring_Get pins the sv.validatePathSecurity checks through
-// the public Get pipeline under SecurityConfig: each malicious path must be
-// rejected with ErrSecurityViolation before navigation.
+// TestPathSecurityWiring_Get pins the sv.validatePathSecurity checks through the public Get
+// pipeline under SecurityConfig: each malicious path must be rejected
+// with ErrSecurityViolation before navigation.
 func TestPathSecurityWiring_Get(t *testing.T) {
 	p, err := New(SecurityConfig())
 	if err != nil {
@@ -379,10 +377,10 @@ func TestPathSecurityWiring_Get(t *testing.T) {
 	}
 }
 
-// TestMaxJSONSizeExactBoundary pins the input-size comparison through the
-// public pipeline (mirroring the 100/101 container-count boundary style):
-// an input of length exactly MaxJSONSize is accepted (the comparison is
-// strictly greater-than); one byte over is rejected with ErrSizeLimit.
+// TestMaxJSONSizeExactBoundary pins the input-size comparison through the public pipeline
+// (mirroring the 100/101 container-count boundary style): an input of length exactly MaxJSONSize
+// is accepted (the comparison is strictly greater-than); one byte over
+// is rejected with ErrSizeLimit.
 func TestMaxJSONSizeExactBoundary(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxJSONSize = 16
@@ -404,8 +402,8 @@ func TestMaxJSONSizeExactBoundary(t *testing.T) {
 }
 
 // TestSecurityConfigNestingBoundary pins the SecurityConfig nesting limit
-// (MaxNestingDepthSecurity = 30): a document nested exactly 30 levels is
-// accepted; 31 levels is rejected with ErrDepthLimit.
+// (MaxNestingDepthSecurity = 30): a document nested exactly 30 levels is accepted; 31 levels
+// is rejected with ErrDepthLimit.
 func TestSecurityConfigNestingBoundary(t *testing.T) {
 	limit := SecurityConfig().MaxNestingDepthSecurity
 	if limit != 30 {
@@ -435,9 +433,8 @@ func generateLargeJSON(size int) string {
 	return genLargeJSONBytes(size)
 }
 
-// TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the
-// path-traversal checks (file.go). Moved here from coverage_test.go in the
-// FIX-001 consolidation.
+// TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the path-traversal checks
+// (file.go). Moved here from coverage_test.go in the FIX-001 consolidation.
 func TestHasPrefixIgnoreCase(t *testing.T) {
 	tests := []struct {
 		s, prefix string
@@ -492,12 +489,11 @@ func TestSamplingBypassFixed(t *testing.T) {
 	defer processor.Close()
 
 	t.Run("AttackDistributedAcrossWindows", func(t *testing.T) {
-		// FIX-001: the original payload interpolated unclosed string fragments
-		// (`"f1":"eval`, ...), so its rejection only proved that malformed JSON
-		// fails to parse — it said nothing about sampling. The payload is now
-		// VALID JSON carrying the full attack pattern at four sites ~24KB
-		// apart, so no single 32KB rolling window covers all of them; the
-		// optimized-mode scan must still reject it.
+		// FIX-001: the original payload interpolated unclosed string fragments ( `"f1":"eval` ,
+		// ...), so its rejection only proved that malformed JSON fails to parse — it said nothing
+		// about sampling. The payload is now VALID JSON carrying the full attack pattern at four
+		// sites ~24KB apart, so no single 32KB rolling window covers all of them;
+		// the optimized-mode scan must still reject it.
 		const siteStride = 24 * 1024
 		var sb strings.Builder
 		sb.WriteString(`{"data":[`)
@@ -547,13 +543,12 @@ func TestSamplingBypassFixed(t *testing.T) {
 	})
 }
 
-// TestAttackPositionSampling merges the former AttackHiddenInMiddle,
-// AttackAtBoundary, and TestRollingWindowCoverage subtests: the rolling-window
-// scan must catch a full attack pattern wherever it sits in a large document —
-// at the start, at 32KB window boundaries, between windows, mid-document — in
-// optimized (FullSecurityScan=false) mode. Payloads are VALID JSON with the
-// pattern inside one string value, so a rejection reflects the scan, not a
-// parse failure.
+// TestAttackPositionSampling merges the former AttackHiddenInMiddle, AttackAtBoundary,
+// and TestRollingWindowCoverage subtests: the rolling-window scan must catch a full attack
+// pattern wherever it sits in a large document — at the start, at 32KB window boundaries,
+// between windows, mid-document — in optimized (FullSecurityScan=false) mode. Payloads are VALID
+// JSON with the pattern inside one string value, so a rejection reflects the scan, not
+// a parse failure.
 func TestAttackPositionSampling(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.FullSecurityScan = false // Test optimized mode
@@ -726,9 +721,8 @@ func TestPatternRegistryAPI(t *testing.T) {
 		if len(listed) != 1 {
 			t.Fatalf("after one registration: len = %d, want 1", len(listed))
 		}
-		// Mutating the returned slice — both its length and its elements —
-		// must not leak into the registry: list() copies the slice and the
-		// pattern values.
+		// Mutating the returned slice — both its length and its elements — must not leak
+		// into the registry: list() copies the slice and the pattern values.
 		listed[0].Pattern = "MUTATED"
 		// Append on the returned slice: the registry must stay untouched.
 		_ = append(listed, DangerousPattern{Pattern: "smuggled"})
@@ -747,15 +741,13 @@ func TestPatternRegistryAPI(t *testing.T) {
 // Panic Protection Tests (SEC-003)
 // ============================================================================
 
-// TestPanicProtectionSafeErrorNilErr verifies SafeError does not panic
-// when called with a JsonsError that has a nil Err field.
-// TestPanicProtectionNilProcessor pins SEC-003 across the full public Processor
-// API: every method on a nil *Processor MUST either return an error (mutating /
-// query ops) or a safe zero value (typed getters, stats, config) — never a
-// nil-pointer panic. Guards are centralized in checkClosed(); this table-driven
-// test covers the whole surface so a future refactor cannot silently regress.
-// (Go fails the subtest on panic, so a direct call is a valid "must not panic"
-// assertion.)
+// TestPanicProtectionSafeErrorNilErr verifies SafeError does not panic when called
+// with a JsonsError that has a nil Err field. TestPanicProtectionNilProcessor pins SEC-003
+// across the full public Processor API: every method on a nil *Processor MUST either return
+// an error (mutating / query ops) or a safe zero value (typed getters, stats, config) — never
+// a nil-pointer panic. Guards are centralized in checkClosed(); this table-driven test covers
+// the whole surface so a future refactor cannot silently regress. (Go fails the subtest on panic,
+// so a direct call is a valid "must not panic" assertion.)
 func TestPanicProtectionNilProcessor(t *testing.T) {
 	var p *Processor // intentionally nil
 
@@ -828,8 +820,8 @@ func TestPanicProtectionNilProcessor(t *testing.T) {
 		{name: "SetLogger", call: func(t *testing.T) {
 			p.SetLogger(nil) // no-op on nil receiver; must not panic
 		}},
-		// SEC-003 regression: ClearCache bypasses the checkClosed funnel and
-		// previously dereferenced p.cache directly — nil receiver panicked.
+		// SEC-003 regression: ClearCache bypasses the checkClosed funnel and previously
+		// dereferenced p.cache directly — nil receiver panicked.
 		{name: "ClearCache", call: func(t *testing.T) {
 			p.ClearCache() // no-op on nil receiver; must not panic
 		}},
@@ -842,10 +834,10 @@ func TestPanicProtectionNilProcessor(t *testing.T) {
 	}
 }
 
-// sec003AssertPanicked verifies that err is non-nil and describes a recovered
-// panic. Every test below pins a recover() guard: if the guard is removed the
-// panicking callback aborts the test binary instead of reaching these assertions
-// (see TestParallelIteratorPanicRecovery for the established pattern).
+// sec003AssertPanicked verifies that err is non-nil and describes a recovered panic. Every test
+// below pins a recover() guard: if the guard is removed the panicking callback aborts the test
+// binary instead of reaching these assertions (see TestParallelIteratorPanicRecovery
+// for the established pattern).
 func sec003AssertPanicked(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
@@ -974,16 +966,16 @@ func TestPanicProtectionForeachFileChunked(t *testing.T) {
 	sec003AssertPanicked(t, err)
 }
 
-// panickingPathParser implements PathParser by panicking, pinning the
-// parsePathGuarded recover in path.go / processor_cache.go.
+// panickingPathParser implements PathParser by panicking, pinning the parsePathGuarded recover
+// in path.go / processor_cache.go.
 type panickingPathParser struct{}
 
 func (panickingPathParser) ParsePath(path string) ([]PathSegment, error) {
 	panic("boom from CustomPathParser")
 }
 
-// panickingHook implements Hook with a panicking Before, pinning the
-// hookChain.executeBefore recover in interfaces.go.
+// panickingHook implements Hook with a panicking Before, pinning the hookChain.executeBefore
+// recover in interfaces.go.
 type panickingHook struct{}
 
 func (panickingHook) Before(HookContext) error { panic("boom from Hook.Before") }
@@ -992,10 +984,9 @@ func (panickingHook) After(_ HookContext, result any, err error) (any, error) {
 	return result, err
 }
 
-// TestPanicProtectionExtensionPoints pins SEC-003 across the user-implemented
-// extension interfaces: a panicking CustomPathParser, Validator, or Hook is
-// recovered and surfaced as an error (or, for the chain, stops execution)
-// rather than crashing the program.
+// TestPanicProtectionExtensionPoints pins SEC-003 across the user-implemented extension
+// interfaces: a panicking CustomPathParser, Validator, or Hook is recovered and surfaced
+// as an error (or, for the chain, stops execution) rather than crashing the program.
 func TestPanicProtectionExtensionPoints(t *testing.T) {
 	t.Run("CustomPathParser via Get", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -1069,10 +1060,9 @@ func makeArray(n int) string {
 	return b.String()
 }
 
-// TestValidateContainerCounts_Algorithm exercises the structural scanner
-// directly with small limits, covering the tricky cases: per-container (not
-// total) counting, nesting, empty containers, and structural characters that
-// appear inside string values (which must be ignored).
+// TestValidateContainerCounts_Algorithm exercises the structural scanner directly with small
+// limits, covering the tricky cases: per-container (not total) counting, nesting, empty
+// containers, and structural characters that appear inside string values (which must be ignored).
 func TestValidateContainerCounts_Algorithm(t *testing.T) {
 	sv := func(maxKeys, maxElems int) *securityValidator {
 		return &securityValidator{maxObjectKeys: maxKeys, maxArrayElements: maxElems}
@@ -1145,9 +1135,9 @@ func TestValidateContainerCounts_Algorithm(t *testing.T) {
 	}
 }
 
-// TestValidateContainerCounts_PublicAPI verifies the limits are honored through
-// the public Processor API. Config validation clamps MaxObjectKeys /
-// MaxArrayElements to a minimum of 100, so the boundary is tested at 100/101.
+// TestValidateContainerCounts_PublicAPI verifies the limits are honored through the public
+// Processor API. Config validation clamps MaxObjectKeys / MaxArrayElements to a minimum of 100,
+// so the boundary is tested at 100/101.
 func TestValidateContainerCounts_PublicAPI(t *testing.T) {
 	t.Run("object keys", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -1226,11 +1216,10 @@ func TestToInternalPatterns(t *testing.T) {
 	}
 }
 
-// TestSecurity_CustomDangerousPattern pins ONLY the AdditionalDangerousPatterns
-// field form (scanCustomPatterns, security.go): a per-processor pattern rejects
-// a document carrying it. This is the field-side complement of
-// TestConfigAddDangerousPattern_Method, which covers the method form, encode
-// paths, Clone survival, and the default-config control.
+// TestSecurity_CustomDangerousPattern pins ONLY the AdditionalDangerousPatterns field form
+// (scanCustomPatterns, security.go): a per-processor pattern rejects a document carrying it.
+// This is the field-side complement of TestConfigAddDangerousPattern_Method, which covers
+// the method form, encode paths, Clone survival, and the default-config control.
 func TestSecurity_CustomDangerousPattern(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "mybomb", Name: "bomb"}}
@@ -1258,13 +1247,12 @@ func TestSecurity_NonASCIIPath(t *testing.T) {
 	}
 }
 
-// TestP001WindowPrefilterEquivalence guards the scanWindowForPatterns
-// single-pass scanner's existence mode: scanWindowPatterns(w, nil) must
-// report true exactly when at least one built-in dangerous pattern occurs
-// case-insensitively in the window (context-free — the word-boundary check
-// stays with the ordered loop). If this equivalence breaks in EITHER
-// direction, scanning either misses dangerous content (false negative) or
-// the pass gains nothing (always-true degeneration).
+// TestP001WindowPrefilterEquivalence guards the scanWindowForPatterns single-pass scanner's
+// existence mode: scanWindowPatterns(w, nil) must report true exactly when at least one built-in
+// dangerous pattern occurs case-insensitively in the window (context-free — the word-boundary
+// check stays with the ordered loop). If this equivalence breaks in EITHER direction, scanning
+// either misses dangerous content (false negative) or the pass gains
+// nothing (always-true degeneration).
 func TestP001WindowPrefilterEquivalence(t *testing.T) {
 	corpus := []string{
 		// Clean windows: candidate first letters present, no full pattern.
@@ -1302,8 +1290,8 @@ func TestP001WindowPrefilterEquivalence(t *testing.T) {
 	}
 
 	for _, w := range corpus {
-		// Reference: the pre-optimization semantics — any pattern found by
-		// fastIndexIgnoreCase anywhere in the window.
+		// Reference: the pre-optimization semantics — any pattern found by fastIndexIgnoreCase
+		// anywhere in the window.
 		reference := false
 		for _, dp := range dangerousPatterns {
 			if fastIndexIgnoreCase(w, dp.pattern) != -1 {
@@ -1317,11 +1305,10 @@ func TestP001WindowPrefilterEquivalence(t *testing.T) {
 	}
 }
 
-// TestP003FirstOccurrenceRecording guards the recording mode of
-// scanWindowPatterns: the position filed for every built-in pattern must equal
-// what a per-pattern fastIndexIgnoreCase scan reports (its FIRST occurrence).
-// scanWindowForPatterns builds its ordered reporting loop on these positions,
-// so a drift here would change which occurrence the word-context check sees.
+// TestP003FirstOccurrenceRecording guards the recording mode of scanWindowPatterns: the position
+// filed for every built-in pattern must equal what a per-pattern fastIndexIgnoreCase scan reports
+// (its FIRST occurrence). scanWindowForPatterns builds its ordered reporting loop
+// on these positions, so a drift here would change which occurrence the word-context check sees.
 func TestP003FirstOccurrenceRecording(t *testing.T) {
 	corpus := []string{
 		// Clean window: nothing recorded.
@@ -1332,8 +1319,8 @@ func TestP003FirstOccurrenceRecording(t *testing.T) {
 		`{"x":"setTimeout(f,10)"}`,
 		// Same pattern twice: only the FIRST position may be recorded.
 		`{"a":"onerror later","b":"earlier onerror"}`,
-		// Position order vs pattern order: "atob(" occurs EARLIER in the
-		// window than "__proto__", but both must be recorded independently.
+		// Position order vs pattern order: "atob(" occurs EARLIER in the window than "__proto__",
+		// but both must be recorded independently.
 		`{"a":"atob(x)","b":"__proto__"}`,
 		// First occurrence in benign word context, second standalone.
 		`{"x":"myonerrorx and onerror"}`,
@@ -1361,18 +1348,15 @@ func TestP003FirstOccurrenceRecording(t *testing.T) {
 	}
 }
 
-// TestP003ScanWindowErrorEquivalence pins scanWindowForPatterns to the
-// pre-P-003 shape (existence prefilter, then one fastIndexIgnoreCase rescan
-// per pattern): both must select the SAME error — same pattern (list order,
-// not position order) and same message — or both return nil. GEN-001 P0-3
-// closed the historical quirk that only a pattern's FIRST occurrence got the
-// word-context check (a benign first occurrence shielded a dangerous second
-// one); both shapes now context-check every occurrence.
-// TestGEN001_FirstOccurrenceShieldingClosed is a pipeline-level regression
-// test for the GEN-001 P0-3 fix: a benign word-internal first occurrence of
-// a dangerous pattern must not shield a later standalone occurrence. The
-// pre-fix scanner context-checked only the FIRST occurrence per pattern, so
-// this payload passed validation.
+// TestP003ScanWindowErrorEquivalence pins scanWindowForPatterns to the pre-P-003 shape (existence
+// prefilter, then one fastIndexIgnoreCase rescan per pattern): both must select the SAME error —
+// same pattern (list order, not position order) and same message — or both return nil. GEN-001
+// P0-3 closed the historical quirk that only a pattern's FIRST occurrence got the word-context
+// check (a benign first occurrence shielded a dangerous second one); both shapes now
+// context-check every occurrence. TestGEN001_FirstOccurrenceShieldingClosed is a pipeline-level
+// regression test for the GEN-001 P0-3 fix: a benign word-internal first occurrence
+// of a dangerous pattern must not shield a later standalone occurrence. The pre-fix scanner
+// context-checked only the FIRST occurrence per pattern, so this payload passed validation.
 func TestGEN001_FirstOccurrenceShieldingClosed(t *testing.T) {
 	shielded := []string{
 		`{"x":"myonerrorx then onerror"}`,
@@ -1409,8 +1393,8 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 		100000,        // maxObjectKeys
 		100000,        // maxArrayElements
 	)
-	// scanCustomPatterns reads the global registry live; keep it empty so the
-	// comparison isolates the built-in path.
+	// scanCustomPatterns reads the global registry live; keep it empty so the comparison isolates
+	// the built-in path.
 	clearDangerousPatterns()
 	defer clearDangerousPatterns()
 
@@ -1447,8 +1431,8 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 		// GEN-001 P0-3 regression: the benign FIRST occurrence must NOT shield
 		// the SECOND standalone one — both paths must now error.
 		`{"x":"myonerrorx then onerror"}`,
-		// Position vs list order: "atob(" appears before "__proto__", but
-		// __proto__ (list index 0) wins the error on both paths.
+		// Position vs list order: "atob(" appears before "__proto__", but __proto__ (list index
+		// 0) wins the error on both paths.
 		`{"a":"atob(x)","b":"__proto__"}`,
 		// Case variations.
 		`{"x":"OnErRoR=y"}`,
@@ -1529,14 +1513,13 @@ func TestP003SensitivePatternScan(t *testing.T) {
 	}
 }
 
-// TestP003StructureLimits pins validateStructureLimits to the pre-P-003
-// two-pass shape: nesting scan to completion, then the container scan only
-// when nesting passed. The merged single pass must select the SAME error for
-// every (validator, document) pair — including the precedence rule that a
-// nesting violation beats a container violation even when the container one
-// occurs EARLIER in the text, the first-textual-violation order within each
-// class, the end-of-scan unbalanced check, and the large-input-only bracket
-// anomaly checks (consecutive opens / total brackets, ≥64KB).
+// TestP003StructureLimits pins validateStructureLimits to the pre-P-003 two-pass shape: nesting
+// scan to completion, then the container scan only when nesting passed. The merged single pass
+// must select the SAME error for every (validator, document) pair — including the precedence rule
+// that a nesting violation beats a container violation even when the container one occurs EARLIER
+// in the text, the first-textual-violation order within each class, the end-of-scan unbalanced
+// check, and the large-input-only bracket anomaly checks (consecutive opens / total brackets,
+// ≥64KB).
 func TestP003StructureLimits(t *testing.T) {
 	validators := []struct {
 		name                string
@@ -1632,12 +1615,11 @@ func clearDangerousPatterns() {
 	globalPatternRegistry.clear()
 }
 
-// validateNestingDepth and validateContainerCounts below are the pre-P-003
-// two-pass structural scans, preserved verbatim (moved from security.go when
-// validateStructureLimits merged them into one pass) as the REFERENCE
-// implementation TestP003StructureLimits checks the merged walk against:
-// reference = validateNestingDepth to completion, then validateContainerCounts
-// only if nesting passed. They have no production callers. Their direct test
+// validateNestingDepth and validateContainerCounts below are the pre-P-003 two-pass structural
+// scans, preserved verbatim (moved from security.go when validateStructureLimits merged them
+// into one pass) as the REFERENCE implementation TestP003StructureLimits checks the merged walk
+// against: reference = validateNestingDepth to completion, then validateContainerCounts only
+// if nesting passed. They have no production callers. Their direct test
 // (TestValidateContainerCounts* table) also keeps exercising them unchanged.
 func (sv *securityValidator) validateNestingDepth(jsonStr string) error {
 	// SECURITY: Validate nesting depth for all inputs regardless of size.
@@ -1679,9 +1661,9 @@ func (sv *securityValidator) validateNestingDepth(jsonStr string) error {
 			case '}', ']':
 				depth--
 			}
-			// A backslash outside a string (unreachable as an escape marker) is
-			// simply ignored, matching the parser's tolerance for stray bytes —
-			// malformed JSON is rejected downstream by encoding/json anyway.
+			// A backslash outside a string (unreachable as an escape marker) is simply ignored,
+			// matching the parser's tolerance for stray bytes — malformed JSON is rejected
+			// downstream by encoding/json anyway.
 		}
 		if depth != 0 {
 			return newOperationError("validate_nesting_depth",
@@ -1768,14 +1750,14 @@ func (sv *securityValidator) validateNestingDepth(jsonStr string) error {
 	return nil
 }
 
-// validateContainerCounts is the pre-P-003 container scan (reference for
-// TestP003StructureLimits; see the comment above validateNestingDepth).
+// validateContainerCounts is the pre-P-003 container scan (reference for TestP003StructureLimits;
+// see the comment above validateNestingDepth).
 func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 	maxKeys := sv.maxObjectKeys
 	maxElements := sv.maxArrayElements
-	// Both unlimited — nothing to enforce. (Config validation clamps these to
-	// >=100, so this is a defensive guard for the unlimited sentinel.)
-	// Duplicate-key detection reuses this same walk, so it must also proceed.
+	// Both unlimited — nothing to enforce. (Config validation clamps these to >=100,
+	// so this is a defensive guard for the unlimited sentinel.) Duplicate-key detection reuses
+	// this same walk, so it must also proceed.
 	if maxKeys <= 0 && maxElements <= 0 && !sv.detectDuplicateKeys {
 		return nil
 	}
@@ -1800,13 +1782,16 @@ func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 				escaped = true
 			case '"':
 				inString = false
-				// Duplicate-key check (GEN-001): a string just closed in key
-				// position of an object frame. Containers cannot open inside
-				// a string, so the frame seen here is the one that was on top
-				// when the key opened. Keys are compared as raw bytes: two
-				// spellings that differ only by escape encoding (e.g. "a" vs
-				// "a") are treated as distinct — the underlying parse is
-				// still last-wins for such pairs.
+				// Duplicate-key check (GEN-001): a string just closed in key position
+				// of an object frame. Containers cannot open inside a string, so the frame seen
+				// here is the one that was on top when the key opened. Keys are compared as raw
+				// bytes: two spellings that differ only by escape encoding (same key written once
+				// plainly and once as a unicode-escape sequence) are treated as DISTINCT here —
+				// one deliberate divergence from the production scan, which normalizes unicode
+				// escapes before comparing and therefore rejects such pairs (see the EQUIVALENCE
+				// CONTRACT exemption in scanStructureLimits). Keep this corpus free
+				// of escape-encoded duplicate keys or add an explicit divergence table
+				// before adding any.
 				if detectDup && len(stack) > 0 {
 					top := &stack[len(stack)-1]
 					if !top.isArray && top.keyStart >= 0 {
@@ -1831,9 +1816,9 @@ func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 			inString = true
 			if detectDup && len(stack) > 0 {
 				top := &stack[len(stack)-1]
-				// In an object, a string opening while expecting a child is a
-				// KEY (a value string only follows ':', which clears
-				// expectingChild). Array strings are values — not tracked.
+				// In an object, a string opening while expecting a child is a KEY (a value string
+				// only follows ':', which clears expectingChild). Array strings are values —
+				// not tracked.
 				if !top.isArray && top.expectingChild {
 					top.keyStart = i + 1
 				}
@@ -1875,8 +1860,8 @@ func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 			// start; nothing to do. (A ':' outside an object is malformed JSON
 			// and is rejected by the parser downstream.)
 		default:
-			// Whitespace is structural; any other byte is the leading byte of a
-			// primitive value (digit, '-', 't'/'f'/'n', etc.).
+			// Whitespace is structural; any other byte is the leading byte of a primitive value
+			// (digit, '-', 't'/'f'/'n', etc.).
 			if !isSpace(c) {
 				noteValueStart(stack)
 			}
@@ -2407,17 +2392,17 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 // Pattern registry Len + restore contract (security.go)
 // -----------------------------------------------------------------------------
 
-// TestPatternRegistryLenAndRestore covers registry.size() and verifies the
-// save/clear/restore cycle used by registry tests leaves defaults intact.
+// TestPatternRegistryLenAndRestore covers registry.size() and verifies the save/clear/restore
+// cycle used by registry tests leaves defaults intact.
 func TestPatternRegistryLenAndRestore(t *testing.T) {
 	clearDangerousPatterns()
 	if got := globalPatternRegistry.size(); got != 0 {
 		t.Fatalf("after Clear: Len = %d, want 0", got)
 	}
 
-	// The registry starts empty by default (built-ins live in the packaged
-	// dangerousPatterns slice, not the runtime registry), so registering the
-	// defaults is the documented way to repopulate it.
+	// The registry starts empty by default (built-ins live in the packaged dangerousPatterns
+	// slice, not the runtime registry), so registering the defaults is the documented way
+	// to repopulate it.
 	for _, p := range getDefaultPatterns() {
 		RegisterDangerousPattern(p)
 	}
@@ -2430,10 +2415,10 @@ func TestPatternRegistryLenAndRestore(t *testing.T) {
 // CONFIG-SCOPED SECURITY REGISTRATION (FIX-001 gap fill)
 // ============================================================================
 
-// TestConfigAddDangerousPattern_Method pins the Config.AddDangerousPattern
-// method form: a processor-scoped pattern rejects documents carrying it on
-// read and encode paths, the same document passes under the default config,
-// and the pattern survives Config.Clone. Nil receivers are safe.
+// TestConfigAddDangerousPattern_Method pins the Config.AddDangerousPattern method form:
+// a processor-scoped pattern rejects documents carrying it on read and encode paths, the same
+// document passes under the default config, and the pattern survives Config.Clone. Nil
+// receivers are safe.
 //
 // Note (disclosed behavior): DangerousPattern.Level is currently metadata
 // only — toInternalPatterns drops it, so every detected pattern rejects
@@ -2465,10 +2450,10 @@ func TestConfigAddDangerousPattern_Method(t *testing.T) {
 	})
 
 	t.Run("marshalSkipsInputSideScan", func(t *testing.T) {
-		// Disclosed current behavior (not a permanent guarantee): the
-		// dangerous-pattern scanner guards untrusted JSON INPUT. Marshal
-		// receives an in-memory Go value — trusted by construction — so its
-		// encoder output is not pattern-scanned; only size/depth limits apply.
+		// Disclosed current behavior (not a permanent guarantee): the dangerous-pattern scanner
+		// guards untrusted JSON INPUT. Marshal receives an in-memory Go value — trusted
+		// by construction — so its encoder output is not pattern-scanned; only
+		// size/depth limits apply.
 		cfg := DefaultConfig()
 		cfg.AddDangerousPattern(DangerousPattern{Pattern: "secret_marker_value", Name: "encode-side probe"})
 		p, err := New(cfg)
@@ -2847,12 +2832,11 @@ func TestSaveFileMode(t *testing.T) {
 // Indicator-set case invariant (GEN-001 #5)
 // ============================================================================
 
-// TestIndicatorCaseInvariant enforces the security.go indicatorChars
-// invariant: every built-in pattern must contain at least one byte position
-// whose every attacker-selectable rendering (both letter casings, or the
-// fixed symbol byte) is an indicator byte. Otherwise the pattern can be
-// written with zero indicator bytes and the large-input scan-skip shortcut
-// would never scan it. Guards future pattern additions.
+// TestIndicatorCaseInvariant enforces the security.go indicatorChars invariant: every built-in
+// pattern must contain at least one byte position whose every attacker-selectable rendering (both
+// letter casings, or the fixed symbol byte) is an indicator byte. Otherwise the pattern can
+// be written with zero indicator bytes and the large-input scan-skip shortcut would never scan
+// it. Guards future pattern additions.
 func TestIndicatorCaseInvariant(t *testing.T) {
 	all := append(append([]dangerousPattern{}, dangerousPatterns...), criticalPatterns...)
 	if len(all) == 0 {
@@ -2919,8 +2903,8 @@ func TestOpenValidatedFileSymlinkResolution(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	// Reading through the link still works: the resolved physical path is
-	// opened, and it passed the same validation.
+	// Reading through the link still works: the resolved physical path is opened, and it passed
+	// the same validation.
 	data, err := p.LoadFromFile(link)
 	if err != nil {
 		t.Fatalf("LoadFromFile via symlink: %v", err)
@@ -3033,8 +3017,8 @@ func TestSanitizeErrorRedaction(t *testing.T) {
 	})
 
 	t.Run("unterminated quote fails closed", func(t *testing.T) {
-		// The message also contains the sensitive keyword "token", so the
-		// whole-message redaction fires first — either marker is acceptable.
+		// The message also contains the sensitive keyword "token", so the whole-message redaction
+		// fires first — either marker is acceptable.
 		msg := sanitizeError(errors.New("value 'secret-token-value-truncated-at-200"))
 		if strings.Contains(msg, "secret-token") {
 			t.Errorf("unterminated span must be masked, got %q", msg)
@@ -3052,9 +3036,9 @@ func TestSanitizeErrorRedaction(t *testing.T) {
 	})
 }
 
-// TestDuplicateKeyErrorMessageTruncated (GEN-001 must-fix): a long duplicate
-// key reaches the error text display-capped — detection and the sentinel are
-// unchanged; only the rendered message is bounded.
+// TestDuplicateKeyErrorMessageTruncated (GEN-001 must-fix): a long duplicate key reaches
+// the error text display-capped — detection and the sentinel are unchanged; only the rendered
+// message is bounded.
 func TestDuplicateKeyErrorMessageTruncated(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DetectDuplicateKeys = true
@@ -3118,8 +3102,8 @@ func TestValidateInputEssential(t *testing.T) {
 
 // --- Recursive processor: array index with delete ---
 
-// ============================================================================
-// Validation-cache behavior cluster (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// ============================================================================ Validation-cache
+// behavior cluster (folded from coverage_gaps_test.go in the FIX-001 consolidation)
 // ============================================================================
 func TestValidationCacheLRUEviction(t *testing.T) {
 	p, err := New()
@@ -3204,8 +3188,8 @@ func TestValidationCacheInputSizeCutoff(t *testing.T) {
 		t.Fatalf("valid input rejected: %v", err)
 	}
 
-	// The oversized input never reaches the cache: store() returns before the
-	// lazy map is created, so sv.cache is still nil here.
+	// The oversized input never reaches the cache: store() returns before the lazy map
+	// is created, so sv.cache is still nil here.
 	var n, pinned int
 	if c := sv.cache.Load(); c != nil {
 		c.mu.RLock()
@@ -3218,11 +3202,10 @@ func TestValidationCacheInputSizeCutoff(t *testing.T) {
 	}
 }
 
-// TestValidationCacheByteBudget (P-003): pinned bytes stay within
-// validationCacheBytesBudget (plus one in-flight insert), and cachedBytes
-// always equals the sum of live entry input lengths (no accounting drift).
-// Drives validationCache.store directly so 40 inserts of 1MB inputs skip the
-// O(size) validation scan.
+// TestValidationCacheByteBudget (P-003): pinned bytes stay within validationCacheBytesBudget
+// (plus one in-flight insert), and cachedBytes always equals the sum of live entry input lengths
+// (no accounting drift). Drives validationCache.store directly so 40 inserts of 1MB inputs skip
+// the O(size) validation scan.
 func TestValidationCacheByteBudget(t *testing.T) {
 	sv := newSecurityValidator(
 		100*1024*1024, // maxJSONSize
@@ -3262,11 +3245,10 @@ func TestValidationCacheByteBudget(t *testing.T) {
 	}
 }
 
-// TestP003InvalidateJSONCacheHashed (P-003 round 4): the hash-threaded
-// invalidation used by Set/Delete/SetMultiple must remove the mutated
-// document's cache entries exactly like the former re-hashing path — a
-// subsequent Get re-parses rather than serving the stale tree — and a
-// cache-disabled processor must be unaffected.
+// TestP003InvalidateJSONCacheHashed (P-003 round 4): the hash-threaded invalidation used
+// by Set/Delete/SetMultiple must remove the mutated document's cache entries exactly
+// like the former re-hashing path — a subsequent Get re-parses rather than serving the stale tree
+// — and a cache-disabled processor must be unaffected.
 func TestP003InvalidateJSONCacheHashed(t *testing.T) {
 	// >256KB so the document also exercises the P-003 validation cache path.
 	doc := `{"a":1,"pad":"` + strings.Repeat("x", 300*1024) + `"}`
@@ -3322,9 +3304,8 @@ func TestP003InvalidateJSONCacheHashed(t *testing.T) {
 				t.Errorf("Get(a) on original doc after %s = %v, want 1 (re-parsed original content)", m.name, v)
 			}
 
-			// The mutation's RETURNED string carries the new value (and its
-			// own distinct cache identity must not collide with the original's
-			// invalidated entries).
+			// The mutation's RETURNED string carries the new value (and its own distinct cache
+			// identity must not collide with the original's invalidated entries).
 			if m.name != "Delete" {
 				want := float64(2)
 				if m.name == "SetMultiple" {
@@ -3391,15 +3372,15 @@ func TestValidationCacheReplacementAccounting(t *testing.T) {
 	}
 }
 
+// ============================================================================ Result-cache
+// invalidation + truncateString (folded from coverage_gaps_test.go in the FIX-001 consolidation)
 // ============================================================================
-// Result-cache invalidation + truncateString (folded from coverage_gaps_test.go in the FIX-001 consolidation)
-// ============================================================================
-// -----------------------------------------------------------------------------
-// Processor cache invalidation + truncateString (processor_cache.go / processor_stats.go)
+// ----------------------------------------------------------------------------- Processor cache
+// invalidation + truncateString (processor_cache.go / processor_stats.go)
 // -----------------------------------------------------------------------------
 
-// TestInvalidateCachedResult covers the cache-invalidation helper and the
-// disabled-cache no-op guard.
+// TestInvalidateCachedResult covers the cache-invalidation helper
+// and the disabled-cache no-op guard.
 func TestInvalidateCachedResult(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.EnableCache = true

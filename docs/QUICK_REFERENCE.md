@@ -164,10 +164,10 @@ json.ForeachWithPath(data, "users", func(key any, user *json.IterableValue) {
 ### Iterate and Modify
 
 ```go
-// Note: ForeachReturn returns a re-encoded string that reflects mutations made
-// via the callback's *IterableValue (e.g. modifying a map/slice obtained from
-// item.GetData()). For explicit path-based edits, json.Set() is also available.
-// Collect paths that need modification during iteration
+// Note: ForeachReturn returns a re-encoded string that reflects mutations made via the callback's
+// *IterableValue (e.g. modifying a map/slice obtained from item.GetData()). For explicit
+// path-based edits, json.Set() is also available. Collect paths that need
+// modification during iteration
 var pathsToUpdate []string
 json.ForeachWithPath(data, "users", func(key any, item *json.IterableValue) {
     if item.GetString("status") == "inactive" {
@@ -219,7 +219,7 @@ err = processor.ForeachFile("data.json", func(key any, item *json.IterableValue)
 err := json.ForeachWithPathAndIterator(data, "users", func(key any, item *json.IterableValue, currentPath string) json.IteratorControl {
     name := item.GetString("name")
     fmt.Printf("User at %s: %s\n", currentPath, name)
-    return json.IteratorContinue // continue (same as IteratorNormal)
+    return json.IteratorContinue // continue (a distinct constant, dispatched like IteratorNormal)
     // return json.IteratorBreak   // stop iteration early
 })
 
@@ -597,7 +597,21 @@ users, err := json.StreamLinesInto[User](reader, func(lineNum int, user User) er
     return nil
 })
 
-// Write JSONL output
+// Files larger than JSONLMaxMemory: line-aligned segments, budget per segment
+err = json.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.IterableValue) error {
+    return nil
+})
+
+// Same, with parallel per-line decoding (callback must be concurrency-safe)
+err = json.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum int, item *json.IterableValue) error {
+    return nil
+})
+
+// Untrusted streams: opt in to per-line pattern + UTF-8 scanning (default off)
+cfg := json.DefaultConfig()
+cfg.JSONLLineSecurityScan = true
+
+// Write JSONL output (wrap *os.File targets in bufio.Writer to batch syscalls)
 writer := json.NewJSONLWriter(outputWriter)
 err = writer.Write(map[string]any{"event": "login", "user": "alice"})
 if err != nil {

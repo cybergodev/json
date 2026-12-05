@@ -3,7 +3,6 @@ package internal
 import (
 	"math"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -114,8 +113,8 @@ func TestPathSegment_Constructors(t *testing.T) {
 				t.Errorf("TypeString() = %q, want %q", got, tt.wantTypeStr)
 			}
 
-			// The Get* accessors must mirror (value, Has*) exactly — this
-			// preserves the former TestPathSegment_GetMethods coverage.
+			// The Get* accessors must mirror (value, Has*) exactly — this preserves
+			// the former TestPathSegment_GetMethods coverage.
 			if start, ok := tt.seg.GetStart(); ok != tt.seg.HasStart() || (ok && start != tt.seg.Index) {
 				t.Errorf("GetStart() = (%d, %v) disagrees with Index/HasStart", start, ok)
 			}
@@ -208,11 +207,10 @@ func TestUnescapeJSONPointer(t *testing.T) {
 // ============================================================================
 
 // TestParseAndCompilePath merges the former TestParsePath (array_utils_test.go)
-// and TestCompilePath (path_test.go) into one agreement table: for each path,
-// ParsePath must yield the expected segment count AND CompilePath must report
-// the same Len() with the original path preserved. (The former TestCompilePath
-// expectError column was dead — every row was all-false; error paths are
-// covered by TestCompilePath_InvalidPath in path_test.go.)
+// and TestCompilePath (path_test.go) into one agreement table: for each path, ParsePath must
+// yield the expected segment count AND CompilePath must report the same Len() with the original
+// path preserved. (The former TestCompilePath expectError column was dead — every row
+// was all-false; error paths are covered by TestCompilePath_InvalidPath in path_test.go.)
 func TestParseAndCompilePath(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -253,10 +251,9 @@ func TestParseAndCompilePath(t *testing.T) {
 	}
 }
 
-// TestParsePathBareNumericAndWildcard verifies that a single-segment numeric
-// path ("0", "-1") parses to ArrayIndexSegment and a bare "*" parses to
-// WildcardSegment — the core of the bare-index feature where "0" == "[0]"
-// and "*" == "[*]".
+// TestParsePathBareNumericAndWildcard verifies that a single-segment numeric path ("0", "-1")
+// parses to ArrayIndexSegment and a bare "*" parses to WildcardSegment — the core
+// of the bare-index feature where "0" == "[0]" and "*" == "[*]".
 func TestParsePathBareNumericAndWildcard(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -309,36 +306,11 @@ func TestParsePathBareNumericAndWildcard(t *testing.T) {
 	}
 }
 
-func TestIsValidCacheKey(t *testing.T) {
-	tests := []struct {
-		name string
-		key  string
-		want bool
-	}{
-		{"valid", "user.name", true},
-		{"empty", "", false},
-		{"too long", strings.Repeat("a", MaxCacheKeyLength+1), false},
-		{"at limit", strings.Repeat("a", MaxCacheKeyLength), true},
-		{"control char", "key\x00name", false},
-		{"tab", "key\tname", false},
-		{"unicode", "user.名前", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := IsValidCacheKey(tt.key); got != tt.want {
-				t.Errorf("IsValidCacheKey() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-// --- Slice boundary semantics ---
-// Pins the negative-index wrapping and clamp arms of the slicing helpers on
-// both the unit-step fast path and the general stride path (Python-style
-// semantics). Root-package tests exercise the same helpers through the public
-// API; these unit rows pin the helper-local arms — including the nil-indices
-// contract and the oversized-step clamp that bounds index overflow.
+// --- Slice boundary semantics --- Pins the negative-index wrapping and clamp arms of the slicing
+// helpers on both the unit-step fast path and the general stride path (Python-style semantics).
+// Root-package tests exercise the same helpers through the public API; these unit rows pin
+// the helper-local arms — including the nil-indices contract and the oversized-step clamp
+// that bounds index overflow.
 
 // intPtr is a local helper for slice-bound rows.
 func intPtr(v int) *int { return &v }
