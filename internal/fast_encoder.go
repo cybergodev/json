@@ -127,7 +127,7 @@ var needsEscapeOrHTMLTable = func() [256]bool {
 	return t
 }()
 
-// Note: hexChars and StringToBytes are defined in encoding.go; the byte buffer pools live
+// Note: HexDigits and StringToBytes are defined in encoding.go; the byte buffer pools live
 // in encoding.go (encoderBufferPool) and below (FastBufferPool).
 
 // ============================================================================
@@ -526,6 +526,10 @@ func (e *FastEncoder) EncodeValue(v any) error {
 		// Raw JSON is appended verbatim — fused string escaping cannot cover it. In HTML mode,
 		// flag the session so the caller runs the whole-output post-pass for parity (rare path;
 		// see HTMLFixupNeeded).
+		// DIVERGENCE vs encoding/json: stdlib compacts marshaler output (whitespace inside a
+		// RawMessage is stripped), this verbatim append preserves it — `{"raw":{"a": 1}}` here
+		// vs stdlib `{"raw":{"a":1}}`. Byte-compat claims elsewhere hold for whitespace-free
+		// RawMessages only; the bytes are kept verbatim for v1 output stability.
 		if e.htmlEscape && NeedsHTMLEscapeBytes(val) {
 			e.rawHTMLEscapeFixup = true
 		}
@@ -685,7 +689,11 @@ func (e *FastEncoder) escapeString(s string) {
 			// SECURITY: Check for invalid UTF-8 sequences (high bytes)
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
-				// Invalid UTF-8 sequence - batch append safe portion then replace
+				// Invalid UTF-8 sequence - batch append safe portion then replace with the
+				// literal escape text � (same on every library route). TOOLCHAIN NOTE:
+				// json/v2-backed stdlib instead emits raw U+FFFD bytes, so a struct root
+				// routed through the stdlib fallback diverges byte-wise; kept for v1 output
+				// stability (see encoding.go escapeRune).
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
 				}
@@ -771,8 +779,8 @@ func (e *FastEncoder) escapeString(s string) {
 
 // appendHex appends a two-digit hex representation
 func appendHex(buf []byte, c byte) []byte {
-	buf = append(buf, hexChars[c>>4])
-	buf = append(buf, hexChars[c&0x0f])
+	buf = append(buf, HexDigits[c>>4])
+	buf = append(buf, HexDigits[c&0x0f])
 	return buf
 }
 
@@ -965,12 +973,6 @@ var commonFloatValues = []float64{
 // PERFORMANCE: Avoids strconv.AppendFloat for frequently used floats
 var commonFloats map[uint64][]byte
 
-// float64ToBits converts float64 to its IEEE 754 binary representation
-// PERFORMANCE: Uses math.Float64bits for zero-allocation conversion
-func float64ToBits(f float64) uint64 {
-	return math.Float64bits(f)
-}
-
 // isIntegerFloat checks if a float64 is an integer value
 // PERFORMANCE: Fast check for integer-like floats that can use integer encoding
 func isIntegerFloat(f float64) bool {
@@ -1017,7 +1019,7 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 	}
 
 	// PERFORMANCE: Fast path for common float values
-	bits64 := float64ToBits(n)
+	bits64 := math.Float64bits(n)
 	if cached, ok := commonFloats[bits64]; ok {
 		e.buf = append(e.buf, cached...)
 		return nil
@@ -1113,9 +1115,16 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 	}
 	defer e.leaveContainer()
 
-	// PERFORMANCE: Pre-grow buffer to reduce reallocations
 	// Estimate: each entry needs ~32 bytes on average (key + value + quotes + colon + comma)
-	needed := len(m) * 32
+	return encodeSortedMap(e, m, 32, e.EncodeValue)
+}
+
+// encodeSortedMap is the shared skeleton of the EncodeMap* family: buffer pre-grow, '{',
+// sorted key iteration (output stays deterministic and encoding/json-compatible), an
+// EncodeString'd key, ':' and the caller's per-value encoder, then '}'.
+func encodeSortedMap[V any](e *FastEncoder, m map[string]V, bytesPerEntry int, encodeVal func(V) error) error {
+	// PERFORMANCE: Pre-grow buffer to reduce reallocations
+	needed := len(m) * bytesPerEntry
 	if cap(e.buf)-len(e.buf) < needed {
 		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
 	}
@@ -1123,7 +1132,6 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 	e.buf = append(e.buf, '{')
 	first := true
 
-	// Sorted iteration keeps output deterministic and encoding/json-compatible.
 	for k, v := range SortedEntries(m) {
 		if !first {
 			e.buf = append(e.buf, ',')
@@ -1133,7 +1141,7 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 		e.EncodeString(k)
 		e.buf = append(e.buf, ':')
 
-		if err := e.EncodeValue(v); err != nil {
+		if err := encodeVal(v); err != nil {
 			return err
 		}
 	}
@@ -1144,54 +1152,18 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 
 // EncodeMapStringString encodes a map[string]string
 func (e *FastEncoder) EncodeMapStringString(m map[string]string) error {
-	// PERFORMANCE: Pre-grow buffer to reduce reallocations
-	needed := len(m) * 32
-	if cap(e.buf)-len(e.buf) < needed {
-		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-	}
-
-	e.buf = append(e.buf, '{')
-	first := true
-
-	for k, v := range SortedEntries(m) {
-		if !first {
-			e.buf = append(e.buf, ',')
-		}
-		first = false
-
-		e.EncodeString(k)
-		e.buf = append(e.buf, ':')
+	return encodeSortedMap(e, m, 32, func(v string) error {
 		e.EncodeString(v)
-	}
-
-	e.buf = append(e.buf, '}')
-	return nil
+		return nil
+	})
 }
 
 // EncodeMapStringInt encodes a map[string]int
 func (e *FastEncoder) EncodeMapStringInt(m map[string]int) error {
-	// PERFORMANCE: Pre-grow buffer to reduce reallocations
-	needed := len(m) * 24
-	if cap(e.buf)-len(e.buf) < needed {
-		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-	}
-
-	e.buf = append(e.buf, '{')
-	first := true
-
-	for k, v := range SortedEntries(m) {
-		if !first {
-			e.buf = append(e.buf, ',')
-		}
-		first = false
-
-		e.EncodeString(k)
-		e.buf = append(e.buf, ':')
+	return encodeSortedMap(e, m, 24, func(v int) error {
 		e.EncodeInt(int64(v))
-	}
-
-	e.buf = append(e.buf, '}')
-	return nil
+		return nil
+	})
 }
 
 // EncodeArray encodes a []any
@@ -1379,58 +1351,19 @@ func (e *FastEncoder) EncodeBase64(b []byte) {
 
 // EncodeMapStringInt64 encodes a map[string]int64
 func (e *FastEncoder) EncodeMapStringInt64(m map[string]int64) error {
-	// PERFORMANCE: Pre-grow buffer to reduce reallocations
-	needed := len(m) * 24
-	if cap(e.buf)-len(e.buf) < needed {
-		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-	}
-
-	e.buf = append(e.buf, '{')
-	first := true
-
-	for k, v := range SortedEntries(m) {
-		if !first {
-			e.buf = append(e.buf, ',')
-		}
-		first = false
-
-		e.EncodeString(k)
-		e.buf = append(e.buf, ':')
+	return encodeSortedMap(e, m, 24, func(v int64) error {
 		e.EncodeInt(v)
-	}
-
-	e.buf = append(e.buf, '}')
-	return nil
+		return nil
+	})
 }
 
 // EncodeMapStringFloat64 encodes a map[string]float64
 func (e *FastEncoder) EncodeMapStringFloat64(m map[string]float64) error {
-	// PERFORMANCE: Pre-grow buffer to reduce reallocations
-	needed := len(m) * 28
-	if cap(e.buf)-len(e.buf) < needed {
-		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-	}
-
-	e.buf = append(e.buf, '{')
-	first := true
-
-	for k, v := range SortedEntries(m) {
-		if !first {
-			e.buf = append(e.buf, ',')
-		}
-		first = false
-
-		e.EncodeString(k)
-		e.buf = append(e.buf, ':')
-		// EncodeFloat rejects non-finite values itself — a pre-scan of the map
-		// would duplicate that check on every clean encode.
-		if err := e.EncodeFloat(v, 64); err != nil {
-			return err
-		}
-	}
-
-	e.buf = append(e.buf, '}')
-	return nil
+	// EncodeFloat rejects non-finite values itself — a pre-scan of the map
+	// would duplicate that check on every clean encode.
+	return encodeSortedMap(e, m, 28, func(v float64) error {
+		return e.EncodeFloat(v, 64)
+	})
 }
 
 // EncodeInt64Slice encodes a []int64

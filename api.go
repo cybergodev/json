@@ -840,9 +840,12 @@ func DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 }
 
 // Marshal returns the JSON encoding of v. Signature-compatible with encoding/json.Marshal
-// and byte-compatible for typical values, with one deliberate difference: the encoded output
+// and byte-compatible for typical values, with two deliberate differences: the encoded output
 // is capped at Config.MaxJSONSize (default 100MB) and returns ErrSizeLimit instead of succeeding
-// — stdlib has no such cap.
+// — stdlib has no such cap — and on the default fast encode route a json.RawMessage is emitted
+// verbatim (whitespace inside it is preserved, where stdlib compacts marshaler output to
+// `{"a":1}` form; marshaler-routed re-encoding — a RawMessage inside a struct root or under
+// Pretty — compacts like encoding/json).
 //
 // For configuration options (indentation, number handling, etc.), pass an optional Config.
 // This mirrors Processor.Marshal, making the package-level and processor-level APIs true mirrors
@@ -886,7 +889,8 @@ func Unmarshal(data []byte, value any, cfg ...Config) error {
 }
 
 // MarshalIndent is like Marshal but applies indentation to format the output; the no-config call
-// is drop-in compatible with encoding/json, with the same ErrSizeLimit cap as Marshal.
+// is drop-in compatible with encoding/json, with the same ErrSizeLimit cap as Marshal (the
+// json.RawMessage whitespace note from Marshal applies to the fast route).
 // The optional trailing Config mirrors Processor.MarshalIndent, and the prefix and indent
 // arguments override the corresponding Config fields.
 //
@@ -1442,6 +1446,8 @@ func PreParse(jsonStr string, cfg ...Config) (*ParsedJSON, error) {
 //
 // CONTRACT: the parsed tree is shared with the processor's parse cache and must not be mutated
 // (see ParsedJSON.Data). The optional cfg is validation-only (see the Processor method's note).
+// HOOKS: registered Before/After hooks do NOT run on this entry point — the parsed-document
+// shortcuts navigate an existing tree without the operation funnel Get uses.
 func GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) {
 	return withProcessor(func(p *Processor) (any, error) {
 		return p.GetFromParsed(parsed, path, cfg...)
@@ -1450,6 +1456,7 @@ func GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (any, error) 
 
 // SetFromParsed sets a value in a pre-parsed document at the specified path, returning
 // the updated ParsedJSON. This is the package-level mirror of Processor.SetFromParsed.
+// HOOKS: registered Before/After hooks do NOT run on this entry point (see GetFromParsed).
 //
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
@@ -1468,6 +1475,9 @@ func SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (*
 // the compiled-path cache is process-global, so both layers share entries.
 // Call Release() on the result when done.
 //
+// SCOPE: compiled navigation is simple-shape only — GetCompiled does not replicate
+// Get's distributed reads (see GetCompiled).
+//
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
 //   - ErrInvalidPath: path syntax is invalid
@@ -1481,6 +1491,14 @@ func CompilePath(path string) (*CompiledPath, error) {
 // This is the package-level mirror of Processor.GetCompiled.
 // Validation follows the processor's own configuration — the method takes no
 // per-call Config, so construct json.New(cfg) for Config-controlled validation.
+//
+// SCOPE: compiled navigation does not replicate Get's distributed reads, and the
+// two distributed shapes diverge DIFFERENTLY: a property path over an array of
+// objects fails LOUDLY (ErrTypeMismatch, "cannot access property on non-object"),
+// while an index over nested arrays-of-objects (e.g. "m[0]" on
+// {"m":[[{"id":1}],[{"id":2}]]}) SILENTLY returns the first inner array's element
+// where Get returns the distributed result — a quiet wrong answer. Verify the
+// target shape before migrating a hot Get to CompilePath/GetCompiled.
 //
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed

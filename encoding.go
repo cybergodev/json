@@ -1764,6 +1764,9 @@ func encodingFastPathEligible(cfg *Config) bool {
 // NOT hit a dedicated fast-encoder case — Number takes the registered
 // raw-literal path in EncodeValue's default branch (SP-001 registration),
 // json.Number its own verbatim case; neither applies the depth cap.
+//
+// MAINTENANCE: keep this leaf TYPE set in lockstep with encodeValue's leaf KIND switch
+// (above in this file) — see the note there.
 func isJSONNativeValue(value any) bool {
 	switch value.(type) {
 	case nil, bool, float64, string, json.Number, Number,
@@ -2220,6 +2223,9 @@ func (e *customEncoder) encodeValue(value any) error {
 	// so the marshaler checks above always handle it first.)
 
 	switch v.Kind() {
+	// MAINTENANCE: the leaf KIND set here must stay a superset of the leaf TYPE set in
+	// isJSONNativeValue (below in this file) — a type the fast path claims native but this
+	// switch cannot encode would route to an unhandled kind. Add new leaf types to both.
 	case reflect.Bool:
 		if v.Bool() {
 			e.buffer.WriteString("true")
@@ -2385,8 +2391,12 @@ func (e *customEncoder) encodeString(s string) error {
 				} else {
 					r, size := utf8.DecodeRuneInString(s[i:])
 					if r == utf8.RuneError && size == 1 {
-						// Invalid UTF-8 emits the same 6-character escape text as the escaping
-						// branch and stdlib. The decoded VALUE is identical either way.
+						// Invalid UTF-8 emits the literal escape text � on every route of
+						// this library. TOOLCHAIN NOTE: on json/v2-backed toolchains stdlib
+						// instead emits the raw UTF-8 encoding of U+FFFD, so a struct root
+						// marshaled through the stdlib fallback diverges byte-wise from
+						// library-native routes (decoded VALUE is identical either way).
+						// The escape text is kept for v1 output stability.
 						e.buffer.WriteString("\\ufffd")
 						i += size - 1
 						continue
@@ -2423,7 +2433,9 @@ func (e *customEncoder) encodeString(s string) error {
 				// Invalid UTF-8 byte. Note: ValidateUTF8 intentionally does
 				// not reject here (documented behavior — see the ValidateUTF8
 				// coverage test); emit stdlib's 6-character escape text
-				// instead of the raw U+FFFD encoding.
+				// instead of the raw U+FFFD encoding. TOOLCHAIN NOTE: this
+				// parity holds on json/v1 toolchains — json/v2-backed stdlib
+				// emits the raw bytes (see the sibling note above).
 				e.buffer.WriteString("\\ufffd")
 				continue
 			}
@@ -2437,9 +2449,6 @@ func (e *customEncoder) encodeString(s string) error {
 	e.buffer.WriteByte('"')
 	return nil
 }
-
-// hexDigits is used for fast Unicode escape encoding without fmt.Fprintf
-var hexDigits = [16]byte{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
 
 // writeUnicodeEscape writes \uXXXX directly to buffer, avoiding fmt.Fprintf overhead.
 // PERFORMANCE: ~10-50x faster than fmt.Fprintf for Unicode escapes.
@@ -2456,10 +2465,10 @@ func (e *customEncoder) writeUnicodeEscape(r rune) {
 	var buf [6]byte
 	buf[0] = '\\'
 	buf[1] = 'u'
-	buf[2] = hexDigits[(r>>12)&0xF]
-	buf[3] = hexDigits[(r>>8)&0xF]
-	buf[4] = hexDigits[(r>>4)&0xF]
-	buf[5] = hexDigits[r&0xF]
+	buf[2] = internal.HexDigits[(r>>12)&0xF]
+	buf[3] = internal.HexDigits[(r>>8)&0xF]
+	buf[4] = internal.HexDigits[(r>>4)&0xF]
+	buf[5] = internal.HexDigits[r&0xF]
 	e.buffer.Write(buf[:])
 }
 
@@ -2549,7 +2558,9 @@ func (e *customEncoder) enterEncodeDepth() error {
 func (e *customEncoder) encodeArray(v reflect.Value) error {
 	// encoding/json emits null for a nil slice (distinct from [] for an empty
 	// non-nil slice). Match that so callers can distinguish "absent" from "empty".
-	if v.IsNil() {
+	// IsNil is only legal for slice-carrying kinds; both Slice and fixed-size
+	// Array route here, and calling IsNil on an Array kind panics.
+	if v.Kind() == reflect.Slice && v.IsNil() {
 		e.buffer.WriteString("null")
 		return nil
 	}

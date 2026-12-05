@@ -1,7 +1,6 @@
 package json
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 
@@ -103,8 +102,17 @@ func (iv *IterableValue) Break() error {
 
 // Get returns a value by path (supports dot notation and array indices)
 func (iv *IterableValue) Get(path string) any {
+	val, _ := iv.lookup(path)
+	return val
+}
+
+// lookup resolves path to (value, found). found distinguishes "path exists with JSON null"
+// from "path does not exist" — Get collapses both to nil, so consumers that need the
+// distinction (resolveValue/Exists/IsNull) must use lookup. Resolution order and semantics
+// are identical to Get's historical behavior; only the found signal is new.
+func (iv *IterableValue) lookup(path string) (any, bool) {
 	if path == "" || path == "." {
-		return iv.data
+		return iv.data, true
 	}
 
 	// Use enhanced path navigation for complex paths
@@ -116,13 +124,15 @@ func (iv *IterableValue) Get(path string) any {
 		// here (the Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		result, err := cp.Get(iv.data)
 		if err != nil {
-			return nil
+			return nil, false
 		}
-		return result
+		// Found — including a JSON null leaf: cp.Get returns (nil, nil) for an existing null,
+		// and reporting found=false here would make Exists lie about dotted null leaves.
+		return result, true
 	}
 
 	// Fast path for simple paths - avoid strings.Split allocation
@@ -140,7 +150,7 @@ func (iv *IterableValue) Get(path string) any {
 				if arr, ok := current.([]any); ok {
 					idx, isIdx := internal.ParseArrayIndex(part)
 					if !isIdx || idx < 0 || idx >= len(arr) {
-						return nil
+						return nil, false
 					}
 					current = arr[idx]
 					start = i + 1
@@ -148,17 +158,19 @@ func (iv *IterableValue) Get(path string) any {
 				}
 				obj, ok := current.(map[string]any)
 				if !ok {
-					return nil
+					return nil, false
 				}
-				current, ok = obj[part]
-				if !ok {
-					return nil
+				val, exists := obj[part]
+				if !exists {
+					return nil, false
 				}
+				current = val
 			}
 			start = i + 1
 		}
 	}
-	return current
+	// A found null leaf arrives here as (nil, true) — the distinction resolveValue needs.
+	return current, true
 }
 
 // getSimpleValue retrieves a raw value from the underlying data by simple key lookup.
@@ -173,12 +185,13 @@ func (iv *IterableValue) getSimpleValue(key string) (any, bool) {
 }
 
 // resolveValue retrieves a value by key or path, handling both simple and complex paths.
-// For complex paths, delegates to iv.Get(). For simple paths, does a direct map lookup.
+// For complex paths, delegates to iv.lookup() — NOT Get, whose nil return cannot
+// distinguish "missing" from "existing JSON null" (a dotted null leaf must report
+// found=true). For simple paths, does a direct map lookup.
 func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	switch getPathType(key) {
 	case pathTypeComplex:
-		val := iv.Get(key)
-		return val, val != nil
+		return iv.lookup(key)
 	case pathTypeSimple:
 		return iv.getSimpleValue(key)
 	}
@@ -258,10 +271,11 @@ func (iv *IterableValue) GetWithDefault(key string, defaultValue any) any {
 }
 
 // GetStringWithDefault returns a string value by key or path with a default fallback.
+// Conversion is lenient, matching GetString: non-string values (numbers, bools) convert
+// to their string form; the default only applies to missing/null/unconvertible values.
 func (iv *IterableValue) GetStringWithDefault(key string, defaultValue string) string {
 	return getTypedValueWithDefault(iv, key, func(v any) (string, bool) {
-		str, ok := v.(string)
-		return str, ok
+		return convertToString(v), true
 	}, defaultValue)
 }
 
@@ -328,14 +342,16 @@ func (iv *IterableValue) IsEmpty(key string) bool {
 	return isEmptyOrZero(val)
 }
 
-// ForeachNested iterates over nested JSON structures with a path
+// ForeachNested iterates over nested JSON structures with a path. Resolution uses the
+// same full path grammar as Get (dot keys, numeric dot parts, bracket indices) via
+// lookup; an unresolvable path is a silent zero-invocation return (void semantics).
 func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *IterableValue)) {
 	var data = iv.data
 
 	if path != "" && path != "." {
-		var err error
-		data, err = navigateToPathSimple(iv.data, path)
-		if err != nil {
+		var found bool
+		data, found = iv.lookup(path)
+		if !found {
 			return
 		}
 	}
@@ -360,31 +376,6 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 // the caller-owned value's data.
 func (iv *IterableValue) Release() {
 	iv.data = nil
-}
-
-// navigateToPathSimple provides simple path navigation for IterableValue
-func navigateToPathSimple(data any, path string) (any, error) {
-	current := data
-	parts := strings.Split(path, ".")
-
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-
-		switch v := current.(type) {
-		case map[string]any:
-			var ok bool
-			current, ok = v[part]
-			if !ok {
-				return nil, newPathError(part, fmt.Sprintf("key not found: %s", part), ErrPathNotFound)
-			}
-		default:
-			return nil, newPathError(part, fmt.Sprintf("cannot access property '%s' on type %T", part, current), ErrTypeMismatch)
-		}
-	}
-
-	return current, nil
 }
 
 // isComplexPathIterator checks if the path contains array indices or other complex syntax.

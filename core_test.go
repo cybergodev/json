@@ -24,14 +24,6 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// getProp gets a property from a map
-func getProp(data any, key string) any {
-	if m, ok := data.(map[string]any); ok {
-		return m[key]
-	}
-	return nil
-}
-
 // slicesEqual compares two slices for equality
 func slicesEqual(a, b []any) bool {
 	if len(a) != len(b) {
@@ -85,26 +77,6 @@ func TestSafeGetAPI(t *testing.T) {
 // ============================================================================
 // Benchmark Tests
 // ============================================================================
-
-func BenchmarkHandleArrayAccess(b *testing.B) {
-	processor, _ := New()
-	defer processor.Close()
-
-	arr := make([]any, 1000)
-	for i := 0; i < 1000; i++ {
-		arr[i] = i
-	}
-
-	segment := internal.PathSegment{
-		Type:  internal.ArrayIndexSegment,
-		Index: 500,
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = processor.handleArrayAccess(arr, segment)
-	}
-}
 
 func BenchmarkHandlePropertyAccess(b *testing.B) {
 	processor, _ := New()
@@ -2064,214 +2036,6 @@ func TestHTMLEscape(t *testing.T) {
 	})
 }
 
-// TestHandleArrayAccess tests array access handling
-func TestHandleArrayAccess(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	jsonStr := `{
-		"items": [10, 20, 30, 40, 50],
-		"nested": {
-			"arr": [1, 2, 3]
-		}
-	}`
-
-	var data any
-	if err := processor.Parse(jsonStr, &data); err != nil {
-		t.Fatalf("Failed to parse test data: %v", err)
-	}
-
-	tests := []struct {
-		name        string
-		data        any
-		segment     internal.PathSegment
-		expectedVal any
-		shouldExist bool
-	}{
-		{
-			name: "valid positive index",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 2,
-			},
-			expectedVal: 30.0,
-			shouldExist: true,
-		},
-		{
-			name: "negative index",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: -1,
-			},
-			expectedVal: 50.0,
-			shouldExist: true,
-		},
-		{
-			name: "out of bounds positive",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 10,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-		{
-			name: "out of bounds negative",
-			data: getProp(data, "items"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: -10,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-		{
-			name: "with property key",
-			data: getProp(getProp(data, "nested"), "arr"),
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 1,
-				Key:   "",
-			},
-			expectedVal: 2.0,
-			shouldExist: true,
-		},
-		{
-			name: "invalid data type",
-			data: "not an array",
-			segment: internal.PathSegment{
-				Type:  internal.ArrayIndexSegment,
-				Index: 0,
-			},
-			expectedVal: nil,
-			shouldExist: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := processor.handleArrayAccess(tt.data, tt.segment)
-			if result.exists != tt.shouldExist {
-				t.Errorf("handleArrayAccess() existence = %v; want %v", result.exists, tt.shouldExist)
-			}
-			if tt.shouldExist && result.value != tt.expectedVal {
-				t.Errorf("handleArrayAccess() value = %v; want %v", result.value, tt.expectedVal)
-			}
-		})
-	}
-}
-
-// TestHandleExtraction tests field extraction from objects/arrays
-func TestHandleExtraction(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	tests := []struct {
-		name        string
-		data        any
-		segment     internal.PathSegment
-		expectedLen int
-		expectError bool
-	}{
-		{
-			name: "extract from array",
-			data: []any{
-				map[string]any{"name": "Alice", "age": 30},
-				map[string]any{"name": "Bob", "age": 25},
-				map[string]any{"name": "Charlie", "age": 35},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 3,
-			expectError: false,
-		},
-		{
-			name: "extract from single object",
-			data: map[string]any{
-				"name": "Alice",
-				"age":  30,
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 0, // Single value, not an array
-			expectError: false,
-		},
-		{
-			name: "extract missing field",
-			data: []any{
-				map[string]any{"age": 30},
-				map[string]any{"age": 25},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "name",
-			},
-			expectedLen: 0,
-			expectError: false,
-		},
-		{
-			name: "flat extraction",
-			data: []any{
-				map[string]any{"items": []any{1, 2}},
-				map[string]any{"items": []any{3, 4}},
-			},
-			segment: internal.PathSegment{
-				Type:  internal.ExtractSegment,
-				Key:   "items",
-				Flags: internal.FlagIsFlat,
-			},
-			expectedLen: 4, // Flattened: [1, 2, 3, 4]
-			expectError: false,
-		},
-		{
-			name:        "invalid data type",
-			data:        "not extractable",
-			segment:     internal.PathSegment{Type: internal.ExtractSegment, Key: "name"},
-			expectedLen: 0,
-			expectError: false,
-		},
-		{
-			name: "empty key",
-			data: []any{
-				map[string]any{"name": "Alice"},
-			},
-			segment: internal.PathSegment{
-				Type: internal.ExtractSegment,
-				Key:  "",
-			},
-			expectedLen: 0,
-			expectError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := processor.handleExtraction(tt.data, tt.segment)
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error, but got none")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if tt.expectedLen > 0 {
-				arr, ok := result.([]any)
-				if !ok {
-					t.Errorf("Expected []any result, got %T", result)
-				} else if len(arr) != tt.expectedLen {
-					t.Errorf("Result length = %d; want %d", len(arr), tt.expectedLen)
-				}
-			}
-		})
-	}
-}
-
 // TestHandlePropertyAccess tests property access handling
 func TestHandleStructAccess(t *testing.T) {
 	processor, _ := New()
@@ -3392,44 +3156,6 @@ func TestMultiFieldPathParsing(t *testing.T) {
 				t.Errorf("Expected key %q, got %q", tt.expectKey, lastSeg.Key)
 			}
 		})
-	}
-}
-
-// TestMultiFieldExtractionDebug drives handleExtraction directly with a pre-parsed map
-// and an extract segment. This map-input path reaches array-extraction branches
-// in operation_array.go that the Get("...{...}") JSON-string path does not exercise, so it
-// is retained for coverage.
-func TestMultiFieldExtractionDebug(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	data := map[string]any{
-		"id":   float64(1001),
-		"name": "Alice",
-	}
-
-	segment := internal.PathSegment{
-		Type: internal.ExtractSegment,
-		Key:  "id,name",
-	}
-
-	result, err := processor.handleExtraction(data, segment)
-	if err != nil {
-		t.Fatalf("handleExtraction error: %v", err)
-	}
-
-	obj, ok := result.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map[string]any, got %T (%v)", result, result)
-	}
-	if len(obj) != 2 {
-		t.Errorf("expected 2 fields, got %d: %v", len(obj), obj)
-	}
-	if v, exists := obj["id"]; !exists || v != float64(1001) {
-		t.Errorf(`obj["id"] = %v (exists=%v), want 1001`, v, exists)
-	}
-	if v, exists := obj["name"]; !exists || v != "Alice" {
-		t.Errorf(`obj["name"] = %v (exists=%v), want Alice`, v, exists)
 	}
 }
 
@@ -5122,11 +4848,14 @@ func TestGetExtraction(t *testing.T) {
 // of operation_set.go / operation_array.go handlers that the PUBLIC Get/Set API bypasses.
 //
 // The library ships TWO parallel path engines: path.go + operation_*.go, and recursive.go.
-// The public Get/Set default to recursive.go, so the extraction handlers in operation_set.go
-// (setValueForExtract family) and operation_array.go (handleMultiFieldExtraction,
-// handleStructAccess) are never reached through the public API. They are pure handler functions,
-// so calling them directly — exactly as core_test.go does for handleExtraction — is the only way
-// to cover them. ============================================================================
+// The public Get/Set default to recursive.go, so the extraction writers in operation_set.go
+// (setValueForExtract family) and operation_array.go's handleStructAccess are never reached
+// through the public API. They are pure handler functions, so calling them directly is the
+// only way to cover them. (The divergent dead-extraction cluster that used to live in
+// operation_array.go — handleArrayAccess/handleArraySlice/handleExtraction/
+// handleMultiFieldExtraction — was removed in the AD-002 P2 round; live extraction semantics
+// are pinned through the public API in TestAD002_P2_M8_ExtractionLiveEngineSemantics.)
+// ============================================================================
 
 func TestSetExtractHandlers(t *testing.T) {
 	p, err := New()
@@ -5237,43 +4966,6 @@ func TestArrayExtractHandlers(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer p.Close()
-
-	t.Run("handleMultiFieldExtraction on object", func(t *testing.T) {
-		data := map[string]any{"id": 1, "name": "n", "extra": "x"}
-		got, err := p.handleMultiFieldExtraction(data, "id,name", false)
-		if err != nil {
-			t.Fatalf("handleMultiFieldExtraction: %v", err)
-		}
-		m, ok := got.(map[string]any)
-		if !ok {
-			t.Fatalf("expected map, got %T (%v)", got, got)
-		}
-		if m["id"] != 1 || m["name"] != "n" {
-			t.Errorf("multi-field object extract = %v", got)
-		}
-		if _, ok := m["extra"]; ok {
-			t.Errorf("unrequested field leaked into result: %v", m)
-		}
-	})
-
-	t.Run("handleMultiFieldExtraction on array (flat and non-flat)", func(t *testing.T) {
-		data := []any{
-			map[string]any{"id": 1, "name": "a"},
-			map[string]any{"id": 2, "name": "b"},
-		}
-		// Non-flat: each item becomes a sub-map.
-		got, err := p.handleMultiFieldExtraction(data, "id,name", false)
-		if err != nil {
-			t.Fatalf("handleMultiFieldExtraction: %v", err)
-		}
-		if arr, ok := got.([]any); !ok || len(arr) != 2 {
-			t.Errorf("non-flat array extract = %v", got)
-		}
-		// Flat flag exercises the flattenValue branch for completeness.
-		if _, err := p.handleMultiFieldExtraction(data, "id,name", true); err != nil {
-			t.Fatalf("handleMultiFieldExtraction flat: %v", err)
-		}
-	})
 
 	t.Run("handleStructAccess direct, case-insensitive, nil, pointer", func(t *testing.T) {
 		type sample struct {

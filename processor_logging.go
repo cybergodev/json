@@ -36,7 +36,9 @@ func (p *Processor) logErrorInternal(ctx context.Context, operation, path string
 		errorType = jsonErr.Err.Error()
 	}
 
-	if record && p.metrics != nil && p.metrics.collector != nil {
+	// New always creates metrics (the derefs below rely on it), so only the
+	// collector handle needs a guard here.
+	if record && p.metrics.collector != nil {
 		p.metrics.collector.RecordError(errorType)
 	}
 

@@ -606,6 +606,21 @@ func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth,
 // validateJSONInput performs comprehensive JSON input validation with enhanced security.
 // PERFORMANCE: Uses caching to avoid repeated validation of the same JSON string.
 func (sv *securityValidator) validateJSONInput(jsonStr string) error {
+	// Early guards duplicated from validateJSONInputWithKey (idempotent): reject oversize
+	// and empty input BEFORE paying the full-document identity hash — oversize-rejected
+	// inputs and disabled-cache validators never consult or store the key, so hashing
+	// them is a wasted full scan on every cfg'd operation.
+	if sv.maxJSONSize > 0 && int64(len(jsonStr)) > sv.maxJSONSize {
+		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), sv.maxJSONSize)
+	}
+	if len(jsonStr) == 0 {
+		return newOperationError("validate_json_input", "JSON string cannot be empty", ErrInvalidJSON)
+	}
+	if sv.cacheForStore().disabled {
+		// Disabled cache: the key is never consulted — skip the hash. The length-only
+		// key is inert on a disabled cache (lookup and store both no-op).
+		return sv.validateJSONInputWithKey(jsonStr, validationKey{length: len(jsonStr)})
+	}
 	return sv.validateJSONInputWithKey(jsonStr, validationCacheKeyFor(jsonStr))
 }
 
@@ -873,6 +888,15 @@ func (sv *securityValidator) validateJSONSecurityFull(jsonStr string) error {
 	return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
 }
 
+// validateJSONSecurityAfterCritical is validateJSONSecurityFull for the optimized path's
+// density-triggered escalation: the critical-pattern gate already ran on this exact document
+// at the top of the optimized path, so this variant skips the redundant second full-document
+// case-insensitive sweep and goes straight to the window scan. The small-document and
+// FullSecurityScan entries keep the gate.
+func (sv *securityValidator) validateJSONSecurityAfterCritical(jsonStr string) error {
+	return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+}
+
 // validateJSONSecurityOptimized performs optimized security validation for large JSON strings.
 //
 // Multi-layered approach:
@@ -915,9 +939,11 @@ func (sv *securityValidator) validateJSONSecurityOptimized(jsonStr string) error
 	}
 
 	// SECURITY: Check for suspicious character density - if density is high, force full scan
-	// This prevents attackers from hiding malicious code in dense payload sections
+	// This prevents attackers from hiding malicious code in dense payload sections. The
+	// critical gate already ran above on this document, so the escalation skips it (see
+	// validateJSONSecurityAfterCritical) instead of re-sweeping the whole text.
 	if sv.hasSuspiciousCharacterDensity(jsonStr) {
-		return sv.validateJSONSecurityFull(jsonStr)
+		return sv.validateJSONSecurityAfterCritical(jsonStr)
 	}
 
 	// Rolling window scan with guaranteed 100% coverage
@@ -1150,8 +1176,9 @@ func (sv *securityValidator) scanPatternSlice(window string, patterns []dangerou
 }
 
 // hasSuspiciousCharacterDensity checks if the JSON has abnormally high density of characters
-// commonly used in attack payloads Samples from multiple regions of the JSON to detect attacks
-// hidden in the middle or end of the payload, not just the beginning
+// commonly used in attack payloads. The regional passes enable early-exit detection of attacks
+// concentrated at the start/middle/end; a final unconditional whole-document pass (below the
+// regional checks) covers thinly-spread payloads, so clean large documents pay all four scans.
 func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool {
 	jsonLen := len(jsonStr)
 	if jsonLen == 0 {

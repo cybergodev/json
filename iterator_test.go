@@ -724,9 +724,8 @@ func TestIterableValueForeachNested(t *testing.T) {
 	})
 
 	// Boundary rows (absorbing the removed TestIterableValue_ForeachNestedWithPath):
-	// navigateToPathSimple only descends maps by word segments, so a path that resolves
-	// to a scalar yields no callbacks, and bracket syntax ("users[0]") is a literal-key miss
-	// that also yields no callbacks.
+	// a path that resolves to a scalar yields no callbacks (only arrays/maps are walked);
+	// bracket syntax resolves via the full Get grammar since the AD-002 remainder batch.
 	t.Run("path resolving to a scalar yields no callbacks", func(t *testing.T) {
 		iv := newIterableValue(map[string]any{"users": []any{map[string]any{"name": "Alice"}}})
 
@@ -739,7 +738,7 @@ func TestIterableValueForeachNested(t *testing.T) {
 		}
 	})
 
-	t.Run("array-index path is not supported yields no callbacks", func(t *testing.T) {
+	t.Run("bracket path resolves like Get", func(t *testing.T) {
 		iv := newIterableValue(map[string]any{
 			"users": []any{map[string]any{"name": "Alice"}, map[string]any{"name": "Bob"}},
 		})
@@ -748,8 +747,8 @@ func TestIterableValueForeachNested(t *testing.T) {
 		iv.ForeachNested("users[0]", func(key any, item *IterableValue) {
 			count++
 		})
-		if count != 0 {
-			t.Errorf("bracket path: got %d callbacks, want 0 (navigateToPathSimple has no bracket syntax)", count)
+		if count != 1 {
+			t.Errorf("bracket path: got %d callbacks, want 1 (full Get grammar since the AD-002 remainder batch)", count)
 		}
 	})
 }

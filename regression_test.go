@@ -1105,7 +1105,7 @@ func TestD002Round7_CacheDeleteLongKey(t *testing.T) {
 	cm := internal.NewCacheManager(true, 16, 0)
 	defer cm.Close()
 
-	longKey := internal.CacheKey{Op: "get", JSONHash: 42, Path: strings.Repeat("k", 2048)} // > MaxCacheKeyLength (1024)
+	longKey := internal.CacheKey{Op: "get", JSONHash: 42, Path: strings.Repeat("k", 2048)} // oversized key: far beyond the historical 1024 string-key cap
 	cm.Set(longKey, "v")
 	if v, ok := cm.Get(longKey); !ok || v != "v" {
 		t.Fatal("setup: long-key Set/Get round trip failed")

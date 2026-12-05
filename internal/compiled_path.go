@@ -169,7 +169,14 @@ func (cp *CompiledPath) IsEmpty() bool {
 // PERFORMANCE: Direct navigation using pre-parsed segments
 // ============================================================================
 
-// Get retrieves a value from parsed JSON data using the compiled path
+// Get retrieves a value from parsed JSON data using the compiled path.
+//
+// SCOPE: navigateSegments does NOT perform the recursive engine's distributed reads, and
+// the two distributed shapes diverge differently. A property path over an array of objects
+// fails loudly: [{"id":1},{"id":2}] path "id" → [1,2] via json.Get, ErrTypeMismatch here.
+// An index over nested arrays-of-objects diverges SILENTLY: {"m":[[{"id":1}],[{"id":2}]]}
+// path "m[0]" → [{id:1},{id:2}] via json.Get, but the FIRST inner array alone here — no
+// error, a quiet wrong result. Callers that need Get's distribution semantics must use Get.
 func (cp *CompiledPath) Get(data any) (result any, err error) {
 	// SAFETY: public navigation entry (users hold *CompiledPath directly,
 	// not only via Processor.GetCompiled) — a panic in the recursive segment

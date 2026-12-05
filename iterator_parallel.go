@@ -16,11 +16,10 @@ import (
 // ParallelIterator processes arrays in parallel using worker goroutines
 type ParallelIterator struct {
 	data []any
-	// sem is not acquired per item; its capacity remains the configured
-	// maximum worker count and is read via cap() by the dispatch loop.
-	sem    chan struct{}
-	done   chan struct{}
-	closed atomic.Bool
+	// workers is the configured maximum worker count, read by the dispatch loop.
+	workers int
+	done    chan struct{}
+	closed  atomic.Bool
 }
 
 // NewParallelIterator creates a new parallel iterator. The optional cfg parameter allows
@@ -58,9 +57,9 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 		}
 	}
 	return &ParallelIterator{
-		data: data,
-		sem:  make(chan struct{}, workers),
-		done: make(chan struct{}),
+		data:    data,
+		workers: workers,
+		done:    make(chan struct{}),
 	}
 }
 
@@ -95,7 +94,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	errCh := make(chan error, 1)
 	var hasError int32
 
-	workers := cap(it.sem)
+	workers := it.workers
 	if workers > len(items) {
 		workers = len(items)
 	}

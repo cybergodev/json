@@ -112,7 +112,8 @@ func HTMLEscapeBytes(data []byte) []byte {
 	}
 
 	// Perform escaping
-	// Estimate: worst case each char becomes 6 chars (<)
+	// Capacity: n*2 is a heuristic reservation sized for common inputs; the true worst case
+	// (every byte '<' → 6 bytes) is covered by append growth, not by this reservation.
 	result := htmlEscapeBytesPool.Get().(*[]byte)
 	*result = (*result)[:0]
 	if cap(*result) < n*2 {

@@ -101,6 +101,11 @@ type StreamIterator struct {
 // any nesting/width shape can reach. Treat streams from untrusted sources accordingly, or decode
 // through the non-streaming APIs when full policy enforcement is required.
 //
+// TRAILING BYTES: content after the closing bracket is NOT detected — a stream like
+// `[1,2] GARBAGE` yields its elements with Err() == nil. Detection would require reading
+// to EOF after the array, which would block network readers that stay open. For strict
+// whole-input checks on buffered data, run json.Valid (or Parse) on the complete payload.
+//
 // Example:
 //
 //	// Default settings

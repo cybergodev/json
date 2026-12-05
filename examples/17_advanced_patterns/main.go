@@ -21,7 +21,8 @@ import (
 // - CompiledPath for skipping path parsing overhead
 // - SetCreate and SetMultipleCreate for path auto-creation
 // - DeleteClean for automatic cleanup after deletion
-// - Package-level convenience functions (no Processor needed)
+// - Package-level convenience functions (no Processor needed), including the
+//   PreParse / CompilePath mirrors of the processor-form APIs above
 //
 // Run: go run -tags=example ./examples/17_advanced_patterns
 
@@ -354,4 +355,37 @@ func demonstratePackageLevelConvenience() {
 	// Package-level SafeGet (returns AccessResult, no error).
 	r := json.SafeGet(data, "user.name")
 	fmt.Printf("   SafeGet('user.name'): exists=%t value=%v\n", r.Exists, r.Value)
+
+	// The pre-parse and compiled-path helpers from sections 2-3 also have package-level
+	// mirrors — they run on the shared default processor, and CompilePath shares the
+	// process-global compiled-path cache. Release the compiled path when done.
+	fmt.Println("\n   Package-level PreParse / CompilePath mirrors:")
+
+	parsed, err := json.PreParse(data)
+	if err != nil {
+		fmt.Printf("   PreParse error: %v\n", err)
+		return
+	}
+	if v, err := json.GetFromParsed(parsed, "user.name"); err == nil {
+		fmt.Printf("   PreParse + GetFromParsed: %v\n", v)
+	}
+
+	updatedParsed, err := json.SetFromParsed(parsed, "user.name", "Alicia")
+	if err != nil {
+		fmt.Printf("   SetFromParsed error: %v\n", err)
+		return
+	}
+	if v, _ := json.GetFromParsed(updatedParsed, "user.name"); v == "Alicia" {
+		fmt.Println("   SetFromParsed: name updated in the parsed tree")
+	}
+
+	compiled, err := json.CompilePath("user.name")
+	if err != nil {
+		fmt.Printf("   CompilePath error: %v\n", err)
+		return
+	}
+	defer compiled.Release()
+	if v, err := json.GetCompiled(data, compiled); err == nil {
+		fmt.Printf("   CompilePath + GetCompiled: %v\n", v)
+	}
 }

@@ -47,60 +47,11 @@ func normalizeNegativeIndexAllowExtend(index, length int) (int, error) {
 	return index, nil
 }
 
-func (p *Processor) handleArrayAccess(data any, segment internal.PathSegment) propertyAccessResult {
-	var arrayData = data
-	if segment.Key != "" {
-		propResult := p.handlePropertyAccess(data, segment.Key)
-		if !propResult.exists {
-			return propertyAccessResult{value: nil, exists: false}
-		}
-		arrayData = propResult.value
-	}
-
-	if arr, ok := arrayData.([]any); ok {
-		index, err := normalizeNegativeIndex(segment.Index, len(arr))
-		if err != nil {
-			return propertyAccessResult{value: nil, exists: false}
-		}
-		return propertyAccessResult{value: arr[index], exists: true}
-	}
-
-	return propertyAccessResult{value: nil, exists: false}
-}
-
 func (p *Processor) parseArrayIndex(indexStr string) int {
 	if idx, ok := internal.ParseArrayIndex(indexStr); ok {
 		return idx
 	}
 	return -1
-}
-
-func (p *Processor) handleArraySlice(data any, segment internal.PathSegment) propertyAccessResult {
-	arr, ok := data.([]any)
-	if !ok {
-		return propertyAccessResult{value: nil, exists: false}
-	}
-
-	// Extract slice parameters from segment
-	var start, end, step *int
-	var startVal, endVal, stepVal int
-
-	if segment.HasStart() {
-		startVal = segment.Index // Index stores start for slices
-		start = &startVal
-	}
-	if segment.HasEnd() {
-		endVal = segment.End
-		end = &endVal
-	}
-	if segment.HasStep() {
-		stepVal = segment.Step
-		step = &stepVal
-	}
-
-	// Use unified implementation from internal package
-	result := internal.PerformArraySlice(arr, start, end, step)
-	return propertyAccessResult{value: result, exists: true}
 }
 
 func (p *Processor) isArrayIndex(segment string) bool {
@@ -226,111 +177,6 @@ func (p *Processor) cleanupDeletedMarkers(data any) any {
 
 	default:
 		return data
-	}
-}
-
-func (p *Processor) handleExtraction(data any, segment internal.PathSegment) (any, error) {
-	field := segment.Key
-	if field == "" {
-		return nil, fmt.Errorf("invalid extraction syntax: %s", segment.String())
-	}
-
-	// Check for multi-field extraction (comma-separated fields)
-	if strings.Contains(field, ",") {
-		return p.handleMultiFieldExtraction(data, field, segment.IsFlatExtract())
-	}
-
-	// Handle array extraction with pre-allocated results slice and flattening
-	if arr, ok := data.([]any); ok {
-		results := make([]any, 0, len(arr)) // Pre-allocate with array length
-
-		for _, item := range arr {
-			// Use the existing handlePropertyAccessValue function for consistent field extraction
-			if value := p.handlePropertyAccessValue(item, field); value != nil {
-				if segment.IsFlatExtract() {
-					// For flat extraction, always flatten arrays recursively
-					p.flattenValue(value, &results)
-				} else {
-					// For regular extraction, add the field value directly
-					results = append(results, value)
-				}
-			}
-		}
-		return results, nil
-	}
-
-	// Handle single object extraction
-	if obj, ok := data.(map[string]any); ok {
-		if value := p.handlePropertyAccessValue(obj, field); value != nil {
-			return value, nil
-		}
-	}
-
-	// For non-extractable types (strings, numbers, etc.), return nil without error
-	// This matches the expected behavior in tests
-	return nil, nil
-}
-
-// handleMultiFieldExtraction handles extraction of multiple fields from an object or array
-// Returns a new object (or array of objects) containing only the specified fields
-func (p *Processor) handleMultiFieldExtraction(data any, fieldsStr string, isFlat bool) (any, error) {
-	fields := strings.Split(fieldsStr, ",")
-
-	// Handle array extraction
-	if arr, ok := data.([]any); ok {
-		results := make([]any, 0, len(arr))
-		for _, item := range arr {
-			extracted := p.extractFieldsFromObject(item, fields)
-			if extracted != nil {
-				if isFlat {
-					// For flat extraction, flatten nested arrays
-					p.flattenValue(extracted, &results)
-				} else {
-					results = append(results, extracted)
-				}
-			}
-		}
-		return results, nil
-	}
-
-	// Handle single object extraction
-	return p.extractFieldsFromObject(data, fields), nil
-}
-
-// extractFieldsFromObject extracts specified fields from a single object
-// Returns a new map containing only the specified fields that exist in the source
-func (p *Processor) extractFieldsFromObject(data any, fields []string) map[string]any {
-	obj, ok := data.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	result := make(map[string]any, len(fields))
-	for _, field := range fields {
-		field = strings.TrimSpace(field)
-		if field == "" {
-			continue
-		}
-		if value, exists := obj[field]; exists {
-			result[field] = value
-		}
-	}
-
-	if len(result) == 0 {
-		return nil
-	}
-	return result
-}
-
-func (p *Processor) flattenValue(value any, results *[]any) {
-	if arr, ok := value.([]any); ok {
-		// If it's an array, recursively flatten each element
-		for _, item := range arr {
-			p.flattenValue(item, results)
-		}
-	} else {
-		// If it's not an array, add it directly to results
-		*results = append(*results, value)
 	}
 }
 

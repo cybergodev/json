@@ -103,7 +103,9 @@ func getDefaultProcessor() *Processor {
 
 // SetGlobalProcessor sets a custom global processor for package-level operations.
 // The processor is used by all package-level functions (Get, Set, Delete, Marshal, etc.).
-// Passing nil is a no-op. The previous processor is closed before being replaced.
+// Passing nil is a no-op. The swap happens first and the previous processor is closed
+// afterwards (outside the lock, best-effort): a goroutine that fetched the old processor
+// just before the swap can observe one transient ErrProcessorClosed on its next call.
 // Thread-safe.
 //
 // Example:
@@ -264,7 +266,6 @@ func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 //
 //	// With custom configuration
 //	cfg := json.DefaultConfig()
-//	cfg.JSONLSkipEmpty = false
 //	cfg.JSONLSkipComments = true
 //	results, err = json.StreamLinesInto[MyType](reader, processFunc, cfg)
 //

@@ -1,7 +1,6 @@
 package internal
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -660,47 +659,4 @@ func cleanupArrayCompactCOW(arr []any, compactArrays bool) ([]any, bool) {
 		return arr, false
 	}
 	return result, true
-}
-
-// ConvertNumbersToFloat recursively converts json.Number and Number types to float64
-// This is needed because standard json.Marshal encodes json.Number as strings
-// PERFORMANCE: Pre-allocates result containers with capacity hints
-//
-// Currently test-only: the root package uses its own convertLibraryNumbers
-// (helpers.go, distinct depth limit).
-func ConvertNumbersToFloat(data any) any {
-	return convertNumbersToFloatDepth(data, 0)
-}
-
-const maxNumberConversionDepth = 100
-
-// convertNumbersToFloatDepth is the recursive implementation with depth protection.
-func convertNumbersToFloatDepth(data any, depth int) any {
-	if depth > maxNumberConversionDepth {
-		return data
-	}
-	switch v := data.(type) {
-	case json.Number:
-		f, err := v.Float64()
-		if err != nil {
-			return v // Keep original if conversion fails
-		}
-		return f
-	case map[string]any:
-		// PERFORMANCE: Pre-allocate with exact size
-		result := make(map[string]any, len(v))
-		for key, value := range v {
-			result[key] = convertNumbersToFloatDepth(value, depth+1)
-		}
-		return result
-	case []any:
-		// PERFORMANCE: Pre-allocate with exact size
-		result := make([]any, len(v))
-		for i, item := range v {
-			result[i] = convertNumbersToFloatDepth(item, depth+1)
-		}
-		return result
-	default:
-		return data
-	}
 }

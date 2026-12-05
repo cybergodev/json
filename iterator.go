@@ -344,6 +344,10 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 //	    return nil
 //	})
 //
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback
+// panicked"); iteration stops and Foreach returns normally with NO error — indistinguishable
+// from a completed run. The WithError twins surface a panicking callback as an error instead.
+//
 // Foreach will not be removed within v1.
 func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of the resolved value,
@@ -391,6 +395,10 @@ func foreachWithIterableValue(data any, fn func(key any, item *IterableValue)) {
 
 // ForeachWithPath iterates over JSON arrays or objects with simplified signature (for test
 // compatibility). Accepts optional Config for consistency with Processor.ForeachWithPath.
+//
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback
+// panicked"); iteration stops and ForeachWithPath returns nil — indistinguishable from
+// a completed run.
 //
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
@@ -465,6 +473,9 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
 //   - errors from parsing the root (ErrInvalidJSON, ErrSizeLimit)
+//   - encode errors from re-marshaling the (possibly callback-mutated) value
+//     ("failed to marshal modified data"), and ErrSizeLimit from the output
+//     size gate on the re-encoded result
 func ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	// Delegate to the Processor method, which deep-copies the resolved value before iteration
 	// and re-marshals it afterwards, so callback mutations via IterableValue are reflected
@@ -512,6 +523,9 @@ func foreachOnValue(data any, fn func(key any, value any) IteratorControl) (err 
 // parse or closed processor silently skips the callback. Use
 // ForeachNestedWithError, which returns the error (its callback must return
 // nil to continue). ForeachNested will not be removed within v1.
+//
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged; iteration stops and
+// ForeachNested returns normally with NO error (ForeachNestedWithError surfaces it).
 func ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of the resolved value,
 	// preventing mutation callbacks from corrupting cached parse data (mirror principle:

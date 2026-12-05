@@ -218,7 +218,8 @@ func IntToStringFast(n int) string {
 	return strconv.Itoa(n)
 }
 
-// hexChars contains hex characters for escape sequences
-var hexChars = [16]byte{
+// HexDigits contains the lowercase hex alphabet for escape sequences. Single source of
+// truth shared with the root package's Unicode escape writer.
+var HexDigits = [16]byte{
 	'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 }

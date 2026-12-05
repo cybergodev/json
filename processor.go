@@ -436,6 +436,80 @@ func mutationResultString(data any, escapeHTML bool) (string, error) {
 	return internal.FastMarshalToString(data)
 }
 
+// sharedOpTail carries the handles the shared governed-op tail (delegation check → operation
+// count → metrics → hooks) produces for Get/GetMultiple/SetMultiple, so the four steps cannot
+// drift apart across the hand-rolled prologues.
+type sharedOpTail struct {
+	// delegate is non-nil when the operation must be handed to the per-call
+	// CustomPathParser processor: register the Close defer, return
+	// tail.delegate.<Method>(...), and skip the metrics/hook defers — delegated
+	// ops are never counted, measured, or hooked here (historical contract:
+	// p must not count an op it hands off, and q does its own counting).
+	delegate *Processor
+	// metrics is nil when metrics are disabled; register endOpMetrics only on non-nil.
+	metrics *opMetrics
+	// hooks is empty when no hooks apply; register the After defer only then.
+	hooks   hookChain
+	hookCtx HookContext
+}
+
+// beginSharedOpTail runs the post-options prologue shared by Get/GetMultiple/SetMultiple:
+// per-call CustomPathParser delegation check, operation count, metrics begin, and hooks
+// collection + executeBefore. Call it AFTER governance/rate-limiting/prepareOptions with
+// releaseConfig already deferred. Error paths increment the error counter and return
+// (nil, err) — the caller returns immediately without registering further defers.
+//
+// On success the caller registers, in order: the delegate return+Close when delegate is
+// non-nil (skipping the two defers below), then the metrics defer when metrics is non-nil,
+// then the hooks After defer when hooks is non-empty — preserving the historical unwind
+// order (hooks → metrics → releaseConfig → endGovernedOp).
+func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, options *Config) (*sharedOpTail, error) {
+	// Per-call custom parser: delegate (see delegateForPerCallParser). The delegation-aware
+	// order used by Delete/Set is the reference — nothing below runs on this path.
+	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
+		if derr != nil {
+			p.incrementErrorCount()
+			return nil, derr
+		}
+		return &sharedOpTail{delegate: q}, nil
+	}
+
+	// Increment operation counter for statistics — AFTER delegation, so p does not count
+	// an op it hands off to q (and q counts the same op itself).
+	p.incrementOperationCount()
+
+	// Metrics + slow-operation-log epilogue handles — the caller registers the defer
+	// (defers must live in the caller's frame for the named-return error flag).
+	tail := &sharedOpTail{metrics: p.beginOpMetrics()}
+
+	// Run registered hooks around the operation. A Before hook may abort the operation
+	// by returning an error; an After hook may observe or transform the result/error.
+	// Per-call cfg.Hooks are merged with the processor's hooks (hooksForOptions).
+	tail.hooks = p.hooksForOptions(options)
+	if len(tail.hooks) > 0 {
+		tail.hookCtx = HookContext{
+			Operation: operation,
+			JSONStr:   jsonStr,
+			Path:      pathLabel,
+			Config:    options,
+			StartTime: time.Now(),
+		}
+		if hookErr := tail.hooks.executeBefore(tail.hookCtx); hookErr != nil {
+			p.incrementErrorCount()
+			// Balance the metrics slot begun above: the caller never registers the
+			// endOpMetrics defer on this abort path. Recording here with failed=true
+			// reproduces the pre-consolidation behavior exactly — the hand-rolled
+			// prologues registered the metrics defer BEFORE hooks, so Before-aborts
+			// released the concurrent-op slot and recorded a failed sample.
+			if tail.metrics != nil {
+				tail.metrics.endOpMetrics(p, operation, pathLabel, true)
+			}
+			return nil, hookErr
+		}
+	}
+	return tail, nil
+}
+
 // validateOperationInputHashed validates JSON input and path for an operation. Handles
 // the SkipValidation flag: when true, only essential size/depth checks run. It reuses
 // a caller-held document hash: callers that already computed hashStringToUint64(jsonStr)

@@ -370,6 +370,10 @@ func (ki *KeyIntern) trimHotCache() {
 	// Update counter, clamped to prevent negative values
 	newCount := atomic.AddInt64(&ki.hotKeyCount, -deleted)
 	if newCount < 0 {
+		// DRIFT: increments from promotes racing this store are lost (map and counter are
+		// reset non-atomically) — the count can only under-report, which loosens the
+		// maxHotKeys bound until it re-clamps. Accepted for this dormant module; a CAS
+		// recompute would close it if the module ever leaves test-only status.
 		atomic.StoreInt64(&ki.hotKeyCount, 0)
 	}
 }
@@ -414,6 +418,10 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 	if hotDeleted > 0 {
 		newCount := atomic.AddInt64(&ki.hotKeyCount, -hotDeleted)
 		if newCount < 0 {
+			// DRIFT: increments from promotes racing this store are lost (map and counter are
+			// reset non-atomically) — the count can only under-report, which loosens the
+			// maxHotKeys bound until it re-clamps. Accepted for this dormant module; a CAS
+			// recompute would close it if the module ever leaves test-only status.
 			atomic.StoreInt64(&ki.hotKeyCount, 0)
 		}
 	}
@@ -499,6 +507,10 @@ func (ki *KeyIntern) Clear() {
 		ki.hotKeys.Delete(k)
 		return true
 	})
+	// DRIFT: increments from promotes racing this store are lost (map and counter are
+	// reset non-atomically) — the count can only under-report, which loosens the
+	// maxHotKeys bound until it re-clamps. Accepted for this dormant module; a CAS
+	// recompute would close it if the module ever leaves test-only status.
 	atomic.StoreInt64(&ki.hotKeyCount, 0)
 }
 

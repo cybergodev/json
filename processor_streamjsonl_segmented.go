@@ -37,6 +37,12 @@ import (
 // appended bytes are not read, except that an append completing a line the snapshot cut
 // mid-line is absorbed.
 //
+// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError
+// — errors.As(*JsonsError) and Op-based matching do not work on them. Path VALIDATION
+// failures are *JsonsError (Op "validate_file_path" / "validate_file_dir_allowlist",
+// ErrSecurityViolation) and pass through untouched, so errors.As works on them (see
+// StreamJSONLFile).
+//
 // Example:
 //
 //	processor, err := json.New()
@@ -56,41 +62,27 @@ import (
 //   - any StreamJSONL per-line error (ErrInvalidJSON, ErrSizeLimit, ErrDepthLimit,
 //     ErrSecurityViolation), with physical line numbers
 func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
+	// SAFETY: recover from the very first statement so panics in validation/open/Stat
+	// (not just the callback window) surface as errors — mirrors StreamJSONL.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("jsonl callback panicked: %v", r)
+		}
+	}()
 	if err := p.checkClosed(); err != nil {
 		return err
 	}
-	// SECURITY: path validation mirrors StreamJSONLFile — validate, resolve
-	// symlinks, revalidate the resolved string, then open THAT string — minus
-	// the whole-file size gate (see validateJSONLStreamPath).
-	if err := p.validateJSONLStreamPath(filename, cfg...); err != nil {
-		return err
-	}
-	resolved := resolvePhysicalPath(filename)
-	if resolved != filename {
-		if err := p.validateJSONLStreamPath(resolved, cfg...); err != nil {
-			return err
-		}
-	}
-	file, err := os.Open(resolved)
+	// Shared prelude: validated open + race-free Stat + JSONL options + small-file gate
+	// (see openJSONLSegmentTarget).
+	file, st, opts, small, err := p.openJSONLSegmentTarget(filename, cfg)
 	if err != nil {
-		return fmt.Errorf("failed to open file: %w", err)
+		return err
 	}
 	defer func() { _ = file.Close() }() // best-effort cleanup
 
-	// Stat the open handle (race-free vs. stat-then-open).
-	st, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("failed to stat file: %w", err)
-	}
-
-	opts, err := p.resolveJSONLOptions(cfg...)
-	if err != nil {
-		return err
-	}
-
 	// Small (or unsizeable) input: one governed StreamJSONL pass owns the guards — no double
 	// governance, no double op count on this path.
-	if !st.Mode().IsRegular() || st.Size() <= jsonlMemLimit(opts) {
+	if small {
 		return p.StreamJSONL(file, fn, cfg...)
 	}
 
@@ -221,6 +213,41 @@ func alignSegmentEnd(f *os.File, end, size int64, scratch []byte) (int64, error)
 	}
 }
 
+// openJSONLSegmentTarget is the shared segmented-engine prelude: validated open via the
+// common security sequence (see openValidatedFile — validate → resolve symlinks →
+// revalidate → open the resolved string, minus the whole-file size gate), a race-free Stat
+// of the open handle, JSONL options resolution, and the small-file delegation gate.
+//
+// When small is true the caller must hand the file to its single-pass engine and return
+// that result directly (no double governance, no double op count on that path). The caller
+// owns file (defer Close) and holds opts for the stream's duration (resolveJSONLOptions
+// results are not drawn from the config pool).
+func (p *Processor) openJSONLSegmentTarget(filename string, cfg []Config) (file *os.File, st os.FileInfo, opts *Config, small bool, err error) {
+	file, err = openValidatedFile(filename,
+		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
+		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+
+	// Stat the open handle (race-free vs. stat-then-open).
+	st, err = file.Stat()
+	if err != nil {
+		_ = file.Close() // best-effort: no deferred close on this error path yet
+		return nil, nil, nil, false, fmt.Errorf("failed to stat file: %w", err)
+	}
+
+	opts, err = p.resolveJSONLOptions(cfg...)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, nil, false, err
+	}
+
+	// Small (or unsizeable) input: one governed single-pass engine owns the guards.
+	small = !st.Mode().IsRegular() || st.Size() <= jsonlMemLimit(opts)
+	return file, st, opts, small, nil
+}
+
 // StreamJSONLFileSegmented streams a JSONL file in memory-bounded segments.
 // See Processor.StreamJSONLFileSegmented for semantics and errors.
 //
@@ -261,37 +288,26 @@ func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *Iterab
 //
 // Errors: as StreamJSONLFileSegmented, plus ctx.Err() on cancellation.
 func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filename string, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
+	// SAFETY: recover from the very first statement (see StreamJSONLFileSegmented).
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("jsonl callback panicked: %v", r)
+		}
+	}()
 	if err := p.checkClosed(); err != nil {
 		return err
 	}
-	// SECURITY + gate policy identical to StreamJSONLFileSegmented.
-	if err := p.validateJSONLStreamPath(filename, cfg...); err != nil {
-		return err
-	}
-	resolved := resolvePhysicalPath(filename)
-	if resolved != filename {
-		if err := p.validateJSONLStreamPath(resolved, cfg...); err != nil {
-			return err
-		}
-	}
-	file, err := os.Open(resolved)
+	// Shared prelude: validated open + race-free Stat + JSONL options + small-file gate
+	// (see openJSONLSegmentTarget; SECURITY + gate policy identical to
+	// StreamJSONLFileSegmented).
+	file, st, opts, small, err := p.openJSONLSegmentTarget(filename, cfg)
 	if err != nil {
-		return fmt.Errorf("failed to open file: %w", err)
+		return err
 	}
 	defer func() { _ = file.Close() }() // best-effort cleanup
 
-	st, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("failed to stat file: %w", err)
-	}
-
-	opts, err := p.resolveJSONLOptions(cfg...)
-	if err != nil {
-		return err
-	}
-
 	// Small (or unsizeable) input: one governed parallel pass owns the guards.
-	if !st.Mode().IsRegular() || st.Size() <= jsonlMemLimit(opts) {
+	if small {
 		return p.StreamJSONLParallelWithContext(ctx, file, workers, fn, cfg...)
 	}
 

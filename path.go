@@ -356,7 +356,16 @@ func parsePathGuarded(parser PathParser, path string) (segments []internal.PathS
 // and the caller-provided scratch slice is not reused (custom parsers return their own storage).
 func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]internal.PathSegment, error) {
 	if p.config.CustomPathParser != nil {
-		return parsePathGuarded(p.config.CustomPathParser, path)
+		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
+		if err != nil {
+			return nil, err
+		}
+		// Clone into fresh storage: callers assign the result into their pooled scratch
+		// pointer, so returning the parser's own slice here would put parser-owned
+		// storage into the segment pool on release.
+		out := make([]internal.PathSegment, len(segments))
+		copy(out, segments)
+		return out, nil
 	}
 
 	// ParsePath returns SHARED cached segments on hit — clone into the caller's scratch buffer

@@ -1205,13 +1205,13 @@ func parseSliceAccess(slicePart string) (PathSegment, error) {
 			if stepVal == 0 {
 				return PathSegment{}, fmt.Errorf("slice step cannot be zero")
 			}
-			// SECURITY: clamp to maxArrayIndex — a near-MaxInt step overflows the consumers'
+			// SECURITY: clamp to MaxArrayIndex — a near-MaxInt step overflows the consumers'
 			// `i += step` loops into negative indices. |step| >= segment width visits only
 			// the first element, so the clamp never changes observable semantics.
-			if stepVal > maxArrayIndex {
-				stepVal = maxArrayIndex
-			} else if stepVal < -maxArrayIndex {
-				stepVal = -maxArrayIndex
+			if stepVal > MaxArrayIndex {
+				stepVal = MaxArrayIndex
+			} else if stepVal < -MaxArrayIndex {
+				stepVal = -MaxArrayIndex
 			}
 			step = stepVal
 			flags |= FlagHasStep
@@ -1247,8 +1247,11 @@ func parseJSONPointer(path string) ([]PathSegment, error) {
 		// Unescape JSON Pointer special characters using helper
 		part = UnescapeJSONPointer(part)
 
-		// Try to parse as numeric index using fast parser
-		if index, ok := ParseIntFast(part); ok {
+		// Try to parse as numeric index using fast parser. RFC 6901 §3 reserves index
+		// interpretation for canonical digit-only tokens — "01" is the object key "01",
+		// never index 1 (leading zeros rejected; "0" alone stays index 0). Negative
+		// tokens keep the library's documented from-the-end extension.
+		if index, ok := ParseIntFast(part); ok && !(len(part) > 1 && part[0] == '0') {
 			var flags PathSegmentFlags
 			if index < 0 {
 				flags |= FlagIsNegative
@@ -1378,7 +1381,7 @@ func ValidatePath(path string) error {
 			if inBracket {
 				// Validate array index/slice content inside brackets
 				content := path[bracketStart+1 : i]
-				if err := validateArrayIndexContent(content, maxArrayIndex); err != nil {
+				if err := validateArrayIndexContent(content, MaxArrayIndex); err != nil {
 					return err
 				}
 				inBracket = false
@@ -1453,7 +1456,7 @@ func ValidatePath(path string) error {
 	// by construction: ValidatePath-accepts implies ParsePath-accepts. The converse is NOT
 	// claimed: the pre-delegation scans are deliberately stricter than the parser — e.g. a stray
 	// ']' or '}' is rejected here while ParsePath treats it as a literal key,
-	// and validateNumericIndex enforces the maxArrayIndex overflow bound —
+	// and validateNumericIndex enforces the MaxArrayIndex overflow bound —
 	// so ValidatePath-rejects does NOT imply ParsePath-rejects. Cost: one path lookup,
 	// and on success the segments are cached, so the caller's subsequent real parse
 	// is a cache hit.

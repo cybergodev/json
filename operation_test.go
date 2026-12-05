@@ -828,7 +828,7 @@ func TestDecoderDepthLimit(t *testing.T) {
 // Exercise code paths through the public API (Get, Set, Delete, etc.)
 // ============================================================================
 
-// --- handleArraySlice: triggered by Get with slice syntax ---
+// --- array slice: triggered by Get with slice syntax ---
 
 func TestOperationHandleArraySlice(t *testing.T) {
 	tests := []struct {
@@ -1317,7 +1317,7 @@ func TestOperationDeleteExtractArrayCombo(t *testing.T) {
 	})
 }
 
-// --- handleArraySlice via Get on root array ---
+// --- array slice via Get on root array ---
 
 func TestOperationGetSliceOnRootArray(t *testing.T) {
 	t.Run("slice on root array", func(t *testing.T) {
@@ -2248,63 +2248,6 @@ func TestProcessorDeleteClean(t *testing.T) {
 // ============================================================================
 // Array-engine coverage (folded from production_readiness_test.go in the FIX-001 consolidation)
 // ============================================================================
-// TestHandleArraySlice covers handleArraySlice (0% coverage).
-func TestHandleArraySlice(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New() failed: %v", err)
-	}
-	defer p.Close()
-
-	arr := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-
-	tests := []struct {
-		name      string
-		hasStart  bool
-		start     int
-		hasEnd    bool
-		end       int
-		hasStep   bool
-		step      int
-		wantLen   int
-		wantFirst any
-	}{
-		{name: "basic [2:5]", hasStart: true, start: 2, hasEnd: true, end: 5, wantLen: 3, wantFirst: 2},
-		{name: "step [0:10:3]", hasStart: true, start: 0, hasEnd: true, end: 10, hasStep: true, step: 3, wantLen: 4, wantFirst: 0},
-		{name: "no bounds", wantLen: 10, wantFirst: 0},
-		{name: "start only", hasStart: true, start: 7, wantLen: 3, wantFirst: 7},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			seg := newArraySliceSegment(tt.start, tt.end, tt.step, tt.hasStart, tt.hasEnd, tt.hasStep)
-			result := p.handleArraySlice(arr, seg)
-			if !result.exists {
-				t.Fatal("expected exists=true")
-			}
-			got, ok := result.value.([]any)
-			if !ok {
-				t.Fatalf("expected []any, got %T", result.value)
-			}
-			if len(got) != tt.wantLen {
-				t.Fatalf("expected %d elements, got %d", tt.wantLen, len(got))
-			}
-			if tt.wantLen > 0 && got[0] != tt.wantFirst {
-				t.Fatalf("first element: expected %v, got %v", tt.wantFirst, got[0])
-			}
-		})
-	}
-
-	t.Run("non-array", func(t *testing.T) {
-		seg := newArraySliceSegment(0, 2, 1, true, true, false)
-		result := p.handleArraySlice("not array", seg)
-		if result.exists {
-			t.Fatal("expected exists=false for non-array")
-		}
-	})
-}
-
-// TestAssignValueToSlice covers assignValueToSlice (0% coverage).
 func TestAssignValueToSlice(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -3232,7 +3175,13 @@ func TestSet_JSONPointerEdges(t *testing.T) {
 			wantErr: "invalid array index for JSON Pointer"},
 		{name: "pointerNavThroughScalar", doc: `{"a":"s"}`, path: "/a/b/c", value: 9,
 			wantErr: "cannot navigate through"},
-		{name: "pointerFinalNegativeIndex", doc: `{"a":[1]}`, path: "/a/-1", value: 9,
+		// AD-002 P0-R2 (M1): negative pointer indices now resolve from the end on Set,
+		// matching Get/Delete ("/a/-1" was previously rejected on Set alone).
+		{name: "pointerFinalNegativeIndex", doc: `{"a":[1,2]}`, path: "/a/-1", value: 9,
+			wantJSON: `{"a":[1,9]}`},
+		{name: "pointerFinalNegativeIndexNav", doc: `{"a":[[1,2]]}`, path: "/a/-1/0", value: 9,
+			wantJSON: `{"a":[[9,2]]}`},
+		{name: "pointerFinalNegativeIndexOOB", doc: `{"a":[1]}`, path: "/a/-3", value: 9,
 			wantErr: "invalid array index"},
 		{name: "pointerFinalOOB", doc: `{"a":[1]}`, path: "/a/3", value: 9,
 			wantErr: "cannot extend array via JSON Pointer past length"},

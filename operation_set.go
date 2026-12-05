@@ -504,7 +504,10 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 		// Get the property name from the array container segment
 		propertyName := arrayContainerSegment.Key
 
-		// Get or create the array
+		// Get or create the array. A non-array value at the property is deliberately
+		// REPLACED by the extended array — the documented extend-helpers contract
+		// (TestSet_ExtendHelpersContainers pins the replacement); this is an array-type
+		// coercion, not a silent discard.
 		var currentArr []any
 		if existingArr, ok := v[propertyName].([]any); ok {
 			currentArr = existingArr
@@ -604,7 +607,10 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 		// Get the property name from the array container segment
 		propertyName := arrayContainerSegment.Key
 
-		// Get or create the array
+		// Get or create the array. A non-array value at the property is deliberately
+		// REPLACED by the extended array — the documented extend-helpers contract
+		// (TestSet_ExtendHelpersContainers pins the replacement); this is an array-type
+		// coercion, not a silent discard.
 		var currentArr []any
 		if existingArr, ok := v[propertyName].([]any); ok {
 			currentArr = existingArr
@@ -827,7 +833,7 @@ func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSeg
 		if end > 0 {
 			// SECURITY: same memory-amplification bound as the two extension sites
 			// (extendArrayAndSetSliceValue / extendArrayAndSetValue), bounded
-			// by maxArrayExtension rather than internal's maxArrayIndex.
+			// by maxArrayExtension rather than internal's MaxArrayIndex.
 			if end > maxArrayExtension {
 				return nil, &JsonsError{
 					Op:      "array_extension",
@@ -1013,7 +1019,17 @@ func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, se
 		// are digits without sign), so a "+N" segment is a property key everywhere, never
 		// an array index.
 		if index, ok := internal.ParseArrayIndex(segment); ok {
-			if index >= 0 && index < len(v) {
+			// Negative pointer indices resolve from the end — the same token must mean
+			// the same element in Get, Delete and Set (e.g. "/m/-1/0" reads the first
+			// element of the last sub-array on every operation).
+			if index < 0 {
+				normalized, nerr := normalizeNegativeIndex(index, len(v))
+				if nerr != nil {
+					return nil, fmt.Errorf("invalid array index for JSON Pointer: %s (%v)", segment, nerr)
+				}
+				return v[normalized], nil
+			}
+			if index < len(v) {
 				return v[index], nil
 			}
 			if index >= len(v) {
@@ -1054,8 +1070,16 @@ func (p *Processor) setJSONPointerFinalValue(current any, segment string, value 
 		// ParseArrayIndex, not strconv.Atoi — see the navigation
 		// site above ("+5" is a property key, not an RFC 6901 array index).
 		if index, ok := internal.ParseArrayIndex(segment); ok {
+			// Negative pointer indices resolve from the end, mirroring the navigation
+			// site above and Get/Delete on the same syntax ("/arr/-1" is the last
+			// element on every operation; previously Set alone rejected the token).
 			if index < 0 {
-				return fmt.Errorf("invalid array index: %s", segment)
+				normalized, nerr := normalizeNegativeIndex(index, len(v))
+				if nerr != nil {
+					return fmt.Errorf("invalid array index: %s (%v)", segment, nerr)
+				}
+				v[normalized] = value
+				return nil
 			}
 			if index < len(v) {
 				v[index] = value

@@ -26,9 +26,10 @@ import (
 // - Processor JSONL streaming methods
 // - Package-level streaming: StreamJSONL, ForeachJSONL, StreamJSONLChunked,
 //   StreamJSONLFile, StreamJSONLParallel, StreamJSONLParallelWithContext,
-//   StreamLinesInto[T] (+ its Processor form StreamLinesIntoWithProcessor[T]),
-//   and the JSONL mirror family (FilterJSONL, MapJSONL, ReduceJSONL, FirstJSONL,
-//   CollectJSONL)
+//   StreamJSONLFileSegmented / StreamJSONLParallelFileSegmented (memory-bounded
+//   segments for files of any size), StreamLinesInto[T] (+ its Processor form
+//   StreamLinesIntoWithProcessor[T]), and the JSONL mirror family (FilterJSONL,
+//   MapJSONL, ReduceJSONL, FirstJSONL, CollectJSONL)
 //
 // Run: go run -tags=example ./examples/15_jsonl_processing
 
@@ -354,6 +355,31 @@ func demonstratePackageStreaming() {
 		fmt.Printf("   StreamJSONLFile error: %v\n", err)
 	}
 	fmt.Printf("\n   StreamJSONLFile: %d lines from %s\n", lineCount, filepath.Base(file.Name()))
+
+	// StreamJSONLFileSegmented streams the same file in memory-bounded segments —
+	// peak memory no longer grows with file size. Small files (below the segment
+	// threshold) automatically fall back to a single StreamJSONL pass.
+	segCount := 0
+	if err := json.StreamJSONLFileSegmented(file.Name(), func(lineNum int, item *json.IterableValue) error {
+		segCount++
+		return nil
+	}); err != nil {
+		fmt.Printf("   StreamJSONLFileSegmented error: %v\n", err)
+	}
+	fmt.Printf("   StreamJSONLFileSegmented: %d lines (memory-bounded segments)\n", segCount)
+
+	// StreamJSONLParallelFileSegmented combines both: segment-bounded memory AND
+	// parallel per-line decoding across workers. Callbacks run concurrently —
+	// synchronize shared state (atomic counter here); ctx cancels the run.
+	var segProcessed atomic.Int64
+	if err := json.StreamJSONLParallelFileSegmented(context.Background(), file.Name(), 2,
+		func(lineNum int, item *json.IterableValue) error {
+			segProcessed.Add(1)
+			return nil
+		}); err != nil {
+		fmt.Printf("   StreamJSONLParallelFileSegmented error: %v\n", err)
+	}
+	fmt.Printf("   StreamJSONLParallelFileSegmented: %d lines on 2 workers\n", segProcessed.Load())
 
 	// StreamJSONLParallel fans lines out to N workers. The callback runs
 	// concurrently — shared state must be synchronized (here: atomic counter).

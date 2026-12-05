@@ -268,7 +268,10 @@ type Config struct {
 	IncludeNulls bool `json:"include_nulls"`
 
 	// CustomEscapes maps runes to literal replacement strings applied
-	// when escaping string values.
+	// when escaping string values. Validate drops entries whose KEY is '"',
+	// '\' or a control rune, or whose replacement VALUE contains '"', a raw
+	// control rune, or a stray backslash — any of these would emit invalid
+	// JSON — with a ConfigWarning per dropped entry.
 	CustomEscapes map[rune]string `json:"custom_escapes,omitempty"`
 
 	// EnableMetrics turns on operation metrics collection (latency/error/ concurrency samples
@@ -446,6 +449,10 @@ type Config struct {
 	//
 	// Configs carrying a custom parser are also excluded from the config-processor
 	// cache (see getProcessorWithConfig).
+	//
+	// Precedence: a processor built WITH its own CustomPathParser ignores a per-call
+	// Config's parser — the baked parser wins and the per-call value is silently
+	// unused (no error, no delegation to the per-call parser).
 	CustomPathParser PathParser
 }
 
@@ -1150,8 +1157,9 @@ func (r AccessResult) AsFloat64() (float64, error) {
 
 // AsBool safely converts the result to bool. Unlike the package-level conversion helpers,
 // this method is stricter and only accepts bool and string values; numeric "truthiness" is not
-// coerced here. Use AccessResult.Value with Convert/ToBool-style helpers if you need more
-// permissive conversion (e.g., int to bool). Conversion failures wrap ErrTypeMismatch
+// coerced here. For more permissive conversion (e.g., int to bool), use GetTyped[bool] on the
+// source document, or parse the string form of the value yourself (strconv.ParseBool).
+// Conversion failures wrap ErrTypeMismatch
 // so errors.Is works (matching AsString).
 func (r AccessResult) AsBool() (bool, error) {
 	if !r.Exists {

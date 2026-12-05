@@ -940,42 +940,6 @@ func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
 	}
 }
 
-// TestConvertNumbersToFloat tests ConvertNumbersToFloat function
-func TestConvertNumbersToFloat(t *testing.T) {
-	t.Run("basic conversion", func(t *testing.T) {
-		input := map[string]any{"int": 42, "float": 3.14, "str": "hello"}
-		result := ConvertNumbersToFloat(input)
-		m := result.(map[string]any)
-		if m["str"] != "hello" {
-			t.Error("string should be preserved")
-		}
-	})
-
-	t.Run("nested conversion", func(t *testing.T) {
-		input := map[string]any{
-			"data": map[string]any{
-				"val": 100,
-			},
-		}
-		result := ConvertNumbersToFloat(input)
-		m := result.(map[string]any)
-		data := m["data"].(map[string]any)
-		// Non-json.Number values are returned as-is
-		if data["val"] != 100 {
-			t.Errorf("nested int should be preserved, got %v", data["val"])
-		}
-	})
-
-	t.Run("array conversion", func(t *testing.T) {
-		input := []any{1, 2, 3}
-		result := ConvertNumbersToFloat(input)
-		arr := result.([]any)
-		if len(arr) != 3 {
-			t.Errorf("array length = %d, want 3", len(arr))
-		}
-	})
-}
-
 // TestMatchBytesIgnoreCase tests matchBytesIgnoreCase function
 func TestMatchBytesIgnoreCase(t *testing.T) {
 	tests := []struct {

@@ -88,30 +88,23 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]b
 		return nil, err
 	}
 
-	// Mirror atomicWriteFileValidated — re-apply the security checks on the resolved location
-	// before opening it, and then open THAT resolved string directly. Validating and opening
-	// the same string narrows the read window to the write path's exact shape: replacing
-	// the resolved file itself between the re-check and open remains inherent to path-based APIs.
-	// Same semantics as the write side: a textual form change under resolution (Windows 8.3 short
-	// names, unclean separators) also re-validates idempotently.
-	resolved := resolvePhysicalPath(filePath)
-	if resolved != filePath {
-		if err := p.validateFilePath(resolved, cfg...); err != nil {
-			return nil, err
-		}
-	}
-
-	maxSize := p.effectiveReadMaxSize(cfg...)
-
-	f, err := os.Open(resolved)
+	// Validate → resolve symlinks → revalidate → open the resolved string (shared
+	// implementation — see openValidatedFile).
+	f, err := openValidatedFile(filePath,
+		func(s string) error { return p.validateFilePath(s, cfg...) },
+		func(e error) error {
+			return &JsonsError{
+				Op:      op,
+				Message: fmt.Sprintf("failed to open file: %v", e),
+				Err:     e,
+			}
+		})
 	if err != nil {
-		return nil, &JsonsError{
-			Op:      op,
-			Message: fmt.Sprintf("failed to open file: %v", err),
-			Err:     err,
-		}
+		return nil, err
 	}
 	defer func() { _ = f.Close() }() // best-effort cleanup
+
+	maxSize := p.effectiveReadMaxSize(cfg...)
 
 	// Read up to maxSize+1 bytes: if we get more than maxSize, the file is too large
 	limitedReader := io.LimitReader(f, maxSize+1)
@@ -144,6 +137,38 @@ func resolvePhysicalPath(path string) string {
 		return filepath.Join(resolvedParent, filepath.Base(path))
 	}
 	return path
+}
+
+// openValidatedFile is the single implementation of the security-critical file-open sequence
+// shared by every file-opening site: validate the path → resolve symlinks → re-validate the
+// resolved textual form when it changed → open THAT resolved string. Centralizing the sequence
+// means a future hardening fix cannot miss one of the copies (five sites funnel through here).
+//
+// validate is applied to the caller-supplied path and again to the resolved form. wrapOpen
+// shapes raw os.Open errors into the caller's error contract (bare fmt.Errorf for the JSONL
+// engines, *JsonsError with the caller's Op for the document family); validation errors pass
+// through untouched. The caller owns the returned file (defer Close).
+func openValidatedFile(path string, validate func(string) error, wrapOpen func(error) error) (*os.File, error) {
+	if err := validate(path); err != nil {
+		return nil, err
+	}
+	// Mirror atomicWriteFileValidated — re-apply the security checks on the resolved location
+	// before opening it, and then open THAT resolved string directly. Validating and opening
+	// the same string narrows the read window to the write path's exact shape: replacing
+	// the resolved file itself between the re-check and open remains inherent to path-based APIs.
+	// Same semantics as the write side: a textual form change under resolution (Windows 8.3 short
+	// names, unclean separators) also re-validates idempotently.
+	resolved := resolvePhysicalPath(path)
+	if resolved != path {
+		if err := validate(resolved); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, wrapOpen(err)
+	}
+	return f, nil
 }
 
 // pathWithinDir reports whether path is dir itself or located inside it. Both must be cleaned,
@@ -760,7 +785,14 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 
 	info, err := os.Lstat(absPath)
 	if err != nil {
-		// File doesn't exist yet, no symlink check needed
+		if os.IsPermission(err) {
+			// SECURITY: an existing leaf we cannot inspect must fail closed — skipping
+			// the symlink/size checks on permission-denied would be a silent bypass.
+			return nil, newSecurityError("validate_path_symlinks", fmt.Sprintf("leaf lstat failed: %v", err))
+		}
+		// Everything else (NotExist, plus Windows long-path/invalid-name errors on an
+		// absent leaf) is treated as "doesn't exist yet, no symlink check needed"; the
+		// concrete I/O error surfaces later at open time if the caller proceeds.
 		return nil, nil
 	}
 
@@ -1024,9 +1056,15 @@ func validateWindowsPath(absPath string) error {
 		}
 	}
 
-	// Extract filename for device name checking
+	// Extract filename for device name checking.
+	// SECURITY: Win32 name resolution strips trailing spaces and dots before matching, so
+	// "NUL " or "CON.." open the device even though the textual leaf differs. Strip them
+	// here too, before the extension cut, or these variants bypass the checks below.
 	filename := strings.ToUpper(filepath.Base(absPath))
-	if idx := strings.LastIndex(filename, "."); idx > 0 {
+	filename = strings.TrimRight(filename, " .")
+	// Classic Win32 resolves the device from the portion before the FIRST dot
+	// ("NUL.a.json" opens NUL), so the stem cut uses the first dot, not the last.
+	if idx := strings.Index(filename, "."); idx > 0 {
 		filename = filename[:idx]
 	}
 
@@ -1153,22 +1191,15 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 	if np == nil {
 		return &JsonsError{Op: "ndjson_process", Message: "nil NDJSONProcessor", Err: errInternalError}
 	}
-	// SECURITY: Validate file path to prevent path traversal attacks
-	if err := validateFilePathStandalone(filename); err != nil {
-		return err
-	}
-
-	// Mirror readValidatedFileOp: validate and open the same resolved string
-	// instead of resolving a second time after validation.
-	resolved := resolvePhysicalPath(filename)
-	if resolved != filename {
-		if err := validateFilePathStandalone(resolved); err != nil {
-			return err
-		}
-	}
-	file, err := os.Open(resolved)
+	// Validate → resolve symlinks → revalidate → open the resolved string (shared
+	// implementation — see openValidatedFile).
+	file, err := openValidatedFile(filename,
+		validateFilePathStandalone,
+		func(e error) error {
+			return &JsonsError{Op: "ndjson_process", Message: fmt.Sprintf("failed to open file: %v", e), Err: e}
+		})
 	if err != nil {
-		return &JsonsError{Op: "ndjson_process", Message: fmt.Sprintf("failed to open file: %v", err), Err: err}
+		return err
 	}
 	defer func() { _ = file.Close() }() // best-effort cleanup; error ignored in defer
 
@@ -1365,6 +1396,11 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 //	    return nil
 //	})
 //
+// ITEM LIFETIME: chunk items are pooled *IterableValue objects, recycled as soon as fn
+// returns for that chunk — the same contract StreamJSONLChunked documents. Copy any data
+// a callback must retain past fn's return; a retained item is silently cleared and reused
+// by the next chunk.
+//
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
 //   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
@@ -1529,6 +1565,9 @@ func ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableV
 //	    }
 //	    return nil
 //	})
+//
+// ITEM LIFETIME: chunk items are pooled and recycled after fn returns (see
+// Processor.ForeachFileChunked) — copy anything a callback must retain.
 //
 // Errors: see Processor.ForeachFileChunked.
 //

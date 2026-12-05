@@ -29,8 +29,23 @@ func (p *Processor) Close() (err error) {
 	}
 	// SAFETY: callers commonly `defer processor.Close()` ; a panic inside cleanup must not crash
 	// the caller's process. Mirror the shutdown-sweep and asyncCloseProcessor guards.
+	//
+	// LEAK GUARD: Go's sync.Once marks the once consumed even when f panics, so without the
+	// recovery below a first Close that panics would leave cache cleanup goroutines and the
+	// validator alive forever while every later Close() no-ops with nil. On panic, adopt the
+	// CloseTimedOut protocol: flip the state so endGovernedOp's deferred-teardown trigger fires
+	// when the last in-flight op drains, and finish the teardown immediately when nothing is
+	// in flight. (releaseProcessorResources is safe to re-enter: cache.Close and
+	// securityValidator.Close are both idempotent, the hook release is an idempotent
+	// nil-assignment, and the final state store is atomic. A panic mid-teardown leaves
+	// a partially released CloseTimedOut processor — an acceptable degraded state,
+	// since IsClosed already rejects every new operation.)
 	defer func() {
 		if r := recover(); r != nil {
+			atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+			if atomic.LoadInt64(&p.activeOps) == 0 {
+				p.finishDeferredTeardown()
+			}
 			err = recoverInternalPanic("Close", r)
 		}
 	}()

@@ -4,6 +4,70 @@ All notable changes to the cybergodev/json library will be documented in this fi
 
 ---
 
+## v1.6.1 - JSONL Segmented Streaming, Line Security Scanning, Audit Hardening & Encoder Performance (2026-12-06)
+
+### Breaking Changes
+
+- None — no exported symbol removed or signature changed; behavioral corrections below align with documented contracts (v1.5.x disclosure policy)
+- `CompareJSON` compares integer-form literals exactly — >2^53 integers previously collided through float64 and could report false equality
+- Escaped-bracket paths (`a\[0].a`) parse per the documented escape table — previously the escaped `[` swallowed the dot split and silently mis-read/mis-wrote
+- `Set`/`Delete` on paths with segments after multi-field extraction (`items{a,b}.c`) now error — previously deleted a/b, ignored `.c`, and reported success
+- `Set` on a wildcard-synthesized path (`a.b[*]` with `CreatePaths`) errors explicitly instead of silently dropping the value
+- JSON Pointer negative indexes (`/arr/-1`) resolve from the end on `Set` (previously rejected while Get/Delete parsed them); out-of-range negatives still error
+
+### Added
+
+- `Config.JSONLLineSecurityScan` — opt-in per-line dangerous-pattern and strict-UTF-8 scanning on every JSONL stream engine (`ErrSecurityViolation`/`ErrInvalidJSON` with the physical line number)
+- `Processor.StreamJSONLFileSegmented`/`StreamJSONLParallelFileSegmented` (+ package mirrors) — bounded-memory processing of arbitrarily large JSONL files; line numbers stay continuous across segments and `Break`/cancellation propagate cleanly
+- 7 runnable godoc examples (`Get`/`Set`/`GetString`/`Valid`/`Marshal`/`Unmarshal`/`New`) verified by `go test` Output assertions
+- `tools/commentlint` — stdlib-only comment line-breaking linter, wired into CI as a blocking step
+- Slow-operation logging on `Set`/`SetMultiple`/`Delete` (matching `Get`); cancellation rejections log without polluting the health error rate
+- `docs/GODOC_QUALITY_REPORT.md` — GoDoc quality audit
+
+### Fixed
+
+- `ValidatePath` accepts escaped braces (`a\{b}.c`) — previously rejected while the parser accepted them
+- `Exists` reports true for keys present with null values (point paths previously returned false)
+- Fixed-size arrays (`[2]int`) encode normally under non-default encoding options (previously a reflect panic surfaced as an internal error)
+- `CustomEscapes` rejects replacement values containing control characters (previously emitted invalid JSON)
+- `Processor.Close` releases resources even when a panic consumes the close `sync.Once` (CloseTimedOut protocol)
+- WarmupCache aggregate errors keep the `errors.Is`/`As` causality chain; a Before-hook abort no longer leaks a concurrency slot
+- Parallel JSONL engines: decode and callback errors race through one first-error channel; `Break` wins over `ctx.Err()` in the shutdown window
+- Parallel segmented streaming captures `Break` atomically (concurrent Break from multiple workers was a data race)
+- Segmented engine segment-length accounting fixed (segments doubled per segment and could truncate lines)
+- KeyIntern hot-cache keys hold owned copies — caller substrings no longer pin their underlying buffer process-wide
+- `JSONLWriter.WriteRaw` is covered by the panic safety net; `NDJSONProcessor.ProcessReader` rejects a nil reader explicitly
+- Streaming: truncated escapes/literals report `ErrUnexpectedEOF`; complete-but-invalid literals (`trueX`) report a syntax error
+- Custom path-parser results are deep-copied before pool scratch reuse (segment-pool pollution hazard removed)
+- Deleting a missing precise path whose key contains `:` now reports path-not-found (previously silent success)
+- Path validation under `SkipValidation` is consistent across `SetMultiple`/`GetMultiple`/`WarmupCache`
+- `AccessResult.AsBool` error messages truncate embedded values instead of echoing them raw (log-injection hardening, matching sibling methods)
+- Security: Windows device-name checks hardened (trailing space/dot trimmed, first-dot stem parsing, permission-denied leaves fail closed)
+- Security: all file-open sites share one validated-open helper (`openValidatedFile`); JSONL file entry points gain entry-level panic recovery
+
+### Changed
+
+- `JSONLMaxMemory` clamp ceiling raised 1GiB → 1TiB (floor 10MB, default 100MB unchanged)
+- `JSONLSkipEmpty` deprecated as inert (blank lines are always skipped); `JSONLChunkSize` godoc matches actual Chunked behavior
+- Schema depth cap honors `MaxNestingDepthSecurity` (same cfg source as the decode cap); `CreatePaths` array synthesis unified across engines
+- `PatternLevel` documented as metadata-only — levels are not yet enforced; any registered pattern match blocks
+- GetCompiled scope disclosed: compiled-path navigation supports simple shapes only (property shapes fail loudly, index shapes fail silently — verify shapes before migrating hot paths)
+- StreamIterator gains a TRAILING BYTES disclosure; JSONL file entry points document their ERROR SHAPE; RawMessage whitespace and invalid-UTF-8 toolchain notes added
+- Docs: README (en/zh-CN) JSONL configuration section; SECURITY updated for the mutation HTML-escape contract and opt-in stream scanning; 48 bloated godoc comments trimmed, commentlint advisory debt 2406 → 0
+- CI: commentlint blocking step; pinned Go version corrected to 1.26.x
+- Internal restructuring: metrics/slow-log op tails consolidated, `processor_stats.go` split into logging/validation files, hex tables and clamp closures deduplicated
+
+### Performance
+
+- FastEncoder HTML escape fused into the single encoding pass — `Marshal` on HTML-dirty documents −8.7% ns/op with allocs 6→4; `JSONLWriter.Write` −10%
+- Root `Number` trees encode via exact type registration instead of per-leaf stdlib reflection — tree encode −54% (3004 → 4 allocs), number-heavy `Set` −25%
+- `Encode` no longer copies its output to a string (fresh-memory guarantee) — one full-output allocation + memmove saved per call
+- JSONL parallel decode moved into workers — 4-worker streams ≈2.2× faster than serial (−62%); PreserveNumbers paths drop one string copy per line
+- Root-path `Set` skips the full-document parse; two-key maps bypass `sort.Strings` (−3~6% on affected paths); PreserveNumbers typed decode −6.5% (compacted intermediate representation)
+- Security validation skips the full-document identity hash when validation caching is disabled; size guards run before the hash
+
+---
+
 ## v1.6.0 - Audit Hardening, Panic Safety, Performance & Documentation (2026-12-03)
 
 ### Breaking Changes

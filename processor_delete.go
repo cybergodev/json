@@ -111,7 +111,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 			delete(m, path)
 			// Fused HTML escape — contract parity with the main delete path
 			// below: mutation output honors the effective EscapeHTML option.
-			result, err := mutationResultString(m, true)
+			// The fast path requires len(cfg)==0, so the effective value is
+			// the processor's baked setting (not the default singleton's).
+			result, err := mutationResultString(m, p.config.EscapeHTML)
 			if err != nil {
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
@@ -175,7 +177,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 
 	// Convert back to JSON string — see mutationResultString (fused HTML
 	// escape, encode-funnel parity).
-	result, err = mutationResultString(data, options.EscapeHTML)
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
 	if err != nil {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{

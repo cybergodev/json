@@ -2,7 +2,6 @@ package json
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
@@ -160,7 +159,10 @@ func (p *Processor) deleteValueJSONPointer(data any, path string) error {
 func (p *Processor) deletePropertyValue(current any, property string) error {
 	switch current.(type) {
 	case []any:
-		if _, err := strconv.Atoi(property); err == nil {
+		// internal.ParseArrayIndex, not strconv.Atoi — RFC 6901 indices are unsigned
+		// digits, so "+5" is a property key here, and a lone Atoi pre-gate would accept
+		// it only for deleteArrayElement's identical parse to reject it one call later.
+		if _, ok := internal.ParseArrayIndex(property); ok {
 			return p.deleteArrayElement(current, property)
 		}
 		// Get distributes property reads across array

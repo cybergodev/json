@@ -277,6 +277,11 @@ func convertToUint64(value any) (uint64, bool) {
 //	f, ok := json.convertToFloat64(42)       // f=42.0, ok=true
 //	f, ok := json.convertToFloat64(true)     // f=1.0, ok=true
 //	f, ok := json.convertToFloat64("abc")    // f=0.0, ok=false
+//
+// PRECISION: integer values above 2^53 (int64/uint64/json.Number integer forms) lose
+// precision silently in the float64 result and still report ok=true — the supported-types
+// contract has no error channel for this; callers needing exactness should keep the
+// original literal (json.Number) instead.
 func convertToFloat64(value any) (float64, bool) {
 	// uint64/uint values above MaxInt64 cannot route through the int64 core
 	// but are trivially representable as float64.
@@ -471,6 +476,11 @@ func convertValueWithDepth(value any, target any, depth int) (any, bool) {
 	}
 
 	targetType := reflect.TypeOf(target)
+	if targetType == nil {
+		// A nil target interface has no type to convert to — accept the value as-is
+		// rather than panicking on Kind() (reflect.TypeOf(nil) is nil).
+		return value, true
+	}
 
 	switch targetType.Kind() {
 	case reflect.String:
@@ -1151,11 +1161,12 @@ func (p *Processor) CompareJSON(json1, json2 string, cfg ...Config) (equal bool,
 	})
 }
 
-// compareJSONCore decodes both inputs with number preservation, normalizes the library's Number
-// type to float64 (so 1 and 1.0 compare equal), marshals both sides with the same marshal
-// function, and reports byte-identity. It performs no security validation; callers validate
-// inputs as needed. Using one marshal function for both sides keeps the comparison symmetric
-// regardless of which encoder is chosen.
+// compareJSONCore decodes both inputs with number preservation, normalizes numeric leaves
+// (float-form literals fold to float64 so 1 and 1.0 compare equal; integer-form literals
+// stay exact so distinct big integers never collide through the 2^53 mantissa), marshals
+// both sides with the same marshal function, and reports byte-identity. It performs no
+// security validation; callers validate inputs as needed. Using one marshal function for
+// both sides keeps the comparison symmetric regardless of which encoder is chosen.
 func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bool, error) {
 	decoder := newNumberPreservingDecoder(true)
 
@@ -1169,12 +1180,12 @@ func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bo
 		return false, fmt.Errorf("invalid JSON in second argument: %w", err)
 	}
 
-	// Normalize Number to float64 so that 1 and 1.0 compare equal
-	data1, err = convertLibraryNumbers(data1)
+	// Normalize numbers for comparison (1 == 1.0, but distinct big integers stay distinct)
+	data1, err = normalizeNumbersForCompare(data1)
 	if err != nil {
 		return false, fmt.Errorf("number conversion failed in first argument: %w", err)
 	}
-	data2, err = convertLibraryNumbers(data2)
+	data2, err = normalizeNumbersForCompare(data2)
 	if err != nil {
 		return false, fmt.Errorf("number conversion failed in second argument: %w", err)
 	}
@@ -1371,6 +1382,98 @@ func convertLibraryNumbersWithDepth(data any, depth int) (any, error) {
 	default:
 		return data, nil
 	}
+}
+
+// normalizeNumbersForCompare is compareJSONCore's number normalization pass. Float-form
+// literals fold to float64 so "1" and "1.0" marshal identically and compare equal, but
+// integer-form literals stay exact on the DEFAULT encode route (fast path, stdlib fallback):
+// folding them through float64 would erase the difference between integers beyond the 2^53
+// mantissa (100000000000000001 and 100000000000000002 both round to 1e17). ROUTE CAVEAT:
+// a cfg that routes the marshal through the custom encoder (e.g. SortKeys) re-folds
+// json.Number integer literals beyond int64 via encodeJSONNumber, so exactness on that
+// route holds only within int64 — prefer the no-cfg CompareJSON form for big-integer
+// comparisons.
+//
+// Divergence note vs the old all-float64 behavior: a huge integer literal and a float
+// literal of the same magnitude no longer compare equal when the float cannot represent
+// the integer exactly (100000000000000001 vs 100000000000000001.0 are now distinct) —
+// they are, in fact, different values.
+func normalizeNumbersForCompare(data any) (any, error) {
+	return normalizeNumbersForCompareDepth(data, 0)
+}
+
+// normalizeNumbersForCompareDepth walks like convertLibraryNumbersWithDepth (same depth cap
+// and structure rebuilding) with the integer-form exemption described on
+// normalizeNumbersForCompare.
+func normalizeNumbersForCompareDepth(data any, depth int) (any, error) {
+	if depth > deepCopyMaxDepth {
+		return nil, fmt.Errorf("number conversion depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
+	}
+
+	switch v := data.(type) {
+	case Number:
+		if isIntegerFormNumberLiteral(string(v)) {
+			return v, nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return v, nil // Keep original if conversion fails
+		}
+		return f, nil
+	case json.Number:
+		if isIntegerFormNumberLiteral(string(v)) {
+			return v, nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return v, nil // Keep original if conversion fails
+		}
+		return f, nil
+	case map[string]any:
+		result := make(map[string]any, len(v))
+		for key, value := range v {
+			converted, err := normalizeNumbersForCompareDepth(value, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			result[key] = converted
+		}
+		return result, nil
+	case []any:
+		result := make([]any, len(v))
+		for i, item := range v {
+			converted, err := normalizeNumbersForCompareDepth(item, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = converted
+		}
+		return result, nil
+	default:
+		return data, nil
+	}
+}
+
+// isIntegerFormNumberLiteral reports whether s is an integer-form JSON number literal —
+// an optional '-' followed by digits only (no '.', 'e', or 'E'). Valid JSON has no leading
+// zeros or '+' sign, so the literal itself is its canonical form and byte comparison of two
+// such literals is exact numeric equality.
+func isIntegerFormNumberLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // MergeMany merges multiple JSON objects using the unified Config pattern.

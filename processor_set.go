@@ -12,9 +12,16 @@ import (
 // A root path ("", ".", or the JSON Pointer root "/") replaces the entire
 // document with value; Delete has no root equivalent.
 //
-// SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option (default
-// true), matching the encode funnel — <, >, & are emitted as <-style escapes and pre-existing
-// escapes in the input are preserved. Set EscapeHTML=false for raw output. See docs/SECURITY.md.
+// JSON Pointer negative array indices ("/arr/-1") resolve from the end of the
+// array — the same token Get and Delete resolve ("/arr/-1" is the last element
+// on every operation), including intermediate segments. An out-of-range
+// negative index still errors.
+//
+// SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
+// a supplied cfg's value replaces the setting, otherwise the processor's baked value
+// applies (default true), matching the encode funnel — <, >, & are emitted as <-style
+// escapes and pre-existing escapes in the input are preserved. Set EscapeHTML=false for
+// raw output. See docs/SECURITY.md.
 //
 // Returns:
 //   - On success: modified JSON string and nil error
@@ -154,7 +161,7 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// Convert modified data back to JSON string. The mutation re-encode fuses the HTML escape
 	// into the encode pass (encode-funnel parity) and leans on the optimized encoder pools —
 	// see mutationResultString.
-	result, err = mutationResultString(data, options.EscapeHTML)
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails
@@ -200,11 +207,6 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	}
 	defer p.endGovernedOp()
 
-	// Validate input
-	if len(updates) == 0 {
-		return jsonStr, nil // No updates to apply
-	}
-
 	// Prepare options
 	options, err := p.prepareOptions(cfg...)
 	if err != nil {
@@ -237,43 +239,27 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}
 	}
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser).
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return jsonStr, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.SetMultiple(jsonStr, updates)
+	// Shared tail: per-call-parser delegation check → operation count → metrics → hooks
+	// (see beginSharedOpTail). Error returns below increment the error counter, as Get does.
+	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
+	// signature simplicity on this batch entry, where per-update work dominates.
+	tail, err := p.beginSharedOpTail("set_multiple", jsonStr, fmt.Sprintf("(%d updates)", len(updates)), options)
+	if err != nil {
+		return jsonStr, err
 	}
-
-	// Count the operation for stats — see Set for the rationale. Error returns below increment
-	// the error counter, as Get does. Positioned AFTER delegation so p does not count an op it
-	// handed off to q.
-	p.incrementOperationCount()
-
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics.
-	if m := p.beginOpMetrics(); m != nil {
-		defer func() { m.endOpMetrics(p, "set_multiple", fmt.Sprintf("(%d updates)", len(updates)), err != nil) }()
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.SetMultiple(jsonStr, updates)
 	}
-
-	// Run registered hooks around the batch operation. Before may abort;
-	// After observes or transforms the (string) result.
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: "set_multiple",
-			JSONStr:   jsonStr,
-			Path:      fmt.Sprintf("(%d updates)", len(updates)),
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, hookErr
-		}
+	if tail.metrics != nil {
 		defer func() {
-			result, err = hc.executeAfterString(hookCtx, result, err)
+			tail.metrics.endOpMetrics(p, "set_multiple", fmt.Sprintf("(%d updates)", len(updates)), err != nil)
+		}()
+	}
+	if len(tail.hooks) > 0 {
+		// After observes or transforms the (string) result.
+		defer func() {
+			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
 		}()
 	}
 
@@ -293,6 +279,14 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	if err := p.validateOperationInputHashed(jsonStr, "", options, jsonHash, p.config.EnableCache); err != nil {
 		p.incrementErrorCount()
 		return jsonStr, err
+	}
+
+	// Empty updates are a validated no-op — checked AFTER cfg and input validation so one
+	// code path cannot accept invalid JSON or an invalid cfg just because it carries no
+	// updates (GetMultiple validates the same way before its empty-paths return). The
+	// no-op still counts and hooks like every other call of this method.
+	if len(updates) == 0 {
+		return jsonStr, nil // No updates to apply
 	}
 
 	// Validate all paths before processing. Path SYNTAX is always validated — matching
@@ -417,7 +411,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 
 	// Convert modified data back to JSON string — see mutationResultString
 	// (fused HTML escape, encode-funnel parity).
-	result, err = mutationResultString(data, options.EscapeHTML)
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails

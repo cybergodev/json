@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // SafeGet performs a type-safe get operation with comprehensive error handling.
@@ -112,49 +113,28 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	}
 	defer releaseConfig(options)
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser).
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return nil, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.Get(jsonStr, path)
+	// Shared tail: per-call-parser delegation check → operation count → metrics → hooks
+	// (see beginSharedOpTail for the registration contract and unwind order).
+	tail, err := p.beginSharedOpTail(opNameGet, jsonStr, path, options)
+	if err != nil {
+		return nil, err
 	}
-
-	// Increment operation counter for statistics — AFTER delegation: counting before it would
-	// double-count (p counts an op it hands off AND q counts the same op); the delegation-aware
-	// order used by Delete/Set is the reference.
-	p.incrementOperationCount()
-
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics. Closure registered
-	// only when metrics are enabled; err is captured so the success flag reflects the final
-	// return value. m also carries the collector for the cache hit/miss counters below.
-	m := p.beginOpMetrics()
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.Get(jsonStr, path)
+	}
+	// Metrics closure registered only when metrics are enabled; err is captured so the success
+	// flag reflects the final return value. tail.metrics also carries the collector for the
+	// cache hit/miss counters below.
+	m := tail.metrics
 	if m != nil {
 		defer func() { m.endOpMetrics(p, "get", path, err != nil) }()
 	}
-
-	// Run registered hooks around the operation. A Before hook may abort the operation
-	// by returning an error; an After hook may observe or transform the result/error. This defer
-	// is registered last so it unwinds first, letting hooks see the raw result
-	// before metrics/logging cleanup run. Per-call cfg.Hooks are merged
-	// with the processor's hooks (hooksForOptions).
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: opNameGet,
-			JSONStr:   jsonStr,
-			Path:      path,
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return nil, hookErr
-		}
+	if len(tail.hooks) > 0 {
+		// Registered last so it unwinds first, letting hooks see the raw result before
+		// metrics/logging cleanup run.
 		defer func() {
-			result, err = hc.executeAfter(hookCtx, result, err)
+			result, err = tail.hooks.executeAfter(tail.hookCtx, result, err)
 		}()
 	}
 
@@ -683,48 +663,32 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	}
 	defer releaseConfig(options)
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser). The paths here go
-	// through p.validatePath / the recursive engine, which read only the processor-level parser,
-	// so the delegation is what honors a cfg-carried parser —
-	// mirroring Get/Set/SetMultiple/Delete.
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return nil, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.GetMultiple(jsonStr, paths)
+	// Shared tail: per-call-parser delegation check → operation count → metrics → hooks
+	// (see beginSharedOpTail). The paths here go through p.validatePath / the recursive
+	// engine, which read only the processor-level parser, so the delegation is what honors
+	// a cfg-carried parser — mirroring Get/Set/SetMultiple/Delete.
+	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
+	// signature simplicity on this batch entry, where per-path work dominates.
+	tail, err := p.beginSharedOpTail("get_multiple", jsonStr, fmt.Sprintf("(%d paths)", len(paths)), options)
+	if err != nil {
+		return nil, err
 	}
-
-	// Count the operation for stats — see Set for the rationale.
-	p.incrementOperationCount()
-
-	// Metrics + slow-operation-log epilogue, matching Get — see
-	// beginOpMetrics/endOpMetrics. Registered BEFORE the hooks defer so hooks
-	// unwind first and observe the raw result.
-	if m := p.beginOpMetrics(); m != nil {
-		defer func() { m.endOpMetrics(p, "get_multiple", fmt.Sprintf("(%d paths)", len(paths)), err != nil) }()
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.GetMultiple(jsonStr, paths)
 	}
-
-	// Run registered hooks around the batch operation. Before may abort; After observes
-	// or transforms the results map.
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: "get_multiple",
-			JSONStr:   jsonStr,
-			Path:      fmt.Sprintf("(%d paths)", len(paths)),
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return nil, hookErr
-		}
+	// Metrics defer registered BEFORE the hooks defer so hooks unwind first and observe
+	// the raw result.
+	if tail.metrics != nil {
+		defer func() {
+			tail.metrics.endOpMetrics(p, "get_multiple", fmt.Sprintf("(%d paths)", len(paths)), err != nil)
+		}()
+	}
+	if len(tail.hooks) > 0 {
 		defer func() {
 			// Coerce like executeAfterString: a non-map After result is a no-op on the result
 			// (original kept); the error still propagates.
-			r, e := hc.executeAfter(hookCtx, results, err)
+			r, e := tail.hooks.executeAfter(tail.hookCtx, results, err)
 			if m, ok := r.(map[string]any); ok {
 				results = m
 			}
@@ -746,7 +710,11 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 
 	// Parse JSON once for all operations. parseJSON (not p.Parse): the input
 	// was validated above; p.Parse would re-validate through a transient
-	// securityValidator per call.
+	// securityValidator per call. CACHE NOTE: unlike Get, GetMultiple deliberately
+	// bypasses the parse/result cache in BOTH directions — it never serves a cached
+	// parse and never seeds one (results alias this local tree, so a cache hit would
+	// need defensive copies of every returned value). Repeated GetMultiple calls on
+	// the same document always re-parse.
 	data, err := p.parseJSON(jsonStr, "get_multiple", "", options)
 	if err != nil {
 		p.incrementErrorCount()
@@ -757,10 +725,19 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	results = make(map[string]any, len(paths))
 	var firstError error
 	for _, path := range paths {
-		if err := p.validatePath(path); err != nil {
+		// Resolve SkipValidation like SetMultiple's path loop: under SkipValidation the
+		// cheaper syntax-only internal.ValidatePath applies, so one cfg cannot accept a
+		// path in SetMultiple and reject the same path here.
+		var pathErr error
+		if p.effectiveSkipValidation(options) {
+			pathErr = internal.ValidatePath(path)
+		} else {
+			pathErr = p.validatePath(path)
+		}
+		if pathErr != nil {
 			// Counted like every other error exit of this method.
 			p.incrementErrorCount()
-			return nil, err
+			return nil, pathErr
 		}
 
 		// Use cached recursive processor

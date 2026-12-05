@@ -3,7 +3,6 @@ package internal
 import (
 	"math"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -302,30 +301,6 @@ func TestParsePathBareNumericAndWildcard(t *testing.T) {
 				if s.Key != tt.wantKey {
 					t.Errorf("key = %q, want %q", s.Key, tt.wantKey)
 				}
-			}
-		})
-	}
-}
-
-func TestIsValidCacheKey(t *testing.T) {
-	tests := []struct {
-		name string
-		key  string
-		want bool
-	}{
-		{"valid", "user.name", true},
-		{"empty", "", false},
-		{"too long", strings.Repeat("a", MaxCacheKeyLength+1), false},
-		{"at limit", strings.Repeat("a", MaxCacheKeyLength), true},
-		{"control char", "key\x00name", false},
-		{"tab", "key\tname", false},
-		{"unicode", "user.名前", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := IsValidCacheKey(tt.key); got != tt.want {
-				t.Errorf("IsValidCacheKey() = %v, want %v", got, tt.want)
 			}
 		})
 	}

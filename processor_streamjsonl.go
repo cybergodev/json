@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -438,6 +437,13 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 // The optional trailing Config overrides the processor's JSONL settings for this call only;
 // omitted, the baked configuration applies.
 func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (retErr error) {
+	// SAFETY: recover from the very first statement, mirroring StreamJSONL — entry-window
+	// panics (governance, options resolution) surface as errors, never crashes.
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("jsonl callback panicked: %v", r)
+		}
+	}()
 	// See StreamJSONL's nil-reader guard.
 	if reader == nil {
 		return &JsonsError{Op: "stream_jsonl_parallel", Message: "reader cannot be nil", Err: errOperationFailed}
@@ -1002,7 +1008,21 @@ func (p *Processor) FilterJSONL(reader io.Reader, predicate func(item *IterableV
 // Unlike the document file APIs, the whole-file MaxJSONSize gate does NOT apply here: the input
 // bound is the streaming JSONLMaxMemory budget, so a file larger than MaxJSONSize needs
 // no MaxJSONSize raise.
-func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
+//
+// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError
+// — errors.As(*JsonsError) and Op-based matching do not work on them (unlike LoadFromFile
+// and the document-path family). Path VALIDATION failures are *JsonsError
+// ("validate_file_path" / allowlist, ErrSecurityViolation) and pass through untouched, so
+// errors.As works on them. Same split for the segmented file engines.
+func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
+	// SAFETY: recover from the very first statement — a panic in path validation, symlink
+	// resolution or the open itself must surface as an error, never crash the caller
+	// (family contract; StreamJSONL registers the same guard at its entry).
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("jsonl callback panicked: %v", r)
+		}
+	}()
 	if err := p.checkClosed(); err != nil {
 		return err
 	}
@@ -1010,22 +1030,14 @@ func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *
 	// SECURITY: Validate file path to prevent path traversal attacks; cfg is forwarded
 	// so a per-call AllowedFileDirs override applies here too. validateJSONLStreamPath keeps
 	// every step of validateFilePath EXCEPT the whole-file size gate (see its comment).
-	if err := p.validateJSONLStreamPath(filename, cfg...); err != nil {
-		return err
-	}
-
-	// Mirror readValidatedFileOp's tightened shape: validate and open the same resolved string,
-	// so a leaf swapped between symlink resolution and the open cannot redirect it
-	// past every check.
-	resolved := resolvePhysicalPath(filename)
-	if resolved != filename {
-		if err := p.validateJSONLStreamPath(resolved, cfg...); err != nil {
-			return err
-		}
-	}
-	file, err := os.Open(resolved)
+	// Validate → resolve symlinks → revalidate → open the resolved string — shared
+	// implementation (see openValidatedFile), so a leaf swapped between symlink resolution
+	// and the open cannot redirect it past every check.
+	file, err := openValidatedFile(filename,
+		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
+		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
 	if err != nil {
-		return fmt.Errorf("failed to open file: %w", err)
+		return err
 	}
 	defer func() { _ = file.Close() }() // best-effort cleanup
 

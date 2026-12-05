@@ -164,20 +164,30 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 
 		// Validate every path up front, inside the same governed window.
-		// Invalid paths are accounted exactly as before (failedPaths +
-		// lastError) and never reach the Get loop.
+		// Resolve SkipValidation like GetMultiple/SetMultiple's path loops (syntax-only
+		// internal.ValidatePath under SkipValidation). Invalid paths are accounted exactly
+		// as before (failedPaths + lastError) and never reach the Get loop.
 		for _, path := range paths {
-			if err := p.validatePath(path); err != nil {
+			var pathErr error
+			if p.effectiveSkipValidation(options) {
+				pathErr = internal.ValidatePath(path)
+			} else {
+				pathErr = p.validatePath(path)
+			}
+			if pathErr != nil {
 				errorCount++
 				// Surface in GetStats().ErrorCount like every
 				// other operation's failures.
 				p.incrementErrorCount()
 				failedPaths = append(failedPaths, path)
+				// Bind pathErr, not the outer err: the outer variable is the
+				// prepareOptions error (nil here), and binding it would strip
+				// the cause from the errors.Is/As chain.
 				lastError = &JsonsError{
 					Op:      "warmup_cache",
 					Path:    path,
-					Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, err),
-					Err:     err,
+					Message: fmt.Sprintf("invalid path '%s' for cache warmup: %v", path, pathErr),
+					Err:     pathErr,
 				}
 				continue
 			}
@@ -254,8 +264,9 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 //
 // Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
 // Set, SetMultiple, Delete, the StreamJSONL family) — the parsed-document shortcuts
-// (PreParse/GetFromParsed/SetFromParsed/GetCompiled) and Foreach variants are deliberately
-// ungoverned and are NOT counted. Do not use OperationCount for billing on workloads that lean
+// (PreParse/GetFromParsed/SetFromParsed/GetCompiled, which are governed like the path
+// operations) and the Foreach variants are deliberately excluded from these counters.
+// Do not use OperationCount for billing on workloads that lean
 // on those shortcuts.
 func (p *Processor) GetStats() Stats {
 	if p == nil {

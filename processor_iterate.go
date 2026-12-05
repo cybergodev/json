@@ -53,6 +53,9 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err
 //	    return nil
 //	})
 //
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged; iteration stops and
+// Foreach returns normally with NO error (the WithError twins surface it as an error).
+//
 // Foreach will not be removed within v1.
 func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
@@ -68,6 +71,9 @@ func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue
 // A target that is neither array nor object is a silent zero-invocation success here (0
 // callbacks, nil error) — the same split ForeachWithError's godoc pins. ForeachWithPathAndControl
 // is the variant that reports it (ErrTypeMismatch, "value is not iterable").
+//
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged; iteration stops and
+// ForeachWithPath returns nil — indistinguishable from a completed run.
 func (p *Processor) ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue), cfg ...Config) error {
 	data, err := p.iterRoot(jsonStr, path, cfg...)
 	if err != nil {
@@ -152,6 +158,9 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 // parse or closed processor silently skips the callback. Use
 // ForeachNestedWithError, which returns the error (its callback must return
 // nil to continue). ForeachNested will not be removed within v1.
+//
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged; iteration stops and
+// ForeachNested returns normally with NO error (ForeachNestedWithError surfaces it).
 func (p *Processor) ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
@@ -245,6 +254,13 @@ func (p *Processor) CompilePath(path string) (cp *CompiledPath, err error) {
 // GetCompiled retrieves a value from JSON using a pre-compiled path.
 // PERFORMANCE: Skips path parsing for faster repeated operations.
 // SECURITY: Applies all configured validation (size, depth, patterns) before parsing.
+//
+// SCOPE: compiled navigation does not replicate Get's distributed reads, and the two
+// distributed shapes diverge differently: a property path over an array of objects fails
+// loudly (ErrTypeMismatch), while an index over nested arrays-of-objects SILENTLY returns
+// the first inner array's element where Get returns the distributed result — a quiet wrong
+// answer. Migrate such paths to GetCompiled only after checking their shape (see
+// CompiledPath.Get).
 func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
