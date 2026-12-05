@@ -5,19 +5,17 @@ import (
 	"testing"
 )
 
-// AD-002 P2 (tokenizer convergence, invariant form): the escape model and
-// grammar acceptance of the path layer previously lived in FOUR independent
-// implementations (smartSplitPath, the segment parsers, ValidatePath,
-// validateArrayIndexContent) that drifted apart — the CR2/P0 and MJ-P1/P2/P3
-// defect classes all came from validator-accepts-parser-rejects windows.
-// Rather than rewriting the parser around one tokenizer (available as a
-// future option), this suite machine-checks the invariant that matters:
+// AD-002 P2 (tokenizer convergence, invariant form): the escape model and grammar acceptance
+// of the path layer previously lived in FOUR independent implementations (smartSplitPath,
+// the segment parsers, ValidatePath, validateArrayIndexContent) that drifted apart — the CR2/P0
+// and MJ-P1/P2/P3 defect classes all came from validator-accepts-parser-rejects windows. Rather
+// than rewriting the parser around one tokenizer (available as a future option), this suite
+// machine-checks the invariant that matters:
 //
 //	ValidatePath(path) == nil  MUST imply  ParsePath(path) succeeds.
 //
-// Any future grammar change that reopens the window fails here first. The
-// reverse direction (parser accepts, validator rejects — M13's stricter
-// stray-']' policy) is deliberately allowed.
+// Any future grammar change that reopens the window fails here first. The reverse direction
+// (parser accepts, validator rejects — M13's stricter stray-']' policy) is deliberately allowed.
 func TestPathValidateParseAgreement(t *testing.T) {
 	singles := []string{
 		// plain / dotted / spaced keys

@@ -16,10 +16,9 @@ import (
 // CustomEncoder provides custom JSON encoding capability.
 // Implement this interface to replace the default encoder entirely.
 //
-// Deprecated: not wired — Config.CustomEncoder is never invoked by the
-// encoding pipeline, so implementations of this interface have no effect.
-// The interface is retained only for v1 API compatibility. Implement
-// json.Marshaler (or encoding.TextMarshaler) on your types instead.
+// Deprecated: not wired — Config.CustomEncoder is never invoked by the encoding pipeline,
+// so implementations of this interface have no effect. The interface is retained only for v1 API
+// compatibility. Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
 type CustomEncoder interface {
 	// Encode converts a Go value to JSON string.
 	// Returns an error if value cannot be encoded.
@@ -28,11 +27,9 @@ type CustomEncoder interface {
 
 // TypeEncoder handles encoding for specific reflect.Types.
 //
-// Deprecated: not wired — Config.CustomTypeEncoders is never consulted by
-// the encoding pipeline, so implementations of this interface have no
-// effect. The interface is retained only for v1 API compatibility.
-// Implement json.Marshaler (or encoding.TextMarshaler) on your types
-// instead.
+// Deprecated: not wired — Config.CustomTypeEncoders is never consulted by the encoding pipeline,
+// so implementations of this interface have no effect. The interface is retained only for v1 API
+// compatibility. Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
 type TypeEncoder interface {
 	// Encode converts a specific type to its JSON representation.
 	// Return the JSON string (including quotes for strings) or an error.
@@ -60,19 +57,26 @@ type Validator interface {
 // =============================================================================
 
 // PatternLevel represents the severity level of a dangerous pattern.
+//
+// SECURITY: currently metadata only — the scanner never consults the level, and any registered
+// pattern (custom or global) blocks unconditionally on a match, including Info and Warning.
+// The two lower levels are reserved for future tiered enforcement; the built-in patterns carry no
+// level and behave as PatternLevelCritical. See docs/SECURITY.md (Dangerous Pattern Detection).
 type PatternLevel int
 
 const (
-	// PatternLevelCritical always blocks the operation.
-	// Use for patterns that pose immediate security risks (e.g., prototype pollution).
+	// PatternLevelCritical marks patterns that pose immediate security risks (e.g., prototype
+	// pollution). Intended to always block — currently all levels block
+	// on a match (see PatternLevel).
 	PatternLevelCritical PatternLevel = iota
 
-	// PatternLevelWarning blocks in strict mode, logs warning in lenient mode.
-	// Use for patterns that may indicate malicious intent but have legitimate uses.
+	// PatternLevelWarning marks patterns that may indicate malicious intent
+	// but have legitimate uses. Intended: blocks in strict mode, warns
+	// otherwise — not yet enforced (see PatternLevel).
 	PatternLevelWarning
 
-	// PatternLevelInfo logs but never blocks.
-	// Use for audit/tracking purposes without interrupting operations.
+	// PatternLevelInfo marks audit/tracking patterns.
+	// Intended: logs but never blocks — not yet enforced (see PatternLevel).
 	PatternLevelInfo
 )
 
@@ -98,7 +102,8 @@ type DangerousPattern struct {
 	// Name is a human-readable description of the security risk.
 	Name string
 
-	// Level determines how the pattern is handled.
+	// Level is the pattern's severity. Currently metadata only: the scanner never consults it
+	// and blocks on any match regardless of level (see PatternLevel).
 	Level PatternLevel
 }
 
@@ -136,12 +141,11 @@ type HookContext struct {
 
 	// Config is the active configuration.
 	//
-	// This points at a pooled per-call Config and is valid only for the
-	// duration of the operation. Hooks MUST NOT retain the pointer past the
-	// call (e.g., queue it for async logging) — once the operation returns the
-	// object's reference fields are cleared and it is recycled into the pool,
-	// then overwritten by an unrelated call. Copy out any fields a hook needs
-	// to keep.
+	// This points at a pooled per-call Config and is valid only for the duration
+	// of the operation. Hooks MUST NOT retain the pointer past the call (e.g., queue it for async
+	// logging) — once the operation returns the object's reference fields are cleared and it
+	// is recycled into the pool, then overwritten by an unrelated call. Copy out any fields
+	// a hook needs to keep.
 	Config *Config
 
 	// StartTime is when the operation started (set before After is called).
@@ -192,8 +196,8 @@ type HookFunc struct {
 	// rejects it (mirrors Hook.Before).
 	BeforeFn func(ctx HookContext) error
 
-	// AfterFn, when non-nil, runs after the operation and may replace the
-	// result or amend the error (mirrors Hook.After).
+	// AfterFn, when non-nil, runs after the operation and may replace the result or amend
+	// the error (mirrors Hook.After).
 	AfterFn func(ctx HookContext, result any, err error) (any, error)
 }
 
@@ -348,13 +352,12 @@ func (hc hookChain) executeAfter(ctx HookContext, result any, err error) (any, e
 	return result, err
 }
 
-// executeAfterString is the string-returning variant of executeAfter, used by
-// the operations whose result is a JSON string (Set, Delete). It runs the same
-// reverse-order After chain, then coerces the (possibly hook-transformed)
-// result back to string. A hook that returns a non-string value is treated as a
-// no-op on the result (the original string is kept) — the error is still
-// propagated. This keeps a misbehaving hook from crashing the operation while
-// still honoring well-formed result transforms.
+// executeAfterString is the string-returning variant of executeAfter, used by the operations
+// whose result is a JSON string (Set, Delete). It runs the same reverse-order After chain,
+// then coerces the (possibly hook-transformed) result back to string. A hook that returns
+// a non-string value is treated as a no-op on the result (the original string is kept) —
+// the error is still propagated. This keeps a misbehaving hook from crashing the operation
+// while still honoring well-formed result transforms.
 func (hc hookChain) executeAfterString(ctx HookContext, result string, err error) (string, error) {
 	r, e := hc.executeAfter(ctx, result, err)
 	if s, ok := r.(string); ok {

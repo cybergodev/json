@@ -125,8 +125,8 @@ func demonstrateHookFunc() {
 	fmt.Printf("   Hook calls recorded: %v\n", calls)
 }
 
-// exampleLogger implements the Info method for LoggingHook. In production this
-// would write to a real logger; here it prints so the hook's effect is visible.
+// exampleLogger implements the Info method for LoggingHook. In production this would write
+// to a real logger; here it prints so the hook's effect is visible.
 type exampleLogger struct{}
 
 func (l *exampleLogger) Info(msg string, args ...any) {
@@ -147,8 +147,8 @@ func demonstrateConvenienceHooks() {
 	processor, _ := json.New(json.DefaultConfig()) // OK: preset config always valid
 	defer processor.Close()
 
-	// Register the four convenience hooks. LoggingHook and TimingHook print via
-	// the exampleLogger/exampleRecorder above so their effect is visible.
+	// Register the four convenience hooks. LoggingHook and TimingHook print
+	// via the exampleLogger/exampleRecorder above so their effect is visible.
 	processor.AddHook(json.LoggingHook(&exampleLogger{}))
 	processor.AddHook(json.TimingHook(&exampleRecorder{}))
 	processor.AddHook(json.ValidationHook(func(jsonStr, path string) error {
@@ -193,10 +193,10 @@ func demonstrateSecurityPatterns() {
 	fmt.Println("\n4. Security Patterns")
 	fmt.Println("----------------------")
 
-	// ListDangerousPatterns returns USER-REGISTERED patterns only. The library's
-	// built-in dangerous and critical patterns are always active and are
-	// intentionally not exposed through this list, so an empty result here does
-	// NOT mean validation is off — the built-ins still run on every input.
+	// ListDangerousPatterns returns USER-REGISTERED patterns only. The library's built-in
+	// dangerous and critical patterns are always active and are intentionally not exposed
+	// through this list, so an empty result here does NOT mean validation is off — the built-ins
+	// still run on every input.
 	defaults := json.ListDangerousPatterns()
 	fmt.Printf("   User-registered patterns: %d (built-in patterns always active)\n", len(defaults))
 	for _, p := range defaults {

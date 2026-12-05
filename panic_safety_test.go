@@ -2,16 +2,15 @@ package json
 
 // SEC-003 panic-safety regression pins.
 //
-// Every public entry point that runs library internals carries a recover
-// guard converting an unexpected internal panic into an error (or the
-// documented default for typed getters). These tests exercise the net with a
-// zero-value Processor: its nil internals (securityValidator, metrics, cache)
-// make the operation funnels panic on entry — exactly the class of internal
-// fault the guards exist for. Before the guards, each call below crashed the
-// calling process; now it must return an error (or the default value).
+// Every public entry point that runs library internals carries a recover guard converting
+// an unexpected internal panic into an error (or the documented default for typed getters).
+// These tests exercise the net with a zero-value Processor: its nil internals (securityValidator,
+// metrics, cache) make the operation funnels panic on entry — exactly the class of internal fault
+// the guards exist for. Before the guards, each call below crashed the calling process; now it
+// must return an error (or the default value).
 //
-// The package-level channel helpers (withProcessor*) are pinned separately by
-// injecting a panicking closure, without touching global processor state.
+// The package-level channel helpers (withProcessor*) are pinned separately by injecting
+// a panicking closure, without touching global processor state.
 
 import (
 	"bytes"
@@ -279,8 +278,8 @@ func TestSEC003_BatchAndHelpersPanicNet(t *testing.T) {
 	})
 
 	t.Run("MergeJSON", func(t *testing.T) {
-		// Zero processor: MaxJSONSize=0 rejects the re-encode cleanly before
-		// any internal fault. Pin only the SEC-003 contract: error, no crash.
+		// Zero processor: MaxJSONSize=0 rejects the re-encode cleanly before any internal fault.
+		// Pin only the SEC-003 contract: error, no crash.
 		if _, err := p.MergeJSON(`{"a":1}`, `{"b":2}`); err == nil {
 			t.Fatal("MergeJSON: expected an error on zero processor, got nil")
 		}
@@ -298,8 +297,8 @@ func TestSEC003_IterationPanicNet(t *testing.T) {
 	called := 0
 
 	t.Run("ForeachVoidSwallowsViaNet", func(t *testing.T) {
-		// Foreach has no error return: the iterRoot net must degrade to the
-		// documented silent-skip behavior (zero callback invocations).
+		// Foreach has no error return: the iterRoot net must degrade to the documented
+		// silent-skip behavior (zero callback invocations).
 		p.Foreach(`{"a":1}`, func(key any, item *IterableValue) { called++ })
 		if called != 0 {
 			t.Fatalf("Foreach: expected zero callback invocations, got %d", called)

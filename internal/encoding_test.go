@@ -153,9 +153,9 @@ func TestStringToBytes(t *testing.T) {
 	}
 }
 
-// TestBytesToString tests the zero-copy BytesToString conversion and its
-// round-trip with StringToBytes. Value equality is the contract; the shared
-// memory is a documented caller obligation (no mutation after conversion).
+// TestBytesToString tests the zero-copy BytesToString conversion and its round-trip
+// with StringToBytes. Value equality is the contract; the shared memory is a documented caller
+// obligation (no mutation after conversion).
 func TestBytesToString(t *testing.T) {
 	tests := []string{
 		"",

@@ -101,8 +101,8 @@ func demonstrateJSONLWriter() {
 	var buf strings.Builder
 	writer := json.NewJSONLWriter(&buf)
 
-	// Write individual records. The target is an in-memory strings.Builder, so
-	// write failures are not expected in this demo — errors are best-effort.
+	// Write individual records. The target is an in-memory strings.Builder, so write failures
+	// are not expected in this demo — errors are best-effort.
 	_ = writer.Write(map[string]any{"event": "click", "target": "button"}) // best-effort
 	_ = writer.Write(map[string]any{"event": "scroll", "target": "page"})  // best-effort
 	_ = writer.Write(map[string]any{"event": "submit", "target": "form"})  // best-effort
@@ -204,8 +204,8 @@ func demonstrateProcessorJSONL() {
 	fmt.Println("\n   ReduceJSONL (sum scores):")
 	reader4 := strings.NewReader(jsonlData)
 	totalScore, err := processor.ReduceJSONL(reader4, 0, func(acc any, item *json.IterableValue) any {
-		// acc starts as the int 0 above and stays an int, but guard the
-		// assertion so a future change to the seed can't panic at runtime.
+		// acc starts as the int 0 above and stays an int, but guard the assertion so a future
+		// change to the seed can't panic at runtime.
 		sum, _ := acc.(int)
 		return sum + item.GetInt("score")
 	})
@@ -229,10 +229,9 @@ func demonstrateProcessorJSONL() {
 		fmt.Println("   No matching record found")
 	}
 
-	// StreamLinesIntoWithProcessor is the Processor-layer form of
-	// StreamLinesInto[T]: each line unmarshals straight into the struct and the
-	// typed results are returned — running on the processor from section 3 so
-	// its JSONL config knobs and limits apply.
+	// StreamLinesIntoWithProcessor is the Processor-layer form of StreamLinesInto[T]: each line
+	// unmarshals straight into the struct and the typed results are returned — running
+	// on the processor from section 3 so its JSONL config knobs and limits apply.
 	typed, err := json.StreamLinesIntoWithProcessor[ScoreRecord](processor, strings.NewReader(jsonlData),
 		func(lineNum int, rec ScoreRecord) error {
 			_ = rec // per-line side effect (e.g. write to a typed sink)
@@ -250,10 +249,9 @@ func demonstrateNDJSONReplacement() {
 	fmt.Println("\n4. NDJSON Processing (StreamJSONL)")
 	fmt.Println("----------------------------------")
 
-	// NDJSONProcessor is deprecated (D-005): it duplicated the StreamJSONL
-	// family with a map[string]any callback. A Processor plus StreamJSONL is
-	// the replacement — same limits, same JSONL config knobs, plus typed
-	// access through *json.IterableValue.
+	// NDJSONProcessor is deprecated (D-005): it duplicated the StreamJSONL family
+	// with a map[string]any callback. A Processor plus StreamJSONL is the replacement — same
+	// limits, same JSONL config knobs, plus typed access through *json.IterableValue.
 	jsonlData := `{"type":"log","level":"info","msg":"started"}
 {"type":"log","level":"warn","msg":"slow query"}
 {"type":"log","level":"error","msg":"connection failed"}
@@ -309,9 +307,9 @@ func demonstratePackageStreaming() {
 {"level":"error","msg":"connection failed"}
 {"level":"info","msg":"recovered"}`
 
-	// ForeachJSONL is the package-level streaming form (an alias pair of
-	// Processor.StreamJSONL). Callback contract is the same: nil continues,
-	// item.Break() stops cleanly, an error aborts and propagates.
+	// ForeachJSONL is the package-level streaming form (an alias pair of Processor.StreamJSONL).
+	// Callback contract is the same: nil continues, item.Break() stops cleanly, an error
+	// aborts and propagates.
 	err := json.ForeachJSONL(strings.NewReader(jsonlData), func(lineNum int, item *json.IterableValue) error {
 		fmt.Printf("   [%d] %-5s %s\n", lineNum, item.GetString("level"), item.GetString("msg"))
 		return nil
@@ -320,8 +318,7 @@ func demonstratePackageStreaming() {
 		fmt.Printf("   ForeachJSONL error: %v\n", err)
 	}
 
-	// StreamJSONLChunked processes fixed-size chunks — bounded memory for
-	// large logs.
+	// StreamJSONLChunked processes fixed-size chunks — bounded memory for large logs.
 	fmt.Println("\n   StreamJSONLChunked (chunk size 2):")
 	err = json.StreamJSONLChunked(strings.NewReader(jsonlData), 2, func(chunk []*json.IterableValue) error {
 		levels := make([]string, 0, len(chunk))
@@ -370,9 +367,9 @@ func demonstratePackageStreaming() {
 	}
 	fmt.Printf("   StreamJSONLParallel: %d lines on 2 workers\n", processed.Load())
 
-	// Package-level mirrors of the Processor JSONL family (section 3):
-	// StreamJSONL, FilterJSONL, MapJSONL, ReduceJSONL, FirstJSONL and
-	// CollectJSONL — same contracts, no Processor construction needed.
+	// Package-level mirrors of the Processor JSONL family (section 3): StreamJSONL, FilterJSONL,
+	// MapJSONL, ReduceJSONL, FirstJSONL and CollectJSONL — same contracts, no
+	// Processor construction needed.
 	fmt.Println("\n   Package-level JSONL mirrors (no Processor):")
 
 	err = json.StreamJSONL(strings.NewReader(jsonlData), func(lineNum int, item *json.IterableValue) error {
@@ -427,9 +424,8 @@ func demonstratePackageStreaming() {
 		fmt.Printf("   CollectJSONL: %d items\n", len(collected))
 	}
 
-	// StreamJSONLParallelWithContext adds context cancellation to the
-	// parallel fan-out above — cancel and the returned error matches
-	// context.Canceled.
+	// StreamJSONLParallelWithContext adds context cancellation to the parallel fan-out above —
+	// cancel and the returned error matches context.Canceled.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // pre-cancelled: the run aborts immediately
 	err = json.StreamJSONLParallelWithContext(ctx, strings.NewReader(jsonlData), 2,

@@ -70,7 +70,7 @@ Built-in protection against resource exhaustion:
 Automatic sanitization of JSON paths to prevent injection attacks:
 
 ```go
-// Paths are validated for:
+// Paths are validated against these threats:
 // - Null bytes (\x00)
 // - Excessive length (>5,000 characters)
 // - Excessive depth (>100 segments)
@@ -78,8 +78,8 @@ Automatic sanitization of JSON paths to prevent injection attacks:
 // - Zero-width characters; Unicode lookalike detection applies only to file
 //   path validation, not JSON paths
 //
-// Note: script tags, eval(...) and similar dangerous patterns are detected in
-// JSON *content*, not in paths (see Dangerous Pattern Detection below).
+// Note: script tags, eval(...) and similar dangerous patterns are detected in JSON *content*, not
+// in paths (see Dangerous Pattern Detection below).
 ```
 
 ### 4. Secure Caching
@@ -87,7 +87,7 @@ Automatic sanitization of JSON paths to prevent injection attacks:
 Cache operations include security measures:
 
 - **Sensitive data detection**: Automatic exclusion of sensitive data from cache
-- **Secure hashing**: FNV-1a cache keys with exact-input verification on every hit
+- **Secure hashing**: 64-bit identity-hash cache keys with exact-input verification on every hit
 - **Cache key validation**: Prevention of cache injection attacks
 - **TTL enforcement**: Automatic expiration of cached data
 
@@ -143,7 +143,7 @@ defer processor.Close()
 // - FullSecurityScan: true (disables sampling, full scan all JSON)
 
 // SECURITY NOTE: FullSecurityScan=true ensures complete content inspection
-// but adds ~10-30% overhead for JSON >100KB. Use for:
+// but adds ~10-30% overhead for JSON >100KB. Use it in these cases:
 // - Public APIs and authentication endpoints
 // - Processing untrusted input from external sources
 // - Financial data and sensitive information
@@ -214,8 +214,16 @@ fmt.Printf("Full Security Scan: %v\n", config.FullSecurityScan)
 
 ### Automatic Validation
 
-All JSON inputs are automatically validated. Validation is enabled by default
-and runs on every operation; set `SkipValidation: true` only for trusted input:
+All document-entry-point JSON inputs (`Get`/`Set`/`Parse`/`Unmarshal`/`Valid`
+and the file APIs) are automatically validated. Validation is enabled by
+default and runs on every operation; set `SkipValidation: true` only for
+trusted input.
+
+The JSONL streaming engines (`StreamJSONL` family, `StreamLinesInto`) always
+enforce the per-line size, memory, and nesting-depth caps, but the
+dangerous-pattern and strict UTF-8 scans are opt-in there via
+`Config.JSONLLineSecurityScan` (see docs/COMPATIBILITY.md D-003) — streaming
+lines are stream elements, not documents.
 
 ```go
 processor, err := json.New()
@@ -244,13 +252,11 @@ if err != nil {
 Use schema validation for strict data validation:
 
 ```go
-// Define a schema.
-// IMPORTANT: numeric and length constraints (MinLength, MaxLength, Minimum,
-// Maximum, MinItems, MaxItems, MultipleOf) are only enforced when the schema
-// is built with NewSchema. A plain struct literal cannot set the
-// internal "constraint present" flags, so such constraints are silently
-// skipped — build schemas with NewSchema (pointer fields mark a
-// constraint as explicitly set).
+// Define a schema. IMPORTANT: numeric and length constraints (MinLength, MaxLength, Minimum,
+// Maximum, MinItems, MaxItems, MultipleOf) are only enforced when the schema is built
+// with NewSchema. A plain struct literal cannot set the internal "constraint present" flags,
+// so such constraints are silently skipped — build schemas with NewSchema (pointer fields mark
+// a constraint as explicitly set).
 minLen, maxLen := 3, 50
 zero, maxAge := 0.0, 150.0
 schema := json.NewSchema(json.SchemaConfig{
@@ -368,9 +374,9 @@ _, err = processor.Get(jsonString, strings.Repeat("a.", 101))
 // ✗ Longer than 5,000 characters (fixed maxPathLength limit)
 _, err = processor.Get(jsonString, strings.Repeat("a.", 5001))
 
-// Note: Config.MaxPathDepth is currently metadata only — it is recorded on
-// the Config but NOT enforced on JSON paths. The enforced caps are the fixed
-// 100-segment parse depth and 5,000-character length above.
+// Note: Config.MaxPathDepth is currently metadata only — it is recorded on the Config but NOT
+// enforced on JSON paths. The enforced caps are the fixed 100-segment parse depth
+// and 5,000-character length above.
 ```
 
 
@@ -472,7 +478,8 @@ if err != nil {
 The cache automatically excludes sensitive data by detecting patterns:
 
 ```go
-// Automatically detected sensitive patterns:
+// Automatically detected sensitive patterns (representative subset; the full list
+// is in the Sensitive Data Detection section):
 // - Authentication: password, passwd, pwd, token, bearer, jwt, secret, apikey
 // - PII: ssn, credit_card, passport, driver_license
 // - Financial: account_number, pin, routing_number
@@ -497,25 +504,23 @@ result, err := processor.Get(jsonString, "user.credentials")
 Cache keys use secure hashing:
 
 ```go
-// Cache keys are generated using a single FNV-1a hash plus the input length:
-// - validationKey struct {length, h1}: one FNV-1a hash
-//   (internal.HashStringFNV1a) combined with the exact input length.
-// - Returned as a fixed-size struct (not a formatted string) to avoid a
-//   per-op heap allocation in the hot path.
-// - FNV-1a is non-cryptographic and collision-constructible, so a cache hit
-//   is NEVER trusted on the key alone: isValidationCached compares the exact
-//   stored input before skipping any security check. A collision merely
-//   causes one redundant revalidation, never a false "already validated".
-// - Processor result-cache keys use the same single FNV-1a hash, held in a
-//   comparable struct key CacheKey{Op, JSONHash, Path, OptHash} — no string
-//   formatting, no key truncation (OptHash 0 denotes the default config).
-// This prevents:
-// 1. False "already validated" cache hits (exact-input comparison)
-// 2. Cache timing attacks
-// 3. Information disclosure through cache keys
+// Cache keys are generated using a single 64-bit identity hash plus the input length:
+// - validationKey struct {length, h1}: one identity hash (internal.HashStringIdentity —
+//   the runtime's seeded, hardware-accelerated memhash) combined with the exact input length.
+// - Returned as a fixed-size struct (not a formatted string) to avoid a per-op heap allocation
+//   in the hot path.
+// - The identity hash is non-cryptographic and collision-constructible, so a cache hit is NEVER
+//   trusted on the key alone: isValidationCached compares the exact stored input before skipping
+//   any security check. A collision merely causes one redundant revalidation, never
+//   a false "already validated".
+// - Processor result-cache keys use the same single identity hash, held in a comparable struct
+//   key CacheKey{Op, JSONHash, Path, OptHash} — no string formatting, no key truncation (OptHash
+//   0 denotes the default config).
+// This prevents: 1. False "already validated" cache hits (exact-input comparison) 2. Cache timing
+// attacks 3. Information disclosure through cache keys
 
 // Key generation — internal helper, not part of the public API:
-h1 := internal.HashStringFNV1a(input)
+h1 := internal.HashStringIdentity(input)
 cacheKey := validationKey{length: len(input), h1: h1}
 ```
 
@@ -524,8 +529,7 @@ cacheKey := validationKey{length: len(input), h1: h1}
 Cache keys are validated to prevent injection:
 
 ```go
-// Invalid cache keys are rejected
-// Validation includes:
+// Invalid cache keys are rejected Validation includes:
 // - Length checks
 // - Character validation
 // - Null byte detection
@@ -677,9 +681,8 @@ if err != nil {
 Implement schema validation for important data:
 
 ```go
-// Define strict schema for user input.
-// Built with NewSchema so MinLength/MaxLength are enforced (see the
-// note under Schema Validation: struct-literal constraints are skipped).
+// Define strict schema for user input. Built with NewSchema so MinLength/MaxLength are enforced
+// (see the note under Schema Validation: struct-literal constraints are skipped).
 minLen, maxLen := 3, 50
 userSchema := json.NewSchema(json.SchemaConfig{
     Type: "object",
@@ -1091,8 +1094,8 @@ func LoadSecureConfig(configPath string) (*Config, error) {
         return nil, fmt.Errorf("failed to read config: %w", err)
     }
 
-    // Define config schema (NewSchema so the port range is
-    // enforced — see the note under Schema Validation)
+    // Define config schema (NewSchema so the port range is enforced — see the note
+    // under Schema Validation)
     minPort, maxPort := 1.0, 65535.0
     configSchema := json.NewSchema(json.SchemaConfig{
         Type: "object",
@@ -1252,7 +1255,7 @@ The library implements a multi-layered security validation system:
 │         ↓                                                       │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐             │
 │  │ Structure   │→ │ Depth Check │→ │ Cache Result│             │
-│  │ Validation  │  │ (def: 200)  │  │ (FNV-1a)    │             │
+│  │ Validation  │  │ (def: 200)  │  │ (identity   │             │
 │  └─────────────┘  └─────────────┘  └─────────────┘             │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -1290,6 +1293,17 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 "<embed"              // Embed injection
 "<svg"                // SVG injection
 ```
+
+> **Mutation output honors `EscapeHTML` (AD-002 behavior fix):** encode paths
+> (`Encode`, `Marshal`, …) and the mutation paths (`Set`, `SetMultiple`,
+> `Delete`, `ForeachReturn`) now share the same contract — with the default
+> `EscapeHTML: true`, `<`, `>`, `&` are emitted as `<`-style escapes and
+> pre-existing escapes in the input are preserved through parse → modify →
+> re-encode. Historically the mutation paths re-encoded with the shared fast
+> encoder alone, emitting these characters **raw** and silently losing the
+> documented default's HTML-safety on the first mutation; that gap is closed.
+> Set `EscapeHTML: false` for raw output on either path. Output size gates run
+> on the final (escaped) bytes.
 
 #### Protocol Injection Patterns
 ```go
@@ -1406,13 +1420,12 @@ Overlap Size = maxPatternLength + 8 bytes
 The validation cache uses secure key generation to prevent collision attacks:
 
 ```go
-// All JSON sizes: a single FNV-1a hash combined with the input length into
-// a fixed-size validationKey struct {length, h1}. A struct (not a formatted
-// string) avoids a per-op heap allocation in the hot path.
-// SECURITY: FNV-1a is non-cryptographic and collision-constructible, so a
-// cache hit is never trusted on the key alone — the exact stored input is
-// compared before any security check is skipped.
-key := validationKey{length: len(json), h1: HashStringFNV1a(json)}
+// All JSON sizes: a single 64-bit identity hash combined with the input length into a fixed-size
+// validationKey struct {length, h1}. A struct (not a formatted string) avoids a per-op heap
+// allocation in the hot path. SECURITY: the identity hash is non-cryptographic
+// and collision-constructible, so a cache hit is never trusted on the key alone — the exact
+// stored input is compared before any security check is skipped.
+key := validationKey{length: len(json), h1: internal.HashStringIdentity(json)}
 
 // Cache management:
 // - Maximum entries: ~8,000 (fixed high watermark for the validation cache,
@@ -1593,14 +1606,14 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 securityCacheHighWatermark: 8000     // Fixed threshold for validation cache (independent of MaxCacheSize)
 evictionStrategy: frequency-aware LRU // Evicts the lowest-frequency (hits) entry among the 5 LRU-tail candidates
 
-// Key handling: result-cache keys are the comparable struct
-// CacheKey{Op, JSONHash, Path, OptHash} (internal/cache.go) — built without
-// allocation, no string formatting, no truncation step. The validation cache
-// additionally caps cached INPUTS: validationCacheMaxInputSize (2MB) per
-// entry within a 32MB bytes budget; larger inputs simply revalidate every use.
+// Key handling: result-cache keys are the comparable struct CacheKey{Op, JSONHash, Path, OptHash}
+// (internal/cache.go) — built without allocation, no string formatting, no truncation step.
+// The validation cache additionally caps cached INPUTS: validationCacheMaxInputSize (2MB)
+// per entry within a 32MB bytes budget; larger inputs simply revalidate every use.
 ```
 
 #### String Interning Limits
+
 ```go
 // General string interning:
 maxSize: 10MB                  // Maximum total memory
@@ -1612,6 +1625,11 @@ maxStringLength: 128           // Stricter for keys
 shards: 64                     // Concurrency optimization
 hotKeyCache: sync.Map          // Lock-free hot keys
 ```
+
+> **Status note:** the string-interning module is currently dormant — no
+> parser or encoder path calls it in production. The limits above describe
+> the module's internal safety bounds (verified by its tests), not a live
+> processing layer.
 
 ### Integer Overflow Protection
 
@@ -1700,7 +1718,7 @@ type Config struct {
 When processing untrusted input, enable `FullSecurityScan`:
 
 ```go
-// Recommended for:
+// Recommended in these cases:
 // - External API input
 // - User-submitted data
 // - Financial/healthcare data
@@ -1721,22 +1739,21 @@ The library caches validation results to avoid redundant security scans:
 
 #### Cache Key Generation
 ```go
-// All JSON sizes: a single FNV-1a hash (internal.HashStringFNV1a) combined
-// with the input length into a fixed-size validationKey struct {length, h1}.
-// PERFORMANCE: FNV-1a (~2ns) instead of SHA-256 (~100ns) for ~50x speedup;
-// the former second hash (HashBytesFNV1aOffset) was removed after profiling
-// showed it cost ~4% of Get CPU on large inputs.
-// SECURITY: the key alone is never trusted — isValidationCached compares the
-// exact stored input before treating an entry as validated, so a collision
-// merely causes one redundant revalidation, never a false "already validated".
-// Returning a fixed-size struct (rather than a formatted string) avoids a
-// per-op heap allocation in the hot path.
+// All JSON sizes: a single 64-bit identity hash (internal.HashStringIdentity — the runtime's
+// seeded, hardware-accelerated memhash) combined with the input length into a fixed-size
+// validationKey struct {length, h1}. PERFORMANCE: the seeded identity hash replaces the former
+// FNV-1a key (a full software scan of every input). Returning a fixed-size struct (rather
+// than a formatted string) avoids a per-op heap allocation in the hot path. SECURITY: the key
+// alone is never trusted — isValidationCached compares the exact stored input before treating
+// an entry as validated, so a collision merely causes one redundant revalidation, never
+// a false "already validated".
 
-// getValidationCacheKey is a method on securityValidator (internal)
-func (sv *securityValidator) getValidationCacheKey(jsonStr string) validationKey {
+// validationCacheKeyFor computes the validation-cache key (internal,
+// security_cache.go):
+func validationCacheKeyFor(jsonStr string) validationKey {
     return validationKey{
         length: len(jsonStr),
-        h1:     internal.HashStringFNV1a(jsonStr),
+        h1:     internal.HashStringIdentity(jsonStr),
     }
 }
 ```
@@ -1758,7 +1775,7 @@ func (sv *securityValidator) evictLRUEntries() {
 ```
 
 #### Cache Security Guarantees
-1. **Collision Safety**: single FNV-1a key plus exact-input comparison on every hit — a hash collision cannot skip validation
+1. **Collision Safety**: single 64-bit identity-hash key plus exact-input comparison on every hit — a hash collision cannot skip validation
 2. **Memory Protection**: Proactive eviction at 8,000 entries prevents OOM
 3. **Timing Safety**: The validation-cache read path never updates timestamps (avoiding a write lock on hits); lastAccess is refreshed only on writes and re-validation. Batched MoveToFront updates apply to the result cache (internal/cache.go), not this cache
 
@@ -1807,11 +1824,11 @@ func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool 
 
 #### Fast Path Optimizations
 ```go
-// Skip expensive checks if:
+// Skip expensive checks when all of the following hold:
 // 1. No letters (only numbers/symbols) - safe
-// 2. No indicator characters - the pre-computed set covers '<', '(', ':',
-//    '.', '_' plus the letters used by dangerous patterns (broad enough to
-//    make most XSS/injection patterns impossible)
+// 2. No indicator characters - the pre-computed set covers '<', '(', ':', '.', '_' plus
+//    the letters used by dangerous patterns (broad enough to make most
+//    XSS/injection patterns impossible)
 // 3. Low suspicious character density
 
 // Critical patterns ALWAYS fully scanned:

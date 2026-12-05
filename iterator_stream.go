@@ -7,31 +7,28 @@ import (
 	"io"
 )
 
-// sizeLimitedReader caps the total bytes read from an underlying reader,
-// returning a clear error when MaxJSONSize is exceeded. Streaming iterators
-// wrap their source with this so cfg.MaxJSONSize is honored (consistent with
-// LoadFromReader), closing the gap where a stream over a huge array bypassed
-// the library's size limit entirely.
+// sizeLimitedReader caps the total bytes read from an underlying reader, returning a clear error
+// when MaxJSONSize is exceeded. Streaming iterators wrap their source
+// with this so cfg.MaxJSONSize is honored (consistent with LoadFromReader), closing the gap where
+// a stream over a huge array bypassed the library's size limit entirely.
 type sizeLimitedReader struct {
 	r       io.Reader
 	remain  int64
 	maxSize int64
 }
 
-// maxConsecutiveEmptyProbes bounds the at-limit probe loop, mirroring
-// bufio.Reader's maxConsecutiveEmptyReads convention: a source that keeps
-// returning (0, nil) surfaces io.ErrNoProgress instead of spinning the
-// probe forever.
+// maxConsecutiveEmptyProbes bounds the at-limit probe loop, mirroring bufio.Reader's
+// maxConsecutiveEmptyReads convention: a source that keeps returning (0, nil) surfaces
+// io.ErrNoProgress instead of spinning the probe forever.
 const maxConsecutiveEmptyProbes = 100
 
 // Read reads from the underlying reader, enforcing the configured size cap
 // with ErrSizeLimit once it is exceeded.
 func (l *sizeLimitedReader) Read(p []byte) (int, error) {
 	if l.remain <= 0 {
-		// Exactly-at-limit input is legal: probe the underlying reader to
-		// distinguish a genuinely exhausted source (clean io.EOF) from an
-		// oversized one. An oversized stream surfaces as an ErrSizeLimit
-		// JsonsError, consistent with the non-streaming paths.
+		// Exactly-at-limit input is legal: probe the underlying reader to distinguish a genuinely
+		// exhausted source (clean io.EOF) from an oversized one. An oversized stream surfaces
+		// as an ErrSizeLimit JsonsError, consistent with the non-streaming paths.
 		var probe [1]byte
 		for empty := 0; ; {
 			n, err := l.r.Read(probe[:])
@@ -93,19 +90,15 @@ type StreamIterator struct {
 	current any
 }
 
-// NewStreamIterator creates a stream iterator from a reader with default settings.
-// The optional cfg parameter allows customization using the unified Config pattern.
+// NewStreamIterator creates a stream iterator from a reader with default settings; the optional
+// cfg customizes the unified Config pattern (e.g. BufferSize, MaxJSONSize).
 //
-// SECURITY DIVERGENCE: streaming iterators bypass the
-// dangerous content-pattern scan and the strict UTF-8 rejection applied by
-// the non-streaming entry points — they wrap the standard library decoder,
-// which silently replaces invalid UTF-8 with U+FFFD. The essential
-// depth-200 and per-container caps are also not applied: a pre-decode scan
-// would defeat the streaming purpose, and post-decode re-walks add no
-// protection the existing bounds lack (stdlib's decoder caps nesting at
-// 10k, and cfg.MaxJSONSize — enforced on the total stream via
-// sizeLimitedReader — bounds the memory any nesting/width shape can
-// reach). Treat streams from untrusted sources accordingly, or decode
+// SECURITY DIVERGENCE: streaming iterators bypass the dangerous content-pattern scan
+// and the strict UTF-8 rejection applied by the non-streaming entry points — the wrapped stdlib
+// decoder silently replaces invalid UTF-8 with U+FFFD — and the essential depth-200
+// and per-container caps are not applied; stdlib's decoder caps nesting at 10k,
+// and cfg.MaxJSONSize (enforced on the total stream via sizeLimitedReader) bounds the memory
+// any nesting/width shape can reach. Treat streams from untrusted sources accordingly, or decode
 // through the non-streaming APIs when full policy enforcement is required.
 //
 // Example:
@@ -131,9 +124,9 @@ func NewStreamIterator(reader io.Reader, cfg ...Config) *StreamIterator {
 		bufSize = 32 * 1024
 	}
 
-	// Create buffered reader for improved I/O performance. Wrap the source with
-	// a size-limited reader so cfg.MaxJSONSize is enforced on the total stream
-	// (otherwise an oversized array is read without bound).
+	// Create buffered reader for improved I/O performance. Wrap the source with a size-limited
+	// reader so cfg.MaxJSONSize is enforced on the total stream (otherwise an oversized array
+	// is read without bound).
 	maxSize := streamMaxSize(cfg...)
 	limited := &sizeLimitedReader{r: reader, remain: maxSize, maxSize: maxSize}
 	buffered := bufio.NewReaderSize(limited, bufSize)
@@ -157,9 +150,8 @@ func (si *StreamIterator) Next() bool {
 		token, err := si.decoder.Token()
 		if err != nil {
 			if err == io.EOF {
-				// Clean end before any value: an empty stream is NOT an error.
-				// Truncation WITHIN the array still surfaces via the
-				// element-decode paths below.
+				// Clean end before any value: an empty stream is NOT an error. Truncation
+				// WITHIN the array still surfaces via the element-decode paths below.
 				err = nil
 			}
 			si.err = err
@@ -222,13 +214,11 @@ func (si *StreamIterator) Index() int {
 	return si.index
 }
 
-// Err returns any error encountered during iteration.
-// An EMPTY stream ends cleanly — Err() is nil after exhausting an empty
-// array. The sister StreamObjectIterator reports io.EOF for the same
-// condition (both behaviors are pinned by tests); check per-type, not
-// cross-engine. A UTF-8 BOM at the stream start is NOT specially detected
-// here (unlike the JSONL engines) — it surfaces as a bare encoding/json
-// decode error.
+// Err returns any error encountered during iteration. An EMPTY stream ends cleanly — Err() is nil
+// after exhausting an empty array. The sister StreamObjectIterator reports io.EOF for the same
+// condition (both behaviors are pinned by tests); check per-type, not cross-engine. A UTF-8 BOM
+// at the stream start is NOT specially detected here (unlike the JSONL engines) — it surfaces
+// as a bare encoding/json decode error.
 func (si *StreamIterator) Err() error {
 	return si.err
 }
@@ -281,8 +271,8 @@ func NewStreamObjectIterator(reader io.Reader, cfg ...Config) *StreamObjectItera
 		bufSize = 32 * 1024 // Default buffer size
 	}
 
-	// Create buffered reader for improved I/O performance. Wrap the source with
-	// a size-limited reader so cfg.MaxJSONSize is enforced on the total stream.
+	// Create buffered reader for improved I/O performance. Wrap the source with a size-limited
+	// reader so cfg.MaxJSONSize is enforced on the total stream.
 	maxSize := streamMaxSize(cfg...)
 	limited := &sizeLimitedReader{r: reader, remain: maxSize, maxSize: maxSize}
 	buffered := bufio.NewReaderSize(limited, bufSize)
@@ -369,10 +359,8 @@ func (soi *StreamObjectIterator) Value() any {
 	return soi.value
 }
 
-// Err returns any error encountered.
-// An EMPTY stream reports io.EOF — the sister StreamIterator ends cleanly
-// with nil (both behaviors are pinned by tests); check per-type, not
-// cross-engine.
+// Err returns any error encountered. An EMPTY stream reports io.EOF — the sister StreamIterator
+// ends cleanly with nil (both behaviors are pinned by tests); check per-type, not cross-engine.
 func (soi *StreamObjectIterator) Err() error {
 	return soi.err
 }

@@ -12,8 +12,8 @@ import (
 
 // Basic Usage Example
 //
-// This example demonstrates the essential features for getting started with the cybergodev/json library.
-// Perfect for developers who want to quickly understand the core functionality.
+// This example demonstrates the essential features for getting started with the cybergodev/json
+// library. Perfect for developers who want to quickly understand the core functionality.
 //
 // Topics covered:
 // - Basic Get/Set operations
@@ -82,9 +82,8 @@ func demonstrateGet(data string) {
 	fmt.Println("1. Basic Get Operations")
 	fmt.Println("-----------------------")
 
-	// The demo input is valid, so Get errors are elided with `_` below;
-	// see ./examples/4_error_handling for full error handling.
-	// Simple field access
+	// The demo input is valid, so Get errors are elided with `_` below; see
+	// ./examples/4_error_handling for full error handling. Simple field access
 	name, _ := json.Get(data, "user.name")
 	fmt.Printf("   Name: %v\n", name)
 
@@ -148,8 +147,8 @@ func demonstrateSet(data string) {
 	newTheme := json.GetString(updated2, "settings.theme", "")
 	fmt.Printf("   Updated theme: %s\n", newTheme)
 
-	// SetCreate auto-creates intermediate paths (equivalent to Set with
-	// Config{CreatePaths: true}, but without the manual Config).
+	// SetCreate auto-creates intermediate paths (equivalent to Set with Config{CreatePaths:
+	// true}, but without the manual Config).
 	updated3, _ := json.SetCreate(data, "user.premium.level", "gold")
 	level := json.GetString(updated3, "user.premium.level", "")
 	fmt.Printf("   New premium level (auto-created): %s\n", level)
@@ -325,8 +324,8 @@ func demonstrateParsing() {
 		"address": {"city": "NYC", "zip": "10001"}
 	}`
 
-	// Parse decodes a JSON string into a typed target (string-in, unlike
-	// Unmarshal which takes []byte).
+	// Parse decodes a JSON string into a typed target (string-in, unlike Unmarshal
+	// which takes []byte).
 	var profile Profile
 	if err := json.Parse(jsonStr, &profile); err != nil {
 		log.Printf("Parse error: %v", err)

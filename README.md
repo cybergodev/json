@@ -1,6 +1,6 @@
 # cybergodev/json
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
@@ -59,7 +59,7 @@
 - **Path operations** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
 - **Type safe** - `GetTyped[T]` generics, typed getters with defaults, `AccessResult` conversions
 - **Streaming** - File iteration, stream iterators, JSONL/NDJSON processing, parallel workers
-- **Configurable** - 70-field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
+- **Configurable** - 70+ field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
 - **Observable** - Thread-safe processors with stats, health checks, and cache warmup
 
 ---
@@ -70,7 +70,7 @@
 go get github.com/cybergodev/json
 ```
 
-**Requirements**: Go 1.25 or later
+**Requirements**: Go 1.26 or later (as specified in `go.mod`)
 
 **Import**:
 
@@ -312,7 +312,8 @@ err = json.UnmarshalFromFile("user.json", &user)
 // Write to any io.Writer
 err = json.SaveToWriter(writer, data, json.DefaultConfig())
 
-// File iteration (process without loading entire file)
+// File iteration (the file is loaded whole; for memory-bounded JSONL
+// streaming use StreamJSONLFile)
 err = json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
     fmt.Println(item.GetString("name"))
     return nil
@@ -388,6 +389,33 @@ processor.ClearCache()
 fmt.Println(result, stats.OperationCount, health.Healthy)
 ```
 
+### JSONL Configuration
+
+```go
+cfg := json.DefaultConfig()
+
+// Input limits (Validate clamps to the ranges shown)
+cfg.JSONLMaxLineSize = 4 * 1024 * 1024 // max single-line bytes; default 1MB [1KB, 100MB]
+cfg.JSONLMaxMemory = 2 << 30           // cumulative byte budget per streaming
+                                        // call (per segment for StreamJSONLFileSegmented);
+                                        // default 100MB [10MB, 1TiB]
+cfg.JSONLBufferSize = 128 * 1024       // scanner buffer; default 64KB [4KB, 1MB]
+
+// Line handling
+cfg.JSONLSkipEmpty = true              // deprecated: blank lines are ALWAYS skipped (field has no effect)
+cfg.JSONLSkipComments = false          // skip '#' / '//' lines (default false)
+cfg.JSONLContinueOnErr = false         // skip bad lines instead of failing (default false)
+
+// Engines
+cfg.JSONLWorkers = 4                   // parallel workers [1, 64]
+cfg.JSONLChunkSize = 1000              // StreamJSONLChunked batch size when its
+                                       // chunkSize arg is <= 0 [100, 10000]
+
+// Security: opt in to per-line dangerous-pattern + strict UTF-8 scanning
+// (size/memory/depth gates always apply). Default false.
+cfg.JSONLLineSecurityScan = true
+```
+
 ### Preset Configurations
 
 ```go
@@ -454,8 +482,7 @@ fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
 ### Iteration
 
 ```go
-// Basic iteration (error-returning form; the void Foreach is deprecated
-// because it drops errors)
+// Basic iteration (error-returning form; the void Foreach is deprecated because it drops errors)
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     fmt.Printf("Key: %v, Name: %s\n", key, name)
@@ -493,8 +520,8 @@ err = json.ForeachWithPathAndControl(data, "users", func(key any, value any) jso
     return json.IteratorNormal
 })
 
-// Iterate and return the resulting JSON. Mutations made through
-// item.GetData() (a reference into a working copy) are reflected in the result.
+// Iterate and return the resulting JSON. Mutations made through item.GetData() (a reference
+// into a working copy) are reflected in the result.
 result, err := json.ForeachReturn(data, func(key any, item *json.IterableValue) {
     // inspect or mutate items
 })
@@ -596,7 +623,8 @@ err := processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue)
     return nil
 })
 
-// JSONL writer
+// JSONL writer — wrap *os.File targets in bufio.Writer;
+// Write emits one syscall per line and bufio batches them (flush before closing the file)
 writer := json.NewJSONLWriter(bufWriter)
 _ = writer.Write(record1)
 _ = writer.Write(record2)
@@ -611,8 +639,19 @@ err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableV
     return nil
 })
 
-// JSONL filter, map, reduce (Processor methods exist for each).
-// Each helper reads the reader to EOF — use a fresh reader per call.
+// Files larger than JSONLMaxMemory: line-aligned segments,
+// memory budget per segment, continuous physical line numbers, item.Break() stops all.
+err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.IterableValue) error {
+    return nil
+})
+
+// Untrusted JSONL sources: opt in to per-line dangerous-pattern + UTF-8 scanning
+// (see docs/COMPATIBILITY.md D-003; document APIs scan by default, stream lines do not)
+secCfg := json.DefaultConfig()
+secCfg.JSONLLineSecurityScan = true
+
+// JSONL filter, map, reduce (Processor methods exist for each). Each helper reads the reader
+// to EOF — use a fresh reader per call.
 filtered, _ := json.FilterJSONL(reader, func(item *json.IterableValue) bool {
     return item.GetBool("active")
 })
@@ -635,6 +674,12 @@ err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) erro
 fmt.Println(records2, jsonlString, stats, filtered, mapped, total, items, first, found, err)
 ```
 
+> **Item lifetime**: `*IterableValue` handles from `StreamJSONL` /
+> `StreamJSONLParallel` / `FilterJSONL` / `CollectJSONL` / `FirstJSONL` are
+> caller-owned and safe to retain after the callback. `StreamJSONLChunked`
+> (and `ForeachFileChunked`) recycle items into a pool as soon as the chunk
+> callback returns — copy out anything you keep.
+
 ### Streaming Iterators
 
 ```go
@@ -648,8 +693,9 @@ if err := iter.Err(); err != nil {
     // handle iteration error
 }
 
-// Stream JSON objects (key-value pairs)
-objIter := json.NewStreamObjectIterator(reader)
+// Stream JSON objects (key-value pairs) — use a fresh reader;
+// the previous iterator consumed the stream
+objIter := json.NewStreamObjectIterator(strings.NewReader(largeJSONObject))
 for objIter.Next() {
     fmt.Printf("%s -> %v\n", objIter.Key(), objIter.Value())
 }
@@ -682,11 +728,20 @@ err = iter.ForEachBatch(2, func(batchIdx int, batch []any) error {
     return nil
 })
 
-// Parallel JSONL streaming
+// Parallel JSONL streaming — the feed goroutine scans and gates each line;
+// the per-line DECODE and your callback run on the workers, so decode-heavy input
+// scales with the worker count. The callback MUST be safe for concurrent use;
+// order across lines is unspecified, line numbers stay correct.
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
 err = processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.IterableValue) error {
     // Process item with 4 parallel workers
+    return nil
+})
+
+// Any-size file + parallel decode in one call (memory budget per segment;
+// ctx honored within and between segments)
+err = processor.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum int, item *json.IterableValue) error {
     return nil
 })
 fmt.Println(err)
@@ -904,9 +959,8 @@ defer processor.Close()
 ### Security Utilities
 
 ```go
-// Register a custom dangerous pattern.
-// Patterns are matched as case-insensitive substrings (not regexes) and
-// take effect globally, including for already-created processors.
+// Register a custom dangerous pattern. Patterns are matched as case-insensitive substrings (not
+// regexes) and take effect globally, including for already-created processors.
 json.RegisterDangerousPattern(json.DangerousPattern{
     Pattern: "DROP TABLE",
     Name:    "sql-drop-table",

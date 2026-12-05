@@ -10,11 +10,10 @@ import (
 // NewHealthChecker TESTS
 // ============================================================================
 
-// TestNewHealthChecker merges the former TestNewHealthChecker_{DefaultConfig,
-// CustomConfig, NilMetrics, PartialConfig, BoundaryValues} into one
-// constructor table. Invalid thresholds are silently replaced by the defaults
-// (AD-002 P3, disclosed on NewHealthChecker): MaxMemoryBytes <= 0 and
-// MaxErrorRatePercent outside (0, 100] both fall back.
+// TestNewHealthChecker merges the former TestNewHealthChecker_{DefaultConfig, CustomConfig,
+// NilMetrics, PartialConfig, BoundaryValues} into one constructor table. Invalid thresholds
+// are silently replaced by the defaults (AD-002 P3, disclosed on NewHealthChecker):
+// MaxMemoryBytes <= 0 and MaxErrorRatePercent outside (0, 100] both fall back.
 func TestNewHealthChecker(t *testing.T) {
 	mb := func(m uint64) uint64 { return m * 1024 * 1024 } // MiB
 
@@ -195,9 +194,8 @@ func TestCheckMemoryUsage_WithinLimit(t *testing.T) {
 	if !result.Healthy {
 		t.Errorf("expected healthy memory check: %s", result.Message)
 	}
-	// Message-format checks folded in from the former
-	// TestCheckMemoryUsage_MessageFormat: both the "Memory:" prefix and the
-	// MB unit must appear.
+	// Message-format checks folded in from the former TestCheckMemoryUsage_MessageFormat:
+	// both the "Memory:" prefix and the MB unit must appear.
 	if !strings.Contains(result.Message, "Memory:") {
 		t.Errorf("unexpected message format: %s", result.Message)
 	}
@@ -238,11 +236,10 @@ func TestCheckErrorRates_NilMetrics(t *testing.T) {
 	}
 }
 
-// TestCheckErrorRates merges the former per-rate tests (NoOperations,
-// LowErrorRate, HighErrorRate, ExactThreshold, AllSuccesses, AllFailures) into
-// one {successes, failures, maxRate, wantHealthy} threshold table. The
-// comparison is strictly `errorRate > maxRate` (health.go:165), so the exact
-// threshold and both 0%/100% boundaries are pinned.
+// TestCheckErrorRates merges the former per-rate tests (NoOperations, LowErrorRate,
+// HighErrorRate, ExactThreshold, AllSuccesses, AllFailures) into one {successes, failures,
+// maxRate, wantHealthy} threshold table. The comparison is strictly `errorRate > maxRate`
+// (health.go:165), so the exact threshold and both 0%/100% boundaries are pinned.
 func TestCheckErrorRates(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -507,11 +504,10 @@ func TestHealthCheck_Integration_FailingSystem(t *testing.T) {
 	t.Logf("Health Summary (Unhealthy):\n%s", summary)
 }
 
+// ============================================================================ Edge Cases TESTS
 // ============================================================================
-// Edge Cases TESTS
-// ============================================================================
-// TestCheckErrorRates_{AllFailures,AllSuccesses} were merged into the
-// TestCheckErrorRates threshold table (FIX-001).
+// TestCheckErrorRates_{AllFailures,AllSuccesses} were merged into the TestCheckErrorRates
+// threshold table (FIX-001).
 
 func TestHealthStatus_Timestamp(t *testing.T) {
 	before := time.Now()
@@ -525,8 +521,7 @@ func TestHealthStatus_Timestamp(t *testing.T) {
 	}
 }
 
-// TestNewHealthChecker_BoundaryValues was merged into TestNewHealthChecker
-// (FIX-001).
+// TestNewHealthChecker_BoundaryValues was merged into TestNewHealthChecker (FIX-001).
 
 // ============================================================================
 // Concurrent TESTS

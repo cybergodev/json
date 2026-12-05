@@ -251,16 +251,15 @@ func TestCopyString_LargeInput(t *testing.T) {
 	}
 }
 
-// TestKeyIntern_HotCountNoDrift pins the hotKeyCount invariant: the counter
-// must track the live hot-entry count even while shard eviction removes hot
-// entries (it previously only ever grew). Single-threaded, concentrated on
-// one shard so the invariant is exact.
+// TestKeyIntern_HotCountNoDrift pins the hotKeyCount invariant: the counter must track the live
+// hot-entry count even while shard eviction removes hot entries (it previously only ever grew).
+// Single-threaded, concentrated on one shard so the invariant is exact.
 func TestKeyIntern_HotCountNoDrift(t *testing.T) {
 	ki := NewKeyIntern()
 
-	// Fill ONE shard past its 204.8KB eviction watermark: pick keys that all
-	// hash to the same shard, each ~200 bytes, until the shard has cycled
-	// through many evictions while entries were hot.
+	// Fill ONE shard past its 204.8KB eviction watermark: pick keys that all hash to the same
+	// shard, each ~200 bytes, until the shard has cycled through many evictions
+	// while entries were hot.
 	target := ki.getShard("seed")
 	prefix := strings.Repeat("x", 190)
 	inserted := 0
@@ -288,9 +287,9 @@ func TestKeyIntern_HotCountNoDrift(t *testing.T) {
 	}
 }
 
-// TestKeyIntern_TrimCountsOnlyRemovedKeys pins the trimHotCache accounting
-// under concurrent promotion/eviction pressure: hotKeyCount must be
-// decremented only for keys actually removed and must never go negative.
+// TestKeyIntern_TrimCountsOnlyRemovedKeys pins the trimHotCache accounting under concurrent
+// promotion/eviction pressure: hotKeyCount must be decremented only for keys actually removed
+// and must never go negative.
 func TestKeyIntern_TrimCountsOnlyRemovedKeys(t *testing.T) {
 	ki := NewKeyIntern()
 
@@ -311,9 +310,8 @@ func TestKeyIntern_TrimCountsOnlyRemovedKeys(t *testing.T) {
 	}
 }
 
-// TestKeyInternEvictShardLocked exercises the shard evictor directly: half
-// the entries are removed, size accounting follows, and empty shards report
-// false.
+// TestKeyInternEvictShardLocked exercises the shard evictor directly: half the entries
+// are removed, size accounting follows, and empty shards report false.
 func TestKeyInternEvictShardLocked(t *testing.T) {
 	ki := NewKeyIntern()
 

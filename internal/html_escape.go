@@ -5,8 +5,8 @@ import (
 	"sync"
 )
 
-// needsHTMLEscapeTable is a pre-computed lookup table for bytes that need HTML escaping.
-// Index is the byte value. Set for '<' (0x3C), '>' (0x3E), '&' (0x26), and 0xE2 (U+2028/U+2029 prefix).
+// needsHTMLEscapeTable is a pre-computed lookup table for bytes that need HTML escaping. Index
+// is the byte value. Set for '<' (0x3C), '>' (0x3E), '&' (0x26), and 0xE2 (U+2028/U+2029 prefix).
 // PERFORMANCE: Replaces 24 per-byte comparisons with a single table lookup per byte.
 var needsHTMLEscapeTable [256]bool
 
@@ -98,15 +98,13 @@ var htmlEscapeBytesPool = sync.Pool{
 }
 
 // HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result.
-// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as
-// \u00XX. PERFORMANCE: works directly on byte slices to avoid string
-// conversion.
+// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as \u00XX. PERFORMANCE:
+// works directly on byte slices to avoid string conversion.
 //
-// CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call
-// on clean data. Without a pre-check, clean data still produces correct
-// (content-equal) output, just through a wasted copy.
-// The result is always a freshly allocated buffer (or the input itself when
-// empty), so it is always safe to pass to PutHTMLEscapeBytes.
+// CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call on clean data.
+// Without a pre-check, clean data still produces correct (content-equal) output, just
+// through a wasted copy. The result is always a freshly allocated buffer (or the input itself
+// when empty), so it is always safe to pass to PutHTMLEscapeBytes.
 func HTMLEscapeBytes(data []byte) []byte {
 	n := len(data)
 	if n == 0 {
@@ -169,10 +167,10 @@ func HTMLEscapeBytes(data []byte) []byte {
 // result is a freshly allocated buffer and safe to pool; do not pass
 // caller-owned slices that never went through HTMLEscapeBytes.
 func PutHTMLEscapeBytes(b []byte) {
-	// len == 0 rejects the empty-input alias — HTMLEscapeBytes returns the
-	// caller's own slice for empty input, and pooling it would let a later
-	// escape on another goroutine write into caller-owned memory. Every
-	// non-empty result has len > 0, so correct callers are unaffected.
+	// len == 0 rejects the empty-input alias — HTMLEscapeBytes returns the caller's own slice
+	// for empty input, and pooling it would let a later escape on another goroutine write
+	// into caller-owned memory. Every non-empty result has len > 0, so correct
+	// callers are unaffected.
 	if len(b) > 0 && cap(b) <= MaxPoolBufferSize/4 {
 		// Only pool reasonably sized buffers
 		htmlEscapeBytesPool.Put(&b)

@@ -1,12 +1,11 @@
 package internal
 
-// JSONScanState tracks the string/escape/depth discipline of a byte-level
-// JSON structure walker. The inString/escaped state machine lives here once
-// as the single source of truth: security.go's validateStructureLimits and
-// file.go's checkNestingDepth both consume its event stream instead of
-// carrying private copies whose hand-mirrored fixes could let the JSONL
-// depth cap silently diverge from the document cap. Each walker keeps only
-// its own accounting (duplicate keys, container counts, bracket defenses).
+// JSONScanState tracks the string/escape/depth discipline of a byte-level JSON structure walker.
+// The inString/escaped state machine lives here once as the single source of truth: security.go's
+// validateStructureLimits and file.go's checkNestingDepth both consume its event stream instead
+// of carrying private copies whose hand-mirrored fixes could let the JSONL depth cap silently
+// diverge from the document cap. Each walker keeps only its own accounting (duplicate keys,
+// container counts, bracket defenses).
 type JSONScanState struct {
 	depth    int
 	inString bool
@@ -17,9 +16,8 @@ type JSONScanState struct {
 type JSONScanEvent uint8
 
 const (
-	// JSONScanStringSkip is a byte with no consecutive-open accounting: inside
-	// a string and consumed by a prior escape, or the in-string backslash
-	// itself.
+	// JSONScanStringSkip is a byte with no consecutive-open accounting: inside a string
+	// and consumed by a prior escape, or the in-string backslash itself.
 	JSONScanStringSkip JSONScanEvent = iota
 	// JSONScanInString is an ordinary in-string byte (resets consecutive-open
 	// counters under the large-input defenses).
@@ -43,9 +41,9 @@ const (
 	JSONScanOther
 )
 
-// Step consumes one byte, updates the state machine, and classifies the byte.
-// Depth changes happen inside Step (before the event returns), so Depth() is
-// final for the byte when the caller acts on the event.
+// Step consumes one byte, updates the state machine, and classifies the byte. Depth changes
+// happen inside Step (before the event returns), so Depth() is final for the byte when the caller
+// acts on the event.
 func (s *JSONScanState) Step(c byte) JSONScanEvent {
 	if s.escaped {
 		s.escaped = false

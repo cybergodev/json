@@ -36,14 +36,15 @@ var (
 
 	// errInternalError indicates an unexpected internal error.
 	// This typically indicates a bug in the library.
-	// Internal: not actionable by callers; always wrapped in JsonsError.
+	// Internal: not actionable by callers; normally wrapped in JsonsError —
+	// getProcessorOrFail returns it bare on the (near-unreachable) path where
+	// the default processor itself cannot be constructed.
 	errInternalError = errors.New("internal error")
 
-	// errInternalPanic marks an error produced by the public-entry recover
-	// net (SEC-003): an unexpected panic inside library internals was
-	// converted to an error instead of crashing the caller's process.
-	// Callers can classify it via errors.Is; the panic value itself stays in
-	// the message text only.
+	// errInternalPanic marks an error produced by the public-entry recover net (SEC-003):
+	// an unexpected panic inside library internals was converted to an error instead of crashing
+	// the caller's process. Callers can classify it via errors.Is; the panic value itself stays
+	// in the message text only.
 	errInternalPanic = errors.New("internal panic")
 
 	// errBreak is an internal signal to stop iteration.
@@ -97,11 +98,10 @@ var (
 	ErrResourceExhausted = errors.New("system resources exhausted")
 )
 
-// errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a
-// multi-megabyte duplicate key or a maximal-length path cannot bloat logs or
-// create a log-injection surface. Only the rendered text is capped: the
-// structured fields keep the full values, so errors.Is matching and JSON
-// serialization are unaffected.
+// errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a multi-megabyte
+// duplicate key or a maximal-length path cannot bloat logs or create a log-injection surface.
+// Only the rendered text is capped: the structured fields keep the full values, so errors.Is
+// matching and JSON serialization are unaffected.
 const errDisplayMaxLen = 256
 
 // JsonsError represents a JSON processing error with essential context
@@ -116,10 +116,10 @@ type JsonsError struct {
 	Err error `json:"err"`
 }
 
-// Error returns a human-readable description of the JSON processing failure,
-// including the operation, path, message, and underlying cause when present.
-// Caller-supplied data in the output (Path, Message) is display-truncated to
-// errDisplayMaxLen; the struct fields keep the full values.
+// Error returns a human-readable description of the JSON processing failure, including
+// the operation, path, message, and underlying cause when present. Caller-supplied data
+// in the output (Path, Message) is display-truncated to errDisplayMaxLen; the struct fields keep
+// the full values.
 func (e *JsonsError) Error() string {
 	if e == nil {
 		return "json: nil error"
@@ -227,8 +227,8 @@ func newSecurityError(operation, message string) error {
 // RedactedPath returns a redacted version of a path for safe inclusion in error messages.
 // SECURITY: Prevents path content from leaking into logs or error responses.
 //
-// Every non-empty path is fully masked to "***" so no segment — including the
-// boundary characters of long paths — can leak.
+// Every non-empty path is fully masked to "***" so no segment — including the boundary characters
+// of long paths — can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

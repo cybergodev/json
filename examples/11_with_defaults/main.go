@@ -60,10 +60,10 @@ func demonstrateGetTyped(partialData, completeData string) {
 	fmt.Println("1. GetTyped[T] (type-safe, with default)")
 	fmt.Println("-----------------------------------------")
 
-	// GetTyped[T] returns T directly — not (T, error). When the path is missing,
-	// the value is null, or conversion fails, it returns the default (or the
-	// zero value of T if no default is given). That makes it ideal for optional
-	// fields: no error handling is needed for the common "missing" case.
+	// GetTyped[T] returns T directly — not (T, error). When the path is missing, the value
+	// is null, or conversion fails, it returns the default (or the zero value of T if no default
+	// is given). That makes it ideal for optional fields: no error handling is needed
+	// for the common "missing" case.
 
 	// String
 	fmt.Println("   Strings:")

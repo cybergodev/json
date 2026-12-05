@@ -27,7 +27,8 @@ func IsValidCacheKey(key string) bool {
 	return true
 }
 
-// IsValidJSONPrimitive checks if a string represents a valid JSON primitive (true, false, null, or number)
+// IsValidJSONPrimitive checks if a string represents a valid JSON primitive (true, false, null,
+// or number)
 func IsValidJSONPrimitive(s string) bool {
 	return s == "true" || s == "false" || s == "null" || IsValidJSONNumber(s)
 }

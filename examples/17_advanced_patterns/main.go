@@ -320,9 +320,8 @@ func demonstratePackageLevelConvenience() {
 	fmt.Println("\n6. Package-level Convenience (no Processor needed)")
 	fmt.Println("-----------------------------------------------------")
 
-	// SetCreate, SetMultiple, DeleteClean, and SafeGet all have package-level
-	// forms that use a cached default processor — handy when you don't need an
-	// explicit Processor instance.
+	// SetCreate, SetMultiple, DeleteClean, and SafeGet all have package-level forms that use
+	// a cached default processor — handy when you don't need an explicit Processor instance.
 	data := `{"user":{"name":"Alice"}}`
 
 	// Package-level SetCreate (auto-creates intermediate paths).

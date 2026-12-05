@@ -1,9 +1,8 @@
 package json
 
-// Processor lifecycle internals: active-op draining, deferred teardown,
-// hook snapshotting and logger wiring. Created in the FIX-001 consolidation
-// (section from coverage_gaps_test.go; concurrency_test.go and
-// resource_leak_test.go fold in next).
+// Processor lifecycle internals: active-op draining, deferred teardown, hook snapshotting
+// and logger wiring. Created in the FIX-001 consolidation (section from coverage_gaps_test.go;
+// concurrency_test.go and resource_leak_test.go fold in next).
 
 import (
 	"bytes"
@@ -57,8 +56,8 @@ func TestWaitForActiveOpsPaths(t *testing.T) {
 	}
 }
 
-// TestFinishDeferredTeardownOnceGuard verifies the deferred-teardown path is
-// guarded by sync.Once: calling it after a normal Close is a safe no-op.
+// TestFinishDeferredTeardownOnceGuard verifies the deferred-teardown path is guarded
+// by sync.Once: calling it after a normal Close is a safe no-op.
 func TestFinishDeferredTeardownOnceGuard(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -74,10 +73,9 @@ func TestFinishDeferredTeardownOnceGuard(t *testing.T) {
 	}
 }
 
-// TestSnapshotHooksLifecycle covers snapshotHooks across the nil-receiver,
-// no-hooks, hooked, and post-Close states, hooksForOptions merging of
-// per-call cfg.Hooks with installed hooks, and — folded from
-// TestHooksClearedOnClose (FIX-001 consolidation) — the Close-time contract
+// TestSnapshotHooksLifecycle covers snapshotHooks across the nil-receiver, no-hooks, hooked,
+// and post-Close states, hooksForOptions merging of per-call cfg.Hooks with installed hooks,
+// and — folded from TestHooksClearedOnClose (FIX-001 consolidation) — the Close-time contract
 // that nils the hooks slice so hook closure references become collectable.
 func TestSnapshotHooksLifecycle(t *testing.T) {
 	var nilP *Processor
@@ -95,8 +93,8 @@ func TestSnapshotHooksLifecycle(t *testing.T) {
 		t.Error("no hooks installed: snapshot must be nil")
 	}
 
-	// Hooks capturing a large closure: AddHook must accumulate all of them and
-	// the snapshot must see the full chain.
+	// Hooks capturing a large closure: AddHook must accumulate all of them and the snapshot must
+	// see the full chain.
 	const closureHooks = 10
 	largeData := make([]byte, 1024*1024) // 1MB per closure capture
 	for i := 0; i < closureHooks; i++ {
@@ -171,30 +169,27 @@ func TestSetLoggerWiring(t *testing.T) {
 // ============================================================================
 // P-002 concurrency-audit regression tests.
 //
-// F1 under review: cachedMaxPatternLen (security.go) is a lock-free cached
-// maximum pattern length that the rolling-window scanner uses for its overlap
-// (scanWithRollingWindow: overlapSize = maxDangerousPatternLen() + 8). The
-// pre-fix code invalidated the cache with a bare atomic.Store in the public
-// register/unregister wrappers while recomputeMaxPatternLen read the registry
-// and published its result WITHOUT the registry lock — a last-writer-wins race
-// where a recompute that read a pre-registration snapshot could overwrite a
-// newer invalidation with a stale, smaller length. Until the next registry
-// event, the overlap was too small for a globally-registered long pattern,
-// reopening the window-boundary straddle gap fixed in D-002 round 6.
+// F1 under review: cachedMaxPatternLen (security.go) is a lock-free cached maximum pattern length
+// that the rolling-window scanner uses for its overlap (scanWithRollingWindow: overlapSize =
+// maxDangerousPatternLen() + 8). The pre-fix code invalidated the cache with a bare atomic.Store
+// in the public register/unregister wrappers while recomputeMaxPatternLen read the registry
+// and published its result WITHOUT the registry lock — a last-writer-wins race where a recompute
+// that read a pre-registration snapshot could overwrite a newer invalidation with a stale,
+// smaller length. Until the next registry event, the overlap was too small
+// for a globally-registered long pattern, reopening the window-boundary straddle gap fixed
+// in D-002 round 6.
 //
-// The fix serializes both sides through the registry RWMutex: Add/Remove/Clear
-// invalidate while holding the write lock, and recompute reads + stores under
-// the read lock.
+// The fix serializes both sides through the registry RWMutex: Add/Remove/Clear invalidate
+// while holding the write lock, and recompute reads + stores under the read lock.
 
-// TestP002_RecomputeSerializedWithRegistryWrites deterministically verifies the
-// fix mechanism: recomputeMaxPatternLen must acquire the registry read lock, so
-// while a writer holds globalPatternRegistry.mu (exactly what add does during
-// RegisterDangerousPattern), a concurrent recompute cannot run to completion
-// and publish a result computed from a snapshot taken before the write.
+// TestP002_RecomputeSerializedWithRegistryWrites deterministically verifies the fix mechanism:
+// recomputeMaxPatternLen must acquire the registry read lock, so while a writer holds
+// globalPatternRegistry.mu (exactly what add does during RegisterDangerousPattern), a concurrent
+// recompute cannot run to completion and publish a result computed from a snapshot taken
+// before the write.
 //
-// The pre-fix recompute took no lock, completed immediately, and failed this
-// test — which is precisely the interleaving that let a stale length overwrite
-// a fresh invalidation.
+// The pre-fix recompute took no lock, completed immediately, and failed this test —
+// which is precisely the interleaving that let a stale length overwrite a fresh invalidation.
 func TestP002_RecomputeSerializedWithRegistryWrites(t *testing.T) {
 	const patLen = 200
 	longPattern := DangerousPattern{
@@ -205,8 +200,8 @@ func TestP002_RecomputeSerializedWithRegistryWrites(t *testing.T) {
 	RegisterDangerousPattern(longPattern)
 	defer UnregisterDangerousPattern(longPattern.Pattern)
 
-	// Reset the cache so the concurrent recompute below cannot be satisfied by
-	// a previously cached value.
+	// Reset the cache so the concurrent recompute below cannot be satisfied
+	// by a previously cached value.
 	atomic.StoreInt64(&cachedMaxPatternLen, 0)
 
 	done := make(chan int, 1)
@@ -240,11 +235,10 @@ func TestP002_RecomputeSerializedWithRegistryWrites(t *testing.T) {
 	}
 }
 
-// TestP002_PatternLenCacheConcurrentChurn exercises the invalidation/recompute
-// pair under concurrent load. The race detector (run with -race) validates the
-// lock discipline; the post-churn assertion pins the observable contract: once
-// registration activity has settled, the cached length must cover the
-// registered pattern.
+// TestP002_PatternLenCacheConcurrentChurn exercises the invalidation/recompute pair
+// under concurrent load. The race detector (run with -race) validates the lock discipline;
+// the post-churn assertion pins the observable contract: once registration activity has settled,
+// the cached length must cover the registered pattern.
 func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
 	const patLen = 150
 	pattern := DangerousPattern{
@@ -259,8 +253,7 @@ func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	// Readers keep maxDangerousPatternLen() hot, forcing recomputes after each
-	// invalidation.
+	// Readers keep maxDangerousPatternLen() hot, forcing recomputes after each invalidation.
 	for range readers {
 		wg.Add(1)
 		go func() {
@@ -301,11 +294,10 @@ func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// P-002 round 2: concurrency stress for shared surfaces whose safety was
-// established by code review but lacked dedicated concurrent coverage. The
-// race detector is the primary oracle; functional assertions only pin
-// contracts that must hold under any interleaving.
+// ----------------------------------------------------------------------------- P-002 round 2:
+// concurrency stress for shared surfaces whose safety was established by code review but lacked
+// dedicated concurrent coverage. The race detector is the primary oracle; functional assertions
+// only pin contracts that must hold under any interleaving.
 // -----------------------------------------------------------------------------
 
 // TestP002_ConfigProcessorCacheChurn drives getProcessorWithConfig across MORE
@@ -430,10 +422,9 @@ func TestP002_ValidateCacheCloseChurn(t *testing.T) {
 	wg.Wait()
 }
 
-// TestP002_PathTypeCacheEvictChurn fills the sharded path-type cache past its
-// per-shard limit (16 shards × 256 entries) from multiple goroutines while a
-// concurrent clearer mirrors ShutdownGlobalProcessor's clearPathTypeCache,
-// then pins the classification contract.
+// TestP002_PathTypeCacheEvictChurn fills the sharded path-type cache past its per-shard limit (16
+// shards × 256 entries) from multiple goroutines while a concurrent clearer mirrors
+// ShutdownGlobalProcessor's clearPathTypeCache, then pins the classification contract.
 func TestP002_PathTypeCacheEvictChurn(t *testing.T) {
 	var wg sync.WaitGroup
 	for g := range 8 {
@@ -470,14 +461,12 @@ func TestP002_PathTypeCacheEvictChurn(t *testing.T) {
 	}
 }
 
-// TestP002_PreParseSharedTreeContract documents and guards the P-002
-// resolution for PreParse/ParsedJSON.Data(): the tree behind Data() is the
-// parse-cache entry itself (zero-copy — copying it was measured at ~47x the
-// hit-path cost, BenchmarkPreParse_Large 1.3ms vs 28µs, an unacceptable
-// regression for this API's stated purpose), so its contract is DO NOT
-// MUTATE. What MUST hold — and what this test enforces — is that every
-// supported value-extraction path hands out safe copies, so callers never
-// need to touch the shared tree to get work done:
+// TestP002_PreParseSharedTreeContract documents and guards the P-002 resolution
+// for PreParse/ParsedJSON.Data(): the tree behind Data() is the parse-cache entry itself
+// (zero-copy — copying it was measured at ~47x the hit-path cost, BenchmarkPreParse_Large 1.3ms
+// vs 28µs, an unacceptable regression for this API's stated purpose), so its contract is DO NOT
+// MUTATE. What MUST hold — and what this test enforces — is that every supported value-extraction
+// path hands out safe copies, so callers never need to touch the shared tree to get work done:
 //  1. GetFromParsed results are independent copies (default config): caller
 //     mutation of an extracted value cannot poison the cache.
 //  2. Concurrent read-only use (PreParse + GetFromParsed + Data() reads)
@@ -569,14 +558,13 @@ func TestP002_PreParseSharedTreeContract(t *testing.T) {
 	}
 }
 
-// TestP002_JSONLParallelEarlyReturnsJoinWorkers guards the defer-based
-// close(jobs)+wg.Wait() restructure in StreamJSONLParallelWithContext
-// (P-002 MEDIUM): every early-return path (memory limit, nesting error, parse
-// error) must close the jobs channel and join the workers. Pre-fix, a panic in
-// the feed loop skipped close(jobs) and leaked every worker permanently; the
-// explicit close+wait pairs were also a double-close hazard waiting to happen
-// on any future refactor. A regression hangs (workers never joined → blocked
-// send) or panics (double close), failing the test either way.
+// TestP002_JSONLParallelEarlyReturnsJoinWorkers guards the defer-based close(jobs)+wg.Wait()
+// restructure in StreamJSONLParallelWithContext (P-002 MEDIUM): every early-return path (memory
+// limit, nesting error, parse error) must close the jobs channel and join the workers. Pre-fix,
+// a panic in the feed loop skipped close(jobs) and leaked every worker permanently; the explicit
+// close+wait pairs were also a double-close hazard waiting to happen on any future refactor.
+// A regression hangs (workers never joined → blocked send) or panics (double close), failing
+// the test either way.
 func TestP002_JSONLParallelEarlyReturnsJoinWorkers(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -615,15 +603,13 @@ func TestP002_JSONLParallelEarlyReturnsJoinWorkers(t *testing.T) {
 	}
 }
 
-// TestGEN001_IterableValuePoolConcurrentRelease is a regression test for the
-// GEN-001 P0-1 audit finding: a callback calling Release() Put the value back
-// to the shared pool, another goroutine's Get() re-initialized it, and the
-// original iteration loop's putIterableValue then nulled the foreign data and
-// Put the same pointer a second time — one object handed to two goroutines,
-// plus a data race on data/released (plain bool check-then-act; an atomic CAS
-// variant re-raced via ABA after the re-Get reset the flag). The fix is the
-// single-putter invariant: Release only clears data, and only the owning
-// loop Puts. Run with -race.
+// TestGEN001_IterableValuePoolConcurrentRelease is a regression test for the GEN-001 P0-1 audit
+// finding: a callback calling Release() Put the value back to the shared pool, another
+// goroutine's Get() re-initialized it, and the original iteration loop's putIterableValue
+// then nulled the foreign data and Put the same pointer a second time — one object handed to two
+// goroutines, plus a data race on data/released (plain bool check-then-act; an atomic CAS variant
+// re-raced via ABA after the re-Get reset the flag). The fix is the single-putter invariant:
+// Release only clears data, and only the owning loop Puts. Run with -race.
 func TestGEN001_IterableValuePoolConcurrentRelease(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -665,13 +651,12 @@ func TestGEN001_IterableValuePoolConcurrentRelease(t *testing.T) {
 	}
 }
 
-// TestGEN001Review_SkipValidationZeroCacheKeyInert is a regression test for a
-// defect the P1 review caught in the SkipValidation wiring: under
-// SkipValidation, validateAndCacheKey returns the zero CacheKey while
-// EnableCache may still be true — PreParse's cache read/write on that zero
-// key would collide every skip-mode document onto one entry and serve the
-// wrong document's parse tree. The zero key is now inert in every cache
-// accessor, so skip-mode documents simply bypass the cache.
+// TestGEN001Review_SkipValidationZeroCacheKeyInert is a regression test for a defect the P1
+// review caught in the SkipValidation wiring: under SkipValidation, validateAndCacheKey returns
+// the zero CacheKey while EnableCache may still be true — PreParse's cache read/write
+// on that zero key would collide every skip-mode document onto one entry and serve the wrong
+// document's parse tree. The zero key is now inert in every cache accessor, so skip-mode
+// documents simply bypass the cache.
 func TestGEN001Review_SkipValidationZeroCacheKeyInert(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SkipValidation = true
@@ -714,12 +699,12 @@ func TestGEN001Review_SkipValidationZeroCacheKeyInert(t *testing.T) {
 }
 
 // ============================================================================
-// Resource-leak / goroutine-cleanup / governance tests (folded from resource_leak_test.go in the FIX-001 consolidation)
+// Resource-leak / goroutine-cleanup / governance tests (folded from resource_leak_test.go
+// in the FIX-001 consolidation)
 // ============================================================================
 // ============================================================================
-// RESOURCE LEAK VERIFICATION TESTS
-// These tests verify that resources (goroutines, channels, memory) are
-// properly cleaned up and not leaked.
+// RESOURCE LEAK VERIFICATION TESTS These tests verify that resources (goroutines, channels,
+// memory) are properly cleaned up and not leaked.
 // ============================================================================
 
 // countGoroutines returns the current number of goroutines
@@ -733,12 +718,9 @@ func countGoroutines() int {
 // PROCESSOR CLOSE TESTS
 // ============================================================================
 
-// TestGoroutineLeakHygiene table-drives the four goroutine-hygiene tests
-// (the former TestProcessorCloseGoroutineCleanup,
-// TestParallelIteratorForEachNoLeak, TestConcurrentProcessorOperations and
-// TestEvictionGoroutinesBounded — FIX-001 consolidation): each row runs a
-// workload, lets goroutines settle, and bounds the goroutine delta via the
-// shared countGoroutines helper.
+// TestGoroutineLeakHygiene table-drives the four goroutine-hygiene tests: each row runs
+// a workload, lets goroutines settle, and bounds the goroutine delta
+// via the shared countGoroutines helper.
 func TestGoroutineLeakHygiene(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -777,8 +759,7 @@ func TestGoroutineLeakHygiene(t *testing.T) {
 			tolerance: 2,
 		},
 		{
-			// ForEach must not leak worker goroutines even across repeated
-			// successful iterations.
+			// ForEach must not leak worker goroutines even across repeated successful iterations.
 			name: "ParallelIteratorForEachNoLeak",
 			workload: func(t *testing.T) {
 				data := make([]any, 50)
@@ -866,10 +847,10 @@ func TestGoroutineLeakHygiene(t *testing.T) {
 	}
 }
 
-// TestProcessorCloseCompletes consolidates the four "Close must finish within
-// a timeout" tests — plain close, cache-populated close, close racing
-// in-flight semaphore operations, and ten concurrent closes — into one
-// table-driven test. Each row's closeFn blocks until every close finished.
+// TestProcessorCloseCompletes consolidates the four "Close must finish within a timeout" tests —
+// plain close, cache-populated close, close racing in-flight semaphore operations, and ten
+// concurrent closes — into one table-driven test. Each row's closeFn blocks
+// until every close finished.
 func TestProcessorCloseCompletes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping in short mode")
@@ -1013,9 +994,9 @@ func TestParallelIteratorContextContract(t *testing.T) {
 	}{
 		{
 			// Cancellation must stop item processing and surface context.Canceled:
-			// forEachParallel adjudicates cancellation after the join (post-join
-			// priority: ctx > Close > recorded error), so the exact error is
-			// guaranteed — hence Errorf, not Logf (FIX-001 item 11).
+			// forEachParallel adjudicates cancellation after the join (post-join priority: ctx >
+			// Close > recorded error), so the exact error is guaranteed — hence Errorf, not Logf
+			// (FIX-001 item 11).
 			name: "ForEachWithContext/cancel", dataLen: 100, workers: 4,
 			workPerItem: 50 * time.Millisecond, cancel: true, cancelAfter: 30 * time.Millisecond,
 			check: func(t *testing.T, err error, processed int32, _ time.Duration, _ error) {
@@ -1126,8 +1107,7 @@ func TestParallelIteratorContextContract(t *testing.T) {
 // CONTEXT TIMEOUT TESTS
 // ============================================================================
 
-// TestParallelIteratorWithTimeout verifies that ForEachWithContext respects
-// context timeout
+// TestParallelIteratorWithTimeout verifies that ForEachWithContext respects context timeout
 func TestParallelIteratorWithTimeout(t *testing.T) {
 	data := make([]any, 100)
 	for i := range data {
@@ -1170,10 +1150,10 @@ func TestParallelIteratorWithTimeout(t *testing.T) {
 // PARALLEL ITERATOR CLOSE TESTS
 // ============================================================================
 
-// TestParallelIteratorClose verifies Close's observable contract, not just the
-// absence of a panic: after Close, a fresh ForEach delivers zero callbacks and
-// returns nil (the iterator's done channel wins the post-join adjudication,
-// "Close wins over a recorded error"), and double Close stays safe via CAS.
+// TestParallelIteratorClose verifies Close's observable contract, not just the absence
+// of a panic: after Close, a fresh ForEach delivers zero callbacks and returns nil (the
+// iterator's done channel wins the post-join adjudication, "Close wins over a recorded error"),
+// and double Close stays safe via CAS.
 func TestParallelIteratorClose(t *testing.T) {
 	data := make([]any, 20)
 	for i := range data {
@@ -1206,16 +1186,16 @@ func TestParallelIteratorClose(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// FIX VERIFICATION TESTS (2026-04-11 resource leak audit)
-// ============================================================================
-// The former TestStaleProcessorCloseHasTimeout was removed in the FIX-001
-// consolidation: its eviction-churn goroutine-delta assertion is subsumed by
-// TestEvictionGoroutinesBounded below (5 eviction rounds, same tolerance).
+// ============================================================================ FIX VERIFICATION
+// TESTS (2026-04-11 resource leak audit)
+// ============================================================================ The former
+// TestStaleProcessorCloseHasTimeout was removed in the FIX-001 consolidation: its eviction-churn
+// goroutine-delta assertion is subsumed by TestEvictionGoroutinesBounded below (5 eviction
+// rounds, same tolerance).
 
-// The former root TestClearStructEncoderCache was removed in the FIX-001
-// consolidation: internal/fast_encoder_test.go owns the same-name test for
-// the global struct-encoder cache (with the post-clear repopulation check).
+// The former root TestClearStructEncoderCache was removed in the FIX-001 consolidation:
+// internal/fast_encoder_test.go owns the same-name test for the global struct-encoder cache (with
+// the post-clear repopulation check).
 
 // TestClearPathTypeCacheOnProcessorClose verifies that the path type cache
 // is cleared when a processor is closed (Fix #3).
@@ -1237,9 +1217,9 @@ func TestClearPathTypeCacheOnProcessorClose(t *testing.T) {
 		t.Fatalf("Close returned error: %v", err)
 	}
 
-	// Shard maps are not directly inspectable, but the observable contract of
-	// "Close clears the cache" is that classification still works afterwards:
-	// a cleared cache must recompute the same pathType for every path class.
+	// Shard maps are not directly inspectable, but the observable contract of "Close clears
+	// the cache" is that classification still works afterwards: a cleared cache must recompute
+	// the same pathType for every path class.
 	if got := getPathType("simple"); got != pathTypeSimple {
 		t.Errorf("post-Close getPathType(simple) = %d, want pathTypeSimple", got)
 	}
@@ -1250,9 +1230,9 @@ func TestClearPathTypeCacheOnProcessorClose(t *testing.T) {
 	}
 }
 
-// testClosureHook is a test hook that captures a reference to external data.
-// (Its consumer, the Close-releases-closures assertion, lives inside
-// TestSnapshotHooksLifecycle — folded from TestHooksClearedOnClose.)
+// testClosureHook is a test hook that captures a reference to external data. (Its consumer,
+// the Close-releases-closures assertion, lives inside TestSnapshotHooksLifecycle —
+// folded from TestHooksClearedOnClose.)
 type testClosureHook struct {
 	data []byte
 }
@@ -1274,8 +1254,8 @@ func (h *testClosureHook) After(ctx HookContext, result any, err error) (any, er
 // (rows "ForEachWithContext/deadline" and "ForEachBatchWithContext/deadline")
 // in the FIX-001 consolidation.
 
-// TestStreamJSONLParallelWithContextCancellation verifies that
-// StreamJSONLParallelWithContext properly cancels workers and scanner.
+// TestStreamJSONLParallelWithContextCancellation verifies that StreamJSONLParallelWithContext
+// properly cancels workers and scanner.
 func TestStreamJSONLParallelWithContextCancellation(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -1313,8 +1293,8 @@ func TestStreamJSONLParallelWithContextCancellation(t *testing.T) {
 	}
 }
 
-// TestShutdownGlobalProcessorClearsConfigCache verifies that
-// ShutdownGlobalProcessor closes all cached config processors.
+// TestShutdownGlobalProcessorClearsConfigCache verifies that ShutdownGlobalProcessor closes
+// all cached config processors.
 func TestShutdownGlobalProcessorClearsConfigCache(t *testing.T) {
 	// Populate the config cache with several processors
 	for i := 0; i < 5; i++ {
@@ -1360,9 +1340,9 @@ func TestShutdownGlobalProcessorClearsConfigCache(t *testing.T) {
 // CONCURRENT-CACHE SAFETY (merged from concurrency_test.go)
 // ============================================================================
 
-// TestConcurrentCacheSafety tests concurrent access to various caches and
-// shared state. All caches follow the same access pattern, so they are
-// consolidated into a single table-driven test.
+// TestConcurrentCacheSafety tests concurrent access to various caches and shared state.
+// All caches follow the same access pattern, so they are consolidated
+// into a single table-driven test.
 func TestConcurrentCacheSafety(t *testing.T) {
 	cache := internal.GetGlobalCompiledPathCache()
 
@@ -1502,12 +1482,12 @@ func (e *testErr) Error() string { return e.msg }
 // CONCURRENCY-GOVERNANCE INVARIANTS (merged from governance_test.go)
 // ============================================================================
 
-// TestGovernance_EncodeFunnelNoNestedAcquire locks in that governing the encode
-// funnel (encodeWithConfigToBytes) does NOT cause nested semaphore acquisition in
-// limited-concurrency mode. Marshal/MarshalIndent/EncodeWithConfig/EncodeStream/
-// EncodeBatch all funnel through exactly one governed call; none of them govern
-// themselves. Under MaxConcurrency=1 a nested acquire would self-reject with
-// ErrConcurrencyLimit, so a spurious failure here is the canary for a nesting bug.
+// TestGovernance_EncodeFunnelNoNestedAcquire locks in that governing the encode funnel
+// (encodeWithConfigToBytes) does NOT cause nested semaphore acquisition in limited-concurrency
+// mode. Marshal/MarshalIndent/EncodeWithConfig/EncodeStream/ EncodeBatch all funnel
+// through exactly one governed call; none of them govern themselves. Under MaxConcurrency=1
+// a nested acquire would self-reject with ErrConcurrencyLimit, so a spurious failure here
+// is the canary for a nesting bug.
 func TestGovernance_EncodeFunnelNoNestedAcquire(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxConcurrency = 1 // tightest legal limit: a nested acquire would fail at once
@@ -1537,14 +1517,11 @@ func TestGovernance_EncodeFunnelNoNestedAcquire(t *testing.T) {
 	}
 }
 
-// TestGovernance_StreamJSONLFamily table-drives the three governance-stream
-// variants (the former TestGovernance_StreamJSONLWorksUnderConcurrencyLimit,
-// TestGovernance_StreamJSONLParallelUnderLimit and
-// TestGovernance_StreamJSONLChunkedUnderLimit — FIX-001 consolidation):
-// acquiring governance once for the whole stream must not break streaming and
-// must not self-reject under a tight MaxConcurrency, while delivering every
-// line. TestGovernance_EncodeFunnelNoNestedAcquire above stays separate — it
-// guards a different invariant (no nested acquire in the encode funnel).
+// TestGovernance_StreamJSONLFamily table-drives the three governance-stream variants: acquiring
+// governance once for the whole stream must not break streaming and must not self-reject
+// under a tight MaxConcurrency, while delivering every line.
+// TestGovernance_EncodeFunnelNoNestedAcquire above stays separate — it guards a different
+// invariant (no nested acquire in the encode funnel).
 func TestGovernance_StreamJSONLFamily(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -1574,9 +1551,8 @@ func TestGovernance_StreamJSONLFamily(t *testing.T) {
 			maxConcurrency: 1,
 			lines:          20,
 			stream: func(p *Processor, in string) (int, error) {
-				// The callback runs concurrently on the worker pool, so the
-				// counter must be atomic (a plain int raced and lost updates
-				// under -race).
+				// The callback runs concurrently on the worker pool, so the counter must
+				// be atomic (a plain int raced and lost updates under -race).
 				var count atomic.Int64
 				err := p.StreamJSONLParallelWithContext(
 					context.Background(),

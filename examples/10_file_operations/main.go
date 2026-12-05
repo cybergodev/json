@@ -35,9 +35,8 @@ type User struct {
 	Active bool     `json:"active"`
 }
 
-// readFile reads a file for display. Each file read here was just written
-// above, so a read failure is unexpected; surface it inline instead of
-// silently printing an empty string.
+// readFile reads a file for display. Each file read here was just written above, so a read
+// failure is unexpected; surface it inline instead of silently printing an empty string.
 func readFile(path string) string {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -322,8 +321,8 @@ func demonstrateFileIteration(tempDir string) {
 	fmt.Println("\n7. File Iteration (ForeachFile family)")
 	fmt.Println("----------------------------------------")
 
-	// A JSON array on disk — the ForeachFile family streams it without
-	// loading more than one element into the callback at a time.
+	// A JSON array on disk — the ForeachFile family streams it without loading more than one
+	// element into the callback at a time.
 	usersPath := filepath.Join(tempDir, "users.json")
 	usersJSON := `[
 		{"id": 1, "name": "Alice", "active": true},
@@ -346,8 +345,8 @@ func demonstrateFileIteration(tempDir string) {
 		fmt.Printf("   ForeachFile error: %v\n", err)
 	}
 
-	// ForeachFileChunked: same file, processed in fixed-size batches — the
-	// building block for bulk-loading large datasets.
+	// ForeachFileChunked: same file, processed in fixed-size batches — the building block
+	// for bulk-loading large datasets.
 	fmt.Println("\n   ForeachFileChunked (batch size 2):")
 	err = json.ForeachFileChunked(usersPath, 2, func(chunk []*json.IterableValue) error {
 		ids := make([]int, 0, len(chunk)) // ids collected for display

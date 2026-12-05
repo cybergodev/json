@@ -183,7 +183,7 @@ func (dec *Decoder) More() bool
 func (dec *Decoder) Token() (Token, error)
 ```
 
-Reads and decodes JSON values from an input stream. Compatible with `encoding/json.Decoder` (see [Security-Hardening Differences](../COMPATIBILITY.md) in the compatibility guide for `Unmarshal`-level input checks). Known limitation: `DisallowUnknownFields()` (and cfg `DisallowUnknown`) is enforced only on the `UseNumber()` path — on the default decode path it is currently a no-op. The optional `cfg` parameter allows customization of decoding behavior (e.g., `MaxNestingDepthSecurity`, `MaxJSONSize`).
+Reads and decodes JSON values from an input stream. Compatible with `encoding/json.Decoder` (see [Security-Hardening Differences](../COMPATIBILITY.md) in the compatibility guide for `Unmarshal`-level input checks). `DisallowUnknownFields()` (and cfg `DisallowUnknown`) rejects unknown struct fields on both the `UseNumber()` and default decode paths — matching `encoding/json` semantics (struct targets only; interface/map targets are unaffected). The optional `cfg` parameter allows customization of decoding behavior (e.g., `MaxNestingDepthSecurity`, `MaxJSONSize`).
 
 **Example:**
 ```go
@@ -1138,7 +1138,7 @@ Filters JSONL lines by a predicate function.
 func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error
 ```
 
-Streams JSONL data from a file with callback processing. Convenience wrapper for file-based JSONL processing.
+Streams JSONL data from a file with callback processing. Convenience wrapper for file-based JSONL processing. The input bound is the streaming `JSONLMaxMemory` budget — the document APIs' whole-file `MaxJSONSize` gate does not apply (see docs/COMPATIBILITY.md D-003); use `StreamJSONLFileSegmented` for files larger than the budget.
 
 **Example:**
 ```go
@@ -1147,6 +1147,72 @@ err := json.StreamJSONLFile("data.jsonl", func(lineNum int, item *json.IterableV
     return nil
 })
 ```
+
+---
+
+### StreamJSONLFileSegmented
+
+```go
+func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error
+```
+
+Streams a JSONL file that may exceed `Config.JSONLMaxMemory` by processing it
+in line-aligned segments (the memory budget applies per segment). A
+`Processor` method of the same name exists. A file no larger than the
+effective limit takes a single `StreamJSONL` pass (identical behavior);
+non-regular files (pipes) always take the single-pass path. Callback line
+numbers are continuous physical file line numbers (blank/comment lines are
+counted, never delivered). `item.Break()` stops the whole stream with nil
+error; `GetStats().OperationCount` increments once for the whole call.
+
+**Example:**
+```go
+err := json.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.IterableValue) error {
+    fmt.Printf("Line %d: %v\n", lineNum, item.Get("id"))
+    return nil
+})
+```
+
+**Errors:** `ErrProcessorClosed`; `ErrSecurityViolation` (path validation /
+AllowedFileDirs); wrapped `os.Open` errors; any StreamJSONL per-line error
+(`ErrInvalidJSON`, `ErrSizeLimit`, `ErrDepthLimit`, `ErrSecurityViolation`)
+with physical line numbers.
+
+**Config:** `Config.JSONLLineSecurityScan` (default false) opts each JSONL
+streaming engine into per-line strict-UTF-8 (`ErrInvalidJSON`) and
+dangerous-pattern (`ErrSecurityViolation`) scanning after the
+size/memory/depth gates, honoring `DisableDefaultPatterns`,
+`AdditionalDangerousPatterns`, and `FullSecurityScan`. `SkipValidation`
+wins; `JSONLContinueOnErr` downgrades failures to skips. See
+docs/COMPATIBILITY.md D-003.
+
+---
+
+### StreamJSONLParallelFileSegmented
+
+```go
+func StreamJSONLParallelFileSegmented(ctx context.Context, filename string, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error
+```
+
+Parallel-decode variant of `StreamJSONLFileSegmented`: any-size JSONL file in
+line-aligned memory-bounded segments, with each segment's per-line decode and
+the callback running on `workers` goroutines (`fn` must be safe for concurrent
+use). A `Processor` method of the same name exists. `ctx` is honored within
+and between segments. All `StreamJSONLFileSegmented` semantics carry over
+(delegation below the budget, continuous physical line numbers, Break stops
+the whole stream with nil, one OperationCount per call, no whole-file
+MaxJSONSize gate).
+
+**Example:**
+```go
+ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+defer cancel()
+err := json.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum int, item *json.IterableValue) error {
+    return nil
+})
+```
+
+**Errors:** as `StreamJSONLFileSegmented`, plus `ctx.Err()` on cancellation.
 
 ---
 
@@ -1266,13 +1332,11 @@ Validates JSON data against a schema.
 
 **Example:**
 ```go
-// Build schemas with NewSchema: length/range constraints
-// (MinLength, MaxLength, Minimum, Maximum, MinItems, MaxItems)
-// are enforced only via its pointer fields — a struct literal cannot set the
-// internal "constraint present" flags, so such constraints are silently
-// skipped. MultipleOf is the exception: it is a plain non-pointer field,
-// enabled by any non-zero value (MultipleOf > 0) — no pointer construction
-// needed.
+// Build schemas with NewSchema: length/range constraints (MinLength, MaxLength, Minimum, Maximum,
+// MinItems, MaxItems) are enforced only via its pointer fields — a struct literal cannot set
+// the internal "constraint present" flags, so such constraints are silently skipped. MultipleOf
+// is the exception: it is a plain non-pointer field, enabled by any non-zero value (MultipleOf >
+// 0) — no pointer construction needed.
 minLen, zero := 1, 0.0
 schema := json.NewSchema(json.SchemaConfig{
     Type: "object",
@@ -1450,7 +1514,7 @@ fmt.Printf("Warmed %d/%d paths\n", result.Successful, result.TotalPaths)
 func ClearCache()
 ```
 
-Clears the global processor cache.
+Clears the default processor's internal result cache (does not touch the config-processor cache).
 
 ---
 
@@ -1631,11 +1695,12 @@ Returns the default configuration with balanced settings.
 | FullSecurityScan | false |
 
 > **Legacy no-op fields:** `MaxPathDepth`, `MaxSecurityValidationSize`,
-> `EnableValidation`, `StrictMode`, and `ValidateInput` are retained for v1
-> compatibility — the listed values are the real field defaults, but the
-> fields are no longer consulted. Validation always runs unless
-> `SkipValidation: true`; path depth/length use fixed internal limits
-> (5,000 characters / 100 segments). See
+> `EnableValidation`, `StrictMode`, `ValidateInput`, `ValidateFilePath`,
+> and `ValidateUTF8` are retained for v1 compatibility — the listed values
+> are the real field defaults, but the fields are no longer consulted.
+> Validation always runs unless `SkipValidation: true`; file-path checks and
+> UTF-8 validation always run as part of it; path depth/length use fixed
+> internal limits (5,000 characters / 100 segments). See
 > [MIGRATION.md §6.3](./MIGRATION.md).
 
 ---
@@ -1890,6 +1955,7 @@ var ErrTypeMismatch      = errors.New("type mismatch")
 var ErrSizeLimit         = errors.New("size limit exceeded")
 var ErrDepthLimit        = errors.New("depth limit exceeded")
 var ErrSecurityViolation = errors.New("security violation detected")
+var ErrDuplicateKey      = errors.New("duplicate object key")          // Returned when Config.DetectDuplicateKeys is enabled and an input object contains a repeated key (default off: encoding/json last-wins applies)
 var ErrInvalidPath       = errors.New("invalid path format")
 var ErrProcessorClosed   = errors.New("processor is closed")
 var ErrConcurrencyLimit  = errors.New("concurrency limit exceeded")  // Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached. Increase MaxConcurrency in Config for high-concurrency scenarios.
@@ -2480,9 +2546,8 @@ type TypeEncoder interface {
     Encode(v reflect.Value) (string, error)
 }
 
-// Validator — Deprecated: not wired; validators registered via
-// Config.CustomValidators / AddValidator are never executed.
-// Use Hook (Before) for pre-operation checks.
+// Validator — Deprecated: not wired; validators registered via Config.CustomValidators /
+// AddValidator are never executed. Use Hook (Before) for pre-operation checks.
 type Validator interface {
     Validate(jsonStr string) error
 }
@@ -2503,11 +2568,17 @@ type PathParser interface {
 type PatternLevel int
 
 const (
-    PatternLevelCritical PatternLevel = iota  // Always blocks the operation
-    PatternLevelWarning                       // Blocks in strict mode; warns otherwise
-    PatternLevelInfo                          // Logs but never blocks
+    PatternLevelCritical PatternLevel = iota  // Design intent: always blocks the operation
+    PatternLevelWarning                       // Design intent: blocks in strict mode; warns otherwise (not currently enforced)
+    PatternLevelInfo                          // Design intent: logs but never blocks (not currently enforced)
 )
 ```
+
+> **Behavior note:** `PatternLevel` is currently metadata only — every
+> registered pattern (built-in or custom) blocks unconditionally on a match,
+> regardless of level. `PatternLevelWarning` and `PatternLevelInfo` are
+> reserved for future tiered enforcement; see
+> [Dangerous Pattern Detection](./SECURITY.md#dangerous-pattern-detection).
 
 ### Hook, HookContext, and HookFunc
 

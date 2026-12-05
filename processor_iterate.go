@@ -6,15 +6,13 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// iterRoot resolves the iteration root for the Foreach* family: closed-check,
-// then Get at path. Get already guarantees an independent tree for mutation
-// callbacks — a defensive deep copy on cache hits, a freshly parsed tree when
-// the cache is off — so an extra copy is needed only when Get may have handed
-// back the SHARED cached tree itself (EnableCache + CacheSharedResults). In
-// that one mode a copy failure returns an error instead of the original data:
-// handing the cached tree to mutation callbacks would poison it for concurrent
-// readers, mirroring safeCopyResult's "return nil rather than alias"
-// discipline.
+// iterRoot resolves the iteration root for the Foreach* family: closed-check, then Get at path.
+// Get already guarantees an independent tree for mutation callbacks — a defensive deep copy
+// on cache hits, a freshly parsed tree when the cache is off — so an extra copy is needed only
+// when Get may have handed back the SHARED cached tree itself (EnableCache + CacheSharedResults).
+// In that one mode a copy failure returns an error instead of the original data: handing
+// the cached tree to mutation callbacks would poison it for concurrent readers, mirroring
+// safeCopyResult's "return nil rather than alias" discipline.
 func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err error) {
 	// SAFETY: the Foreach* family's shared entry — a panic here would escape
 	// every iterator method; surface it as the family's normal error path
@@ -67,10 +65,9 @@ func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue
 // ForeachWithPath iterates over JSON arrays or objects at a specific path using this processor
 // This allows using custom processor configurations (security limits, nesting depth, etc.)
 //
-// A target that is neither array nor object is a
-// silent zero-invocation success here (0 callbacks, nil error) — the same
-// split ForeachWithError's godoc pins. ForeachWithPathAndControl is the
-// variant that reports it (ErrTypeMismatch, "value is not iterable").
+// A target that is neither array nor object is a silent zero-invocation success here (0
+// callbacks, nil error) — the same split ForeachWithError's godoc pins. ForeachWithPathAndControl
+// is the variant that reports it (ErrTypeMismatch, "value is not iterable").
 func (p *Processor) ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue), cfg ...Config) error {
 	data, err := p.iterRoot(jsonStr, path, cfg...)
 	if err != nil {
@@ -99,17 +96,26 @@ func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key 
 }
 
 // ForeachReturn iterates over JSON arrays or objects and returns the modified JSON string.
-// The callback can mutate the iterated containers via the value returned by
-// item.GetData() (a reference into the working copy): changes to maps/slices
-// are reflected in the marshaled result. Replacing scalars in place is not
-// possible through the IterableValue itself.
+// The callback can mutate the iterated containers via the value returned by item.GetData() (a
+// reference into the working copy): changes to maps/slices are reflected in the marshaled result.
+// Replacing scalars in place is not possible through the IterableValue itself. Like Set,
+// the returned document honors the effective EscapeHTML option (default true — see
+// Set's SECURITY note).
 func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
 		return "", err
 	}
 	foreachWithIterableValue(data, fn)
-	result, err := internal.FastMarshalToString(data)
+	// Per-call override convention for the fused HTML escape: a supplied cfg
+	// wins, else the processor's setting. (resolveBoolOption is inlined here —
+	// cfg[0] must not be indexed eagerly when no cfg was supplied.) The escape
+	// is fused into the re-encode pass — see mutationResultString.
+	escapeHTML := p.config.EscapeHTML
+	if len(cfg) > 0 {
+		escapeHTML = cfg[0].EscapeHTML
+	}
+	result, err := mutationResultString(data, escapeHTML)
 	if err != nil {
 		// Wrapped like every other mutation path's encode failure
 		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
@@ -119,15 +125,19 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 			Err:     err,
 		}
 	}
-	// Like Set/Delete, the re-encoded output honors
-	// MaxJSONSize (a mutation callback can grow the document past the limit).
-	// cfg arrives raw here (no prepareOptions validation), so only a positive
-	// per-call value overrides the baked limit; a per-call 0 inherits the
-	// baked limit, where governed ops would have resolved it to the
-	// DefaultMaxJSONSize default during validation.
+	// Like Set/Delete, the re-encoded output honors MaxJSONSize (a mutation callback can grow
+	// the document past the limit). cfg arrives raw here (no prepareOptions validation), so only
+	// a positive per-call value overrides the baked limit; a per-call 0 inherits the baked limit,
+	// where governed ops would have resolved it to the DefaultMaxJSONSize default
+	// during validation. MaxJSONSize is a ceiling, not a knob (config.go Validate down-clamps it)
+	// — clamp the raw value to keep the output guard effective when a caller passes an oversized
+	// cfg, matching what Set/Delete see for the same input.
 	maxSize := p.config.MaxJSONSize
 	if len(cfg) > 0 && cfg[0].MaxJSONSize > 0 {
 		maxSize = cfg[0].MaxJSONSize
+	}
+	if maxSize > DefaultMaxJSONSize {
+		maxSize = DefaultMaxJSONSize
 	}
 	if err := p.checkMutationOutputSize(result, maxSize, "foreach_return", ""); err != nil {
 		return jsonStr, err
@@ -156,11 +166,10 @@ func (p *Processor) ForeachNested(jsonStr string, fn func(key any, item *Iterabl
 //   - errBreak (via item.Break()): stop iteration without error
 //   - other error: stop iteration and return the error
 //
-// Scalar-root behavior: a SCALAR root document silently
-// no-ops here (nil, zero callback invocations), while ForeachWithPathAndIterator
-// / ForeachWithPathAndControl return ErrTypeMismatch for the same input —
-// the split is pinned by tests; pick the Path variants when a scalar root
-// must be an error.
+// Scalar-root behavior: a SCALAR root document silently no-ops here (nil, zero callback
+// invocations), while ForeachWithPathAndIterator / ForeachWithPathAndControl return
+// ErrTypeMismatch for the same input — pick the Path variants when a scalar root must
+// be an error.
 //
 // Example:
 //
@@ -178,7 +187,8 @@ func (p *Processor) ForeachWithError(jsonStr, path string, fn func(key any, item
 	return foreachWithIterableValueError(data, fn)
 }
 
-// ForeachNestedWithError recursively iterates over all nested JSON structures with error-returning callback.
+// ForeachNestedWithError recursively iterates over all nested JSON structures
+// with error-returning callback.
 //
 // Example:
 //
@@ -200,16 +210,13 @@ func (p *Processor) ForeachNestedWithError(jsonStr string, fn func(key any, item
 // ============================================================================
 
 // CompilePath compiles a JSON path string into a CompiledPath for fast repeated operations.
-// The returned CompiledPath can be reused for multiple GetCompiled operations
-// (Set/Delete variants do not exist yet).
-// Call Release() on the returned CompiledPath when done to return it to the pool.
-// A processor with Config.CustomPathParser compiles LOCALLY
-// with its configured parser — the global cache is keyed by path string and
-// parses with the built-in parser, so a hit would silently hand back
-// standard-syntax segments and GetCompiled would navigate differently from
-// every Get/Set on the same processor. Custom-compiled paths bypass the
-// compile cache (parser identity is not a cache key); Release() still returns
-// them to the shared object pool.
+// The returned CompiledPath can be reused for multiple GetCompiled operations (Set/Delete
+// variants do not exist yet). Call Release() on the returned CompiledPath when done to return it
+// to the pool. A processor with Config.CustomPathParser compiles LOCALLY with its configured
+// parser — the global cache is keyed by path string and parses with the built-in parser, so a hit
+// would silently hand back standard-syntax segments and GetCompiled would navigate differently
+// from every Get/Set on the same processor. Custom-compiled paths bypass the compile cache
+// (parser identity is not a cache key); Release() still returns them to the shared object pool.
 func (p *Processor) CompilePath(path string) (cp *CompiledPath, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -263,8 +270,7 @@ func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, e
 		}
 	}
 
-	// Validation happens inside Parse, which is governed via
-	// beginGovernedOp.
+	// Validation happens inside Parse, which is governed via beginGovernedOp.
 	var data any
 	if err := p.Parse(jsonStr, &data); err != nil {
 		return nil, err

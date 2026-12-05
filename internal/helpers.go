@@ -104,13 +104,12 @@ func deepMergeWithMode(base, override any, mode MergeMode, depth int, visited ma
 	}
 }
 
-// mapPtr extracts the map header pointer for use as a cycle-detection
-// identity key. It goes through reflect.ValueOf(...).Pointer(), which returns
-// the runtime hmap pointer as a uintptr; the transient reflect.Value wrapper
-// is a small stack allocation, traded for staying off unsafe here. As with any
-// uintptr derived from a pointer, the value must not outlive the map it
-// identifies — safe for the visited-set usage in mergeObjects, whose maps are
-// held live by the caller for the duration of the merge.
+// mapPtr extracts the map header pointer for use as a cycle-detection identity key. It goes
+// through reflect.ValueOf(...).Pointer(), which returns the runtime hmap pointer as a uintptr;
+// the transient reflect.Value wrapper is a small stack allocation, traded for staying off unsafe
+// here. As with any uintptr derived from a pointer, the value must not outlive the map it
+// identifies — safe for the visited-set usage in mergeObjects, whose maps are held live
+// by the caller for the duration of the merge.
 func mapPtr(m map[string]any) uintptr {
 	return reflect.ValueOf(m).Pointer()
 }
@@ -160,18 +159,17 @@ func mergeObjectsUnion(baseMap, overrideMap map[string]any, mode MergeMode, dept
 	return result
 }
 
-// mergeObjectsIntersection performs intersection merge - only keys present in both
-// PERFORMANCE: Pre-allocates result map with capacity hint
+// mergeObjectsIntersection performs intersection merge - only keys present in both PERFORMANCE:
+// Pre-allocates result map with capacity hint
 func mergeObjectsIntersection(baseMap, overrideMap map[string]any, mode MergeMode, depth int, visited map[uintptr]bool) map[string]any {
 	// PERFORMANCE: Pre-allocate with min size hint
 	minLen := min(len(baseMap), len(overrideMap))
 	result := make(map[string]any, minLen)
 
-	// Only include keys that exist in both. In intersection mode
-	// deepMergeWithMode returns the override verbatim for leaf pairs, so JSON
-	// nulls are included: {"a":null} ∩ {"a":null} yields {"a":null}. The nil
-	// exclusion sentinel belongs to MergeDifference (which signals exclusion by
-	// returning nil); intersection includes by key existence, so whatever
+	// Only include keys that exist in both. In intersection mode deepMergeWithMode returns
+	// the override verbatim for leaf pairs, so JSON nulls are included: {"a":null} ∩ {"a":null}
+	// yields {"a":null}. The nil exclusion sentinel belongs to MergeDifference (which signals
+	// exclusion by returning nil); intersection includes by key existence, so whatever
 	// deepMergeWithMode returns is stored as-is.
 	for key, baseValue := range baseMap {
 		if overrideValue, exists := overrideMap[key]; exists {
@@ -197,12 +195,11 @@ func mergeObjectsDifference(baseMap, overrideMap map[string]any, mode MergeMode,
 			overrideNested, overrideIsNested := overrideValue.(map[string]any)
 
 			if baseIsNested && overrideIsNested {
-				// Dispatch through mergeObjects, not direct self-recursion, so
-				// nested merges get the visited-set cycle guard: a
-				// self-referential map under MergeDifference would otherwise
-				// overflow the stack. Union/intersection nested merges route
-				// through mergeObjects too — same computation, plus the cycle
-				// guard every other mode has.
+				// Dispatch through mergeObjects, not direct self-recursion, so nested merges get
+				// the visited-set cycle guard: a self-referential map under MergeDifference would
+				// otherwise overflow the stack. Union/intersection nested merges route
+				// through mergeObjects too — same computation, plus the cycle guard every
+				// other mode has.
 				diff := mergeObjects(baseNested, overrideNested, mode, depth+1, visited)
 				// Only include if difference is not empty
 				if len(diff) > 0 {
@@ -220,8 +217,8 @@ func mergeObjectsDifference(baseMap, overrideMap map[string]any, mode MergeMode,
 				// Include even if empty (to preserve the key)
 				result[key] = diff
 			}
-			// If values are different types or primitives, the key exists in both
-			// so it's not part of the difference - skip it
+			// If values are different types or primitives, the key exists in both so it's not
+			// part of the difference - skip it
 		} else {
 			// Key only in base - include it
 			result[key] = baseValue
@@ -283,11 +280,10 @@ type arrayMergeContext struct {
 
 // prepareArrayMergeContext creates a shared context for array merge operations
 //
-// A shared-merge-encoder variant (one encoder per merge, prefix-in-buffer
-// keys) is deliberately not used: the eliminable per-element overhead (pool
-// round trip + one string concat, ~30-50ns) is noise next to the
-// semantically-required per-element encode, and a shared encoder measured
-// +3 allocs/op from pool dynamics.
+// A shared-merge-encoder variant (one encoder per merge, prefix-in-buffer keys) is deliberately
+// not used: the eliminable per-element overhead (pool round trip + one string concat, ~30-50ns)
+// is noise next to the semantically-required per-element encode, and a shared encoder measured +3
+// allocs/op from pool dynamics.
 func prepareArrayMergeContext(baseArray, overrideArray []any) *arrayMergeContext {
 	overrideSet := make(map[string]bool, len(overrideArray))
 	for _, item := range overrideArray {
@@ -387,11 +383,10 @@ func ArrayItemKey(item any) string {
 		if err := encoder.EncodeMap(v); err == nil {
 			return "o:" + string(encoder.Bytes())
 		}
-		// Pointer-identity fallback: %p keeps distinct values distinct for
-		// the life of one merge — two DISTINCT unencodable maps must not
-		// dedupe to one element (silent loss in mergeArraysUnion). Reachable
-		// only via DeepMerge's `any` inputs (func/chan fields), never via
-		// pure encoding/json output.
+		// Pointer-identity fallback: %p keeps distinct values distinct for the life of one merge
+		// — two DISTINCT unencodable maps must not dedupe to one element (silent loss
+		// in mergeArraysUnion). Reachable only via DeepMerge's `any` inputs (func/chan fields),
+		// never via pure encoding/json output.
 		return fmt.Sprintf("o:%p", v)
 	case []any:
 		encoder := GetEncoder()
@@ -422,13 +417,12 @@ func IsArrayPath(path string) bool {
 	return strings.Contains(path, "[") && strings.Contains(path, "]")
 }
 
-// IndexIgnoreCase finds a pattern in s case-insensitively without allocation
-// This is a shared utility function used by multiple packages for security pattern matching
-// PERFORMANCE: candidate positions are located by strings.IndexByte, whose
-// SIMD scan runs at memmove speed, instead of one folded compare per byte.
-// A case-insensitive first byte can only match its own upper/lower ASCII
-// variants, so the earliest IndexByte hit of either variant is always at or
-// before the next true candidate — no match can be skipped.
+// IndexIgnoreCase finds a pattern in s case-insensitively without allocation This is a shared
+// utility function used by multiple packages for security pattern matching PERFORMANCE: candidate
+// positions are located by strings.IndexByte, whose SIMD scan runs at memmove speed, instead
+// of one folded compare per byte. A case-insensitive first byte can only match its own
+// upper/lower ASCII variants, so the earliest IndexByte hit of either variant is always
+// at or before the next true candidate — no match can be skipped.
 func IndexIgnoreCase(s, pattern string) int {
 	plen := len(pattern)
 	if plen == 0 {
@@ -500,11 +494,10 @@ func matchPatternIgnoreCaseFast(s, pattern string) bool {
 				return false
 			}
 		}
-		// Handle remaining bytes. Fold BOTH sides: the pattern is caller-
-		// supplied (Config.AdditionalDangerousPatterns, global registry) and
-		// may contain uppercase letters — folding only the subject would
-		// leave every uppercase pattern byte unmatchable, silently skipping
-		// such patterns.
+		// Handle remaining bytes. Fold BOTH sides: the pattern is caller- supplied
+		// (Config.AdditionalDangerousPatterns, global registry) and may contain uppercase letters
+		// — folding only the subject would leave every uppercase pattern byte unmatchable,
+		// silently skipping such patterns.
 		for i := (n / 8) * 8; i < n; i++ {
 			if FoldLowerASCII(s[i]) != FoldLowerASCII(pattern[i]) {
 				return false
@@ -555,22 +548,20 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 // Empty STRING values are removed too — the IsNilOrEmpty filter treats ""
 // as empty. User-visible via Processor.Delete's CleanupNulls option.
 //
-// CONTRACT (copy-on-write): subtrees with nothing to clean are
-// returned as-is, so the result MAY ALIAS input subtrees (and, for a fully
-// clean input, the input itself). Callers must not mutate the result in
-// place. The only production caller (Processor.Delete) freshly parses the
-// tree per operation and immediately re-encodes it, which the aliasing is
-// safe for; any future caller that mutates the result must deep-copy first.
+// CONTRACT (copy-on-write): subtrees with nothing to clean are returned as-is, so the result MAY
+// ALIAS input subtrees (and, for a fully clean input, the input itself). Callers must not mutate
+// the result in place. The only production caller (Processor.Delete) freshly parses the tree
+// per operation and immediately re-encodes it, which the aliasing is safe for; any future caller
+// that mutates the result must deep-copy first.
 func CleanupNullValues(data any, compactArrays bool) any {
 	cleaned, _ := cleanupNullValuesCOW(data, compactArrays)
 	return cleaned
 }
 
-// cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed
-// cleaning, cleanedData == data and changed is false — untouched containers
-// are returned as-is instead of being rebuilt. Divergence is tracked by the
-// bool, never by interface-to-interface comparison (comparing two non-nil
-// interfaces with non-comparable dynamic types panics).
+// cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed cleaning, cleanedData
+// == data and changed is false — untouched containers are returned as-is instead
+// of being rebuilt. Divergence is tracked by the bool, never by interface-to-interface comparison
+// (comparing two non-nil interfaces with non-comparable dynamic types panics).
 //
 // Map copy-on-first-divergence is correct despite randomized map iteration:
 // every entry visited BEFORE the first divergence had cleanedValue == value
@@ -616,13 +607,11 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 		var result []any
 		for i, item := range v {
 			cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
-			// !childChanged alone is the skip condition — the callee
-			// returns the input unchanged by construction when it reports no
-			// change. Non-compact mode keeps nulls by design, and
-			// cleanupNullValuesCOW(nil) reports (nil, false), so kept null
-			// slots do not force a copy of this array or its ancestors — the
-			// COW contract's aliasing promise holds for "array containing a
-			// null".
+			// !childChanged alone is the skip condition — the callee returns the input unchanged
+			// by construction when it reports no change. Non-compact mode keeps nulls by design,
+			// and cleanupNullValuesCOW(nil) reports (nil, false), so kept null slots do not force
+			// a copy of this array or its ancestors — the COW contract's aliasing promise holds
+			// for "array containing a null".
 			if !childChanged {
 				continue // slot keeps the original (identical to cleaned)
 			}
@@ -643,11 +632,10 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 	}
 }
 
-// cleanupArrayCompactCOW removes null elements from an array while recursively
-// cleaning nested values. On the first divergence it copies the PREFIX as-is
-// (correct by the same argument as the map case: earlier entries were all
-// kept unchanged), then continues appending from there. Returns a typed slice
-// so the unchanged case never boxes a fresh interface header — the caller
+// cleanupArrayCompactCOW removes null elements from an array while recursively cleaning nested
+// values. On the first divergence it copies the PREFIX as-is (correct by the same argument
+// as the map case: earlier entries were all kept unchanged), then continues appending from there.
+// Returns a typed slice so the unchanged case never boxes a fresh interface header — the caller
 // returns the original `data` instead (see the boxing note above).
 func cleanupArrayCompactCOW(arr []any, compactArrays bool) ([]any, bool) {
 	var result []any

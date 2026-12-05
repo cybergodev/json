@@ -3,11 +3,11 @@ package json
 import (
 	"errors"
 	"time"
-
-	"github.com/cybergodev/json/internal"
 )
 
-// Delete removes a value from JSON at the specified path
+// Delete removes a value from JSON at the specified path.
+// Like Set, the mutation output honors the effective EscapeHTML option
+// (default true — see Set's SECURITY note).
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Delete error contract),
@@ -21,11 +21,10 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 
 	options, jsonHash, err := p.prepareOperation(jsonStr, path, cfg...)
 	if err != nil {
-		// Return the original input on failure, matching every other error path
-		// in this method and the contract documented by Set/SetMultiple.
-		// Match Get's accounting: lifecycle rejections (closed processor,
-		// concurrency limit) are not operation errors, but option and
-		// input/path validation failures are.
+		// Return the original input on failure, matching every other error path in this method
+		// and the contract documented by Set/SetMultiple. Match Get's accounting: lifecycle
+		// rejections (closed processor, concurrency limit) are not operation errors, but option
+		// and input/path validation failures are.
 		if !errors.Is(err, ErrProcessorClosed) && !errors.Is(err, ErrConcurrencyLimit) {
 			p.incrementErrorCount()
 		}
@@ -57,28 +56,15 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	// below increment the error counter, as Get does.
 	p.incrementOperationCount()
 
-	var metricsCollector *internal.MetricsCollector
-	var startTime time.Time
-	if p.metrics != nil && p.metrics.enabled {
-		metricsCollector = p.metrics.collector
-		if metricsCollector != nil {
-			startTime = time.Now()
-			metricsCollector.StartConcurrentOperation()
-		}
+	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics.
+	if m := p.beginOpMetrics(); m != nil {
+		defer func() { m.endOpMetrics(p, "delete", path, err != nil) }()
 	}
-	defer func() {
-		if metricsCollector != nil {
-			metricsCollector.EndConcurrentOperation()
-			if !startTime.IsZero() {
-				metricsCollector.RecordOperation(time.Since(startTime), err == nil, 0)
-			}
-		}
-	}()
 
-	// Run registered hooks around the operation. A Before hook may abort; an
-	// After hook may observe or transform the result/error. Registered last so
-	// it unwinds first (hooks see the raw result). Per-call cfg.Hooks are
-	// merged with the processor's hooks (hooksForOptions).
+	// Run registered hooks around the operation. A Before hook may abort; an After hook may
+	// observe or transform the result/error. Registered last so it unwinds first (hooks see
+	// the raw result). Per-call cfg.Hooks are merged
+	// with the processor's hooks (hooksForOptions).
 	hc := p.hooksForOptions(options)
 	if len(hc) > 0 {
 		hookCtx := HookContext{
@@ -104,12 +90,11 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	cleanupNulls := resolveBoolOption(len(cfg) > 0, options.CleanupNulls, p.config.CleanupNulls)
 	compactArrays := resolveBoolOption(len(cfg) > 0, options.CompactArrays, p.config.CompactArrays)
 
-	// PERFORMANCE: Fast path for simple property delete without cache or cleanup.
-	// compactArrays implies cleanupNulls below (empty arrays are compacted during
-	// reconstruction), so it must also opt out of this fast path.
-	// PreserveNumbers opts out too, mirroring Get's fast path —
-	// unmarshalRootObject parses via stdlib (float64) and the document is
-	// re-marshalled wholesale, which would rewrite every untouched big integer
+	// PERFORMANCE: Fast path for simple property delete without cache or cleanup. compactArrays
+	// implies cleanupNulls below (empty arrays are compacted during reconstruction), so it must
+	// also opt out of this fast path. PreserveNumbers opts out too, mirroring Get's fast path —
+	// unmarshalRootObject parses via stdlib (float64) and the document is re-marshalled
+	// wholesale, which would rewrite every untouched big integer
 	// as a float under EnableCache=false.
 	if isSimplePropertyAccess(path) && !p.config.EnableCache && !p.config.PreserveNumbers && len(cfg) == 0 && !cleanupNulls && !compactArrays &&
 		p.config.CustomPathParser == nil { // custom syntax: never simple
@@ -124,7 +109,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 				return jsonStr, newOperationPathError("delete", path, "path not found", ErrPathNotFound)
 			}
 			delete(m, path)
-			result, err := internal.FastMarshalToString(m)
+			// Fused HTML escape — contract parity with the main delete path
+			// below: mutation output honors the effective EscapeHTML option.
+			result, err := mutationResultString(m, true)
 			if err != nil {
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
@@ -166,13 +153,12 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// Remove deleted markers left by array-element deletes. Both delete paths
-	// (dot notation and the recursive engine) mark array elements with
-	// deletedMarker instead of splicing, so ANY delete targeting an array
-	// element can leave markers — including bracket-less paths ("a.0", "a.*").
-	// Detection is by marker presence (allocation-free walk), not path shape:
-	// cleanupDeletedMarkers rebuilds every container it visits, so it only
-	// runs when a marker exists.
+	// Remove deleted markers left by array-element deletes. Both delete paths (dot notation
+	// and the recursive engine) mark array elements with deletedMarker instead of splicing,
+	// so ANY delete targeting an array element can leave markers — including bracket-less paths
+	// ("a.0", "a.*"). Detection is by marker presence (allocation-free walk), not path shape:
+	// cleanupDeletedMarkers rebuilds every container it visits, so it only runs
+	// when a marker exists.
 	if containsDeletedMarker(data) {
 		data = p.cleanupDeletedMarkers(data)
 	}
@@ -187,8 +173,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		data = p.cleanupNullValuesWithReconstruction(data, compactArrays)
 	}
 
-	// Convert back to JSON string
-	result, err = internal.FastMarshalToString(data)
+	// Convert back to JSON string — see mutationResultString (fused HTML
+	// escape, encode-funnel parity).
+	result, err = mutationResultString(data, options.EscapeHTML)
 	if err != nil {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{
@@ -199,9 +186,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// See Set — output honors the effective MaxJSONSize. Defensive here:
-	// deletion can only shrink the document, but the check keeps every
-	// mutation path uniform.
+	// See Set — output honors the effective MaxJSONSize, gated on the final
+	// (already HTML-escaped) bytes. Defensive here: deletion can only shrink
+	// the document, but the check keeps every mutation path uniform.
 	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "delete", path); err != nil {
 		p.incrementErrorCount()
 		return jsonStr, err
@@ -210,10 +197,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	return result, nil
 }
 
-// DeleteClean removes a value from JSON and cleans up the resulting null
-// placeholders and empty array slots. It is a convenience wrapper:
-// DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg') where cfg' is cfg with
-// CleanupNulls and CompactArrays forced to true.
+// DeleteClean removes a value from JSON and cleans up the resulting null placeholders and empty
+// array slots. It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg')
+// where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
 func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 	cleanupOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CleanupNulls = true

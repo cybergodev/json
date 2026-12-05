@@ -18,13 +18,15 @@ import (
 
 // SortedEntries iterates the entries of m in lexicographic key order.
 //
-// encoding/json always emits object keys sorted; the fast encoder matches
-// that so its output is deterministic and byte-compatible with the standard
-// library (a map[string]any round-trip must not depend on Go's random map
-// iteration order).
+// encoding/json always emits object keys sorted; the fast encoder matches that so its output
+// is deterministic and byte-compatible with the standard library (a map[string]any round-trip
+// must not depend on Go's random map iteration order).
 //
-// PERFORMANCE (profile-driven): three size tiers:
-//   - maps with at most one entry are ranged directly (no key slice at all);
+// PERFORMANCE (profile-driven): four size tiers:
+//   - maps with at most one entry are ranged directly (no key slice needed);
+//   - two-key maps do a single compare + conditional swap in a stack buffer —
+//     sort.Strings' pdqsort machinery (closure setup, insertion-sort call
+//     chain) costs more than the one comparison a two-key sort performs;
 //   - small maps (<= smallKeysBufSize keys) collect into a fixed-size stack
 //     array — deterministic zero-allocation and, crucially, zero pool
 //     traffic. Nested small objects are the dominant shape of real JSON;
@@ -41,6 +43,25 @@ func SortedEntries[V any](m map[string]V) iter.Seq2[string, V] {
 				if !yield(k, v) {
 					return
 				}
+			}
+			return
+		}
+		if len(m) == 2 {
+			// No "" sentinel for "first key seen": map keys may legitimately
+			// be the empty string, so the fixed buffer collects unconditionally.
+			var buf [2]string
+			keys := buf[:0]
+			for k := range m {
+				keys = append(keys, k)
+			}
+			if keys[0] > keys[1] {
+				keys[0], keys[1] = keys[1], keys[0]
+			}
+			if !yield(keys[0], m[keys[0]]) {
+				return
+			}
+			if !yield(keys[1], m[keys[1]]) {
+				return
 			}
 			return
 		}
@@ -64,8 +85,8 @@ func SortedEntries[V any](m map[string]V) iter.Seq2[string, V] {
 		for k := range m {
 			keys = append(keys, k)
 		}
-		// append may have reallocated; write the final slice back so
-		// PutSortedKeysSlice (and its cap check) sees the buffer we sorted.
+		// append may have reallocated; write the final slice back so PutSortedKeysSlice (and
+		// its cap check) sees the buffer we sorted.
 		*keysPtr = keys
 		sort.Strings(keys)
 		for _, k := range keys {
@@ -94,9 +115,20 @@ var needsEscapeTable = [256]bool{
 	'\\': true,
 }
 
-// Note: hexChars and StringToBytes are defined in encoding.go; the byte
-// buffer pools live in encoding.go (encoderBufferPool) and below
-// (FastBufferPool).
+// needsEscapeOrHTMLTable is needsEscapeTable plus the HTML-escape bytes ('<', '>', '&'). It backs
+// the fused HTML-escape fast path: a string cleared by this table can be appended verbatim
+// because nothing in it needs JSON or HTML escaping (U+2028/U+2029 still route to the escape loop
+// via the >=0x80 high-byte check, where they are escaped unconditionally — encoding/json parity).
+var needsEscapeOrHTMLTable = func() [256]bool {
+	t := needsEscapeTable
+	t['<'] = true
+	t['>'] = true
+	t['&'] = true
+	return t
+}()
+
+// Note: hexChars and StringToBytes are defined in encoding.go; the byte buffer pools live
+// in encoding.go (encoderBufferPool) and below (FastBufferPool).
 
 // ============================================================================
 // FAST JSON ENCODER
@@ -107,20 +139,69 @@ var needsEscapeTable = [256]bool{
 // FastEncoder provides fast JSON encoding without reflection for common types
 type FastEncoder struct {
 	buf []byte
-	// depth tracks container nesting (set by EncodeMap/EncodeArray) so a
-	// self-referential value (m["self"] = m) errors out instead of recursing
-	// until the goroutine stack is exhausted - a fatal, unrecoverable crash.
+	// depth tracks container nesting (set by EncodeMap/EncodeArray) so a self-referential value
+	// (m["self"] = m) errors out instead of recursing until the goroutine stack is exhausted -
+	// a fatal, unrecoverable crash.
 	depth int
 	// maxDepthCap overrides maxEncodeDepth when positive. The root package
 	// sets it from Config.MaxDepth so the fast path enforces the SAME depth
 	// cap as the custom encoder. Zero/negative = package default.
 	maxDepthCap int
+	// htmlEscape fuses HTML escaping (<, >, & emitted in their six-character hex escape form)
+	// into EncodeString, replacing the caller-side NeedsHTMLEscapeBytes scan + HTMLEscapeBytes
+	// re-copy post-pass. Off (default), strings carrying these bytes are emitted raw —
+	// FastMarshal's contract.
+	htmlEscape bool
+	// rawHTMLEscapeFixup is set when raw JSON appended during the session (json.RawMessage)
+	// carries bytes needing HTML escape — the only output region fused string escaping cannot
+	// cover. Callers wanting fully escaped output must run the whole-output post-pass
+	// when this is true (HTMLFixupNeeded).
+	rawHTMLEscapeFixup bool
 }
 
-// SetMaxEncodeDepth sets the per-encoder container-depth cap; n <= 0 resets
-// to the package default. Stale caps never leak across pool users: both
-// checkout (GetEncoder/GetEncoderWithSize) and return (PutEncoder) run
-// resetState, which clears maxDepthCap and depth.
+// SetHTMLEscape toggles fused HTML escaping for this encoder session. It must be set right
+// after checkout and before EncodeValue; resetState clears it on both pool checkout and return,
+// so it never leaks across sessions.
+func (e *FastEncoder) SetHTMLEscape(on bool) {
+	e.htmlEscape = on
+}
+
+// HTMLFixupNeeded reports whether raw JSON appended during the session (json.RawMessage) carried
+// bytes requiring HTML escaping. True means the fused in-string escaping did not cover the whole
+// output; byte parity with the old post-pass requires running
+// NeedsHTMLEscapeBytes/HTMLEscapeBytes over the entire buffer in that case (rare: only
+// RawMessage-carrying sessions with HTML-escape mode on can set it).
+func (e *FastEncoder) HTMLFixupNeeded() bool {
+	return e.rawHTMLEscapeFixup
+}
+
+// rawNumberTypes registers string-kind number-literal holder types for direct verbatim emission
+// in EncodeValue's default branch. Keyed by exact reflect.Type: no structural sniffing, so user
+// types can never collide into the raw path (a generic json.Marshaler passthrough was rejected
+// for exactly that reason — it would skip stdlib compaction of marshaler output and change error
+// wrapping for arbitrary user marshalers).
+var rawNumberTypes sync.Map // reflect.Type -> func(any) string
+
+// RegisterRawNumberType teaches the fast encoder to emit values of the string-kind literal-holder
+// type t verbatim (after IsValidJSONNumber validation), where literal extracts the raw literal
+// text from a boxed value. The root package registers its Number type here at init time —
+// internal cannot import the root type (import cycle), and unexported marker methods cannot
+// satisfy interfaces across packages, so exact-type registration is the only collision-free
+// bridge. Without it every holder leaf detours through encodeSlow: stdlib reflection marshaling
+// measured at ~2µs + 30 allocations per leaf on number-heavy PreserveNumbers mutation re-encodes.
+// Registration is write-once at package init, read-only after. A nil type/extractor
+// or a non-string kind is ignored — the type then degrades to the encodeSlow fallback (correct
+// output, old cost).
+func RegisterRawNumberType(t reflect.Type, literal func(v any) string) {
+	if t == nil || literal == nil || t.Kind() != reflect.String {
+		return
+	}
+	rawNumberTypes.Store(t, literal)
+}
+
+// SetMaxEncodeDepth sets the per-encoder container-depth cap; n <= 0 resets to the package
+// default. Stale caps never leak across pool users: both checkout (GetEncoder/GetEncoderWithSize)
+// and return (PutEncoder) run resetState, which clears maxDepthCap and depth.
 func (e *FastEncoder) SetMaxEncodeDepth(n int) {
 	e.maxDepthCap = n
 }
@@ -133,8 +214,8 @@ func (e *FastEncoder) effectiveMaxDepth() int {
 	return maxEncodeDepth
 }
 
-// maxEncodeDepth bounds container nesting during encoding. MaxNestingDepth is
-// the package-wide limit applied to decoding; encoding uses the same bound.
+// maxEncodeDepth bounds container nesting during encoding. MaxNestingDepth is the package-wide
+// limit applied to decoding; encoding uses the same bound.
 const maxEncodeDepth = MaxNestingDepth
 
 // enterContainer increments the nesting depth and reports an error once it
@@ -235,10 +316,9 @@ func GetEncoderWithSize(hint int) *FastEncoder {
 // PutEncoder returns an encoder to the appropriate pool
 // PERFORMANCE: Use tiered pools - buffers > 64KB are discarded to prevent memory bloat
 //
-// The encoder's per-session state (depth, maxDepthCap) is cleared BEFORE
-// pooling so pooled objects are always clean. Checkout-side resetState makes
-// this belt-and-braces: the invariant "no stale caps or depths cross pool
-// boundaries" now holds even if one side regresses.
+// The encoder's per-session state (depth, maxDepthCap) is cleared BEFORE pooling so pooled
+// objects are always clean. Checkout-side resetState makes this belt-and-braces: the invariant
+// "no stale caps or depths cross pool boundaries" now holds even if one side regresses.
 func PutEncoder(e *FastEncoder) {
 	if e == nil {
 		return
@@ -263,23 +343,24 @@ func (e *FastEncoder) Bytes() []byte {
 	return e.buf
 }
 
-// resetState clears ALL per-session encoder state: buffer, nesting depth,
-// and the per-instance depth cap. It is the single source of truth for the
-// pool's no-leak contract, run on both checkout and return.
+// resetState clears ALL per-session encoder state: buffer, nesting depth, the per-instance depth
+// cap, and the fused HTML-escape mode (with its RawMessage fixup flag). It is the single source
+// of truth for the pool's no-leak contract, run on both checkout and return.
 //
-// Depth matters here: an EncodeValue that fails mid-container skips the
-// leaveContainer pairs, leaving depth elevated; resetState guarantees that
-// residual never affects a subsequent encode.
+// Depth matters here: an EncodeValue that fails mid-container skips the leaveContainer pairs,
+// leaving depth elevated; resetState guarantees that residual never affects a subsequent encode.
 func (e *FastEncoder) resetState() {
 	e.buf = e.buf[:0]
 	e.depth = 0
 	e.maxDepthCap = 0
+	e.htmlEscape = false
+	e.rawHTMLEscapeFixup = false
 }
 
-// Reset clears the encoder buffer ONLY — depth and maxDepthCap survive so a
-// caller can reuse the encoder mid-session with its configured cap intact.
-// For a from-scratch encoder (or after an error) prefer returning this one
-// to the pool and checking out a fresh one via GetEncoder.
+// Reset clears the encoder buffer ONLY — depth and maxDepthCap survive so a caller can reuse
+// the encoder mid-session with its configured cap intact. For a from-scratch encoder (or
+// after an error) prefer returning this one to the pool and checking out a fresh
+// one via GetEncoder.
 func (e *FastEncoder) Reset() {
 	e.buf = e.buf[:0]
 }
@@ -324,8 +405,7 @@ func (e *FastEncoder) EncodeValue(v any) error {
 	case time.Time:
 		return e.EncodeTime(val)
 	case []byte:
-		// encoding/json emits null for a nil slice, distinct from "" for an
-		// empty non-nil one.
+		// encoding/json emits null for a nil slice, distinct from "" for an empty non-nil one.
 		if val == nil {
 			e.writeNull()
 			return nil
@@ -416,14 +496,12 @@ func (e *FastEncoder) EncodeValue(v any) error {
 		// SECURITY: Validate json.Number content before appending
 		// json.Number should only contain valid JSON number characters
 		//
-		// KNOWN LIMITATION: the ROOT package's Number type (also a
-		// string-kind literal holder, produced by PreserveNumbers parsing)
-		// cannot be case-matched here — internal cannot import the root
-		// package. It falls through to encodeSlow, which marshals it correctly
-		// via its MarshalJSON (stdlib Marshaler contract) at per-value
-		// reflection cost. Sniffing it via an interface case was rejected: a
-		// bare MarshalJSON passthrough skips stdlib's compaction of marshaler
-		// output and changes error wrapping for user types.
+		// The ROOT package's Number type (also a string-kind literal holder, produced
+		// by PreserveNumbers parsing) cannot be case-matched here — internal cannot import
+		// the root package — so it registers itself via RegisterRawNumberType and hits
+		// the default-branch raw-literal path below. Exact-type registration is what makes
+		// that safe: a structural json.Marshaler sniff would skip stdlib's compaction
+		// of marshaler output and change error wrapping for user types.
 		if !IsValidJSONNumber(string(val)) {
 			return fmt.Errorf("invalid json.Number: %s", string(val))
 		}
@@ -445,8 +523,26 @@ func (e *FastEncoder) EncodeValue(v any) error {
 		if !json.Valid(val) {
 			return fmt.Errorf("invalid json.RawMessage: not valid JSON")
 		}
+		// Raw JSON is appended verbatim — fused string escaping cannot cover it. In HTML mode,
+		// flag the session so the caller runs the whole-output post-pass for parity (rare path;
+		// see HTMLFixupNeeded).
+		if e.htmlEscape && NeedsHTMLEscapeBytes(val) {
+			e.rawHTMLEscapeFixup = true
+		}
 		e.buf = append(e.buf, val...)
 	default:
+		// Registered raw-literal holder types (root Number — internal cannot import it, see
+		// RegisterRawNumberType): emit verbatim after validation. The bare "invalid number
+		// literal" error mirrors Number.MarshalJSON's text; the stdlib MarshalerError wrapper
+		// is not applied on this path (errors.As(MarshalerError) callers must match by message).
+		if toLiteral, ok := rawNumberTypes.Load(reflect.TypeOf(v)); ok {
+			lit := toLiteral.(func(any) string)(v)
+			if !IsValidJSONNumber(lit) {
+				return fmt.Errorf("json: invalid number literal %q", lit)
+			}
+			e.buf = append(e.buf, lit...)
+			return nil
+		}
 		// Fallback to stdlib for complex types
 		return e.encodeSlow(v)
 	}
@@ -465,17 +561,23 @@ func (e *FastEncoder) encodeSlow(v any) error {
 	return nil
 }
 
-// EncodeString encodes a JSON string
-// PERFORMANCE: Avoids reflection, uses inline escaping with combined UTF-8 validation
-// SECURITY: Validates UTF-8 encoding per RFC 8259. HTML escaping is NOT
-// applied here — callers post-process with HTMLEscapeBytes when needed.
+// EncodeString encodes a JSON string PERFORMANCE: Avoids reflection, uses inline escaping
+// with combined UTF-8 validation SECURITY: Validates UTF-8 encoding per RFC 8259. With htmlEscape
+// off (default — FastMarshal's raw contract), HTML characters are NOT escaped here and callers
+// post-process with HTMLEscapeBytes when needed. With SetHTMLEscape(true), <, >, & are escaped
+// in this same single pass and the caller's post-pass scan+copy is unnecessary (json.RawMessage
+// sessions excepted — see HTMLFixupNeeded).
 func (e *FastEncoder) EncodeString(s string) {
 	e.buf = append(e.buf, '"')
 
 	// Fast path: combined check for escape needs and UTF-8 validity
 	// SECURITY: RFC 8259 requires JSON strings to be valid UTF-8
 	// PERFORMANCE: Single pass validation instead of separate needsEscape + utf8.ValidString
-	if isSafeString(s) {
+	table := &needsEscapeTable
+	if e.htmlEscape {
+		table = &needsEscapeOrHTMLTable
+	}
+	if isSafeString(s, table) {
 		e.buf = append(e.buf, s...)
 		e.buf = append(e.buf, '"')
 		return
@@ -486,12 +588,14 @@ func (e *FastEncoder) EncodeString(s string) {
 	e.buf = append(e.buf, '"')
 }
 
-// isSafeString checks if a string is safe for direct JSON output (no escaping needed AND valid UTF-8)
-// PERFORMANCE: Combined single-pass check with optimized paths for common cases
-// Returns true only if the string:
-// 1. Contains no characters that need JSON escaping (control chars, quotes, backslashes)
-// 2. Is valid UTF-8 (all high bytes are part of valid multi-byte sequences)
-func isSafeString(s string) bool {
+// isSafeString checks if a string is safe for direct JSON output (no escaping needed AND valid
+// UTF-8) PERFORMANCE: Combined single-pass check with optimized paths for common cases table
+// selects the escape-byte set (JSON-only, or JSON+HTML for the fused escape mode). Returns true
+// only if the string:
+//  1. Contains no characters that need escaping per table (control chars,
+//     quotes, backslashes — plus <, >, & in HTML mode)
+//  2. Is valid UTF-8 (all high bytes are part of valid multi-byte sequences)
+func isSafeString(s string, table *[256]bool) bool {
 	n := len(s)
 	if n == 0 {
 		return true
@@ -502,35 +606,24 @@ func isSafeString(s string) bool {
 	if n <= 8 {
 		for i := 0; i < n; i++ {
 			c := s[i]
-			if needsEscapeTable[c] || c >= 0x80 {
+			if table[c] || c >= 0x80 {
 				return false
 			}
 		}
 		return true
 	}
 
-	// Process 8 bytes at a time using SWAR technique
+	// Process 8 bytes at a time
 	for i := 0; i+8 <= n; i += 8 {
 		// Load 8 bytes
 		b0, b1, b2, b3 := s[i], s[i+1], s[i+2], s[i+3]
 		b4, b5, b6, b7 := s[i+4], s[i+5], s[i+6], s[i+7]
 
-		// Check for control characters (< 0x20) using bit manipulation
-		// A byte is a control char if (byte - 0x20) has the sign bit set
-		ctrlMask := ((b0 - 0x20) & 0x80) | ((b1 - 0x20) & 0x80) | ((b2 - 0x20) & 0x80) | ((b3 - 0x20) & 0x80) |
-			((b4 - 0x20) & 0x80) | ((b5 - 0x20) & 0x80) | ((b6 - 0x20) & 0x80) | ((b7 - 0x20) & 0x80)
-
-		// Quick check for common safe case: no control chars, no quotes, no backslashes
-		if ctrlMask != 0 ||
-			b0 == '"' || b1 == '"' || b2 == '"' || b3 == '"' ||
-			b4 == '"' || b5 == '"' || b6 == '"' || b7 == '"' ||
-			b0 == '\\' || b1 == '\\' || b2 == '\\' || b3 == '\\' ||
-			b4 == '\\' || b5 == '\\' || b6 == '\\' || b7 == '\\' {
-			// Found potential escape needed, verify with table lookup
-			if needsEscapeTable[b0] || needsEscapeTable[b1] || needsEscapeTable[b2] || needsEscapeTable[b3] ||
-				needsEscapeTable[b4] || needsEscapeTable[b5] || needsEscapeTable[b6] || needsEscapeTable[b7] {
-				return false
-			}
+		// Table screen, unconditionally: the table owns the full escape set (control chars,
+		// quote, backslash — plus <, >, & in HTML mode) and must be checked for every byte.
+		if table[b0] || table[b1] || table[b2] || table[b3] ||
+			table[b4] || table[b5] || table[b6] || table[b7] {
+			return false
 		}
 
 		// UTF-8 validation: check for high bytes (>= 0x80)
@@ -545,7 +638,7 @@ func isSafeString(s string) bool {
 	// Check remaining bytes (less than 8)
 	for i := n &^ 7; i < n; i++ {
 		c := s[i]
-		if needsEscapeTable[c] {
+		if table[c] {
 			return false
 		}
 		// Check for high bytes in remainder
@@ -557,36 +650,53 @@ func isSafeString(s string) bool {
 	return true
 }
 
-// escapeString escapes special characters for JSON
-// PERFORMANCE: Batch copies safe segments to reduce append calls
-// SECURITY: Validates UTF-8 encoding and replaces invalid sequences.
-// Escapes U+2028/U+2029 unconditionally (encoding/json parity — they terminate
-// lines in JavaScript). HTML characters (<, >, &) are NOT escaped here: that is
-// the caller's post-pass (see NeedsHTMLEscapeBytes/HTMLEscapeBytes in
-// html_escape.go and the escapeHTML gate in encoding.go).
+// escapeString escapes special characters for JSON PERFORMANCE: Ordinary ASCII bytes advance one
+// screen-table lookup at a time and clean runs copy as a single batch segment between escapables.
+// SECURITY: Validates UTF-8 encoding and replaces invalid sequences. Escapes U+2028/U+2029
+// unconditionally (encoding/json parity — they terminate lines in JavaScript). With htmlEscape
+// off (default — FastMarshal's raw contract), HTML characters (<, >, &) are NOT escaped here —
+// the screen table passes them through as ordinary bytes and the caller's post-pass
+// (NeedsHTMLEscapeBytes/HTMLEscapeBytes in html_escape.go) handles them. With SetHTMLEscape(true)
+// they are escaped in this same pass.
 func (e *FastEncoder) escapeString(s string) {
+	// ASCII screen table: the JSON-escape set, extended with <, >, & in HTML
+	// mode. One lookup per byte decides "ordinary" vs "needs handling";
+	// high bytes always take the rune-decoding path.
+	screen := &needsEscapeTable
+	if e.htmlEscape {
+		screen = &needsEscapeOrHTMLTable
+	}
+
 	start := 0
 	n := len(s)
 
 	for i := 0; i < n; {
 		c := s[i]
 
-		// SECURITY: Check for invalid UTF-8 sequences (high bytes)
-		if c >= 0x80 {
+		// Fast screen: ordinary ASCII bytes advance one table lookup at a time; escapables
+		// and high bytes fall through.
+		if c < 0x80 {
+			if !screen[c] {
+				i++
+				continue
+			}
+			// Escapable ASCII byte falls through to the switch below.
+		} else {
+			// SECURITY: Check for invalid UTF-8 sequences (high bytes)
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
 				// Invalid UTF-8 sequence - batch append safe portion then replace
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
 				}
-				e.buf = append(e.buf, `\ufffd`...)
+				e.buf = append(e.buf, "\\ufffd"...)
 				i++
 				start = i
 				continue
 			}
 			// Stdlib parity: U+2028/U+2029 are valid JSON but terminate lines
-			// in JavaScript; encoding/json escapes them UNCONDITIONALLY \u2014 even
-			// under SetEscapeHTML(false) \u2014 and so does escapeRune in the full
+			// in JavaScript; encoding/json escapes them UNCONDITIONALLY — even
+			// under SetEscapeHTML(false) — and so does escapeRune in the full
 			// encoder (see encoding.go), so fast-encoder output consumed
 			// without the caller's HTML-escape post-pass (Set/Delete mutation
 			// results via FastMarshalToString, Encoder with SetEscapeHTML(false))
@@ -596,9 +706,9 @@ func (e *FastEncoder) escapeString(s string) {
 					e.buf = append(e.buf, s[start:i]...)
 				}
 				if r == 0x2028 {
-					e.buf = append(e.buf, `\u2028`...)
+					e.buf = append(e.buf, "\\u2028"...)
 				} else {
-					e.buf = append(e.buf, `\u2029`...)
+					e.buf = append(e.buf, "\\u2029"...)
 				}
 				i += size
 				start = i
@@ -606,11 +716,6 @@ func (e *FastEncoder) escapeString(s string) {
 			}
 			// Valid multi-byte UTF-8 - skip entire rune
 			i += size
-			continue
-		}
-
-		if c >= 0x20 && c != '"' && c != '\\' {
-			i++
 			continue
 		}
 
@@ -635,6 +740,19 @@ func (e *FastEncoder) escapeString(s string) {
 			e.buf = append(e.buf, '\\', 'r')
 		case '\t':
 			e.buf = append(e.buf, '\\', 't')
+		case '<', '>', '&':
+			// Fused HTML escape (SetHTMLEscape(true)): byte-for-byte the sequences
+			// the HTMLEscapeBytes post-pass emits. Only HTML mode routes these bytes here —
+			// the screen table passes them through as ordinary printable bytes in raw
+			// mode (FastMarshal contract).
+			switch c {
+			case '<':
+				e.buf = append(e.buf, '\\', 'u', '0', '0', '3', 'c')
+			case '>':
+				e.buf = append(e.buf, '\\', 'u', '0', '0', '3', 'e')
+			default: // '&'
+				e.buf = append(e.buf, '\\', 'u', '0', '0', '2', '6')
+			}
 		default:
 			// Control characters
 			e.buf = append(e.buf, '\\', 'u', '0', '0')
@@ -817,19 +935,17 @@ func init() {
 		largeIntsNeg[i] = []byte{'-', largeInts[i][0], largeInts[i][1], largeInts[i][2], largeInts[i][3]}
 	}
 
-	// Initialize common floats table. Keys and byte values are DERIVED from the
-	// value list via AppendJSONFloat — never hand-write IEEE 754 bit patterns
-	// here. A roundtrip test (TestCommonFloatsTableIntegrity) guards every
-	// entry.
+	// Initialize common floats table. Keys and byte values are DERIVED from the value list
+	// via AppendJSONFloat — never hand-write IEEE 754 bit patterns here. A roundtrip test
+	// (TestCommonFloatsTableIntegrity) guards every entry.
 	commonFloats = make(map[uint64][]byte, len(commonFloatValues))
 	for _, v := range commonFloatValues {
 		commonFloats[math.Float64bits(v)] = AppendJSONFloat(nil, v, 64)
 	}
 }
 
-// commonFloatValues lists the float literals pre-encoded in commonFloats:
-// integers 0..10 range, n.x decimals, common fractions/percentages and
-// round power-of-ten magnitudes (see init above).
+// commonFloatValues lists the float literals pre-encoded in commonFloats: integers 0..10 range,
+// n.x decimals, common fractions/percentages and round power-of-ten magnitudes (see init above).
 var commonFloatValues = []float64{
 	1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
 	0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,
@@ -876,16 +992,15 @@ func errUnsupportedFloat(f float64, bits int) error {
 // EncodeFloat encodes a floating point number.
 // PERFORMANCE: Uses pre-computed common values and fast integer conversion.
 //
-// NaN and ±Inf are not representable in JSON (RFC 8259), and encoding/json
-// returns UnsupportedValueError for them. EncodeFloat rejects them the same
-// way, matching the reject-everywhere policy enforced around every
-// production caller (scalar/slice/map pre-checks): EncodeFloat returns the
-// error itself; the per-caller pre-check loops only fail before any partial
-// output is written.
+// NaN and ±Inf are not representable in JSON (RFC 8259), and encoding/json returns
+// UnsupportedValueError for them. EncodeFloat rejects them the same way, matching
+// the reject-everywhere policy enforced around every production caller (scalar/slice/map
+// pre-checks): EncodeFloat returns the error itself; the per-caller pre-check loops only fail
+// before any partial output is written.
 func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
-	// Fast path for zero. Negative zero keeps its sign ("-0") for encoding/json
-	// parity (stdlib's floatEncoder emits the sign); positive zero stays on the
-	// fast path to avoid a strconv call for this very common value.
+	// Fast path for zero. Negative zero keeps its sign ("-0") for encoding/json parity (stdlib's
+	// floatEncoder emits the sign); positive zero stays on the fast path to avoid a strconv call
+	// for this very common value.
 	if n == 0 {
 		if math.Signbit(n) {
 			e.buf = append(e.buf, '-', '0')
@@ -895,8 +1010,8 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 		return nil
 	}
 
-	// Non-finite values are not representable in JSON — reject like
-	// encoding/json (see the method comment).
+	// Non-finite values are not representable in JSON — reject like encoding/json (see
+	// the method comment).
 	if math.IsNaN(n) || math.IsInf(n, 0) {
 		return errUnsupportedFloat(n, bits)
 	}
@@ -919,11 +1034,10 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 		}
 	}
 
-	// PERFORMANCE: Fast path for integer-like floats — 64-bit values only.
-	// A 32-bit value widened to float64 can be an exact integer whose shortest
-	// float32 representation differs (float32(384445856) prints as
-	// "384445860" in stdlib), so 32-bit inputs must fall through to
-	// AppendJSONFloat, which formats with the caller's bit size.
+	// PERFORMANCE: Fast path for integer-like floats — 64-bit values only. A 32-bit value widened
+	// to float64 can be an exact integer whose shortest float32 representation differs
+	// (float32(384445856) prints as "384445860" in stdlib), so 32-bit inputs must fall
+	// through to AppendJSONFloat, which formats with the caller's bit size.
 	if bits == 64 && isIntegerFloat(n) {
 		if n < 0 {
 			e.EncodeInt(int64(n))
@@ -941,18 +1055,17 @@ func (e *FastEncoder) EncodeFloat(n float64, bits int) error {
 	return nil
 }
 
-// AppendJSONFloat appends f to dst using the same formatting rules as
-// encoding/json's floatEncoder (Go stdlib): shortest representation, 'f' for
-// moderate magnitudes, 'e' (lowercase, signed exponent) when abs < 1e-6 or
-// abs >= 1e21, plus the stdlib "e-09" -> "e-9" cleanup. bits is 32 or 64.
+// AppendJSONFloat appends f to dst using the same formatting rules as encoding/json's
+// floatEncoder (Go stdlib): shortest representation, 'f' for moderate magnitudes, 'e' (lowercase,
+// signed exponent) when abs < 1e-6 or abs >= 1e21, plus the stdlib "e-09" -> "e-9" cleanup. bits
+// is 32 or 64.
 //
-// This is the single source of truth for stdlib-compatible float formatting in
-// this package; FastEncoder.EncodeFloat and the root customEncoder both route
-// through it so their output stays identical and byte-compatible with
-// encoding/json for finite values.
+// This is the single source of truth for stdlib-compatible float formatting in this package;
+// FastEncoder.EncodeFloat and the root customEncoder both route through it so their output stays
+// identical and byte-compatible with encoding/json for finite values.
 //
-// Callers must handle NaN/Inf BEFORE calling this — stdlib returns an
-// *UnsupportedValueError for those; this function assumes f is finite.
+// Callers must handle NaN/Inf BEFORE calling this — stdlib returns an *UnsupportedValueError
+// for those; this function assumes f is finite.
 func AppendJSONFloat(dst []byte, f float64, bits int) []byte {
 	abs := f
 	if f < 0 {
@@ -1240,8 +1353,8 @@ func (e *FastEncoder) EncodeTime(t time.Time) error {
 		return fmt.Errorf("json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]")
 	}
 	e.buf = append(e.buf, '"')
-	// AppendFormat writes straight into e.buf — t.Format would allocate a
-	// throwaway string per encoded timestamp.
+	// AppendFormat writes straight into e.buf — t.Format would allocate a throwaway string
+	// per encoded timestamp.
 	e.buf = t.AppendFormat(e.buf, time.RFC3339Nano)
 	e.buf = append(e.buf, '"')
 	return nil
@@ -1473,6 +1586,44 @@ func FastMarshalToString(v any) (result string, err error) {
 	return string(e.buf), nil
 }
 
+// FastMarshalToStringHTMLEscaped is FastMarshalToString with HTML escaping fused into the encode
+// pass: <, >, & are emitted in their six-character lowercase hex escape form (the same sequences
+// the HTMLEscapeBytes post-pass emits) in the same single pass that JSON-escapes strings,
+// replacing the caller-side NeedsHTMLEscapeBytes scan + HTMLEscapeBytes re-copy. Output
+// is byte-identical to FastMarshalToString followed by that post-pass; only sessions carrying
+// a json.RawMessage with raw HTML bytes (HTMLFixupNeeded) fall back
+// to the whole-output post-pass.
+func FastMarshalToStringHTMLEscaped(v any) (result string, err error) {
+	// SAFETY: mirrors FastMarshalToString's panic net (same caller family).
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = fmt.Errorf("fast marshal panicked: %v", r)
+		}
+	}()
+
+	e := GetEncoder()
+	defer PutEncoder(e)
+
+	e.SetHTMLEscape(true)
+	err = e.EncodeValue(v)
+	if err != nil {
+		return "", err
+	}
+
+	// Rare fixup: RawMessage content arrived raw — escape the whole output exactly as the old
+	// post-pass did. The buffer copy owns its memory, so the returned string is independent
+	// of the pooled encoder buffer.
+	if e.HTMLFixupNeeded() {
+		var buf bytes.Buffer
+		buf.Grow(len(e.buf) + 16)
+		HTMLEscapeBytesTo(&buf, e.buf)
+		return buf.String(), nil
+	}
+
+	return string(e.buf), nil
+}
+
 // ============================================================================
 // SECURITY VALIDATION HELPERS
 // ============================================================================
@@ -1500,10 +1651,9 @@ var structEncoderCache sync.Map
 // GetStructEncoder gets cached struct field info
 // PERFORMANCE: Generates type-specific encoding functions for known types
 //
-// Currently test-only: encodeSlow routes complex types through stdlib
-// json.Marshal, so this chain (GetStructEncoder/getEncodeFn) is exercised
-// only by tests. ClearStructEncoderCache IS production code (called by the
-// root package's ShutdownGlobalProcessor).
+// Currently test-only: encodeSlow routes complex types through stdlib json.Marshal, so this chain
+// (GetStructEncoder/getEncodeFn) is exercised only by tests. ClearStructEncoderCache
+// IS production code (called by the root package's ShutdownGlobalProcessor).
 func GetStructEncoder(t reflect.Type) []StructFieldInfo {
 	if v, ok := structEncoderCache.Load(t); ok {
 		return v.([]StructFieldInfo)
@@ -1523,14 +1673,12 @@ func GetStructEncoder(t reflect.Type) []StructFieldInfo {
 
 		if jsonTag != "" {
 			parts := splitTag(jsonTag)
-			// Deviation pin: `json:"-"` (skip the whole field in stdlib) is
-			// NOT honored here — the name falls back to f.Name and the field
-			// is encoded. Divergent from stdlib; correct this BEFORE ever
-			// wiring the struct-encoder chain (a bare "-" must skip the
-			// field; "-" with options like "-,omitempty" must not).
-			// splitTag drops empty segments, so the option-only tag `","`
-			// yields a nil slice — guard the index (the same tag-grammar
-			// boundary as the "-" deviation above).
+			// Deviation pin: `json:"-"` (skip the whole field in stdlib) is NOT honored here —
+			// the name falls back to f.Name and the field is encoded. Divergent from stdlib;
+			// correct this BEFORE ever wiring the struct-encoder chain (a bare "-" must skip
+			// the field; "-" with options like "-,omitempty" must not). splitTag drops empty
+			// segments, so the option-only tag `","` yields a nil slice — guard the index (the
+			// same tag-grammar boundary as the "-" deviation above).
 			if len(parts) > 0 {
 				if parts[0] != "" && parts[0] != "-" {
 					name = parts[0]
@@ -1579,12 +1727,11 @@ func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 	// Handle pointer types
 	if t.Kind() == reflect.Pointer {
 		elemType := t.Elem()
-		// A pointer-to-struct element encoder is resolved at ENCODE
-		// time, not here. Resolving eagerly recurses into GetStructEncoder for
-		// self-referential types (type Node struct{ Next *Node }) before their
-		// own cache entry exists — infinite recursion, fatal stack overflow.
-		// By first encode the struct's field list is always in the cache (or
-		// built then, with the recursion broken by this same deferral).
+		// A pointer-to-struct element encoder is resolved at ENCODE time, not here. Resolving
+		// eagerly recurses into GetStructEncoder for self-referential types (type Node struct{
+		// Next *Node }) before their own cache entry exists — infinite recursion, fatal stack
+		// overflow. By first encode the struct's field list is always in the cache (or built
+		// then, with the recursion broken by this same deferral).
 		if elemType.Kind() == reflect.Struct {
 			return func(e *FastEncoder, v reflect.Value) error {
 				if v.IsNil() {
@@ -1687,10 +1834,9 @@ func getEncodeFn(t reflect.Type) func(*FastEncoder, reflect.Value) error {
 		}
 		// Fall through to generic handling
 	case reflect.Struct:
-		// Resolve the field list lazily at first encode, not here —
-		// an eager call recurses for self-referential structs (see the pointer
-		// branch above). GetStructEncoder memoizes, so the per-encode cost is
-		// one sync.Map hit after warm-up.
+		// Resolve the field list lazily at first encode, not here — an eager call recurses
+		// for self-referential structs (see the pointer branch above). GetStructEncoder memoizes,
+		// so the per-encode cost is one sync.Map hit after warm-up.
 		return func(e *FastEncoder, v reflect.Value) error {
 			nestedFields := GetStructEncoder(t)
 			e.buf = append(e.buf, '{')

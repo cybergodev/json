@@ -6,18 +6,13 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 
 	"github.com/cybergodev/json/internal"
 )
 
-// Parse parses a JSON string into the provided target with improved error handling.
-// This is the core parsing method that supports both standard and number-preserving modes.
-//
-// Parameters:
-//   - jsonStr: the JSON string to parse
-//   - target: pointer to the target variable where parsed data will be stored
-//   - opts: optional Config for parsing options (e.g., PreserveNumbers)
+// Parse parses a JSON string into the target variable, supporting both standard
+// and number-preserving modes (Config.PreserveNumbers). target must be a non-nil pointer
+// to the destination; the optional trailing Config supplies parsing options.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -26,10 +21,6 @@ import (
 //   - ErrTypeMismatch: JSON structure doesn't match target type
 //
 // Example:
-//
-//	// Parse into map
-//	var obj map[string]any
-//	err := processor.Parse(`{"name":"Alice"}`, &obj)
 //
 //	// Parse into struct
 //	type User struct { Name string }
@@ -40,7 +31,7 @@ import (
 //	cfg := json.DefaultConfig()
 //	cfg.PreserveNumbers = true
 //	var data any
-//	err := processor.Parse(`{"price":19.99}`, &data, cfg)
+//	err = processor.Parse(`{"price":19.99}`, &data, cfg)
 func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error) {
 	// SAFETY: an unexpected panic in library internals (decoder, validation,
 	// security scanning) surfaces as an error, never as a process crash.
@@ -51,13 +42,11 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 		}
 	}()
 
-	// Concurrency governance for the whole parse — in-flight
-	// registration (so Close() drains via waitForActiveOps) plus the
-	// MaxConcurrency slot. Parse touches the security validator and is the
-	// entry funnel for Unmarshal's cfg path, GetCompiled, and the file/reader
-	// loaders. No governed callee: the fast paths below call stdlib/decoder
-	// directly (parseJSON never routes back into a governed op), so the
-	// acquire is never nested.
+	// Concurrency governance for the whole parse — in-flight registration (so Close() drains
+	// via waitForActiveOps) plus the MaxConcurrency slot. Parse touches the security validator
+	// and is the entry funnel for Unmarshal's cfg path, GetCompiled, and the file/reader loaders.
+	// No governed callee: the fast paths below call stdlib/decoder directly (parseJSON never
+	// routes back into a governed op), so the acquire is never nested.
 	if err := p.beginGovernedOp(); err != nil {
 		return err
 	}
@@ -101,12 +90,10 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 	}
 	defer releaseConfig(options)
 
-	// Honor SkipValidation exactly like the operation funnel
-	// (validateOperationInputHashed) — with it set, only the essential
-	// size/depth/container limits run. The documented
-	// "SkipValidation: true for stdlib-exact behavior" escape hatch
-	// (COMPATIBILITY.md) applies to Unmarshal/Parse with a per-call cfg
-	// as well.
+	// Honor SkipValidation exactly like the operation funnel (validateOperationInputHashed) —
+	// with it set, only the essential size/depth/container limits run. The documented
+	// "SkipValidation: true for stdlib-exact behavior" escape hatch (COMPATIBILITY.md) applies
+	// to Unmarshal/Parse with a per-call cfg as well.
 	if options.SkipValidation {
 		if err := p.validateInputEssential(jsonStr); err != nil {
 			return err
@@ -123,10 +110,9 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 		}
 	}
 
-	// No-cfg calls resolve PreserveNumbers from the processor's baked
-	// configuration. A supplied cfg REPLACES the setting. See parseJSON for
-	// the sibling case. Resolved via the shared helper like every other
-	// boolean option read.
+	// No-cfg calls resolve PreserveNumbers from the processor's baked configuration. A supplied
+	// cfg REPLACES the setting. See parseJSON for the sibling case. Resolved via the shared
+	// helper like every other boolean option read.
 	preserveNumbers := resolveBoolOption(len(cfg) > 0, options.PreserveNumbers, p.config.PreserveNumbers)
 
 	// PERFORMANCE: Fast path for the most common case — parsing into *any
@@ -163,18 +149,22 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 	return nil
 }
 
-// decodePreservingTyped decodes jsonStr into target with number preservation
-// (json.Number survives), UNGOVERNED: no beginGovernedOp and no input
-// validation — callers run their own governance and validation funnels
-// before reaching this (Parse validates ahead of the call; the JSONL stream
-// engines hold a stream-level slot and apply the shared per-line gates).
-// This is the shared body of Parse's preserve branch and
-// StreamLinesIntoWithProcessor's per-line decode; splitting it out keeps the
-// stream engine from nesting Parse's governed acquire under the slot it
-// already holds (a MaxConcurrency=1 processor would reject every line).
+// decodePreservingTyped decodes jsonStr into target with number preservation (json.Number
+// survives), UNGOVERNED: no beginGovernedOp and no input validation — callers run their own
+// governance and validation funnels before reaching this (Parse validates ahead of the call;
+// the JSONL stream engines hold a stream-level slot and apply the shared per-line gates).
+// This is the shared body of Parse's preserve branch and StreamLinesIntoWithProcessor's per-line
+// decode; splitting it out keeps the stream engine from nesting Parse's governed acquire
+// under the slot it already holds (a MaxConcurrency=1 processor would reject every line).
 func decodePreservingTyped(jsonStr string, target any, disallowUnknown bool) error {
+	return decodePreservingTypedBytes(stringToBytes(jsonStr), target, disallowUnknown)
+}
+
+// decodePreservingTypedBytes is decodePreservingTyped for byte-slice input
+// (same ungoverned contract — see decodePreservingTyped's comment above).
+func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) error {
 	// Use numberPreservingDecoder to keep json.Number as-is
-	data, err := newNumberPreservingDecoder(true).decodeToAny(jsonStr)
+	decoded, err := newNumberPreservingDecoder(true).decodeToAnyBytes(data)
 	if err != nil {
 		return &JsonsError{
 			Op:      "parse",
@@ -185,18 +175,20 @@ func decodePreservingTyped(jsonStr string, target any, disallowUnknown bool) err
 
 	// For *any type, directly assign the result
 	if anyPtr, ok := target.(*any); ok {
-		*anyPtr = data
+		*anyPtr = decoded
 		return nil
 	}
 
-	// For other types, use custom encoder/decoder to preserve numbers
-	config := PrettyConfig()
+	// For other types, use custom encoder/decoder to preserve numbers. COMPACT intermediate:
+	// this encode feeds preservingUnmarshal, never a reader — pretty-printing it only multiplied
+	// bytes and encode time (JSONL-002 measurement: the pretty re-encode was ~69% of this path).
+	config := DefaultConfig()
 	config.PreserveNumbers = true
 
 	encoder := newCustomEncoder(config)
 	defer encoder.close()
 
-	encodedJSON, err := encoder.encode(data)
+	encodedJSON, err := encoder.encode(decoded)
 	if err != nil {
 		return &JsonsError{
 			Op:      "parse",
@@ -216,9 +208,9 @@ func decodePreservingTyped(jsonStr string, target any, disallowUnknown bool) err
 	return nil
 }
 
-// ParseAny parses a JSON string and returns the result as any.
-// This method provides the same behavior as the package-level Parse function.
-// Use Parse when you need to unmarshal into a specific target type.
+// ParseAny parses a JSON string and returns the result as any. This method provides the same
+// behavior as the package-level Parse function. Use Parse when you need to unmarshal
+// into a specific target type.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -244,11 +236,10 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 	return data, nil
 }
 
-// Valid fully parses and materializes the document tree (via the
-// number-preserving decoder), so it is far heavier than encoding/json.Valid's
-// pure syntax scan; the cost buys the security-limit and error-detail
-// behavior of this package. Returns (true, nil) if valid, (false, error) if invalid.
-// The error contains details about what makes the JSON invalid.
+// Valid fully parses and materializes the document tree via the number-preserving decoder, so it
+// is far heavier than encoding/json.Valid's pure syntax scan; the cost buys this package's
+// security-limit and error-detail behavior. Returns (true, nil) if valid, (false, error)
+// if invalid, with the error describing what makes the JSON invalid.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -258,11 +249,8 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 // Example:
 //
 //	valid, err := processor.Valid(`{"name":"Alice"}`)
-//	if err != nil {
-//	    // Handle validation error
-//	}
-//	if valid {
-//	    // JSON is valid
+//	if !valid && err != nil {
+//	    // Handle validation failure
 //	}
 func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error) {
 	// SAFETY: see Parse — internal panics surface as an error, not a crash.
@@ -328,29 +316,27 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 
 // ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature)
 // This method provides compatibility with the standard library's json.Valid function.
-// The conversion is zero-copy (unsafe string view — Valid only reads).
-// SEMANTICS: unlike encoding/json.Valid, this runs the
-// processor's full validation funnel (security limits + governance), so it is
-// considerably heavier than a pure syntax scan.
+// The conversion is zero-copy (unsafe string view — Valid only reads). SEMANTICS:
+// unlike encoding/json.Valid, this runs the processor's full validation funnel (security limits +
+// governance), so it is considerably heavier than a pure syntax scan.
 func (p *Processor) ValidBytes(data []byte) bool {
 	valid, err := p.Valid(internal.BytesToString(data))
 	return err == nil && valid
 }
 
-// stringToBytes converts string to []byte without copying. It delegates to
-// internal.StringToBytes, which reinterprets the string's backing array via
-// unsafe — see that function for the TOCTOU contract. SAFETY: the returned
-// slice MUST NOT be mutated; all callers in this package pass it to read-only
-// consumers (io.Writer.Write, json.Unmarshal, escape scanners). Prefer
-// []byte(s) when mutation is required.
+// stringToBytes converts string to []byte without copying. It delegates
+// to internal.StringToBytes, which reinterprets the string's backing array via unsafe — see
+// that function for the TOCTOU contract. SAFETY: the returned slice MUST NOT be mutated;
+// all callers in this package pass it to read-only consumers (io.Writer.Write, json.Unmarshal,
+// escape scanners). Prefer []byte(s) when mutation is required.
 func stringToBytes(s string) []byte {
 	return internal.StringToBytes(s)
 }
 
-// parsePathGuarded invokes a user-installed CustomPathParser, converting a
-// panic inside the user implementation into an error. ParsePath runs inside
-// every path-taking operation (Get, Set, Delete, iteration), so without this
-// guard a misbehaving parser would crash the caller through any public API.
+// parsePathGuarded invokes a user-installed CustomPathParser, converting a panic inside the user
+// implementation into an error. ParsePath runs inside every path-taking operation (Get, Set,
+// Delete, iteration), so without this guard a misbehaving parser would crash the caller
+// through any public API.
 func parsePathGuarded(parser PathParser, path string) (segments []internal.PathSegment, err error) {
 	// SAFETY: user-implemented extension point — mirrors the hook
 	// guards in interfaces.go (hookChain.executeBefore/executeAfter).
@@ -363,22 +349,19 @@ func parsePathGuarded(parser PathParser, path string) (segments []internal.PathS
 	return parser.ParsePath(path)
 }
 
-// splitPath splits a path into segments for the segment-based walkers
-// (Set's operation path, Delete's dot notation). The standard
-// branch delegates to the single canonical parser (internal.ParsePath).
-// When Config.CustomPathParser is installed it replaces the
-// standard splitter entirely — its dot/bracket assumptions do not hold for
-// custom syntaxes, and the caller-provided scratch slice is not reused
-// (custom parsers return their own storage).
+// splitPath splits a path into segments for the segment-based walkers (Set's operation path,
+// Delete's dot notation). The standard branch delegates to the single canonical parser
+// (internal.ParsePath). When Config.CustomPathParser is installed it replaces the standard
+// splitter entirely — its dot/bracket assumptions do not hold for custom syntaxes,
+// and the caller-provided scratch slice is not reused (custom parsers return their own storage).
 func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]internal.PathSegment, error) {
 	if p.config.CustomPathParser != nil {
 		return parsePathGuarded(p.config.CustomPathParser, path)
 	}
 
-	// ParsePath returns SHARED cached segments on hit — clone into the
-	// caller's scratch buffer so the pooled storage is reused and the parse
-	// cache is never aliased by walker-visible slices. The caller assigns the
-	// returned slice back into its pooled pointer.
+	// ParsePath returns SHARED cached segments on hit — clone into the caller's scratch buffer
+	// so the pooled storage is reused and the parse cache is never aliased by walker-visible
+	// slices. The caller assigns the returned slice back into its pooled pointer.
 	parsed, err := internal.ParsePath(path)
 	if err != nil {
 		return nil, err
@@ -388,19 +371,18 @@ func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]i
 	return out, nil
 }
 
-// parsePath splits a path into string segments. Non-complex (pure dot
-// notation) paths — the only kind Delete's dot-notation walker routes here —
-// are split escape-aware with empty parts dropped, so "a\.b" resolves to the
-// literal key "a.b" like Get and Set do. Complex paths use the
-// segment.String() rendering for direct callers.
+// parsePath splits a path into string segments. Non-complex (pure dot notation) paths — the only
+// kind Delete's dot-notation walker routes here — are split escape-aware with empty parts
+// dropped, so "a\.b" resolves to the literal key "a.b" like Get and Set do. Complex paths use
+// the segment.String() rendering for direct callers.
 func (p *Processor) parsePath(path string) ([]string, error) {
 	if path == "" {
 		return []string{}, nil
 	}
 
-	// Same ownership rule as setValueDotNotationWithCreation —
-	// custom-parser results (their own storage) must never be assigned into
-	// the pooled pointer, or putPathSegments pools the parser's slice.
+	// Same ownership rule as setValueDotNotationWithCreation — custom-parser results (their own
+	// storage) must never be assigned into the pooled pointer, or putPathSegments pools
+	// the parser's slice.
 	if p.config.CustomPathParser != nil {
 		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
 		if err != nil {
@@ -491,9 +473,9 @@ func (p *Processor) handlePropertyAccessValue(data any, property string) any {
 }
 
 // numberPreservingDecoder provides JSON decoding with optimized number format preservation.
-// OPTIMIZATION: Two pre-allocated instances avoid heap allocation for the common cases.
-// Use decoderNoPreserve (preserveNumbers=false) for standard decoding and
-// decoderPreserve (preserveNumbers=true) for number-preserving decoding.
+// OPTIMIZATION: Two pre-allocated instances avoid heap allocation for the common cases. Use
+// decoderNoPreserve (preserveNumbers=false) for standard decoding and decoderPreserve
+// (preserveNumbers=true) for number-preserving decoding.
 type numberPreservingDecoder struct {
 	preserveNumbers bool
 }
@@ -513,13 +495,12 @@ func newNumberPreservingDecoder(preserveNumbers bool) *numberPreservingDecoder {
 	return decoderNoPreserve
 }
 
-// decodeSingleValue decodes exactly one JSON value from decoder into v and
-// rejects trailing content. json.Decoder.Decode consumes only the FIRST value
-// and silently ignores the rest, so a decoder-based branch without this probe
-// accepts `{"a":1}{"b":2}` where json.Unmarshal (used by every branch that can)
-// rejects it with "invalid character after top-level value". A remainder of
-// pure whitespace still succeeds — Token skips it and returns io.EOF —
-// matching stdlib whole-document semantics.
+// decodeSingleValue decodes exactly one JSON value from decoder into v and rejects trailing
+// content. json.Decoder.Decode consumes only the FIRST value and silently ignores the rest,
+// so a decoder-based branch without this probe accepts `{"a":1}{"b":2}` where json.Unmarshal
+// (used by every branch that can) rejects it with "invalid character after top-level value".
+// A remainder of pure whitespace still succeeds — Token skips it and returns io.EOF — matching
+// stdlib whole-document semantics.
 func decodeSingleValue(decoder *json.Decoder, v any) (err error) {
 	// v may be a user type whose UnmarshalJSON panics — stdlib
 	// re-panics those on json/v2 toolchains; convert to an error.
@@ -539,17 +520,24 @@ func decodeSingleValue(decoder *json.Decoder, v any) (err error) {
 
 // decodeToAny decodes JSON string to any type with performance and number preservation
 func (d *numberPreservingDecoder) decodeToAny(jsonStr string) (any, error) {
+	return d.decodeToAnyBytes(stringToBytes(jsonStr))
+}
+
+// decodeToAnyBytes is decodeToAny for byte-slice input. bytes.NewReader
+// reads the caller's slice without copying; nothing retains it after return
+// (the JSONL engines pass scanner lines whose buffer the next Scan reuses).
+func (d *numberPreservingDecoder) decodeToAnyBytes(data []byte) (any, error) {
 	if !d.preserveNumbers {
 		// Fast path: use standard JSON decoding without number preservation
 		var result any
-		if err := json.Unmarshal(stringToBytes(jsonStr), &result); err != nil {
+		if err := json.Unmarshal(data, &result); err != nil {
 			return nil, err
 		}
 		return result, nil
 	}
 
 	// Create a new decoder for each call (json.Decoder cannot be reused with different inputs)
-	decoder := json.NewDecoder(strings.NewReader(jsonStr))
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 
 	var result any
@@ -745,8 +733,8 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 			// semantics like the json.Unmarshal branches (see decodeSingleValue).
 			return decodeSingleValue(decoder, v)
 		}
-		// v may implement UnmarshalJSON — stdlib re-panics those on
-		// json/v2 toolchains (see unmarshalStdSafe).
+		// v may implement UnmarshalJSON — stdlib re-panics those on json/v2
+		// toolchains (see unmarshalStdSafe).
 		return unmarshalStdSafe(data, v)
 	}
 
@@ -799,8 +787,8 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 		return err
 	}
 	if disallowUnknown {
-		// v may implement UnmarshalJSON — a panic inside it is
-		// re-panicked by stdlib on json/v2 toolchains; convert to an error.
+		// v may implement UnmarshalJSON — a panic inside it is re-panicked by stdlib on json/v2
+		// toolchains; convert to an error.
 		decoder := json.NewDecoder(bytes.NewReader(convertedBytes))
 		decoder.DisallowUnknownFields()
 		return decodeStdSafe(decoder, v)
@@ -809,8 +797,8 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	return unmarshalStdSafe(convertedBytes, v)
 }
 
-// decodeStdSafe is unmarshalStdSafe for a json.Decoder stream: a panic inside
-// a user UnmarshalJSON/UnmarshalText is converted to an error.
+// decodeStdSafe is unmarshalStdSafe for a json.Decoder stream: a panic inside a user
+// UnmarshalJSON/UnmarshalText is converted to an error.
 func decodeStdSafe(decoder *json.Decoder, v any) (err error) {
 	defer func() {
 		if r := recover(); r != nil {

@@ -11,12 +11,10 @@ import (
 // iterableValuePool pools IterableValue objects to reduce allocations
 // PERFORMANCE: Significant reduction in allocations during nested iteration
 //
-// Single-putter invariant: exactly one goroutine — the iteration
-// loop that took a value from the pool — ever Puts it back, and only after
-// its callback returned. The public Release() merely clears the data
-// reference and never touches the pool. Values handed
-// to a callback must not be retained past the callback — pooling APIs
-// recycle them immediately after it returns.
+// Single-putter invariant: exactly one goroutine — the iteration loop that took a value
+// from the pool — ever Puts it back, and only after its callback returned. The public Release()
+// merely clears the data reference and never touches the pool. Values handed to a callback must
+// not be retained past the callback — pooling APIs recycle them immediately after it returns.
 var iterableValuePool = sync.Pool{
 	New: func() any {
 		return &IterableValue{}
@@ -33,9 +31,9 @@ func getIterableValue(data any) *IterableValue {
 	return iv
 }
 
-// putIterableValue returns an IterableValue to the pool. The released guard
-// makes it idempotent — a structural double-put at a call site inserts the
-// pointer only once. Only the owning iteration loop calls this.
+// putIterableValue returns an IterableValue to the pool. The released guard makes it idempotent —
+// a structural double-put at a call site inserts the pointer only once. Only the owning iteration
+// loop calls this.
 func putIterableValue(iv *IterableValue) {
 	if iv.released {
 		return
@@ -111,13 +109,11 @@ func (iv *IterableValue) Get(path string) any {
 
 	// Use enhanced path navigation for complex paths
 	if isComplexPathIterator(path) {
-		// Complex-path results are, like the simple-path results below, live
-		// references into the wrapped data (CompiledPath.Get navigates the
-		// tree without copying) — mutating a returned map/slice writes
-		// through to the source. This always uses the BUILT-IN parser —
-		// IterableValue is processor-independent, so
-		// Config.CustomPathParser does not apply here (the
-		// Config.CustomPathParser godoc discloses this exception).
+		// Complex-path results are, like the simple-path results below, live references
+		// into the wrapped data (CompiledPath.Get navigates the tree without copying) — mutating
+		// a returned map/slice writes through to the source. This always uses the BUILT-IN parser
+		// — IterableValue is processor-independent, so Config.CustomPathParser does not apply
+		// here (the Config.CustomPathParser godoc discloses this exception).
 		cp, err := internal.GetGlobalCompiledPathCache().Get(path)
 		if err != nil {
 			return nil
@@ -136,12 +132,11 @@ func (iv *IterableValue) Get(path string) any {
 		if i == len(path) || path[i] == '.' {
 			if i > start {
 				part := path[start:i]
-				// A bare numeric dot part is array-index grammar in
-				// the canonical parser ("items.0.id" == "items[0].id"), so a
-				// map-only descent would silently miss array elements that
-				// Get resolves. Index arrays on numeric parts; numeric
-				// parts on MAPS keep key semantics (the recursive engine's
-				// documented {"0":"x"} behavior).
+				// A bare numeric dot part is array-index grammar in the canonical parser
+				// ("items.0.id" == "items[0].id"), so a map-only descent would silently miss
+				// array elements that Get resolves. Index arrays on numeric parts; numeric parts
+				// on MAPS keep key semantics (the recursive engine's documented {"0":"x"}
+				// behavior).
 				if arr, ok := current.([]any); ok {
 					idx, isIdx := internal.ParseArrayIndex(part)
 					if !isIdx || idx < 0 || idx >= len(arr) {
@@ -190,10 +185,9 @@ func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	return nil, false
 }
 
-// getTypedValue resolves a value and applies a type conversion function.
-// Returns the converted value on success, or the provided zero value on
-// failure. The zero-value special case of
-// getTypedValueWithDefault — one implementation, two names.
+// getTypedValue resolves a value and applies a type conversion function. Returns the converted
+// value on success, or the provided zero value on failure. The zero-value special case
+// of getTypedValueWithDefault — one implementation, two names.
 func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
 	return getTypedValueWithDefault(iv, key, convert, zero)
 }
@@ -352,20 +346,18 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 // Release drops the value's data reference immediately, letting large parsed
 // payloads be garbage-collected before the iteration finishes.
 //
-// WHEN this matters: iterator.go's Foreach family pools every value as soon
-// as its callback returns, and the chunked JSONL APIs (StreamJSONLChunked,
-// ForeachFileChunked) pool after each BATCH callback — under those APIs the
-// values handed to callbacks are recycled and must not be retained past the
-// callback. The serial JSONL APIs (StreamJSONL and friends) do NOT pool:
-// their values are caller-owned and safe to retain.
+// WHEN this matters: iterator.go's Foreach family pools every value as soon as its callback
+// returns, and the chunked JSONL APIs (StreamJSONLChunked, ForeachFileChunked) pool
+// after each BATCH callback — under those APIs the values handed to callbacks are recycled
+// and must not be retained past the callback. The serial JSONL APIs (StreamJSONL and friends) do
+// NOT pool: their values are caller-owned and safe to retain.
 //
-// Release is mark-only — it does NOT return the object to the
-// pool. Under concurrent iteration a callback's Put could race another
-// goroutine's Get (resetting the pool guard), turning the owning loop's own
-// later put into a second Put of an object in active use. Instead the owning
-// loop alone recycles the value after the callback returns, with the data
-// already cleared. On the non-pooling serial APIs Release is safe too: it
-// simply clears the caller-owned value's data.
+// Release is mark-only — it does NOT return the object to the pool. Under concurrent iteration
+// a callback's Put could race another goroutine's Get (resetting the pool guard), turning
+// the owning loop's own later put into a second Put of an object in active use. Instead
+// the owning loop alone recycles the value after the callback returns, with the data already
+// cleared. On the non-pooling serial APIs Release is safe too: it simply clears
+// the caller-owned value's data.
 func (iv *IterableValue) Release() {
 	iv.data = nil
 }
@@ -395,13 +387,12 @@ func navigateToPathSimple(data any, path string) (any, error) {
 	return current, nil
 }
 
-// isComplexPathIterator checks if the path contains array indices or other
-// complex syntax. This classifier recognizes only
-// '[' / ']' — NARROWER than internal.IsComplexPath (which also counts '{',
-// '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
-// like "{flat:field}" or "users[*]" is NOT treated as complex here and
-// degrades to a literal-key lookup; the full path language lives on
-// Processor.Get. Keep the two classifiers' scopes in mind when adding syntax.
+// isComplexPathIterator checks if the path contains array indices or other complex syntax.
+// This classifier recognizes only '[' / ']' — NARROWER than internal.IsComplexPath (which also
+// counts '{', '}', '*', ':'). IterableValue.Get routes on it, so an IterableValue path
+// like "{flat:field}" or "users[*]" is NOT treated as complex here and degrades to a literal-key
+// lookup; the full path language lives on Processor.Get. Keep the two classifiers' scopes in mind
+// when adding syntax.
 func isComplexPathIterator(path string) bool {
 	return strings.ContainsAny(path, "[]")
 }

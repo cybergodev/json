@@ -116,9 +116,9 @@ func generateLargeJSONObject(size int) string {
 //	BenchmarkLargeJSON_Get/object1000_default
 //	BenchmarkLargeJSON_Get/object1000_cache
 //
-// The `cache` variants enable Config.CacheSharedResults: on cache hits the
-// defensive deep copy (the dominant cost of the default benchmarks) is
-// skipped, so repeated root Gets return shared references directly.
+// The `cache` variants enable Config.CacheSharedResults: on cache hits the defensive deep copy
+// (the dominant cost of the default benchmarks) is skipped, so repeated root Gets return
+// shared references directly.
 func BenchmarkLargeJSON_Get(b *testing.B) {
 	cases := []struct {
 		name   string
@@ -233,9 +233,9 @@ func BenchmarkPathParsing_Extract(b *testing.B) {
 	}
 }
 
-// BenchmarkValidatePathNormal and BenchmarkValidatePathComplex (moved from
-// security_test.go in the FIX-001 consolidation) measure the file-path
-// security pipeline (validateFilePath) on a plain and a multi-segment path.
+// BenchmarkValidatePathNormal and BenchmarkValidatePathComplex (moved from security_test.go
+// in the FIX-001 consolidation) measure the file-path security pipeline (validateFilePath)
+// on a plain and a multi-segment path.
 func BenchmarkValidatePathNormal(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
@@ -629,9 +629,9 @@ func BenchmarkIsSimplePropertyAccess(b *testing.B) {
 // ============================================================================
 // BENCHMARKS FOR THE RECURSIVE PROCESSOR (wildcard / extract / array ops)
 //
-// These paths exercise the per-handler []error and []any slice allocations in
-// recursive.go — the controllable allocation surface identified by pprof
-// (the dominant cost, encoding/json parsing, is not controllable).
+// These paths exercise the per-handler []error and []any slice allocations in recursive.go —
+// the controllable allocation surface identified by pprof (the dominant cost, encoding/json
+// parsing, is not controllable).
 // ============================================================================
 
 // BenchmarkGet_PropertyOverArray exercises handlePropertySegmentUnified's []any
@@ -674,18 +674,17 @@ func BenchmarkGet_ArraySlice_100(b *testing.B) {
 	}
 }
 
-// ============================================================================
-// P-001 OPTIMIZATION BENCHMARKS
-// These exercise paths that the benchmarks above cannot see: distinct inputs
-// (the validation cache is bypassed, so the security scan actually runs) and
-// the encode paths changed by the P-001 round (single-pass bytes fast path,
-// single-key map encoding, SetMultiple without defensive deep copy).
+// ============================================================================ P-001 OPTIMIZATION
+// BENCHMARKS These exercise paths that the benchmarks above cannot see: distinct inputs (the
+// validation cache is bypassed, so the security scan actually runs) and the encode paths changed
+// by the P-001 round (single-pass bytes fast path, single-key map encoding, SetMultiple
+// without defensive deep copy).
 // ============================================================================
 
-// genDistinctInputs builds n distinct small JSON objects. More than
-// securityCacheHighWatermark (8000) entries are produced so a cycling
-// benchmark reader misses the validation cache on (nearly) every iteration —
-// the steady state of real-world workloads that never repeat an input.
+// genDistinctInputs builds n distinct small JSON objects. More than securityCacheHighWatermark
+// (8000) entries are produced so a cycling benchmark reader misses the validation cache
+// on (nearly) every iteration — the steady state of real-world workloads that never
+// repeat an input.
 func genDistinctInputs(n int) []string {
 	inputs := make([]string, n)
 	for i := 0; i < n; i++ {
@@ -694,9 +693,9 @@ func genDistinctInputs(n int) []string {
 	return inputs
 }
 
-// BenchmarkGet_DistinctInputs measures Get over never-repeated inputs: the
-// validation scan, hashing, parse, and navigation all run on every iteration
-// (the validation cache cannot short-circuit).
+// BenchmarkGet_DistinctInputs measures Get over never-repeated inputs: the validation scan,
+// hashing, parse, and navigation all run on every iteration (the validation
+// cache cannot short-circuit).
 func BenchmarkGet_DistinctInputs(b *testing.B) {
 	inputs := genDistinctInputs(securityCacheHighWatermark + 200)
 	processor, _ := New()
@@ -708,9 +707,9 @@ func BenchmarkGet_DistinctInputs(b *testing.B) {
 	}
 }
 
-// BenchmarkValidateInput_Distinct isolates the input validation pipeline
-// (UTF-8, security pattern scan, structure, depth, container counts) on
-// distinct inputs, without parse/cache/navigation costs.
+// BenchmarkValidateInput_Distinct isolates the input validation pipeline (UTF-8, security pattern
+// scan, structure, depth, container counts) on distinct inputs,
+// without parse/cache/navigation costs.
 func BenchmarkValidateInput_Distinct(b *testing.B) {
 	inputs := genDistinctInputs(securityCacheHighWatermark + 200)
 	processor, _ := New()
@@ -722,13 +721,12 @@ func BenchmarkValidateInput_Distinct(b *testing.B) {
 	}
 }
 
-// BenchmarkValidateInput_LargeDoc_NoCache isolates the security scan pipeline
-// on a ~100KB document with the validation cache disabled (the transient
-// validator shape validateInputForOptions uses for per-call configs) — the
-// only regime in which the rolling-window scan and the fragment second pass
-// (security.go, >2×window documents) actually run. The existing
-// ValidateInput_Distinct uses ~80-byte documents, which return at the
-// small-document early-out and never reach the large-document machinery
+// BenchmarkValidateInput_LargeDoc_NoCache isolates the security scan pipeline on a ~100KB
+// document with the validation cache disabled (the transient validator shape
+// validateInputForOptions uses for per-call configs) — the only regime
+// in which the rolling-window scan and the fragment second pass (security.go, >2×window
+// documents) actually run. The existing ValidateInput_Distinct uses ~80-byte documents,
+// which return at the small-document early-out and never reach the large-document machinery
 // this benchmark guards (SP-001r2 E1 gate workload).
 func BenchmarkValidateInput_LargeDoc_NoCache(b *testing.B) {
 	doc := genLargeDoc()
@@ -816,12 +814,10 @@ func BenchmarkFastEncoder_SingleKeyMap(b *testing.B) {
 	}
 }
 
-// ----------------------------------------------------------------------------
-// Cache-keyed operation benchmarks (P-001 round 2)
-// These exercise the validate → cache-key → cache-hit steady state of the
-// non-Get cache consumers (PreParse/Prettify/Compact/Valid) on a large
-// document, where the per-operation FNV scan of the input is a visible share
-// of the total cost.
+// ---------------------------------------------------------------------------- Cache-keyed
+// operation benchmarks (P-001 round 2) These exercise the validate → cache-key → cache-hit steady
+// state of the non-Get cache consumers (PreParse/Prettify/Compact/Valid) on a large document,
+// where the per-operation FNV scan of the input is a visible share of the total cost.
 // ----------------------------------------------------------------------------
 
 // genLargeDoc builds a ~100KB flat JSON object (4000 keys of ~40 bytes).
@@ -911,9 +907,8 @@ func BenchmarkIndent_Large(b *testing.B) {
 	}
 }
 
-// BenchmarkPrettify_Large_NoCache is Prettify with result caching disabled, so
-// the measurement covers the real work (validation + syntax gate + reformat)
-// rather than a cache hit.
+// BenchmarkPrettify_Large_NoCache is Prettify with result caching disabled, so the measurement
+// covers the real work (validation + syntax gate + reformat) rather than a cache hit.
 func BenchmarkPrettify_Large_NoCache(b *testing.B) {
 	doc := genLargeDoc()
 	cfg := DefaultConfig()
@@ -929,10 +924,9 @@ func BenchmarkPrettify_Large_NoCache(b *testing.B) {
 	}
 }
 
-// BenchmarkCompiledPathCache_Churn drives the global-shape compiled-path cache
-// past its capacity with never-repeating paths: every insert at capacity pays
-// the FIFO eviction. SP-001 candidate: the eviction is an O(n) shift per
-// insert (copy(order, order[1:])).
+// BenchmarkCompiledPathCache_Churn drives the global-shape compiled-path cache past its capacity
+// with never-repeating paths: every insert at capacity pays the FIFO eviction. SP-001 candidate:
+// the eviction is an O(n) shift per insert (copy(order, order[1:])).
 func BenchmarkCompiledPathCache_Churn(b *testing.B) {
 	cache := internal.NewCompiledPathCache(1000)
 
@@ -947,10 +941,9 @@ func BenchmarkCompiledPathCache_Churn(b *testing.B) {
 	}
 }
 
-// BenchmarkParallelIterator_ForEach_10k measures the dispatch cost of the
-// goroutine-per-item design with a trivial callback (pure scheduling overhead,
-// no user work): 10k items, 8 workers. SP-001 candidate: persistent worker
-// pool would amortize per-item goroutine spawn.
+// BenchmarkParallelIterator_ForEach_10k measures the dispatch cost of the goroutine-per-item
+// design with a trivial callback (pure scheduling overhead, no user work): 10k items, 8 workers.
+// SP-001 candidate: persistent worker pool would amortize per-item goroutine spawn.
 func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 	data := make([]any, 10000)
 	for i := range data {
@@ -983,9 +976,9 @@ func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 // Each benchmark guards one optimization group of this round.
 // ============================================================================
 
-// populateResultCache fills the result cache with docs×paths entries using
-// distinct small documents (genDistinctInputs keeps the validation cache from
-// absorbing the Get cost) and returns one representative document.
+// populateResultCache fills the result cache with docs×paths entries using distinct small
+// documents (genDistinctInputs keeps the validation cache from absorbing the Get cost)
+// and returns one representative document.
 func populateResultCache(b *testing.B, processor *Processor, docs, paths int) string {
 	inputs := genDistinctInputs(docs)
 	allPaths := []string{"id", "name", "active"}
@@ -1019,8 +1012,8 @@ func BenchmarkSet_PopulatedCache(b *testing.B) {
 	}
 }
 
-// BenchmarkDelete_PopulatedCache mirrors BenchmarkSet_PopulatedCache for the
-// Delete mutation path.
+// BenchmarkDelete_PopulatedCache mirrors BenchmarkSet_PopulatedCache
+// for the Delete mutation path.
 func BenchmarkDelete_PopulatedCache(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
@@ -1035,9 +1028,9 @@ func BenchmarkDelete_PopulatedCache(b *testing.B) {
 	}
 }
 
-// BenchmarkConcurrent_GetSetMixed drives the realistic read-modify-write cache
-// churn: concurrent Get repopulates what concurrent Set invalidates, so the
-// invalidation sweep runs against a non-empty cache throughout.
+// BenchmarkConcurrent_GetSetMixed drives the realistic read-modify-write cache churn: concurrent
+// Get repopulates what concurrent Set invalidates, so the invalidation sweep runs
+// against a non-empty cache throughout.
 func BenchmarkConcurrent_GetSetMixed(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
@@ -1073,8 +1066,8 @@ func BenchmarkMarshal_Large_HTMLDirty(b *testing.B) {
 	}
 }
 
-// genFlatExtractDoc builds {"orders":[{"id":i,"items":[0..9]},...]} — a
-// container array whose flat-extracted field is itself an array.
+// genFlatExtractDoc builds {"orders":[{"id":i,"items":[0..9]},...]} — a container array whose
+// flat-extracted field is itself an array.
 func genFlatExtractDoc(orders int) string {
 	var sb strings.Builder
 	sb.WriteString(`{"orders":[`)
@@ -1119,13 +1112,12 @@ func BenchmarkGet_FlatExtract_ThenSlice(b *testing.B) {
 //   BenchmarkSafeGet                     — SafeGet %T type name (Group E)
 // ============================================================================
 
-// genRealisticTriggerDoc builds a ~170KB flat object whose string values
-// contain benign English words the round-2 fragment table treats as threat
-// fragments ("description"→script, "protocol"→proto, "evaluate"→eval,
-// "functionality"→function, "documented"→document, "window"/"token" as plain
-// words, "monkey"→onkey). The size exceeds the armed window's small-document
-// early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)), forcing the
-// rolling-window path where the fragment gate lives.
+// genRealisticTriggerDoc builds a ~170KB flat object whose string values contain benign English
+// words the round-2 fragment table treats as threat fragments ("description"→script,
+// "protocol"→proto, "evaluate"→eval, "functionality"→function, "documented"→document,
+// "window"/"token" as plain words, "monkey"→onkey). The size exceeds the armed window's
+// small-document early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)), forcing
+// the rolling-window path where the fragment gate lives.
 func genRealisticTriggerDoc() string {
 	triggers := []string{
 		"a detailed description of the event flow",
@@ -1152,9 +1144,8 @@ func genRealisticTriggerDoc() string {
 	return sb.String()
 }
 
-// armedGatePattern returns a custom pattern long enough to force the D-002
-// window-growth branch (overlapSize >= securityScanWindowSize arms the
-// fragment gate on every rolling validation).
+// armedGatePattern returns a custom pattern long enough to force the D-002 window-growth branch
+// (overlapSize >= securityScanWindowSize arms the fragment gate on every rolling validation).
 func armedGatePattern() string {
 	return strings.Repeat("A", securityScanWindowSize+232) // 33000 bytes
 }
@@ -1172,11 +1163,10 @@ func newArmedGateValidator(cfg Config) *securityValidator {
 	return sv
 }
 
-// BenchmarkValidateInput_ArmedGate measures large-document validation with
-// the fragment gate armed: every rolling validation runs hasPatternFragments
-// over the full document, and with the round-2 table the benign trigger words
-// above force a second full-document pattern scan. Group A tightens the
-// fragment table so this workload stops paying the second scan.
+// BenchmarkValidateInput_ArmedGate measures large-document validation with the fragment gate
+// armed: every rolling validation runs hasPatternFragments over the full document,
+// and with the round-2 table the benign trigger words above force a second full-document pattern
+// scan. Group A tightens the fragment table so this workload stops paying the second scan.
 func BenchmarkValidateInput_ArmedGate(b *testing.B) {
 	doc := genRealisticTriggerDoc()
 	sv := newArmedGateValidator(DefaultConfig())
@@ -1195,9 +1185,9 @@ func BenchmarkValidateInput_ArmedGate(b *testing.B) {
 	}
 }
 
-// BenchmarkJSONLWriter_Write measures the per-line JSONL writer path on
-// HTML-clean values: fast-encode, optional escape probe, buffer assembly,
-// single Write. io.Discard keeps the measured work on encode/assembly.
+// BenchmarkJSONLWriter_Write measures the per-line JSONL writer path on HTML-clean values:
+// fast-encode, optional escape probe, buffer assembly, single Write. io.Discard keeps
+// the measured work on encode/assembly.
 func BenchmarkJSONLWriter_Write(b *testing.B) {
 	line := map[string]any{
 		"event":  "login",
@@ -1217,9 +1207,9 @@ func BenchmarkJSONLWriter_Write(b *testing.B) {
 	}
 }
 
-// BenchmarkJSONLWriter_Write_HTMLDirty measures the writer's HTML-escape
-// branch: values that NeedHTMLEscapeBytes forces through the escape round
-// trip (pooled escape buffer + string copy + line-buffer copy at baseline).
+// BenchmarkJSONLWriter_Write_HTMLDirty measures the writer's HTML-escape branch: values carrying
+// raw <, >, & exercise the fused in-encode HTML escaping (SP-001) — pre-fusion these forced
+// the NeedsHTMLEscapeBytes scan + HTMLEscapeBytes re-copy round trip.
 func BenchmarkJSONLWriter_Write_HTMLDirty(b *testing.B) {
 	line := make(map[string]any, 100)
 	for i := 0; i < 100; i++ {
@@ -1266,6 +1256,271 @@ func BenchmarkSafeGet(b *testing.B) {
 		res := processor.SafeGet(doc, "user.profile.email")
 		if !res.Exists {
 			b.Fatal("expected hit")
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+// JSONL STREAMING BENCHMARKS
+// The streaming-read engines (StreamJSONL family, StreamLinesInto) had no
+// benchmark coverage before JSONL-001; these anchor the F5a copy-elimination
+// and F3 parallel-decode A/B comparisons (paired alternating-binary protocol,
+// see changes.log SP-001).
+// ----------------------------------------------------------------------------
+
+// generateJSONLInput builds a deterministic JSONL document of n lines
+// (~90 bytes/line) for the streaming benchmarks.
+func generateJSONLInput(n int) string {
+	var sb strings.Builder
+	sb.Grow(n * 96)
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&sb, `{"id":%d,"name":"user-%d","tags":["a","b"],"score":12.75,"active":true}`+"\n", i, i)
+	}
+	return sb.String()
+}
+
+func BenchmarkStreamJSONL_100k(b *testing.B) {
+	input := generateJSONLInput(100000)
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := processor.StreamJSONL(strings.NewReader(input), func(_ int, _ *IterableValue) error {
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamJSONL_100k_PreserveNumbers(b *testing.B) {
+	input := generateJSONLInput(100000)
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	processor, _ := New(cfg)
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := processor.StreamJSONL(strings.NewReader(input), func(_ int, _ *IterableValue) error {
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamJSONLParallel_100k(b *testing.B) {
+	input := generateJSONLInput(100000)
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := processor.StreamJSONLParallel(strings.NewReader(input), 4, func(_ int, _ *IterableValue) error {
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamJSONLParallel_100k_PreserveNumbers(b *testing.B) {
+	input := generateJSONLInput(100000)
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	processor, _ := New(cfg)
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := processor.StreamJSONLParallel(strings.NewReader(input), 4, func(_ int, _ *IterableValue) error {
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamJSONLParallel8_100k(b *testing.B) {
+	input := generateJSONLInput(100000)
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		err := processor.StreamJSONLParallel(strings.NewReader(input), 8, func(_ int, _ *IterableValue) error {
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamLinesInto_100k_PreserveNumbers(b *testing.B) {
+	input := generateJSONLInput(100000)
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := StreamLinesInto[map[string]any](strings.NewReader(input), nil, cfg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkDecodePreservingTypedStages isolates decodePreservingTypedBytes'
+// two stages for non-*any targets: stage A = decode-to-any (Number
+// preserving), stage B = re-encode + preservingUnmarshal into the typed
+// target. The full path's cost minus stage A's cost is the double-encode
+// overhead — the JSONL-002 measurement deciding whether a single-pass typed
+// decoder is worth building.
+func BenchmarkDecodePreservingTypedStages(b *testing.B) {
+	line := []byte(`{"id":123,"name":"user-123","tags":["a","b"],"score":12.75,"active":true}`)
+	dec := newNumberPreservingDecoder(true)
+
+	b.Run("A_decodeToAny", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := dec.decodeToAnyBytes(line); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("B_full_typed_map", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var m map[string]any
+			if err := decodePreservingTypedBytes(line, &m, false); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("C_stdlib_unmarshal_map", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var m map[string]any
+			if err := json.Unmarshal(line, &m); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------- NUMBER-LITERAL
+// ENCODE BENCHMARKS The root Number (string-kind literal holder) historically detoured
+// through encodeSlow/stdlib per leaf on the fast encoder (internal cannot import the root type).
+// RootNumber vs StdNumber isolates that detour's cost — identical tree shape, only the leaf type
+// differs (SP-001 deferred item analysis).
+// ----------------------------------------------------------------------------
+
+func genNumberLeafMap[V any](n int, f func(i int) V) map[string]any {
+	m := make(map[string]any, n)
+	for i := 0; i < n; i++ {
+		m[fmt.Sprintf("k%04d", i)] = f(i)
+	}
+	return m
+}
+
+func BenchmarkNumberTree_RootNumber(b *testing.B) {
+	tree := genNumberLeafMap(1000, func(i int) Number { return Number(fmt.Sprintf("%d.5", i)) })
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e := internal.GetEncoder()
+		if err := e.EncodeValue(tree); err != nil {
+			b.Fatal(err)
+		}
+		internal.PutEncoder(e)
+	}
+}
+
+func BenchmarkNumberTree_StdNumber(b *testing.B) {
+	tree := genNumberLeafMap(1000, func(i int) json.Number { return json.Number(fmt.Sprintf("%d.5", i)) })
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e := internal.GetEncoder()
+		if err := e.EncodeValue(tree); err != nil {
+			b.Fatal(err)
+		}
+		internal.PutEncoder(e)
+	}
+}
+
+func BenchmarkNumberTree_Float64(b *testing.B) {
+	tree := genNumberLeafMap(1000, func(i int) float64 { return float64(i) + 0.5 })
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e := internal.GetEncoder()
+		if err := e.EncodeValue(tree); err != nil {
+			b.Fatal(err)
+		}
+		internal.PutEncoder(e)
+	}
+}
+
+// genNumberHeavyDoc builds {"k0000":0.5,...} — a flat, number-only document
+// for the PreserveNumbers Set end-to-end comparison (parse produces Number
+// leaves; the mutation re-encode walks every one of them).
+func genNumberHeavyDoc(n int) string {
+	doc := make([]byte, 0, n*16)
+	doc = append(doc, '{')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			doc = append(doc, ',')
+		}
+		doc = append(doc, fmt.Sprintf(`"k%04d":%d.5`, i, i)...)
+	}
+	doc = append(doc, '}')
+	return string(doc)
+}
+
+func BenchmarkSet_PreserveNumbers_NumberHeavy(b *testing.B) {
+	doc := genNumberHeavyDoc(500)
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	processor, _ := New(cfg)
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := processor.Set(doc, "k0001", 42); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSet_NoPreserve_NumberHeavy(b *testing.B) {
+	doc := genNumberHeavyDoc(500)
+	processor, _ := New()
+	defer processor.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := processor.Set(doc, "k0001", 42); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

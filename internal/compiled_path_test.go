@@ -7,10 +7,10 @@ import (
 	"testing"
 )
 
-// AD-002 P0: Release previously skipped released-marking and field clearing in
-// the large-cap (>32 segments) branch, so a contract violation after Release
-// handed back a fully populated object while the pooled branch handed back an
-// empty one. Both branches now clear symmetrically; idempotence is unchanged.
+// AD-002 P0: Release previously skipped released-marking and field clearing in the large-cap (>32
+// segments) branch, so a contract violation after Release handed back a fully populated object
+// while the pooled branch handed back an empty one. Both branches now clear symmetrically;
+// idempotence is unchanged.
 func TestCompiledPathReleaseClearsLargeSegments(t *testing.T) {
 	var b strings.Builder
 	for i := range 40 {
@@ -55,10 +55,10 @@ func TestCompiledPathReleaseClearsLargeSegments(t *testing.T) {
 	}
 }
 
-// TestSetErrorSentinels_Wiring covers the exported sentinel setter and its
-// sync.Once semantics. The root package normally calls this from init(); in
-// the internal test binary this test is the first (and only effective) call,
-// so both the assignment and nil-argument-keeps-value branches are exercised.
+// TestSetErrorSentinels_Wiring covers the exported sentinel setter and its sync.Once semantics.
+// The root package normally calls this from init(); in the internal test binary this test
+// is the first (and only effective) call, so both the assignment and nil-argument-keeps-value
+// branches are exercised.
 func TestSetErrorSentinels_Wiring(t *testing.T) {
 	if ErrPathNotFound.Error() != "path not found" {
 		t.Fatalf("precondition: default ErrPathNotFound = %q", ErrPathNotFound.Error())

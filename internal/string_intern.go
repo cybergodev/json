@@ -11,16 +11,15 @@ import (
 // PERFORMANCE: Significant memory reduction for JSON with repeated keys
 // SECURITY: proactive eviction bounds memory.
 //
-// STATUS: this module is currently NOT wired into any production path — no
-// parser or encoder calls Intern/InternBytes (iterator.go deliberately skips
-// interning for its transient keys, see initKeysOnce). Treat it as
-// test-covered but dormant until a caller is added.
+// STATUS: this module is currently NOT wired into any production path — no parser or encoder
+// calls Intern/InternBytes (iterator.go deliberately skips interning for its transient keys, see
+// initKeysOnce). Treat it as test-covered but dormant until a caller is added.
 // ============================================================================
 
-// maxStringCopyThreshold is the threshold below which string copies are avoided.
-// Strings shorter than this threshold are returned directly (Go strings are immutable).
-// Longer strings are force-copied via []byte to guarantee independence from any
-// underlying buffer the original string may reference (e.g., from pooled buffers).
+// maxStringCopyThreshold is the threshold below which string copies are avoided. Strings shorter
+// than this threshold are returned directly (Go strings are immutable). Longer strings
+// are force-copied via []byte to guarantee independence from any underlying buffer the original
+// string may reference (e.g., from pooled buffers).
 const maxStringCopyThreshold = 8192
 
 // copyString creates an independent copy of a string.
@@ -120,14 +119,13 @@ func (si *StringIntern) Intern(s string) string {
 
 // InternBytes returns an interned string from a byte slice.
 //
-// SECURITY: The returned string never aliases the caller's byte buffer — on a
-// hit we return the canonical interned copy, on a miss we convert once to an
-// owned string and intern that.
+// SECURITY: The returned string never aliases the caller's byte buffer — on a hit we return
+// the canonical interned copy, on a miss we convert once to an owned string and intern that.
 //
-// PERFORMANCE: The cache-hit path is allocation-free: si.strings[string(b)] is
-// a map index over a byte-slice-to-string conversion, which the Go compiler
-// optimizes to not materialize the temporary string. Only a genuine miss pays
-// the single string(b) conversion that Intern needs for storage.
+// PERFORMANCE: The cache-hit path is allocation-free: si.strings[string(b)] is a map index over
+// a byte-slice-to-string conversion, which the Go compiler optimizes to not materialize
+// the temporary string. Only a genuine miss pays the single string(b) conversion that Intern
+// needs for storage.
 func (si *StringIntern) InternBytes(b []byte) string {
 	if len(b) == 0 {
 		return ""
@@ -282,7 +280,7 @@ func (ki *KeyIntern) Intern(key string) string {
 	if interned, ok := shard.strings[key]; ok {
 		shard.mu.RUnlock()
 		// Promote to hot key cache with size limit
-		ki.promoteToHotCache(key, interned)
+		ki.promoteToHotCache(interned, interned) // owned copy as the map key — never the caller's buffer
 		return interned
 	}
 	shard.mu.RUnlock()
@@ -294,7 +292,7 @@ func (ki *KeyIntern) Intern(key string) string {
 	// Double-check
 	if interned, ok := shard.strings[key]; ok {
 		// Promote to hot key cache with size limit
-		ki.promoteToHotCache(key, interned)
+		ki.promoteToHotCache(interned, interned) // owned copy as the map key — never the caller's buffer
 		return interned
 	}
 
@@ -310,23 +308,24 @@ func (ki *KeyIntern) Intern(key string) string {
 	shard.strings[copied] = copied
 	shard.size += int64(len(copied))
 
-	// Promote to hot key cache with size limit
-	ki.promoteToHotCache(key, copied)
+	// Promote the OWNED copy to the hot cache — never the caller's key. The hot cache
+	// is a cross-shard sync.Map with a longer lifetime; keying it on the caller's string would
+	// pin a potentially huge backing buffer (e.g. a subslice of a stream buffer)
+	// for the process lifetime.
+	ki.promoteToHotCache(copied, copied)
 	return copied
 }
 
 // promoteToHotCache adds a key to the hot cache with size limiting
 // SECURITY: Prevents unbounded growth of the hot key cache
 //
-// ORDERING NOTE: called from Intern's shard-write critical section, so a
-// triggered trimHotCache sweep (~maxHotKeys/4 sync.Map ops) runs under
-// shard.mu and briefly stalls concurrent Interns on that shard. Moving the
-// promotion outside the lock is NOT free: a delayed promotion re-adding a
-// key that evictShardLocked already cleared (hot-first-then-shard order)
-// would reintroduce exactly the hot-serves-evicted window that eviction
-// order exists to prevent. If this module is ever wired into a production
-// path, split promotion into the lock-free LoadOrStore (safe under the
-// lock) and a post-unlock trim.
+// ORDERING NOTE: called from Intern's shard-write critical section, so a triggered trimHotCache
+// sweep (~maxHotKeys/4 sync.Map ops) runs under shard.mu and briefly stalls concurrent Interns
+// on that shard. Moving the promotion outside the lock is NOT free: a delayed promotion re-adding
+// a key that evictShardLocked already cleared (hot-first-then-shard order) would reintroduce
+// exactly the hot-serves-evicted window that eviction order exists to prevent. If this module
+// is ever wired into a production path, split promotion into the lock-free LoadOrStore (safe
+// under the lock) and a post-unlock trim.
 func (ki *KeyIntern) promoteToHotCache(key, interned string) {
 	// Use LoadOrStore for atomic check-and-set to prevent counter overcounting
 	if _, loaded := ki.hotKeys.LoadOrStore(key, interned); loaded {
@@ -358,11 +357,10 @@ func (ki *KeyIntern) trimHotCache() {
 		if deleted >= int64(toDelete) {
 			return false
 		}
-		// Count only keys this sweep actually removed. A plain Delete is a
-		// no-op when evictShardLocked's LoadAndDelete won the same key
-		// concurrently (and already decremented for it); counting it anyway
-		// would double-decrement hotKeyCount and permanently shrink the
-		// maxHotKeys bound.
+		// Count only keys this sweep actually removed. A plain Delete is a no-op
+		// when evictShardLocked's LoadAndDelete won the same key concurrently (and already
+		// decremented for it); counting it anyway would double-decrement hotKeyCount
+		// and permanently shrink the maxHotKeys bound.
 		if _, existed := ki.hotKeys.LoadAndDelete(key); existed {
 			deleted++
 		}
@@ -399,17 +397,14 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 		count++
 	}
 
-	// SECURITY: delete from the hot key cache FIRST, then from the shard —
-	// deleting in the other order lets a lookup find the key in hot cache
-	// after the shard already dropped it, causing inconsistent behavior.
-	// The correct order is:
-	// 1. Remove from hot cache (fast path lookup will fail)
-	// 2. Remove from shard (slow path lookup will also fail)
-	// sync.Map.Delete is safe for concurrent use.
-	// Also decrement hotKeyCount for entries that WERE hot; otherwise the
-	// counter drifts monotonically upward on every shard eviction,
-	// permanently shrinking the maxHotKeys bound until every promotion runs a
-	// full trimHotCache sweep that deletes almost nothing.
+	// SECURITY: delete from the hot key cache FIRST, then from the shard — deleting in the other
+	// order lets a lookup find the key in hot cache after the shard already dropped it, causing
+	// inconsistent behavior. The correct order is: 1. Remove from hot cache (fast path lookup
+	// will fail) 2. Remove from shard (slow path lookup will also fail) sync.Map.Delete is safe
+	// for concurrent use. Also decrement hotKeyCount for entries that WERE hot; otherwise
+	// the counter drifts monotonically upward on every shard eviction, permanently shrinking
+	// the maxHotKeys bound until every promotion runs a full trimHotCache sweep
+	// that deletes almost nothing.
 	hotDeleted := int64(0)
 	for _, k := range keysToDelete {
 		if _, wasHot := ki.hotKeys.LoadAndDelete(k); wasHot {
@@ -434,18 +429,16 @@ func (ki *KeyIntern) evictShardLocked(shard *keyInternShard) bool {
 
 // InternBytes returns an interned string from a byte slice.
 //
-// SECURITY: The returned string NEVER references the caller's byte buffer.
-// On a cache hit we return the canonical interned copy; on a miss we convert
-// the bytes to an owned string once and intern that copy. This keeps the
-// safe-conversion guarantee (no aliasing of pooled buffers) and avoids a
-// per-call string(b) allocation on the hot cache-hit path.
+// SECURITY: The returned string NEVER references the caller's byte buffer. On a cache hit we
+// return the canonical interned copy; on a miss we convert the bytes to an owned string once
+// and intern that copy. This keeps the safe-conversion guarantee (no aliasing of pooled buffers)
+// and avoids a per-call string(b) allocation on the hot cache-hit path.
 //
-// PERFORMANCE: The cache-hit path is allocation-free. Go's compiler treats a
-// map index of the form m[string(byteSlice)] specially and avoids materializing
-// the temporary string, so shard.strings[string(b)] costs zero allocations. The
-// shard is selected by hashing the bytes directly (HashBytesFNV1a), again with
-// no conversion. Only a genuine cache miss pays the single string(b) conversion
-// that Intern requires for storage.
+// PERFORMANCE: The cache-hit path is allocation-free. Go's compiler treats a map index
+// of the form m[string(byteSlice)] specially and avoids materializing the temporary string,
+// so shard.strings[string(b)] costs zero allocations. The shard is selected by hashing the bytes
+// directly (HashBytesFNV1a), again with no conversion. Only a genuine cache miss pays the single
+// string(b) conversion that Intern requires for storage.
 func (ki *KeyIntern) InternBytes(b []byte) string {
 	if len(b) == 0 {
 		return ""
@@ -465,12 +458,11 @@ func (ki *KeyIntern) InternBytes(b []byte) string {
 	}
 	shard.mu.RUnlock()
 
-	// Cache miss: convert to an owned string once and run the full Intern path
-	// (hot-cache + shard double-check, copy, store, promote). Promotion to the
-	// hot cache happens here, not on hits — calling promoteToHotCache on every
-	// byte-path hit would box two strings into sync.Map.LoadOrStore's interface
-	// args and allocate, defeating the zero-alloc goal. The shard is the source
-	// of truth, so returning without promotion is correct.
+	// Cache miss: convert to an owned string once and run the full Intern path (hot-cache + shard
+	// double-check, copy, store, promote). Promotion to the hot cache happens here, not on hits —
+	// calling promoteToHotCache on every byte-path hit would box two strings
+	// into sync.Map.LoadOrStore's interface args and allocate, defeating the zero-alloc goal.
+	// The shard is the source of truth, so returning without promotion is correct.
 	return ki.Intern(string(b))
 }
 
@@ -480,10 +472,9 @@ func (ki *KeyIntern) getShard(key string) *keyInternShard {
 	return ki.shards[h&ki.shardMask]
 }
 
-// getShardFromBytes returns the shard for a byte slice using FNV-1a hash.
-// PERFORMANCE: Hashes the bytes directly to avoid a string(b) allocation, so
-// InternBytes can locate the shard on the cache-hit path without allocating.
-// The result is identical to getShard(string(b)).
+// getShardFromBytes returns the shard for a byte slice using FNV-1a hash. PERFORMANCE: Hashes
+// the bytes directly to avoid a string(b) allocation, so InternBytes can locate the shard
+// on the cache-hit path without allocating. The result is identical to getShard(string(b)).
 func (ki *KeyIntern) getShardFromBytes(b []byte) *keyInternShard {
 	h := HashBytesFNV1a(b)
 	return ki.shards[h&ki.shardMask]
@@ -497,14 +488,13 @@ func (ki *KeyIntern) Clear() {
 		shard.size = 0
 		shard.mu.Unlock()
 	}
-	// Clear hot key cache in place. Reassigning the sync.Map field
-	// (ki.hotKeys = sync.Map{}) is a DATA RACE: Intern() reads ki.hotKeys
-	// (Load/LoadOrStore/Delete/Range) with no field-level lock, and a struct
-	// assignment is a non-atomic multi-word copy that a concurrent reader could
-	// observe torn. sync.Map is safe for concurrent Range+Delete, so removing
-	// entries in place keeps the field identity stable and is race-free. A key
-	// added by a concurrent Intern() during the Range may survive; that is the
-	// standard best-effort semantics of clearing a concurrent structure.
+	// Clear hot key cache in place. Reassigning the sync.Map field (ki.hotKeys = sync.Map{})
+	// is a DATA RACE: Intern() reads ki.hotKeys (Load/LoadOrStore/Delete/Range) with no
+	// field-level lock, and a struct assignment is a non-atomic multi-word copy that a concurrent
+	// reader could observe torn. sync.Map is safe for concurrent Range+Delete, so removing
+	// entries in place keeps the field identity stable and is race-free. A key added
+	// by a concurrent Intern() during the Range may survive; that is the standard best-effort
+	// semantics of clearing a concurrent structure.
 	ki.hotKeys.Range(func(k, _ any) bool {
 		ki.hotKeys.Delete(k)
 		return true

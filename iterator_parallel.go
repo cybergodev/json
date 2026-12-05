@@ -23,11 +23,10 @@ type ParallelIterator struct {
 	closed atomic.Bool
 }
 
-// NewParallelIterator creates a new parallel iterator.
-// The optional cfg parameter allows customization using the unified Config pattern.
-// The worker count is cfg.MaxConcurrency; a non-positive value resolves to
-// DefaultMaxConcurrency, matching Config.Validate's library-wide rule for
-// MaxConcurrency.
+// NewParallelIterator creates a new parallel iterator. The optional cfg parameter allows
+// customization using the unified Config pattern. The worker count is cfg.MaxConcurrency;
+// a non-positive value resolves to DefaultMaxConcurrency, matching Config.Validate's library-wide
+// rule for MaxConcurrency.
 //
 // Example:
 //
@@ -72,25 +71,23 @@ func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 	return it.ForEachWithContext(context.Background(), fn)
 }
 
-// forEachParallel is the shared dispatch/worker skeleton behind
-// ForEachWithContext (items = it.data, T = any) and ForEachBatchWithContext
-// (items = batches, T = []any). panicLabel keeps each caller's panic
-// message unchanged.
+// forEachParallel is the shared dispatch/worker skeleton behind ForEachWithContext (items =
+// it.data, T = any) and ForEachBatchWithContext (items = batches, T = []any). panicLabel keeps
+// each caller's panic message unchanged.
 //
 // Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
 //   - ctx cancellation returns ctx.Err(); iterator Close returns nil
 //   - a callback panic is converted to an error instead of crashing
 //
-// DISPATCH: workers drain an index channel from a fixed worker pool, so
-// throughput is bounded by callback cost, not dispatch latency. Worker count
-// stays exactly the configured maximum (the semaphore's capacity), and every
-// semantic above is preserved item-for-item.
+// DISPATCH: workers drain an index channel from a fixed worker pool, so throughput is bounded
+// by callback cost, not dispatch latency. Worker count stays exactly the configured maximum (the
+// semaphore's capacity), and every semantic above is preserved item-for-item.
 func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) (retErr error) {
-	// A nil ctx panics at every ctx.Done() evaluation below (worker
-	// select, feed select, post-join selection). Normalize once at entry so a
-	// public ForEachWithContext(nil, …) call degrades to untracked ForEach
-	// behavior instead of crashing the caller and stranding the worker pool.
+	// A nil ctx panics at every ctx.Done() evaluation below (worker select, feed select,
+	// post-join selection). Normalize once at entry so a public ForEachWithContext(nil, …) call
+	// degrades to untracked ForEach behavior instead of crashing the caller and stranding
+	// the worker pool.
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -107,10 +104,9 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	}
 
 	var wg sync.WaitGroup
-	// Buffer the full item count (8B/index): one transient allocation removes
-	// feeder backpressure stalls — measured no-op dispatch over 10k items fell
-	// from ~790ns/item (goroutine-per-item) to ~230ns/item with this pool
-	// (BenchmarkParallelIterator_ForEach_10k).
+	// Buffer the full item count (8B/index): one transient allocation removes feeder backpressure
+	// stalls — measured no-op dispatch over 10k items fell from ~790ns/item (goroutine-per-item)
+	// to ~230ns/item with this pool (BenchmarkParallelIterator_ForEach_10k).
 	jobs := make(chan int, len(items))
 
 	for range workers {
@@ -118,8 +114,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				// Per-item checks: the ctx/Close select plus the
-				// hasError gate.
+				// Per-item checks: the ctx/Close select plus the hasError gate.
 				select {
 				case <-ctx.Done():
 					continue
@@ -160,23 +155,21 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}()
 	}
 
-	// Parity with StreamJSONLParallelWithContext (processor_streamjsonl.go):
-	// close(jobs) and wg.Wait() run on EVERY exit path — including a panic in
-	// the feed loop below. The
-	// join must also precede the error selection (workers publish errCh
-	// entries before wg.Done), so that selection lives in this defer.
+	// Parity with StreamJSONLParallelWithContext (processor_streamjsonl.go): close(jobs)
+	// and wg.Wait() run on EVERY exit path — including a panic in the feed loop below. The join
+	// must also precede the error selection (workers publish errCh entries before wg.Done),
+	// so that selection lives in this defer.
 	defer func() {
 		close(jobs)
 		wg.Wait()
 		if retErr != nil {
 			return
 		}
-		// Post-join error selection, applied in priority order after the join
-		// (a fully-buffered feed completes before the join, so mid-run
-		// cancellation can only be observed here): ctx cancellation > Close >
-		// recorded error. This preserves the documented contracts (ctx.Err()
-		// when cancelled before completion; the first fn error otherwise) and
-		// the TestParallelIteratorContextContract table.
+		// Post-join error selection, applied in priority order after the join (a fully-buffered
+		// feed completes before the join, so mid-run cancellation can only be observed here): ctx
+		// cancellation > Close > recorded error. This preserves the documented contracts
+		// (ctx.Err() when cancelled before completion; the first fn error otherwise)
+		// and the TestParallelIteratorContextContract table.
 		select {
 		case <-ctx.Done():
 			retErr = ctx.Err()
@@ -195,11 +188,10 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}
 	}()
 
-	// Parity with the JSONL engines: the feed loop runs on this
-	// goroutine and an unexpected panic must not crash the caller — nor leak
-	// the workers (the join defer above still runs during unwind). Registered
-	// AFTER the join defer, so on unwind this recover runs FIRST and sets
-	// retErr; the join defer then skips its own selection.
+	// Parity with the JSONL engines: the feed loop runs on this goroutine and an unexpected panic
+	// must not crash the caller — nor leak the workers (the join defer above still runs
+	// during unwind). Registered AFTER the join defer, so on unwind this recover runs FIRST
+	// and sets retErr; the join defer then skips its own selection.
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("%s feed panicked: %v", panicLabel, r)
@@ -253,6 +245,11 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 // ForEachBatchWithContext processes elements in batches with context support for cancellation
 // Each batch is processed by a single goroutine
 //
+// MEMORY: batch headers are materialized up front (one slice header per batch) and the job
+// channel is sized to the element count — together about 72 bytes of transient allocation
+// per element at batchSize=1. Prefer a realistic batchSize (or the lazy serial BatchIterator)
+// for very large arrays.
+//
 // Errors:
 //   - the first error returned by fn across all batches
 //   - ctx.Err() if the context is cancelled before completion
@@ -280,10 +277,9 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 //
 // Errors:
 //   - the first error returned by transform (returned with a nil slice)
-//   - an error when the iterator is closed before every element is
-//     transformed: ForEach reports Close as success (Close wins over
-//     recorded errors), so Map counts completed transformations itself and
-//     refuses to return a partially-filled slice as success
+//   - an error when the iterator is closed before every element is transformed: ForEach reports
+//     Close as success (Close wins over recorded errors), so Map counts completed transformations
+//     itself and refuses to return a partially-filled slice as success
 //   - nil if all elements transform successfully
 func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, error) {
 	result := make([]any, len(it.data))
@@ -295,10 +291,9 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 			return err
 		}
 
-		// Each worker writes a distinct index; concurrent writes to distinct
-		// slice elements do not race (separate memory locations). ForEach
-		// joins all workers via wg.Wait before returning, so every write is
-		// visible to the caller — no mutex required.
+		// Each worker writes a distinct index; concurrent writes to distinct slice elements do
+		// not race (separate memory locations). ForEach joins all workers via wg.Wait
+		// before returning, so every write is visible to the caller — no mutex required.
 		result[idx] = v
 		transformed.Add(1)
 
@@ -317,15 +312,14 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 	return result, nil
 }
 
-// Filter filters elements in parallel using a predicate function.
-// Returns a new slice with elements that pass the predicate, preserving the
-// input order (results land in preallocated slots keyed by index, like Map —
-// appending under a mutex would return completion order instead).
+// Filter filters elements in parallel using a predicate function. Returns a new slice
+// with elements that pass the predicate, preserving the input order (results land in preallocated
+// slots keyed by index, like Map — appending under a mutex would return
+// completion order instead).
 //
-// Filter has no error return: if the iterator is closed concurrently, the
-// result covers only the elements evaluated before the close and a warning
-// is logged (use ForEachWithContext when completeness must be observable as
-// an error).
+// Filter has no error return: if the iterator is closed concurrently, the result covers only
+// the elements evaluated before the close and a warning is logged (use ForEachWithContext
+// when completeness must be observable as an error).
 func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	slots := make([]any, len(it.data))
 	kept := make([]bool, len(it.data))
@@ -339,10 +333,9 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 		evaluated.Add(1)
 		return nil
 	}); err != nil {
-		// ForEach returns a non-nil error only when a worker recovered a
-		// panic (see the recover in ForEachWithContext). Filter has no error return,
-		// so log rather than silently swallow — keeps the panic visible without
-		// crashing the program.
+		// ForEach returns a non-nil error only when a worker recovered a panic (see the recover
+		// in ForEachWithContext). Filter has no error return, so log rather than silently swallow
+		// — keeps the panic visible without crashing the program.
 		slog.Error("parallel filter recovered a panic", slog.Any("error", err))
 	} else if n := evaluated.Load(); n != int64(len(it.data)) {
 		// ForEach reports Close as success (Close wins over recorded
@@ -360,10 +353,9 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	return result
 }
 
-// Close releases resources associated with the ParallelIterator.
-// Signals any running goroutines to stop; it does NOT join them — an
-// in-flight ForEach call joins its own workers via wg.Wait before returning,
-// and a callback already running simply finishes. Safe to call from multiple
+// Close releases resources associated with the ParallelIterator. Signals any running goroutines
+// to stop; it does NOT join them — an in-flight ForEach call joins its own workers via wg.Wait
+// before returning, and a callback already running simply finishes. Safe to call from multiple
 // goroutines — uses CAS to prevent double-close panic.
 func (it *ParallelIterator) Close() {
 	if it.closed.CompareAndSwap(false, true) {

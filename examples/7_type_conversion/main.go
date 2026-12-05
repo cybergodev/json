@@ -262,10 +262,10 @@ func demonstrateResultType() {
 
 	data := `{"user":{"name":"Alice","age":30}}`
 
-	// Result[T] is a general-purpose wrapper a caller constructs from any
-	// operation to get Ok / Unwrap / UnwrapOr ergonomics. Unlike GetTyped
-	// (which returns T directly and folds errors into the default), Result[T]
-	// carries the error explicitly so you can inspect why a read failed.
+	// Result[T] is a general-purpose wrapper a caller constructs from any operation to get Ok /
+	// Unwrap / UnwrapOr ergonomics. Unlike GetTyped (which returns T directly and folds errors
+	// into the default), Result[T] carries the error explicitly so you can inspect why
+	// a read failed.
 	val, err := json.Get(data, "user.name")
 	if err != nil {
 		fmt.Printf("   Get error: %v\n", err)

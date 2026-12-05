@@ -10,12 +10,11 @@ import (
 // This method is idempotent and thread-safe.
 // After Close is called, all operations on the processor will return ErrProcessorClosed.
 //
-// RETURN VALUE: Close returns nil both on a fully
-// reclaimed shutdown and on the closeOperationTimeout path — when in-flight
-// operations exceed the timeout the processor enters CloseTimedOut and the
-// last draining operation finishes the deferred teardown, but the caller
-// cannot distinguish the two by the return value alone (IsClosed() is true
-// either way).
+// RETURN VALUE: Close returns nil both on a fully reclaimed shutdown
+// and on the closeOperationTimeout path — when in-flight operations exceed the timeout
+// the processor enters CloseTimedOut and the last draining operation finishes the deferred
+// teardown, but the caller cannot distinguish the two by the return value alone (IsClosed()
+// is true either way).
 //
 // IMPORTANT: Always call Close() to release resources:
 //
@@ -28,9 +27,8 @@ func (p *Processor) Close() (err error) {
 	if p == nil {
 		return nil
 	}
-	// SAFETY: callers commonly `defer processor.Close()`; a panic inside
-	// cleanup must not crash the caller's process. Mirror the shutdown-sweep
-	// and asyncCloseProcessor guards.
+	// SAFETY: callers commonly `defer processor.Close()` ; a panic inside cleanup must not crash
+	// the caller's process. Mirror the shutdown-sweep and asyncCloseProcessor guards.
 	defer func() {
 		if r := recover(); r != nil {
 			err = recoverInternalPanic("Close", r)
@@ -40,15 +38,13 @@ func (p *Processor) Close() (err error) {
 		// Mark as closing so new operations fail fast via checkClosed().
 		atomic.StoreInt32(&p.state, processorStateClosing)
 
-		// Wait for in-flight operations to finish (bounded by closeOperationTimeout).
-		// The drain polls the atomic activeOps counter (incremented by
-		// beginGovernedOp), not the concurrency semaphore.
-		// If the drain timed out, in-flight operations are STILL running. Do NOT
-		// tear down the cache or security validator: those ops may concurrently
-		// read/write them (getCachedResult/setCachedResult), and tearing them down
-		// mid-flight races. Leave resources intact and mark CloseTimedOut so new
-		// ops are rejected (IsClosed() returns true) while the in-flight ones
-		// finish against undisturbed state.
+		// Wait for in-flight operations to finish (bounded by closeOperationTimeout). The drain
+		// polls the atomic activeOps counter (incremented by beginGovernedOp), not
+		// the concurrency semaphore. If the drain timed out, in-flight operations are STILL
+		// running. Do NOT tear down the cache or security validator: those ops may concurrently
+		// read/write them (getCachedResult/setCachedResult), and tearing them down mid-flight
+		// races. Leave resources intact and mark CloseTimedOut so new ops are rejected
+		// (IsClosed() returns true) while the in-flight ones finish against undisturbed state.
 		if !p.waitForActiveOps(closeOperationTimeout) {
 			atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
 			// If the last in-flight op raced this store and finished
@@ -68,9 +64,9 @@ func (p *Processor) Close() (err error) {
 	return nil
 }
 
-// finishDeferredTeardown runs the resource release exactly once after a
-// CloseTimedOut drain, from whichever side observes idle first: the last
-// in-flight operation's endGovernedOp, or Close's post-timeout recheck.
+// finishDeferredTeardown runs the resource release exactly once after a CloseTimedOut drain,
+// from whichever side observes idle first: the last in-flight operation's endGovernedOp,
+// or Close's post-timeout recheck.
 func (p *Processor) finishDeferredTeardown() {
 	p.deferredTeardownOnce.Do(func() {
 		p.releaseProcessorResources()
@@ -80,10 +76,9 @@ func (p *Processor) finishDeferredTeardown() {
 // releaseProcessorResources tears down the processor's own resources. It may
 // only run once every in-flight operation has completed (see Close).
 func (p *Processor) releaseProcessorResources() {
-	// Safely close cache: cancels cleanup goroutines. Close does NOT eagerly
-	// clear entries — cached data is released with the processor object
-	// itself, and the CloseTimedOut path must stay able to read a cache that
-	// in-flight ops may still touch.
+	// Safely close cache: cancels cleanup goroutines. Close does NOT eagerly clear entries —
+	// cached data is released with the processor object itself, and the CloseTimedOut path must
+	// stay able to read a cache that in-flight ops may still touch.
 	if p.cache != nil {
 		p.cache.Close()
 	}
@@ -108,10 +103,9 @@ func (p *Processor) releaseProcessorResources() {
 	atomic.StoreInt32(&p.state, processorStateClosed)
 }
 
-// waitForActiveOps blocks until all in-flight operations (registered via
-// beginGovernedOp) have completed, or the timeout elapses. Returns true if all
-// operations finished before the deadline. Close() uses this to drain work
-// without contending with the concurrency semaphore.
+// waitForActiveOps blocks until all in-flight operations (registered via beginGovernedOp) have
+// completed, or the timeout elapses. Returns true if all operations finished before the deadline.
+// Close() uses this to drain work without contending with the concurrency semaphore.
 func (p *Processor) waitForActiveOps(timeout time.Duration) bool {
 	if atomic.LoadInt64(&p.activeOps) <= 0 {
 		return true
@@ -135,9 +129,9 @@ func (p *Processor) waitForActiveOps(timeout time.Duration) bool {
 // IsClosed returns true if the processor has been closed or close timed out.
 // In both states the processor should not accept new operations.
 //
-// The closing (drain) state also reports true: checkClosed rejects new
-// operations during that window, so reporting false here would let the
-// config-processor registry hand out a processor whose every call fails.
+// The closing (drain) state also reports true: checkClosed rejects new operations
+// during that window, so reporting false here would let the config-processor registry hand out
+// a processor whose every call fails.
 func (p *Processor) IsClosed() bool {
 	if p == nil {
 		return true
@@ -145,9 +139,8 @@ func (p *Processor) IsClosed() bool {
 	return atomic.LoadInt32(&p.state) != processorStateActive
 }
 
-// AddHook adds an operation hook to the processor.
-// Hooks are called before and after each operation.
-// Multiple hooks can be added and are executed in order (Before) and reverse order (After).
+// AddHook adds an operation hook to the processor; hooks run before and after each operation,
+// and multiple hooks execute in order (Before) and reverse order (After).
 //
 // Example:
 //
@@ -182,20 +175,19 @@ func (p *Processor) AddHook(hook Hook) {
 	p.hooksMu.Unlock()
 }
 
-// snapshotHooks returns the processor's current hooks as a hookChain that is
-// safe to iterate after the lock is released. AddHook and Close both replace
-// p.hooks with a freshly allocated slice (never appending into the existing
-// backing array), so the slice header captured here keeps pointing at an array
-// that will never be mutated for the rest of the operation's lifetime.
+// snapshotHooks returns the processor's current hooks as a hookChain that is safe to iterate
+// after the lock is released. AddHook and Close both replace p.hooks with a freshly allocated
+// slice (never appending into the existing backing array), so the slice header captured here
+// keeps pointing at an array that will never be mutated for the rest of the operation's lifetime.
 //
 // This is the read-side counterpart to AddHook: operations call it once near
 // their entry to decide whether hooks are present, then run executeBefore /
 // executeAfter against the stable snapshot.
 //
-// PERFORMANCE: The common case is a processor with no hooks registered. The
-// hasHooks atomic gate lets that case return nil with a single atomic load —
-// no mutex — so concurrent operations never contend on hooksMu. The lock is
-// only taken when hooks are actually present. See hasHooks field comment.
+// PERFORMANCE: The common case is a processor with no hooks registered. The hasHooks atomic gate
+// lets that case return nil with a single atomic load — no mutex — so concurrent operations never
+// contend on hooksMu. The lock is only taken when hooks are actually present. See
+// hasHooks field comment.
 func (p *Processor) snapshotHooks() hookChain {
 	if p == nil || !p.hasHooks.Load() {
 		return nil
@@ -206,14 +198,12 @@ func (p *Processor) snapshotHooks() hookChain {
 	return hc
 }
 
-// delegateForPerCallParser builds a one-shot processor for a per-call
-// Config.CustomPathParser. The path-parsing funnels read the
-// PROCESSOR-level parser only, so a parser arriving solely through a call's
-// cfg would be ignored; delegating the whole operation to a processor built
-// from that cfg honors it with the same semantics the package-level API
-// already guarantees via its cache bypass. Returns (nil, nil) when no
-// delegation is needed. Callers own the returned processor's Close (safe and
-// immediate: it never has in-flight ops of its own).
+// delegateForPerCallParser builds a one-shot processor for a per-call Config.CustomPathParser.
+// The path-parsing funnels read the PROCESSOR-level parser only, so a parser arriving solely
+// through a call's cfg would be ignored; delegating the whole operation to a processor built
+// from that cfg honors it with the same semantics the package-level API already guarantees
+// via its cache bypass. Returns (nil, nil) when no delegation is needed. Callers own the returned
+// processor's Close (safe and immediate: it never has in-flight ops of its own).
 func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error) {
 	if options == nil || options.CustomPathParser == nil || p.config.CustomPathParser != nil {
 		return nil, nil
@@ -241,9 +231,9 @@ func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error
 // hooksForOptions returns the hook chain for an operation: the processor's
 // installed hooks plus any hooks supplied through the per-call Config.
 //
-// cfg.Hooks always take effect via New (they are installed as
-// processor hooks), so package-level calls built from cfg run them. Honoring
-// per-call hooks here makes both layers behave identically.
+// cfg.Hooks always take effect via New (they are installed as processor hooks), so package-level
+// calls built from cfg run them. Honoring per-call hooks here makes
+// both layers behave identically.
 func (p *Processor) hooksForOptions(options *Config) hookChain {
 	hc := p.snapshotHooks()
 	if options == nil || len(options.Hooks) == 0 {

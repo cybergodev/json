@@ -3,7 +3,6 @@ package json
 import (
 	"fmt"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
@@ -21,12 +20,10 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 	return index, nil
 }
 
-// resolveParentArrayIndex normalizes a segment's raw index against the parent
-// array it will be written back into. The three container
-// write-back sites in operation_set.go (append / extend-index / extend-slice)
-// all funnel through this single helper, which also carries the
-// RAW index in the error (reporting only the normalized value would read as
-// "pass -5, got -2").
+// resolveParentArrayIndex normalizes a segment's raw index against the parent array it will
+// be written back into. The three container write-back sites in operation_set.go (append /
+// extend-index / extend-slice) all funnel through this single helper, which also carries the RAW
+// index in the error (reporting only the normalized value would read as "pass -5, got -2").
 func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	idx, err := normalizeNegativeIndex(raw, parentLen)
 	if err != nil {
@@ -112,14 +109,17 @@ func (p *Processor) isArrayIndex(segment string) bool {
 		segment = segment[1 : len(segment)-1]
 	}
 
-	// Check if it's a valid integer
-	_, err := strconv.Atoi(segment)
-	return err == nil
+	// Parse via ParseArrayIndex, not strconv.Atoi — Atoi accepts "+5", but a "+N" segment
+	// is a property key everywhere (RFC 6901 indices are digits without sign), so treating it
+	// as an index here would build an array container that the following navigation
+	// step then rejects.
+	_, ok := internal.ParseArrayIndex(segment)
+	return ok
 }
 
-// navigateToArrayIndexWithNegative resolves one array-index segment during
-// path traversal. It rejects mid-path extension
-// unconditionally (no parent write-back exists in a navigation helper).
+// navigateToArrayIndexWithNegative resolves one array-index segment during path traversal. It
+// rejects mid-path extension unconditionally (no parent write-back exists
+// in a navigation helper).
 func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (any, error) {
 	switch v := current.(type) {
 	case []any:
@@ -149,10 +149,9 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 		return fmt.Errorf("step must be positive: %d", step)
 	}
 
-	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past
-	// MinInt and indexes the array out of range. A step >= the
-	// range width writes only position start, so the clamp is semantically
-	// identical.
+	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past MinInt and indexes
+	// the array out of range. A step >= the range width writes only position start, so the clamp
+	// is semantically identical.
 	if step > end-start {
 		step = end - start
 	}

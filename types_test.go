@@ -847,10 +847,9 @@ func TestErrorMessages(t *testing.T) {
 	})
 }
 
-// The former TestErrorRecovery was removed in the FIX-001 consolidation: it
-// asserted an always-true property (sequential independent GetString calls);
-// the default-on-missing contract it relied on is pinned by
-// TestTypedGetters_DefaultContract (coverage_test.go).
+// The former TestErrorRecovery was removed in the FIX-001 consolidation: it asserted
+// an always-true property (sequential independent GetString calls); the default-on-missing
+// contract it relied on is pinned by TestTypedGetters_DefaultContract (coverage_test.go).
 
 // TestErrorScenarios tests various error scenarios
 func TestErrorScenarios(t *testing.T) {
@@ -1012,8 +1011,8 @@ func TestErrorScenarios(t *testing.T) {
 
 		for i := 0; i < 5; i++ {
 			err := <-done
-			// May succeed if it completed before close; if it errors, the
-			// only legitimate reason is the processor being closed.
+			// May succeed if it completed before close; if it errors, the only legitimate reason
+			// is the processor being closed.
 			if err != nil && !strings.Contains(err.Error(), "closed") {
 				t.Errorf("in-flight Get after close: unexpected error %v", err)
 			}
@@ -1021,10 +1020,9 @@ func TestErrorScenarios(t *testing.T) {
 	})
 }
 
-// TestGetStatsWithResourceManager and TestHealthCheckSystem were folded into
-// TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in
-// the FIX-001 consolidation; the cannot-fail HealthCheckWithLoad subtest was
-// dropped.
+// TestGetStatsWithResourceManager and TestHealthCheckSystem were folded
+// into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the FIX-001
+// consolidation; the cannot-fail HealthCheckWithLoad subtest was dropped.
 
 // TestInvalidUnmarshalError tests the InvalidUnmarshalError type
 func TestInvalidUnmarshalError(t *testing.T) {
@@ -1783,9 +1781,8 @@ func TestResourceManager(t *testing.T) {
 		processor, _ := New()
 		defer processor.Close()
 
-		// Inlined from testProcessorResourcePools (removed from
-		// test_helpers_test.go): get/put round-trip on the processor
-		// path-segment pool.
+		// Inlined from testProcessorResourcePools (removed from test_helpers_test.go): get/put
+		// round-trip on the processor path-segment pool.
 		segments := processor.getPathSegments()
 		if segments == nil {
 			t.Errorf("Resource pools should be functional: getPathSegments returned nil")
@@ -1867,10 +1864,10 @@ func TestSyntaxError(t *testing.T) {
 // TestAccessResult_AsString, TestAccessResult_AsStringConverted) into one
 // table with a converter column.
 //
-// Note the deliberate strictness split this table pins: AccessResult.AsInt and
-// AsFloat64 reject bool while the package-level convertToInt/convertToFloat64
-// accept it (see TestConvertToInt / TestConvertToFloat64); both behaviors are
-// intentional and covered explicitly below and in those tests.
+// Note the deliberate strictness split this table pins: AccessResult.AsInt and AsFloat64 reject
+// bool while the package-level convertToInt/convertToFloat64 accept it (see TestConvertToInt /
+// TestConvertToFloat64); both behaviors are intentional and covered explicitly
+// below and in those tests.
 func TestAccessResultConversions(t *testing.T) {
 	// Converter adapters give every row the same (any, error) shape.
 	convAsBool := func(r AccessResult) (any, error) { v, err := r.AsBool(); return v, err }
@@ -1910,9 +1907,8 @@ func TestAccessResultConversions(t *testing.T) {
 		{"AsFloat64 string invalid", convAsFloat64, "abc", true, 0, true},
 		{"AsFloat64 bool rejected", convAsFloat64, true, true, 0, true},
 
-		// AsInt: numeric-like inputs convert; bool is rejected
-		// (stricter than convertToInt, which maps bool to 0/1 — see the
-		// "from bool" rows in TestConvertToInt).
+		// AsInt: numeric-like inputs convert; bool is rejected (stricter than convertToInt,
+		// which maps bool to 0/1 — see the "from bool" rows in TestConvertToInt).
 		{"AsInt int value", convAsInt, 42, true, 42, false},
 		{"AsInt int8 value", convAsInt, int8(127), true, 127, false},
 		{"AsInt int16 value", convAsInt, int16(1000), true, 1000, false},
@@ -1962,10 +1958,9 @@ func TestAccessResultConversions(t *testing.T) {
 	}
 }
 
-// TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr were merged into
-// TestAccessResultOkUnwrapUnwrapOr (bottom of this file) in the FIX-001
-// consolidation: one scenario table drives both result twins, Result[T] and
-// AccessResult.
+// TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr were merged
+// into TestAccessResultOkUnwrapUnwrapOr (bottom of this file) in the FIX-001 consolidation: one
+// scenario table drives both result twins, Result[T] and AccessResult.
 
 // TestUnifiedResourceManager tests the internal pool functionality
 func TestUnifiedResourceManager(t *testing.T) {
@@ -2112,8 +2107,8 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			expected:      0,
 			shouldSucceed: false,
 		},
-		// Folded from TestUnifiedTypeConversion_Boundary: a
-		// single-element array is unwrapped to its value.
+		// Folded from TestUnifiedTypeConversion_Boundary: a single-element array is unwrapped
+		// to its value.
 		{
 			name:          "single element array unwrap",
 			input:         []any{42},
@@ -2278,8 +2273,8 @@ func TestValidationError(t *testing.T) {
 // convertToSliceWithDepth) exercised through the generic GetTyped[T] API.
 // ---------------------------------------------------------------------------
 
-// TestGetTyped_TypedMapConversion verifies GetTyped coerces JSON values into a
-// strongly-typed map (e.g. numeric strings -> int).
+// TestGetTyped_TypedMapConversion verifies GetTyped coerces JSON values into a strongly-typed map
+// (e.g. numeric strings -> int).
 func TestGetTyped_TypedMapConversion(t *testing.T) {
 	got := GetTyped[map[string]int](`{"a":"1","b":"2","c":3}`, ".")
 	if got["a"] != 1 || got["b"] != 2 || got["c"] != 3 {
@@ -2287,8 +2282,8 @@ func TestGetTyped_TypedMapConversion(t *testing.T) {
 	}
 }
 
-// TestGetTyped_TypedSliceConversion verifies GetTyped coerces a JSON array into
-// a strongly-typed slice, including numeric narrowing.
+// TestGetTyped_TypedSliceConversion verifies GetTyped coerces a JSON array into a strongly-typed
+// slice, including numeric narrowing.
 func TestGetTyped_TypedSliceConversion(t *testing.T) {
 	got := GetTyped[[]int](`[1,2,3]`, ".")
 	if len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
@@ -2648,18 +2643,17 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 	})
 }
 
+// ============================================================================ AccessResult
+// Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
 // ============================================================================
-// AccessResult Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
-// ============================================================================
-// -----------------------------------------------------------------------------
-// AccessResult.Ok / Unwrap / UnwrapOr (types.go)
+// ----------------------------------------------------------------------------- AccessResult.Ok /
+// Unwrap / UnwrapOr (types.go)
 // -----------------------------------------------------------------------------
 
-// TestAccessResultOkUnwrapUnwrapOr covers the Ok/Unwrap/UnwrapOr accessors of
-// both result twins — Result[T] (types.go) and AccessResult — through one
-// scenario table, plus their interaction with a real SafeGet result. It
-// absorbed the former TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr
-// in the FIX-001 consolidation. The twins differ in exactly one place:
+// TestAccessResultOkUnwrapUnwrapOr covers the Ok/Unwrap/UnwrapOr accessors of both result twins —
+// Result[T] (types.go) and AccessResult — through one scenario table, plus their interaction
+// with a real SafeGet result. It absorbed the former TestResult_Ok / TestResult_Unwrap /
+// TestResult_UnwrapOr in the FIX-001 consolidation. The twins differ in exactly one place:
 // Result.Ok additionally requires Error == nil.
 func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 	scenarios := []struct {
@@ -2791,8 +2785,8 @@ func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 // deepCopySliceWithDepth (helpers.go)
 // -----------------------------------------------------------------------------
 
-// TestDeepCopySliceWithDepth covers isolation (mutating the copy leaves the
-// original untouched) and the depth-limit error branch.
+// TestDeepCopySliceWithDepth covers isolation (mutating the copy leaves the original untouched)
+// and the depth-limit error branch.
 func TestDeepCopySliceWithDepth(t *testing.T) {
 	original := []any{
 		map[string]any{"k": "v"},
@@ -2814,12 +2808,12 @@ func TestDeepCopySliceWithDepth(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// deepCopy helper tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
+// ============================================================================ deepCopy helper
+// tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
 // ============================================================================
 
-// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the
-// marshal/unmarshal fallback, including its error branch.
+// TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the marshal/unmarshal
+// fallback, including its error branch.
 func TestDeepCopyValueWithDepth_Types(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -2864,8 +2858,8 @@ func TestDeepCopyValueWithDepth_Types(t *testing.T) {
 	}
 }
 
-// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the
-// JSON-specialized fast path and its fallback for non-JSON types.
+// TestDeepCopy_FastPathAndFallback covers the deepCopy dispatcher: the JSON-specialized fast path
+// and its fallback for non-JSON types.
 func TestDeepCopy_FastPathAndFallback(t *testing.T) {
 	fast := map[string]any{"list": []any{1, "two", false}, "nested": map[string]any{"x": 1.5}}
 	got, err := deepCopy(fast)
@@ -2887,11 +2881,10 @@ func TestDeepCopy_FastPathAndFallback(t *testing.T) {
 	}
 }
 
-// TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow)
-// copies of arrays with nested containers. The copy flows through the
-// deepCopySubtree fast path (Get's cache isolation uses this). The
-// deepCopySliceWithDepth fallback branch is unreachable for []any — the fast
-// path succeeds first — see the GEN-001 dead-code finding in changes.log.
+// TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow) copies of arrays
+// with nested containers. The copy flows through the deepCopySubtree fast path (Get's cache
+// isolation uses this). The deepCopySliceWithDepth fallback branch is unreachable for []any —
+// the fast path succeeds first — see the GEN-001 dead-code finding in changes.log.
 func TestDeepCopySliceBranch(t *testing.T) {
 	original := []any{
 		1, "two", 3.5, true, nil,

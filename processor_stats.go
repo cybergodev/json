@@ -1,11 +1,7 @@
 package json
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"log/slog"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -142,17 +138,15 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	var lastError error
 	var failedPaths []string
 
-	// GOVERNANCE: the validation funnel below — the input security
-	// scan and the per-path validatePath — reads the shared securityValidator,
-	// which Close() releases once registered operations drain. The window is
-	// therefore registered as an in-flight op so the validator cannot be torn
-	// down mid-scan. Released before the Get loop — each Get governs itself,
-	// and holding this slot across the loop would nest two acquisitions per
-	// call, so a MaxConcurrency=1 processor would reject every inner Get with
-	// ErrConcurrencyLimit. The release runs via defer inside the closure.
-	// Governance errors return raw and uncounted, matching Set/Delete's
-	// prepareOperation policy. validPaths is allocated BEFORE the acquire so
-	// nothing can panic between begin and the closure's defer registration.
+	// GOVERNANCE: the validation funnel below — the input security scan and the per-path
+	// validatePath — reads the shared securityValidator, which Close() releases once registered
+	// operations drain. The window is therefore registered as an in-flight op so the validator
+	// cannot be torn down mid-scan. Released before the Get loop — each Get governs itself,
+	// and holding this slot across the loop would nest two acquisitions per call,
+	// so a MaxConcurrency=1 processor would reject every inner Get with ErrConcurrencyLimit.
+	// The release runs via defer inside the closure. Governance errors return raw and uncounted,
+	// matching Set/Delete's prepareOperation policy. validPaths is allocated BEFORE the acquire
+	// so nothing can panic between begin and the closure's defer registration.
 	validPaths := make([]string, 0, len(paths))
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
@@ -161,9 +155,9 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	func() {
 		defer p.endGovernedOp()
 
-		// Validate JSON input. Honor SkipValidation like the
-		// other input funnels (essential size/depth checks only) via
-		// validateOperationInputHashed (path "" is root access, passes trivially).
+		// Validate JSON input. Honor SkipValidation like the other input funnels (essential
+		// size/depth checks only) via validateOperationInputHashed (path "" is root access,
+		// passes trivially).
 		jsonErr = p.validateOperationInputHashed(jsonStr, "", options, 0, false)
 		if jsonErr != nil {
 			return
@@ -201,12 +195,11 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 
 	// Preload each path into cache
 	for _, path := range validPaths {
-		// Try to get the value (this will cache it if successful).
-		// Forward the caller's cfg ONLY when one was supplied.
-		// Dereferencing the no-cfg singleton into Get parses under DefaultConfig
-		// values, warming the shared parse cache with float64 data on a
-		// PreserveNumbers processor (the cache key cannot distinguish a
-		// default-valued cfg from "no cfg").
+		// Try to get the value (this will cache it if successful). Forward the caller's cfg ONLY
+		// when one was supplied. Dereferencing the no-cfg singleton into Get parses
+		// under DefaultConfig values, warming the shared parse cache with float64 data
+		// on a PreserveNumbers processor (the cache key cannot distinguish a default-valued cfg
+		// from "no cfg").
 		var getErr error
 		if len(cfg) > 0 {
 			_, getErr = p.Get(jsonStr, path, *options)
@@ -215,11 +208,10 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 		if getErr != nil {
 			errorCount++
-			// No p.incrementErrorCount() here — the
-			// delegated p.Get already counted its own failure internally, so
-			// this site's increment would double-count warmup Get failures.
-			// Only the validation-loop site above (validatePath does not
-			// self-count) needs the explicit increment.
+			// No p.incrementErrorCount() here — the delegated p.Get already counted its own
+			// failure internally, so this site's increment would double-count warmup Get
+			// failures. Only the validation-loop site above (validatePath does not self-count)
+			// needs the explicit increment.
 			failedPaths = append(failedPaths, path)
 			lastError = &JsonsError{
 				Op:      "warmup_cache",
@@ -258,7 +250,13 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	return result, nil
 }
 
-// GetStats returns processor performance statistics
+// GetStats returns processor performance statistics.
+//
+// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
+// Set, SetMultiple, Delete, the StreamJSONL family) — the parsed-document shortcuts
+// (PreParse/GetFromParsed/SetFromParsed/GetCompiled) and Foreach variants are deliberately
+// ungoverned and are NOT counted. Do not use OperationCount for billing on workloads that lean
+// on those shortcuts.
 func (p *Processor) GetStats() Stats {
 	if p == nil {
 		return Stats{}
@@ -330,13 +328,12 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 		}
 	}
 
-	// With EnableMetrics=false (the default) the collector is nil and
-	// the internal checker reports metrics/error_rate as unhealthy — a
-	// default-config processor would report Healthy=false, which reads as
-	// a fault to monitoring endpoints. Metrics being disabled is a
-	// configuration choice, not a fault: report those two checks as
-	// skipped-healthy and let the live memory check decide overall health.
-	// With metrics enabled the internal verdict passes through unchanged.
+	// With EnableMetrics=false (the default) the collector is nil and the internal checker
+	// reports metrics/error_rate as unhealthy — a default-config processor would report
+	// Healthy=false, which reads as a fault to monitoring endpoints. Metrics being disabled
+	// is a configuration choice, not a fault: report those two checks as skipped-healthy and let
+	// the live memory check decide overall health. With metrics enabled the internal verdict
+	// passes through unchanged.
 	overall := internalStatus.Healthy
 	if p.metrics.collector == nil {
 		const skipped = "skipped: metrics collection disabled (Config.EnableMetrics=false)"
@@ -357,9 +354,9 @@ func (p *Processor) incrementOperationCount() {
 	atomic.AddInt64(&p.metrics.operationCount, 1)
 }
 
-// checkRateLimit checks if the operation rate is within acceptable limits.
-// Uses CAS loop to prevent TOCTOU race where concurrent goroutines both
-// pass the rate check before either updates the timestamp.
+// checkRateLimit checks if the operation rate is within acceptable limits. Uses CAS loop
+// to prevent TOCTOU race where concurrent goroutines both pass the rate check before either
+// updates the timestamp.
 func (p *Processor) checkRateLimit() error {
 	if p.metrics.operationWindow <= 0 {
 		return nil
@@ -391,290 +388,6 @@ func (p *Processor) incrementErrorCount() {
 	atomic.AddInt64(&p.metrics.errorCount, 1)
 }
 
-// logError logs an error with structured logging
-func (p *Processor) logError(ctx context.Context, operation, path string, err error) {
-	// getLogger never returns nil (SetLogger and New both store non-nil; a
-	// nil receiver falls back to slog.Default), so no nil guard is needed.
-	logger := p.getLogger()
-
-	errorType := "unknown"
-	var jsonErr *JsonsError
-	if errors.As(err, &jsonErr) && jsonErr.Err != nil {
-		errorType = jsonErr.Err.Error()
-	}
-
-	if p.metrics != nil && p.metrics.collector != nil {
-		p.metrics.collector.RecordError(errorType)
-	}
-
-	sanitizedPath := sanitizePath(path)
-	sanitizedError := sanitizeError(err)
-
-	logger.ErrorContext(ctx, "JSON operation failed",
-		slog.String("operation", operation),
-		slog.String("path", sanitizedPath),
-		slog.String("error", sanitizedError),
-		slog.String("error_type", errorType),
-		slog.Int64("error_count", atomic.LoadInt64(&p.metrics.errorCount)),
-		slog.String("processor_id", p.getProcessorID()),
-		slog.Bool("cache_enabled", p.config.EnableCache),
-		slog.Int64("concurrent_ops", atomic.LoadInt64(&p.metrics.concurrentOps)),
-	)
-}
-
-// logOperation logs a successful operation with structured logging and performance warnings
-func (p *Processor) logOperation(ctx context.Context, operation, path string, duration time.Duration) {
-	logger := p.getLogger()
-	if logger == nil {
-		return
-	}
-
-	// Use modern structured logging with typed attributes. The path is
-	// sanitized exactly as logError does — a successful slow operation on
-	// "users.admin.password" must not leak the sensitive key into logs.
-	commonAttrs := []slog.Attr{
-		slog.String("operation", operation),
-		slog.String("path", sanitizePath(path)),
-		slog.Int64("duration_ms", duration.Milliseconds()),
-		slog.Int64("operation_count", atomic.LoadInt64(&p.metrics.operationCount)),
-		slog.String("processor_id", p.getProcessorID()),
-	}
-
-	if duration > slowOperationThreshold {
-		// Log as warning for slow operations
-		attrs := append(commonAttrs, slog.Int64("threshold_ms", slowOperationThreshold.Milliseconds()))
-		logger.LogAttrs(ctx, slog.LevelWarn, "Slow JSON operation detected", attrs...)
-	} else {
-		// Log as debug for normal operations
-		logger.LogAttrs(ctx, slog.LevelDebug, "JSON operation completed", commonAttrs...)
-	}
-}
-
-// getProcessorID returns a unique identifier for this processor instance
-// PERFORMANCE: Returns pre-cached ID to avoid fmt.Sprintf per log call
-func (p *Processor) getProcessorID() string {
-	return p.processorID
-}
-
-// getPathSegments gets a path segments slice from the pool.
-// Returns a pointer to preserve pool identity for correct return via putPathSegments.
-func (p *Processor) getPathSegments() *[]internal.PathSegment {
-	return internal.GetPathSegmentSlice(8)
-}
-
-// putPathSegments returns a path segments slice to the pool.
-func (p *Processor) putPathSegments(segments *[]internal.PathSegment) {
-	if segments == nil {
-		return
-	}
-	internal.PutPathSegmentSlice(segments)
-}
-
-// validateInput validates JSON input string with optimized security checks
-func (p *Processor) validateInput(jsonString string) error {
-	return p.securityValidator.validateJSONInput(jsonString)
-}
-
-// validateInputForOptions validates jsonStr against the effective security
-// limits: per-call options when the caller supplied a Config, otherwise the
-// processor's baked-in config.
-//
-// This makes per-call MaxJSONSize / MaxNestingDepthSecurity /
-// FullSecurityScan / DisableDefaultPatterns actually take effect across all
-// cfg-accepting operations (Get/Set/Delete/Valid/Parse/GetMultiple/
-// SetMultiple/Prettify/Compact/ValidateSchema/PreParse/WarmupCache). It
-// preserves prior behavior for no-cfg calls: a processor built with
-// SecurityConfig still enforces its own limits when its methods are called
-// without a per-call Config.
-//
-// The branching keys off the shared &defaultConfigSingleton sentinel — exactly
-// the value prepareOptions returns when len(cfg)==0 — so the common no-cfg hot
-// path stays on the cached p.securityValidator with no allocation. The per-call
-// path builds a transient, cache-less validator from options (Valid is not a hot
-// path; cfg'd Get/Set/Delete are less common than the no-cfg path).
-func (p *Processor) validateInputForOptions(jsonStr string, options *Config) error {
-	if options == &defaultConfigSingleton {
-		return p.validateInput(jsonStr)
-	}
-	sv := newSecurityValidator(
-		options.MaxJSONSize,
-		maxPathLength,
-		options.MaxNestingDepthSecurity,
-		options.FullSecurityScan,
-		options.DisableDefaultPatterns,
-		options.DetectDuplicateKeys,
-		toInternalPatterns(options.AdditionalDangerousPatterns),
-		options.MaxObjectKeys,
-		options.MaxArrayElements,
-	)
-	// Transient one-shot validator: caching is opted out (the
-	// lazy CAS otherwise allocates a validationCache + entry on first
-	// success, ~14KB per cfg'd call, pinning large inputs until GC).
-	// Nothing is ever allocated or cached here.
-	sv.disableValidationCache()
-	return sv.validateJSONInput(jsonStr)
-}
-
-// validateInputForOptionsHashed is validateInputForOptions for callers that
-// already hold the document's identity hash (internal.HashStringIdentity
-// — runtime maphash, NOT FNV-1a): the hash feeds the
-// validation-cache lookup on BOTH branches — the processor's cached validator
-// and the per-call-cfg transient validator (whose cache is disabled anyway, so
-// the shared hash only replaces its internal computation).
-// jsonHash MUST equal hashStringToUint64(jsonStr).
-func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
-	if options == &defaultConfigSingleton {
-		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
-	}
-	sv := newSecurityValidator(
-		options.MaxJSONSize,
-		maxPathLength,
-		options.MaxNestingDepthSecurity,
-		options.FullSecurityScan,
-		options.DisableDefaultPatterns,
-		options.DetectDuplicateKeys,
-		toInternalPatterns(options.AdditionalDangerousPatterns),
-		options.MaxObjectKeys,
-		options.MaxArrayElements,
-	)
-	// Transient one-shot validator: caching is opted out (see
-	// validateInputForOptions). Nothing is ever allocated or cached here.
-	sv.disableValidationCache()
-	return sv.validateJSONInputPrehashed(jsonStr, jsonHash)
-}
-
-// validateInputEssential performs only essential safety checks (size + depth).
-// SECURITY: These checks protect the process from DoS and must always be enforced,
-// even when SkipValidation is true for trusted input.
-func (p *Processor) validateInputEssential(jsonString string) error {
-	return p.securityValidator.validateJSONInputEssential(jsonString)
-}
-
-// validatePath validates a JSON path string with enhanced security and efficiency
-func (p *Processor) validatePath(path string) error {
-	// Use the cached security validator instead of creating a new one each time
-	return p.securityValidator.validatePathInput(path)
-}
-
-// sanitizePath removes potentially sensitive information from paths
-func sanitizePath(path string) string {
-	// Redact BEFORE truncating: otherwise a >100-character path containing
-	// "password" etc. would be logged with the sensitive segment still
-	// inside the truncated prefix.
-	lowerPath := strings.ToLower(path)
-	// Use package-level sensitivePatterns from security.go for consistency
-	for _, pattern := range sensitivePatterns {
-		if strings.Contains(lowerPath, pattern) {
-			return "[REDACTED_PATH]"
-		}
-	}
-	if len(path) > 100 {
-		return truncateString(path, 100)
-	}
-	return path
-}
-
-// sanitizeError removes potentially sensitive information from error messages
-// before they are written to logs. Two layers, mirroring
-// sanitizePath:
-//
-//  1. Any sensitive keyword (the shared sensitivePatterns list) anywhere in the
-//     message redacts the WHOLE message — a fragment of the surrounding
-//     sentence could still reveal the value's context.
-//  2. Otherwise, quoted spans longer than sanitizeQuoteKeepLen bytes are
-//     replaced with [REDACTED]: this library's error convention embeds
-//     caller-supplied data (values, pattern mismatches, paths) inside '...' or
-//     "..." (e.g. "string 'x' does not match pattern 'y'"). Short spans
-//     (typical identifiers like 'a' or 'user.name') are kept for debuggability;
-//     longer spans are assumed to be payloads (tokens, cards, free text) and
-//     masked whole.
-//
-// The returned error's errors.Is/As chain is unaffected — only the logged text
-// is sanitized.
-func sanitizeError(err error) string {
-	if err == nil {
-		return ""
-	}
-	errMsg := err.Error()
-
-	lowerMsg := strings.ToLower(errMsg)
-	for _, pattern := range sensitivePatterns {
-		if strings.Contains(lowerMsg, pattern) {
-			return "[REDACTED_ERROR]"
-		}
-	}
-
-	errMsg = maskQuotedSpans(errMsg)
-	if len(errMsg) > 200 {
-		return truncateString(errMsg, 200)
-	}
-	return errMsg
-}
-
 // sanitizeQuoteKeepLen is the maximum quoted-span length sanitizeError keeps
 // verbatim; longer spans are masked whole.
 const sanitizeQuoteKeepLen = 8
-
-// maskQuotedSpans replaces the content of '...' and "..." spans longer than
-// sanitizeQuoteKeepLen bytes with [REDACTED]. Escapes are not interpreted: an
-// unterminated quote masks the remainder of the string (fail-closed — a
-// truncated message must not leak its tail verbatim).
-func maskQuotedSpans(s string) string {
-	// Fast path: nothing to mask unless a quote byte is present.
-	hasQuote := false
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\'' || s[i] == '"' {
-			hasQuote = true
-			break
-		}
-	}
-	if !hasQuote {
-		return s
-	}
-
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c != '\'' && c != '"' {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		// Find the closing quote of the same kind (no escape handling —
-		// masking farther than strictly needed is the safe direction).
-		end := -1
-		for j := i + 1; j < len(s); j++ {
-			if s[j] == c {
-				end = j
-				break
-			}
-		}
-		if end == -1 {
-			// Unterminated: mask the remainder and stop.
-			b.WriteByte(c)
-			b.WriteString("[REDACTED]")
-			return b.String()
-		}
-		if end-i-1 > sanitizeQuoteKeepLen {
-			b.WriteByte(c)
-			b.WriteString("[REDACTED]")
-			b.WriteByte(c)
-		} else {
-			b.WriteString(s[i : end+1])
-		}
-		i = end + 1
-	}
-	return b.String()
-}
-
-// truncateString efficiently truncates a string with ellipsis
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	if maxLen <= 3 {
-		return s[:maxLen]
-	}
-	return s[:maxLen-3] + "..."
-}

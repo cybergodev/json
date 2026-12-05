@@ -13,9 +13,9 @@ func mergeModeConfig(mode MergeMode) Config {
 	return cfg
 }
 
-// numericEqual adapts the shared equalValues comparator (iterator_test.go) to
-// the merge tests' expected-float64 call shape: parsed numbers arrive as the
-// library's Number type, so comparison goes through the numeric widening.
+// numericEqual adapts the shared equalValues comparator (iterator_test.go) to the merge tests'
+// expected-float64 call shape: parsed numbers arrive as the library's Number type, so comparison
+// goes through the numeric widening.
 func numericEqual(got any, expected float64) bool {
 	return equalValues(got, expected)
 }
@@ -86,9 +86,9 @@ func TestMergeJSON_NestedObjects(t *testing.T) {
 }
 
 // TestMergeJSON_InputValidation consolidates the former TestMergeJSON_InvalidJSON
-// and TestMergeJSON_NonObject tables (plus TestMergeMany_InvalidJSON): both
-// merge entry points decode each argument and require a JSON object, rejecting
-// unparseable input and non-object documents alike.
+// and TestMergeJSON_NonObject tables (plus TestMergeMany_InvalidJSON): both merge entry points
+// decode each argument and require a JSON object, rejecting unparseable input
+// and non-object documents alike.
 func TestMergeJSON_InputValidation(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -123,11 +123,10 @@ func TestMergeJSON_InputValidation(t *testing.T) {
 	}
 }
 
-// TestMergeJSON_PublicSemantics pins MergeJSON/MergeMany value semantics on
-// the default union mode's edge shapes (against internal.DeepMergeWithMode):
-// an override null replaces the base value, a same-key type conflict replaces
-// wholesale (no cross-type deep merge), empty objects are identity operands,
-// and MergeMany deep-merges nested objects across the whole fold.
+// TestMergeJSON_PublicSemantics pins MergeJSON/MergeMany value semantics on the default union
+// mode's edge shapes (against internal.DeepMergeWithMode): an override null replaces the base
+// value, a same-key type conflict replaces wholesale (no cross-type deep merge), empty objects
+// are identity operands, and MergeMany deep-merges nested objects across the whole fold.
 func TestMergeJSON_PublicSemantics(t *testing.T) {
 	t.Run("override null replaces base value", func(t *testing.T) {
 		result, err := MergeJSON(`{"a":1}`, `{"a":null}`)
@@ -377,9 +376,9 @@ func TestMergeJSON_NestedIntersectionMode(t *testing.T) {
 // MergeMany TESTS
 // ============================================================================
 
-// TestMergeMany_UnionAndOverride merges the former TestMergeMany_Union and
-// TestMergeMany_WithOverride tables: union mode contributes every key from
-// every operand, and conflicting keys resolve last-wins across the fold.
+// TestMergeMany_UnionAndOverride merges the former TestMergeMany_Union
+// and TestMergeMany_WithOverride tables: union mode contributes every key from every operand,
+// and conflicting keys resolve last-wins across the fold.
 func TestMergeMany_UnionAndOverride(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -603,10 +602,10 @@ func mergeItoa(i int) string {
 	return string(digits)
 }
 
-// TestMergeJSON_EssentialLimits pins the GEN-001 must-fix: the merge family
-// previously decoded inputs with no size, depth, or container caps, so a
-// document Get rejects for those limits merged freely. Essential violations
-// keep their sentinels through the argument-position / index wraps.
+// TestMergeJSON_EssentialLimits pins the GEN-001 must-fix: the merge family previously decoded
+// inputs with no size, depth, or container caps, so a document Get rejects for those limits
+// merged freely. Essential violations keep their sentinels through the argument-position
+// / index wraps.
 func TestMergeJSON_EssentialLimits(t *testing.T) {
 	t.Run("SizeLimitSecondArgument", func(t *testing.T) {
 		cfg := DefaultConfig()

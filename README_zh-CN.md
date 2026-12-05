@@ -1,6 +1,6 @@
 # cybergodev/json
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
@@ -58,7 +58,7 @@
 - **路径操作** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
 - **类型安全** - `GetTyped[T]` 泛型、带默认值的类型化获取器、`AccessResult` 类型转换
 - **流式处理** - 文件迭代、流式迭代器、JSONL/NDJSON 处理、并行 worker
-- **可配置** - 70 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
+- **可配置** - 70+ 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
 - **可观测** - 线程安全的处理器，附带统计、健康检查与缓存预热
 
 ---
@@ -69,7 +69,7 @@
 go get github.com/cybergodev/json
 ```
 
-**要求**: Go 1.25 或更高版本
+**要求**: Go 1.26 或更高版本（以 `go.mod` 为准）
 
 **导入**:
 
@@ -147,7 +147,7 @@ func main() {
 ### 数据获取
 
 ```go
-// 基础获取器 — 直接返回值，支持可选默认值
+// 基础获取器 — 直接返回值，支持可选默认值。
 // 路径不存在或类型不匹配时：返回零值，或使用提供的默认值
 json.Get(data, "user.name")            // (any, error)
 json.GetString(data, "user.name")      // string
@@ -214,13 +214,12 @@ data, _ = json.ParseAny(jsonStr, json.SecurityConfig())
 // 基础设置 — 成功返回修改后的JSON，失败返回原始数据和错误
 result, err := json.Set(data, "user.name", "Bob")
 
-// 默认配置会自动创建缺失的中间路径
-// （DefaultConfig 设置了 CreatePaths: true）：
+// 默认配置会自动创建缺失的中间路径（DefaultConfig 设置了 CreatePaths: true）：
 result, err = json.Set(data, "user.profile.level", "gold")
 
 // 若要求路径必须已存在，可在该次调用中关闭自动创建：
 _, err = json.Set(data, "user.profile.level", "gold", json.Config{CreatePaths: false})
-// -> 报错: property 'profile' not found
+// -> 报错：property 'profile' not found
 
 // SetCreate 强制开启路径创建，不受配置影响：
 result, err = json.SetCreate(data, "user.profile.level", "gold")
@@ -272,8 +271,7 @@ if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
 // 或使用 string-in/string-out 形式（直接压缩 JSON 字符串）
 compact, _ := json.CompactString(jsonStr)
 
-// Encode 是规范的字符串编码函数
-// （EncodeWithConfig 是保留兼容的已废弃别名）
+// Encode 是规范的字符串编码函数（EncodeWithConfig 是保留兼容的已废弃别名）
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
@@ -310,7 +308,7 @@ err = json.UnmarshalFromFile("user.json", &user)
 // 写入任意 io.Writer
 err = json.SaveToWriter(writer, data, json.DefaultConfig())
 
-// 文件迭代（无需加载整个文件）
+// 文件迭代（文件整体加载后遍历；内存受限的 JSONL 流式处理请用 StreamJSONLFile）
 err = json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
     fmt.Println(item.GetString("name"))
     return nil
@@ -386,6 +384,33 @@ processor.ClearCache()
 fmt.Println(result, stats.OperationCount, health.Healthy)
 ```
 
+### JSONL 配置
+
+```go
+cfg := json.DefaultConfig()
+
+// 输入限制（Validate 按所示区间钳制）
+cfg.JSONLMaxLineSize = 4 * 1024 * 1024 // 单行最大字节；默认 1MB [1KB, 100MB]
+cfg.JSONLMaxMemory = 2 << 30           // 单次流式调用的累积字节预算
+                                        // （StreamJSONLFileSegmented 按段计）；
+                                        // 默认 100MB [10MB, 1TiB]
+cfg.JSONLBufferSize = 128 * 1024       // 扫描器缓冲；默认 64KB [4KB, 1MB]
+
+// 行处理
+cfg.JSONLSkipEmpty = true              // 已废弃：纯空白行恒被跳过（该字段无效果）
+cfg.JSONLSkipComments = false          // 跳过 '#' / '//' 行（默认关）
+cfg.JSONLContinueOnErr = false         // 坏行跳过而非失败（默认关）
+
+// 引擎
+cfg.JSONLWorkers = 4                   // 并行 worker 数 [1, 64]
+cfg.JSONLChunkSize = 1000              // StreamJSONLChunked 的 chunkSize 实参
+                                       // <= 0 时的批大小 [100, 10000]
+
+// 安全：为逐行危险模式 + 严格 UTF-8 扫描显式开启（尺寸/内存/深度门恒生效）。
+// 默认关。
+cfg.JSONLLineSecurityScan = true
+```
+
 ### 预设配置
 
 ```go
@@ -439,7 +464,7 @@ arr := `{"users":[
 ]}`
 names, _ := json.Get(arr, "users{id,name}")
 fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
-// 对应 JSON: [{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
+// 对应 JSON：[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]
 ```
 
 > **注意** —— 多字段提取返回的是*对象*（`map[string]any`），因此请优先使用
@@ -489,8 +514,7 @@ err = json.ForeachWithPathAndControl(data, "users", func(key any, value any) jso
     return json.IteratorNormal
 })
 
-// 迭代并返回结果 JSON。通过 item.GetData()（工作副本的引用）所做的
-// 修改会反映在返回结果中。
+// 迭代并返回结果 JSON。通过 item.GetData()（工作副本的引用）所做的修改会反映在返回结果中。
 result, err := json.ForeachReturn(data, func(key any, item *json.IterableValue) {
     // 检查或修改元素
 })
@@ -591,7 +615,8 @@ err := processor.StreamJSONL(reader, func(lineNum int, item *json.IterableValue)
     return nil
 })
 
-// JSONL 写入器
+// JSONL 写入器 —— 目标为 *os.File 时请外包 bufio.Writer；
+// Write 每行一次 syscall，bufio 可合并（关闭文件前 flush）
 writer := json.NewJSONLWriter(bufWriter)
 _ = writer.Write(record1)
 _ = writer.Write(record2)
@@ -605,6 +630,17 @@ err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableV
     fmt.Printf("第 %d 行: %v\n", lineNum, item.Get("id")) // item.GetData() 取整个 map
     return nil
 })
+
+// 超过 JSONLMaxMemory 的文件：按行对齐分段，内存预算按段生效，
+// 行号为连续物理行号，item.Break() 终止整个流
+err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.IterableValue) error {
+    return nil
+})
+
+// 不受信任的 JSONL 源：显式开启逐行危险模式 + UTF-8 扫描。
+// （见 docs/COMPATIBILITY.md D-003；文档入口默认扫描，流式行默认不扫）
+secCfg := json.DefaultConfig()
+secCfg.JSONLLineSecurityScan = true
 
 // JSONL 过滤、映射、归约（也作为包级别函数提供，Processor 方法同样存在）。
 // 每个函数都会把 reader 读到 EOF — 每次调用请使用新的 reader。
@@ -630,6 +666,11 @@ err = json.ForeachJSONL(reader, func(lineNum int, item *json.IterableValue) erro
 fmt.Println(records2, jsonlString, stats, filtered, mapped, total, items, first, found, err)
 ```
 
+> **item 生命周期**：`StreamJSONL` / `StreamJSONLParallel` / `FilterJSONL` /
+> `CollectJSONL` / `FirstJSONL` 交给回调的 `*IterableValue` 归调用者所有，
+> 回调返回后保留是安全的。`StreamJSONLChunked`（及 `ForeachFileChunked`）
+> 会在块回调返回后立即将 item 回收进池——需要保留的数据请在回调内拷出。
+
 ### 流式迭代器
 
 ```go
@@ -643,8 +684,8 @@ if err := iter.Err(); err != nil {
     // 处理迭代错误
 }
 
-// 流式处理 JSON 对象（键值对）
-objIter := json.NewStreamObjectIterator(reader)
+// 流式处理 JSON 对象（键值对）—— 请使用新的 reader；上一个迭代器已耗尽流
+objIter := json.NewStreamObjectIterator(strings.NewReader(largeJSONObject))
 for objIter.Next() {
     fmt.Printf("%s -> %v\n", objIter.Key(), objIter.Value())
 }
@@ -677,11 +718,17 @@ err = iter.ForEachBatch(2, func(batchIdx int, batch []any) error {
     return nil
 })
 
-// 并行 JSONL 流处理
+// 并行 JSONL 流处理 —— feed 协程负责扫描与门控；每行解码与回调在 worker 上执行，
+// 解码密集型输入随 worker 数扩展。回调必须并发安全；跨行顺序未指定，行号保持正确
 processor, _ := json.New(json.DefaultConfig())
 defer processor.Close()
 err = processor.StreamJSONLParallel(reader, 4, func(lineNum int, item *json.IterableValue) error {
     // 使用 4 个并行 worker 处理
+    return nil
+})
+
+// 任意大小文件 + 并行解码一次调用完成（内存预算按段；ctx 在段内与段间均被尊重）
+err = processor.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum int, item *json.IterableValue) error {
     return nil
 })
 fmt.Println(err)
@@ -696,7 +743,7 @@ defer processor.Close()
 // 日志钩子 — 接受带有 Info(string, ...any) 方法的任意类型
 processor.AddHook(json.LoggingHook(slog.Default()))
 
-// 计时钩子 — 接受带有 Record(op string, duration time.Duration) 方法的类型
+// 计时钩子 — 接受带有 Record(op string, duration time.Duration) 方法的类型。
 // 定义你的记录器：
 //
 //	type MetricsRecorder struct{}
@@ -758,15 +805,15 @@ total := json.GetInt(apiResponse, "data.pagination.total")
 
 // 提取所有用户名
 names, _ := json.Get(apiResponse, "data.users{name}")
-// 结果: ["Alice"]
+// 结果：["Alice"]
 
 // 扁平化所有权限
 permissions, _ := json.Get(apiResponse, "data.users{flat:permissions}")
-// 结果: ["read", "write"]
+// 结果：["read", "write"]
 
 // JSON Pointer 访问
 name, _ := json.Get(apiResponse, "/data/users/0/name")
-// 结果: "Alice"
+// 结果："Alice"
 
 fmt.Println(status, total, names, permissions, name)
 ```
@@ -889,7 +936,7 @@ secureConfig := json.SecurityConfig()
 // - MaxJSONSize 上限 10 MB（默认 100 MB）
 // - 嵌套深度上限 30（默认 200）
 // - MaxObjectKeys / MaxArrayElements 上限 5,000（默认 100,000）
-// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样
+// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样；
 // - 缓存为重复校验调优：256 条目 / 3 分钟 TTL
 
 processor, _ := json.New(secureConfig)

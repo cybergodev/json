@@ -8,12 +8,11 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// appendCompactJSON copies src to dst with insignificant whitespace elided.
-// String literals (including their escapes) are copied byte-for-byte, so key
-// order, number literals ("1e3", "1.10", >2^53 integers), and existing escape
-// sequences are preserved exactly — matching encoding/json.Compact, which is
-// a pure whitespace filter. The caller MUST have validated src as JSON first;
-// this function makes no syntactic judgments of its own.
+// appendCompactJSON copies src to dst with insignificant whitespace elided. String literals
+// (including their escapes) are copied byte-for-byte, so key order, number literals ("1e3",
+// "1.10", >2^53 integers), and existing escape sequences are preserved exactly — matching
+// encoding/json.Compact, which is a pure whitespace filter. The caller MUST have validated src
+// as JSON first; this function makes no syntactic judgments of its own.
 func appendCompactJSON(dst, src []byte) []byte {
 	inString := false
 	escaped := false
@@ -27,10 +26,10 @@ func appendCompactJSON(dst, src []byte) []byte {
 				escaped = false
 				continue
 			}
-			// PERFORMANCE: bulk-copy the string body up to the closing quote
-			// or the next escape (IndexByte memmove-speed scan instead of one
-			// append per byte). Landing on the backslash keeps escape-pair and
-			// escaped-quote semantics exact; an unterminated tail copies the rest.
+			// PERFORMANCE: bulk-copy the string body up to the closing quote or the next escape
+			// (IndexByte memmove-speed scan instead of one append per byte). Landing
+			// on the backslash keeps escape-pair and escaped-quote semantics exact;
+			// an unterminated tail copies the rest.
 			rem := src[i:]
 			if q := bytes.IndexByte(rem, '"'); q >= 0 {
 				if bs := bytes.IndexByte(rem[:q], '\\'); bs >= 0 {
@@ -60,8 +59,8 @@ func appendCompactJSON(dst, src []byte) []byte {
 	return dst
 }
 
-// nextSignificant returns the index of the next non-whitespace byte at or
-// after i, or -1 when the remainder is all whitespace.
+// nextSignificant returns the index of the next non-whitespace byte at or after i, or -1
+// when the remainder is all whitespace.
 func nextSignificant(src []byte, i int) int {
 	for ; i < len(src); i++ {
 		switch src[i] {
@@ -82,9 +81,8 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	depth := 0
 	inString := false
 	escaped := false
-	// lineHasContent tracks whether anything was emitted since the last
-	// newline: a closing bracket only emits its own newline when the
-	// container had members.
+	// lineHasContent tracks whether anything was emitted since the last newline: a closing
+	// bracket only emits its own newline when the container had members.
 	lineHasContent := false
 
 	writeNewline := func() {
@@ -165,8 +163,8 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	return dst
 }
 
-// Prettify formats JSON string with indentation.
-// Uses default indentation of 2 spaces, configurable via Config.Indent and Config.Prefix.
+// Prettify formats a JSON string with indentation, defaulting to 2 spaces and configurable
+// via Config.Indent and Config.Prefix.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -176,16 +174,11 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 // Example:
 //
 //	pretty, err := processor.Prettify(`{"name":"Alice","age":30}`)
-//	// Output:
+//	// pretty:
 //	// {
 //	//   "name": "Alice",
 //	//   "age": 30
 //	// }
-//
-//	// Custom indentation
-//	cfg := json.DefaultConfig()
-//	cfg.Indent = "    " // 4 spaces
-//	pretty, err = processor.Prettify(jsonStr, cfg)
 func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -224,11 +217,10 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 		p.invalidateCachedResult(cacheKey)
 	}
 
-	// Syntax-check gate (identical error surface): the allocation-free
-	// stdlib scan gates the fast path; on its failure the decoder re-runs so
-	// the error — including its parse-offset detail — stays byte-identical,
-	// and if the decoder accepts what the scan rejected, the format outcome
-	// is kept.
+	// Syntax-check gate (identical error surface): the allocation-free stdlib scan gates the fast
+	// path; on its failure the decoder re-runs so the error — including its parse-offset detail —
+	// stays byte-identical, and if the decoder accepts what the scan rejected, the format
+	// outcome is kept.
 	if !json.Valid(internal.StringToBytes(jsonStr)) {
 		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
 		if _, err := decoder.decodeToAny(jsonStr); err != nil {
@@ -256,13 +248,9 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 	return result, nil
 }
 
-// Compact removes whitespace from JSON string.
-// This is useful for minimizing JSON size for transmission or storage.
-// The result is a single-line JSON string with no unnecessary whitespace.
-//
-// The package-level mirror of this method is CompactString (json.CompactString(s)
-// ↔ processor.Compact(s)). The buffer-based encoding/json-compatible form is
-// CompactBuffer (json.Compact(dst, src) ↔ processor.CompactBuffer).
+// Compact removes insignificant whitespace from a JSON string, returning a single-line result
+// for minimal transmission or storage size. This is the string-in/string-out form
+// (json.CompactString ↔ Compact); see CompactBuffer for the encoding/json-compatible buffer form.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -314,9 +302,8 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 		p.invalidateCachedResult(cacheKey)
 	}
 
-	// Syntax-check gate (identical error surface): see Prettify — the
-	// allocation-free scan gates the fast path; the
-	// decoder re-runs only to produce the identical error on failure.
+	// Syntax-check gate (identical error surface): see Prettify — the allocation-free scan gates
+	// the fast path; the decoder re-runs only to produce the identical error on failure.
 	if !json.Valid(internal.StringToBytes(jsonStr)) {
 		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
 		if _, err := decoder.decodeToAny(jsonStr); err != nil {
@@ -328,9 +315,9 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 		}
 	}
 
-	// Elide insignificant whitespace with a byte-preserving pass:
-	// key order, number literals ("1e3", "1.10", >2^53 integers), and
-	// existing escapes are kept exactly, matching encoding/json.Compact.
+	// Elide insignificant whitespace with a byte-preserving pass: key order, number literals
+	// ("1e3", "1.10", >2^53 integers), and existing escapes are kept exactly,
+	// matching encoding/json.Compact.
 	result = string(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
 
 	// Cache result if enabled
@@ -362,10 +349,9 @@ func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) 
 	return err
 }
 
-// CompactString removes insignificant whitespace from a JSON string and returns
-// the compacted result. It is the same-named Processor mirror of the
-// package-level json.CompactString (json.CompactString(s, cfg) ↔
-// p.CompactString(s, cfg)).
+// CompactString removes insignificant whitespace from a JSON string and returns the compacted
+// result. It is the same-named Processor mirror of the package-level json.CompactString
+// (json.CompactString(s, cfg) ↔ p.CompactString(s, cfg)).
 //
 // Errors: see Compact.
 func (p *Processor) CompactString(jsonStr string, cfg ...Config) (string, error) {
@@ -397,10 +383,9 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 	}()
 
-	// SECURITY: same gates as p.Unmarshal (closed check,
-	// size/depth/pattern limits), then re-indent with a byte-preserving pass:
-	// values, key order, number literals, and escapes are untouched — matching
-	// encoding/json.Indent.
+	// SECURITY: same gates as p.Unmarshal (closed check, size/depth/pattern limits),
+	// then re-indent with a byte-preserving pass: values, key order, number literals, and escapes
+	// are untouched — matching encoding/json.Indent.
 	//
 	// The syntax check is the allocation-free stdlib scan; invalid input
 	// falls back to the Unmarshal call so the error surface stays identical.
@@ -441,15 +426,13 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 	}
 
-	// Syntax gate. On failure a plain stdlib re-decode surfaces the syntax
-	// error; if the decoder accepts what the strict scan rejected
-	// (permissive-decoder edge), proceed to the format pass anyway. The
-	// re-decode is deliberately ungoverned and un-revalidated: validation
-	// already ran above under these options, and routing through the
-	// governed Unmarshal would nest Parse's slot acquire under the one this
-	// method holds — a MaxConcurrency=1 processor would then report
-	// ErrConcurrencyLimit instead of ErrInvalidJSON. Both the cfg and no-cfg
-	// branches produce the same wrapped error for the same failure class.
+	// Syntax gate. On failure a plain stdlib re-decode surfaces the syntax error; if the decoder
+	// accepts what the strict scan rejected (permissive-decoder edge), proceed to the format pass
+	// anyway. The re-decode is deliberately ungoverned and un-revalidated: validation already ran
+	// above under these options, and routing through the governed Unmarshal would nest Parse's
+	// slot acquire under the one this method holds — a MaxConcurrency=1 processor would
+	// then report ErrConcurrencyLimit instead of ErrInvalidJSON. Both the cfg and no-cfg branches
+	// produce the same wrapped error for the same failure class.
 	if !json.Valid(src) {
 		var data any
 		if err := json.Unmarshal(src, &data); err != nil {

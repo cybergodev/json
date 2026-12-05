@@ -1,9 +1,8 @@
 package internal
 
-// JSONScanState tests: every event class, the string/escape discipline, and
-// depth accounting. The state machine is the shared walker core for
-// security.go's structure validation and file.go's NDJSON depth check — the
-// event stream contract between them is pinned here.
+// JSONScanState tests: every event class, the string/escape discipline, and depth accounting.
+// The state machine is the shared walker core for security.go's structure validation
+// and file.go's NDJSON depth check — the event stream contract between them is pinned here.
 
 import "testing"
 

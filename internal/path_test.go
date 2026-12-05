@@ -7,12 +7,11 @@ import (
 	"testing"
 )
 
-// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in
-// the FIX-001 cleanup: constructor×flag behavior now lives in
-// TestPathSegment_Constructors (array_utils_test.go), TypeString coverage in
-// TestPathSegmentType_String (array_utils_test.go — the superset with the
-// unknown-type row), and parse/compile agreement in TestParseAndCompilePath
-// (array_utils_test.go).
+// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in the FIX-001
+// cleanup: constructor×flag behavior now lives in TestPathSegment_Constructors
+// (array_utils_test.go), TypeString coverage in TestPathSegmentType_String (array_utils_test.go —
+// the superset with the unknown-type row), and parse/compile agreement
+// in TestParseAndCompilePath (array_utils_test.go).
 
 func TestCompiledPath_Methods(t *testing.T) {
 	cp, err := CompilePath("user.profile.name")
@@ -195,9 +194,9 @@ func TestCompiledPathCache(t *testing.T) {
 		}
 	})
 
-	// Former TestGetGlobalCompiledPathCache folded in: non-nil plus a live
-	// Size()>0 probe (Get inserts into the process-wide cache; nothing in this
-	// package clears it, so the probe is deterministic).
+	// Former TestGetGlobalCompiledPathCache folded in: non-nil plus a live Size()>0 probe (Get
+	// inserts into the process-wide cache; nothing in this package clears it,
+	// so the probe is deterministic).
 	t.Run("GlobalCache", func(t *testing.T) {
 		cache := GetGlobalCompiledPathCache()
 		if cache == nil {
@@ -236,8 +235,8 @@ func TestCompiledPathCache_ZeroCapacity(t *testing.T) {
 	}
 }
 
-// TestCompiledPathCache_GetErrorNotCached pins compiled_path.go:441-458: an
-// invalid path returns the compile error and leaves the cache untouched.
+// TestCompiledPathCache_GetErrorNotCached pins compiled_path.go:441-458: an invalid path returns
+// the compile error and leaves the cache untouched.
 func TestCompiledPathCache_GetErrorNotCached(t *testing.T) {
 	cache := NewCompiledPathCache(10)
 
@@ -260,9 +259,9 @@ func TestCompiledPathCache_GetErrorNotCached(t *testing.T) {
 }
 
 // TestCompiledPath_NavigateRejectsUnsupportedSegments pins the D-002 fix
-// (compiled_path.go:261-269): Extract/Append/Recursive/Filter segments used to
-// fall through navigate SILENTLY, returning the value from before the segment.
-// Compiled-path navigation must reject them with ErrInvalidPath instead.
+// (compiled_path.go:261-269): Extract/Append/Recursive/Filter segments used to fall
+// through navigate SILENTLY, returning the value from before the segment. Compiled-path
+// navigation must reject them with ErrInvalidPath instead.
 func TestCompiledPath_NavigateRejectsUnsupportedSegments(t *testing.T) {
 	data := map[string]any{"obj": map[string]any{"x": 1}, "arr": []any{1, 2}}
 
@@ -300,8 +299,8 @@ func TestCompiledPath_NavigateRejectsUnsupportedSegments(t *testing.T) {
 // PATH ERROR TESTS
 // ============================================================================
 
-// TestCompiledPathError (weak `!= ""` assertions) was folded into the
-// exact-message table below in the FIX-001 cleanup.
+// TestCompiledPathError (weak `!= ""` assertions) was folded into the exact-message table
+// below in the FIX-001 cleanup.
 
 // ============================================================================
 // PATH VALIDATION TESTS
@@ -738,9 +737,8 @@ func TestApplySlice_Boundary(t *testing.T) {
 
 // --- CompiledPathError.Is + exact message formats (compiled_path.go:379-397) ---
 
-// TestCompiledPathError_Is pins Error()'s two message shapes exactly (with and
-// without a path — the former TestCompiledPathError only checked non-empty),
-// plus Unwrap/Is sentinel matching.
+// TestCompiledPathError_Is pins Error()'s two message shapes exactly (with and without a path —
+// the former TestCompiledPathError only checked non-empty), plus Unwrap/Is sentinel matching.
 func TestCompiledPathError_Is(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -895,10 +893,10 @@ func TestCompilePath_InvalidPath(t *testing.T) {
 	}
 }
 
-// TestPathCacheGlobalEvictionValve drives the global safety valve directly:
-// the below-limit no-op branch, and the evict-a-batch-per-shard branch under
-// simulated overflow. The overflow is induced via the counter (shard-local
-// bounds keep real insertions below it), so the test restores truthful
+// TestPathCacheGlobalEvictionValve drives the global safety valve directly: the below-limit no-op
+// branch, and the evict-a-batch-per-shard branch under simulated overflow. The overflow
+// is induced via the counter (shard-local bounds keep real insertions below it),
+// so the test restores truthful
 // accounting — counter := sum of shard map lengths — before returning.
 func TestPathCacheGlobalEvictionValve(t *testing.T) {
 	segments := []PathSegment{{Type: PropertySegment, Key: "x"}}
@@ -911,8 +909,8 @@ func TestPathCacheGlobalEvictionValve(t *testing.T) {
 			sizeBefore, atomic.LoadInt64(&pathCacheSize))
 	}
 
-	// Seed entries until every shard holds at least one (hash placement is
-	// effectively random, so a bounded loop guarantees the precondition).
+	// Seed entries until every shard holds at least one (hash placement is effectively random,
+	// so a bounded loop guarantees the precondition).
 	for i := 0; i < pathCacheShardCount*16; i++ {
 		setCachedPathSegments(fmt.Sprintf("valve/seed/%d", i), segments)
 		allNonEmpty := true

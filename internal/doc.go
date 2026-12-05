@@ -3,6 +3,5 @@
 // the fast encoder, string interning, pools, metrics, health checks, hashing,
 // array utilities, and encoding/security helpers.
 //
-// Nothing here is part of the public API; see the root package's doc.go for
-// the package overview.
+// Nothing here is part of the public API; see the root package's doc.go for the package overview.
 package internal

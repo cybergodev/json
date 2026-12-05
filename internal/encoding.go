@@ -20,12 +20,11 @@ func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 	return string(resultBytes), nil
 }
 
-// MarshalStdSafe wraps a stdlib Marshal call whose value graph can contain
-// user-implemented MarshalJSON/MarshalText methods. On json/v2-backed
-// toolchains stdlib RE-PANICS a panic raised inside such a method, so without
-// this guard a misbehaving implementation crashes the caller through the
-// public API. The root package delegates to this single implementation
-// (encoding.go's marshalStdSafe) — keep them wired together.
+// MarshalStdSafe wraps a stdlib Marshal call whose value graph can contain user-implemented
+// MarshalJSON/MarshalText methods. On json/v2-backed toolchains stdlib RE-PANICS a panic raised
+// inside such a method, so without this guard a misbehaving implementation crashes the caller
+// through the public API. The root package delegates to this single implementation (encoding.go's
+// marshalStdSafe) — keep them wired together.
 func MarshalStdSafe(v any) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -105,8 +104,8 @@ func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
-// BytesToString converts a byte slice to a string without allocation — the
-// mirror of StringToBytes. The returned string shares memory with the input.
+// BytesToString converts a byte slice to a string without allocation — the mirror
+// of StringToBytes. The returned string shares memory with the input.
 //
 // SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards.
 // Mutating the backing array mutates the "immutable" string and reintroduces

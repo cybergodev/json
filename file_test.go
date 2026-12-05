@@ -14,8 +14,8 @@ import (
 
 // ============================================================================
 // FILE OPERATIONS TESTS
-// Tests for file.go: LoadFromFile, SaveToFile, LargeFileProcessor,
-// NDJSONProcessor, SamplingReader, LazyParser
+// Tests for file.go: LoadFromFile, SaveToFile, MarshalToFile,
+// UnmarshalFromFile, NDJSONProcessor
 // ============================================================================
 
 // TestLoadFromFile tests the LoadFromFile method
@@ -629,8 +629,8 @@ func TestForeachFileChunked(t *testing.T) {
 		}
 	})
 
-	// chunkSize <= 0 falls back to the default (folded from
-	// TestForeachFileChunked_DefaultChunkSize).
+	// chunkSize <= 0 falls back to the default
+	// (folded from TestForeachFileChunked_DefaultChunkSize).
 	t.Run("DefaultChunkSize", func(t *testing.T) {
 		dir := t.TempDir()
 		path := dir + "/arr.json"
@@ -808,12 +808,11 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 // validatePathFileSize, validateFilePathForWrite)
 // ============================================================================
 
-// TestFilePath_PlatformRejections drives the platform validator through the
-// public Load/Save API. Validation runs before any disk access, so reserved
-// device names, alternate data streams, UNC paths, and traversal never touch
-// the filesystem. On Windows the validateWindowsPath branches are exercised
-// for real; on other platforms the traversal/basic checks still reject the
-// same inputs, so the table is portable.
+// TestFilePath_PlatformRejections drives the platform validator through the public Load/Save API.
+// Validation runs before any disk access, so reserved device names, alternate data streams, UNC
+// paths, and traversal never touch the filesystem. On Windows the validateWindowsPath branches
+// are exercised for real; on other platforms the traversal/basic checks still reject the same
+// inputs, so the table is portable.
 func TestFilePath_PlatformRejections(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -879,9 +878,9 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		})
 	}
 
-	// Allowed-but-nonexistent: a drive-relative path passes the Windows
-	// validator (colon at position 1 is a drive letter, not an ADS) and then
-	// fails downstream with a plain file error, not a security rejection.
+	// Allowed-but-nonexistent: a drive-relative path passes the Windows validator (colon
+	// at position 1 is a drive letter, not an ADS) and then fails downstream with a plain file
+	// error, not a security rejection.
 	t.Run("load/driveRelativePassesValidation", func(t *testing.T) {
 		if err := p.validateFilePath(`C:definitely-missing-file.json`); err != nil {
 			t.Errorf("drive-relative path must pass validateFilePath: %v", err)
@@ -961,10 +960,10 @@ func TestFilePath_SizeLimit(t *testing.T) {
 	})
 }
 
-// TestFilePath_WriteValidation pins the write-side validator
-// (validateFilePathForWrite) through SaveToFile: an existing DIRECTORY at the
-// target path and a disallowed directory (AllowedFileDirs) are rejected
-// before any write; SaveFileMode validation still accepts a normal temp dir.
+// TestFilePath_WriteValidation pins the write-side validator (validateFilePathForWrite)
+// through SaveToFile: an existing DIRECTORY at the target path and a disallowed directory
+// (AllowedFileDirs) are rejected before any write; SaveFileMode validation still accepts
+// a normal temp dir.
 func TestFilePath_WriteValidation(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1004,9 +1003,9 @@ type errWriter struct{}
 
 func (errWriter) Write(p []byte) (int, error) { return 0, errors.New("injected write failure") }
 
-// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs
-// (FIX-001 gap fill). Each subtest documents the current contract; these are
-// disclosed behaviors, not permanent guarantees.
+// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs (FIX-001 gap fill).
+// Each subtest documents the current contract; these are disclosed behaviors,
+// not permanent guarantees.
 func TestFileOps_BoundaryBehaviors(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1015,16 +1014,16 @@ func TestFileOps_BoundaryBehaviors(t *testing.T) {
 	defer p.Close()
 
 	t.Run("LoadFromFileOnDirectoryErrors", func(t *testing.T) {
-		// Validation passes (a directory is a legal path with size 0), but the
-		// read step fails on every platform ("is a directory" / access denied).
+		// Validation passes (a directory is a legal path with size 0), but the read step fails
+		// on every platform ("is a directory" / access denied).
 		if _, err := p.LoadFromFile(t.TempDir()); err == nil {
 			t.Error("LoadFromFile on a directory path must error")
 		}
 	})
 
 	t.Run("LoadFromFileZeroByteFile", func(t *testing.T) {
-		// A 0-byte file passes validation and reads as empty content with a
-		// nil error — parsing is the caller's next step, not the loader's.
+		// A 0-byte file passes validation and reads as empty content with a nil error — parsing
+		// is the caller's next step, not the loader's.
 		empty := filepath.Join(t.TempDir(), "empty.json")
 		if err := os.WriteFile(empty, nil, 0o644); err != nil {
 			t.Fatalf("write fixture: %v", err)
@@ -1047,8 +1046,8 @@ func TestFileOps_BoundaryBehaviors(t *testing.T) {
 	})
 
 	t.Run("NDJSONCallbackErrorAborts", func(t *testing.T) {
-		// JSONLContinueOnErr=false (the default): a callback error aborts the
-		// stream and is returned verbatim; no further lines are processed.
+		// JSONLContinueOnErr=false (the default): a callback error aborts the stream
+		// and is returned verbatim; no further lines are processed.
 		cfg := DefaultConfig()
 		cfg.JSONLContinueOnErr = false
 		np := NewNDJSONProcessor(cfg)
@@ -1110,10 +1109,9 @@ func TestFileOps_BoundaryBehaviors(t *testing.T) {
 	})
 }
 
-// TestPreprocessDataForEncoding pins the Save-pipeline input normalization
-// (file.go): string/[]byte JSON inputs are parsed to prevent double-encoding
-// and invalid ones surface as preprocess_data errors; other types pass
-// through untouched.
+// TestPreprocessDataForEncoding pins the Save-pipeline input normalization (file.go):
+// string/[]byte JSON inputs are parsed to prevent double-encoding and invalid ones surface
+// as preprocess_data errors; other types pass through untouched.
 func TestPreprocessDataForEncoding(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1176,9 +1174,8 @@ func TestSaveToWriterStringInput(t *testing.T) {
 	}
 }
 
-// TestLoadFromFileSizeLimit pins the read-side size cap wiring: a file larger
-// than MaxJSONSize must be rejected; the same file under the default limit
-// loads fine.
+// TestLoadFromFileSizeLimit pins the read-side size cap wiring: a file larger than MaxJSONSize
+// must be rejected; the same file under the default limit loads fine.
 func TestLoadFromFileSizeLimit(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -1203,10 +1200,9 @@ func TestLoadFromFileSizeLimit(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// GAP-005 coverage batch: file API branches (file.go) the existing tables
-// skip: read size limits, allowlist enforcement, write failure arms, and the
-// path-validation helpers.
+// ============================================================================ GAP-005 coverage
+// batch: file API branches (file.go) the existing tables skip: read size limits, allowlist
+// enforcement, write failure arms, and the path-validation helpers.
 // ============================================================================
 
 // TestFileOps pins the file read/write branches that need specific config
@@ -1260,8 +1256,8 @@ func TestFileOps(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		defer p.Close()
-		// A nil FileInfo skips both arms; a symlinked path whose target is
-		// unreachable also returns nil (documented tolerance).
+		// A nil FileInfo skips both arms; a symlinked path whose target is unreachable also
+		// returns nil (documented tolerance).
 		if err := p.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, 100); err != nil {
 			t.Fatalf("nil info must skip the size check, got %v", err)
 		}
@@ -1307,4 +1303,17 @@ func TestFileOps(t *testing.T) {
 			t.Fatalf("SaveToFile relative: %v", err)
 		}
 	})
+}
+
+// TestNDJSONProcessor_LineSecurityScan pins the deprecated processor's arm
+// of the opt-in per-line security scan (F2).
+func TestNDJSONProcessor_LineSecurityScan(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.JSONLLineSecurityScan = true
+	np := NewNDJSONProcessor(cfg)
+	err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"x\":\"__proto__\"}\n"),
+		func(_ int, _ map[string]any) error { return nil })
+	if !errors.Is(err, ErrSecurityViolation) {
+		t.Fatalf("err = %v, want ErrSecurityViolation", err)
+	}
 }

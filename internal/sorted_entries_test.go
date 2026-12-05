@@ -7,10 +7,9 @@ import (
 	"testing"
 )
 
-// P-001 SortedEntries boundary tests: the three size tiers (direct range /
-// stack buffer / pooled buffer), early exit, repeated ranges, and the
-// GetSortedKeysSlice/PutSortedKeysSlice contract (exact-cap swap, oversize
-// discard, nil safety, concurrent use).
+// P-001 SortedEntries boundary tests: the three size tiers (direct range / stack buffer / pooled
+// buffer), early exit, repeated ranges, and the GetSortedKeysSlice/PutSortedKeysSlice contract
+// (exact-cap swap, oversize discard, nil safety, concurrent use).
 
 // makeTestMap builds a map with n distinct keys "k%04d" -> n.
 func makeTestMap(n int) map[string]int {
@@ -56,10 +55,50 @@ func TestSortedEntries_SizeTiers(t *testing.T) {
 	}
 }
 
+// TestSortedEntries_TwoKeysEdge pins the two-key fast tier's ordering
+// invariants: the empty string is a legitimate map key (less than every
+// non-empty key) and must sort first — an implementation using a "" sentinel
+// for "first key seen" would loop once and yield a single entry.
+func TestSortedEntries_TwoKeysEdge(t *testing.T) {
+	// "" sorts first regardless of which order the map yields its keys.
+	for i := 0; i < 20; i++ {
+		m := map[string]int{"": 1, "a": 2}
+		got := collectOrdered(m)
+		if !slices.Equal(got, []string{"", "a"}) {
+			t.Fatalf("pass %d: got %v, want [\"\" a]", i+1, got)
+		}
+	}
+
+	// Two non-empty keys: sorted order and value pairing.
+	m := map[string]int{"b": 20, "a": 10}
+	seen := make(map[string]int)
+	var order []string
+	for k, v := range SortedEntries(m) {
+		order = append(order, k)
+		seen[k] = v
+	}
+	if !slices.Equal(order, []string{"a", "b"}) {
+		t.Fatalf("order: got %v, want [a b]", order)
+	}
+	if !maps.Equal(seen, m) {
+		t.Fatalf("value pairing broken: got %v, want %v", seen, m)
+	}
+
+	// Early exit on the first yielded key of the two-key tier.
+	var got []string
+	for k := range SortedEntries(m) {
+		got = append(got, k)
+		break
+	}
+	if len(got) != 1 || got[0] != "a" {
+		t.Fatalf("early exit: got %v, want [a]", got)
+	}
+}
+
 func TestSortedEntries_EarlyExit(t *testing.T) {
-	// Breaking out of the range must stop yielding mid-iteration across every
-	// tier (the pooled tier's deferred Put must still run — verified by
-	// immediately doing a full range afterwards and checking correctness).
+	// Breaking out of the range must stop yielding mid-iteration across every tier (the pooled
+	// tier's deferred Put must still run — verified by immediately doing a full range afterwards
+	// and checking correctness).
 	for _, n := range []int{1, 2, smallKeysBufSize, smallKeysBufSize + 1, maxPooledKeysCap + 1} {
 		m := makeTestMap(n)
 		var got []string
@@ -104,8 +143,8 @@ func TestSortedEntries_RepeatedRanges(t *testing.T) {
 }
 
 func TestSortedKeysPool_ExactCapSwap(t *testing.T) {
-	// A Get with a hint larger than the pooled buffer's capacity must yield a
-	// buffer with cap >= hint (swap-in), never an append-growth path.
+	// A Get with a hint larger than the pooled buffer's capacity must yield a buffer with cap >=
+	// hint (swap-in), never an append-growth path.
 	s := GetSortedKeysSlice(smallKeysBufSize + 50)
 	if cap(*s) < smallKeysBufSize+50 {
 		t.Fatalf("swap-in: cap=%d < hint", cap(*s))
