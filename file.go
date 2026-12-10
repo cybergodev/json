@@ -1251,6 +1251,7 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 
 	maxDepth := jsonlMaxDepth(&np.config)
 	lineScan := newJSONLLineValidator(&np.config)
+	dec := newJSONLDecoder(np.config.PreserveNumbers)
 
 	lineNum := 0
 	var totalBytes int64
@@ -1269,7 +1270,7 @@ func (np *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, 
 			continue
 		}
 
-		obj, err := decodeJSONLObject(line, np.config.PreserveNumbers)
+		obj, err := dec.decodeObject(line)
 		if err != nil {
 			if np.config.JSONLContinueOnErr {
 				continue

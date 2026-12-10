@@ -328,7 +328,7 @@ For large JSON (>4KB), the library uses an optimized security scanning approach:
 // - Rolling window scan (32KB windows) over the entire JSON content
 // - Suspicious character density sampling (4KB beginning, middle, and end regions)
 // - High suspicious density triggers automatic full scan
-// - Pattern fragment detection for targeted scanning
+- Armed-gate masking net: when a registered pattern is at least one default window long, the fused window first-hit flags arm one whole-document rescan as belt-and-braces.
 
 // Full scan mode (FullSecurityScan: true) - Maximum security:
 // - All JSON is fully scanned regardless of size
@@ -1611,25 +1611,6 @@ evictionStrategy: frequency-aware LRU // Evicts the lowest-frequency (hits) entr
 // The validation cache additionally caps cached INPUTS: validationCacheMaxInputSize (2MB)
 // per entry within a 32MB bytes budget; larger inputs simply revalidate every use.
 ```
-
-#### String Interning Limits
-
-```go
-// General string interning:
-maxSize: 10MB                  // Maximum total memory
-evictionAt: 80%                // Proactive eviction
-maxStringLength: 256           // Don't intern very long strings
-
-// Key interning:
-maxStringLength: 128           // Stricter for keys
-shards: 64                     // Concurrency optimization
-hotKeyCache: sync.Map          // Lock-free hot keys
-```
-
-> **Status note:** the string-interning module is currently dormant — no
-> parser or encoder path calls it in production. The limits above describe
-> the module's internal safety bounds (verified by its tests), not a live
-> processing layer.
 
 ### Integer Overflow Protection
 

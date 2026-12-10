@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // Scanner configuration constants for JSONL processing
@@ -205,37 +207,71 @@ func wrapJSONLScannerError(op string, err error) error {
 	return err
 }
 
-// decodeJSONLLine parses one already-depth-checked JSONL line into a fresh
-// any, honoring the engine's effective PreserveNumbers setting.
-func decodeJSONLLine(line []byte, preserveNumbers bool) (any, error) {
-	if !preserveNumbers {
-		var data any
-		if err := json.Unmarshal(line, &data); err != nil {
-			return nil, err
-		}
-		return data, nil
-	}
-	return newNumberPreservingDecoder(true).decodeToAnyBytes(line)
+// jsonlDecoder owns the per-stream line decoding strategy. PERFORMANCE: on the
+// default (non-PreserveNumbers) path it drives a reflection-free FastLineParser
+// whose per-stream key cache cuts steady-state lines to single-digit
+// allocations — profiling showed the previous per-line json.Unmarshal at ~24
+// allocs/line dominated by stdlib decoder machinery (reflect.unsafe_New, 35.6%
+// of allocation objects on BenchmarkStreamJSONL_100k). Lines the parser cannot
+// guarantee exact stdlib parity for fall back to json.Unmarshal, which then
+// produces the error text callers have always seen. A decoder instance is NOT
+// safe for concurrent use: give each stream — and each parallel worker
+// goroutine — its own.
+type jsonlDecoder struct {
+	preserve bool
+	fast     *internal.FastLineParser // nil when preserve (number-preserving path untouched)
 }
 
-// decodeJSONLObject parses one JSONL line into a map[string]any, honoring
-// PreserveNumbers (see decodeJSONLLine). A valid-JSON-but-not-an-object line
-// fails with the same condition encoding/json reports for a map destination.
-func decodeJSONLObject(line []byte, preserveNumbers bool) (map[string]any, error) {
-	if !preserveNumbers {
-		var obj map[string]any
-		if err := json.Unmarshal(line, &obj); err != nil {
+// newJSONLDecoder builds the decoder for one stream's effective PreserveNumbers setting.
+func newJSONLDecoder(preserve bool) *jsonlDecoder {
+	d := &jsonlDecoder{preserve: preserve}
+	if !preserve {
+		d.fast = internal.NewFastLineParser()
+	}
+	return d
+}
+
+// decodeLine parses one already-depth-checked JSONL line into a fresh any.
+func (d *jsonlDecoder) decodeLine(line []byte) (any, error) {
+	if d.preserve {
+		return newNumberPreservingDecoder(true).decodeToAnyBytes(line)
+	}
+	if v, ok := d.fast.ParseLineAny(line); ok {
+		return v, nil
+	}
+	var data any
+	if err := json.Unmarshal(line, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// decodeObject parses one JSONL line into a map[string]any. A
+// valid-JSON-but-not-an-object line fails with the same condition
+// encoding/json reports for a map destination — produced by re-running the
+// stdlib on the line rather than by synthesizing the message here.
+func (d *jsonlDecoder) decodeObject(line []byte) (map[string]any, error) {
+	if d.preserve {
+		data, err := newNumberPreservingDecoder(true).decodeToAnyBytes(line)
+		if err != nil {
 			return nil, err
+		}
+		obj, ok := data.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("json: cannot unmarshal %s into Go value of type map[string]any", jsonKindOfLiteral(line))
 		}
 		return obj, nil
 	}
-	data, err := newNumberPreservingDecoder(true).decodeToAnyBytes(line)
-	if err != nil {
-		return nil, err
+	if v, ok := d.fast.ParseLineAny(line); ok {
+		if obj, isMap := v.(map[string]any); isMap {
+			return obj, nil
+		}
+		// Valid JSON but not an object: stdlib re-decode yields the exact
+		// historical "cannot unmarshal X into map[string]any" error.
 	}
-	obj, ok := data.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("json: cannot unmarshal %s into Go value of type map[string]any", jsonKindOfLiteral(line))
+	var obj map[string]any
+	if err := json.Unmarshal(line, &obj); err != nil {
+		return nil, err
 	}
 	return obj, nil
 }
@@ -348,6 +384,9 @@ func streamJSONLCore(reader io.Reader, baseLine int, fn func(lineNum int, item *
 	bufSize, maxToken := jsonlScanLimits(opts)
 	maxDepth := jsonlMaxDepth(opts)
 	lineScan := newJSONLLineValidator(opts)
+	// PERF: one decoder per stream call — the fast line parser's key cache
+	// amortizes across lines (rebuilt per segment by the segmented engine).
+	dec := newJSONLDecoder(opts.PreserveNumbers)
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, bufSize), maxToken)
@@ -371,7 +410,7 @@ func streamJSONLCore(reader io.Reader, baseLine int, fn func(lineNum int, item *
 		}
 
 		// Parse JSON line (honors PreserveNumbers)
-		data, derr := decodeJSONLLine(line, opts.PreserveNumbers)
+		data, derr := dec.decodeLine(line)
 		if derr != nil {
 			if opts.JSONLContinueOnErr {
 				continue
@@ -526,6 +565,9 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// PERF: one decoder per worker — FastLineParser is not safe for
+			// concurrent use, and worker-local key caches need no locking.
+			dec := newJSONLDecoder(opts.PreserveNumbers)
 			// SAFETY: a panic inside the user callback (or any unexpected panic) must
 			// not tear down the process; convert it to an error reported to the caller.
 			defer func() {
@@ -558,7 +600,7 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 				}
 				// Decode moved from the feed so N workers parallelize the parse; opts
 				// is read-only after goroutine spawn.
-				data, derr := decodeJSONLLine(job.line, opts.PreserveNumbers)
+				data, derr := dec.decodeLine(job.line)
 				if derr != nil {
 					if opts.JSONLContinueOnErr {
 						continue
@@ -780,6 +822,7 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 	chunkBufSize, chunkMaxToken := jsonlScanLimits(opts)
 	lineScan := newJSONLLineValidator(opts)
 	maxDepth := jsonlMaxDepth(opts)
+	dec := newJSONLDecoder(opts.PreserveNumbers)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, chunkBufSize), chunkMaxToken)
 
@@ -802,7 +845,7 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 		}
 
 		// Parse JSON line (honors PreserveNumbers)
-		data, err := decodeJSONLLine(line, opts.PreserveNumbers)
+		data, err := dec.decodeLine(line)
 		if err != nil {
 			if opts.JSONLContinueOnErr {
 				continue

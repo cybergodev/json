@@ -724,7 +724,7 @@ func BenchmarkValidateInput_Distinct(b *testing.B) {
 // BenchmarkValidateInput_LargeDoc_NoCache isolates the security scan pipeline on a ~100KB
 // document with the validation cache disabled (the transient validator shape
 // validateInputForOptions uses for per-call configs) — the only regime
-// in which the rolling-window scan and the fragment second pass (security.go, >2×window
+// in which the rolling-window scan and the armed-gate masking net (security.go, >2×window
 // documents) actually run. The existing ValidateInput_Distinct uses ~80-byte documents,
 // which return at the small-document early-out and never reach the large-document machinery
 // this benchmark guards (SP-001r2 E1 gate workload).
@@ -1104,20 +1104,21 @@ func BenchmarkGet_FlatExtract_ThenSlice(b *testing.B) {
 //
 // Each benchmark guards a path the round targets:
 //
-//   BenchmarkValidateInput_ArmedGate     — armed fragment-gate validation
-//                                          workload (Group A: fragment table)
+//   BenchmarkValidateInput_ArmedGate     — armed-gate validation workload
+//                                          (Group A: window over-scan regime)
 //   BenchmarkJSONLWriter_Write           — JSONL writer copy chain (Group D)
 //   BenchmarkJSONLWriter_Write_HTMLDirty — writer HTML-escape branch (Group D)
 //   BenchmarkToJSONLString_100           — ToJSONLString final copy (Group D2)
 //   BenchmarkSafeGet                     — SafeGet %T type name (Group E)
 // ============================================================================
 
-// genRealisticTriggerDoc builds a ~170KB flat object whose string values contain benign English
-// words the round-2 fragment table treats as threat fragments ("description"→script,
-// "protocol"→proto, "evaluate"→eval, "functionality"→function, "documented"→document,
-// "window"/"token" as plain words, "monkey"→onkey). The size exceeds the armed window's
-// small-document early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)), forcing
-// the rolling-window path where the fragment gate lives.
+// genRealisticTriggerDoc builds a ~170KB flat object of benign English prose. Its size exceeds
+// the armed window's small-document early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)),
+// forcing the rolling-window path. With the gate armed (newArmedGateValidator's 33KB registered
+// pattern), windows grow to ~2x the default and stride 32KB, so every byte lands in ~2.27
+// windows — the over-scan volume this benchmark guards. The prose's threat-shaped words
+// ("description", "evaluate", "monkey", ...) exercise the probe/recording fast paths: none
+// contains a full enforced pattern, so no occurrence walks engage.
 func genRealisticTriggerDoc() string {
 	triggers := []string{
 		"a detailed description of the event flow",
@@ -1145,13 +1146,14 @@ func genRealisticTriggerDoc() string {
 }
 
 // armedGatePattern returns a custom pattern long enough to force the D-002 window-growth branch
-// (overlapSize >= securityScanWindowSize arms the fragment gate on every rolling validation).
+// (overlapSize >= securityScanWindowSize arms the gate's masking net on every rolling validation).
 func armedGatePattern() string {
 	return strings.Repeat("A", securityScanWindowSize+232) // 33000 bytes
 }
 
 // newArmedGateValidator mirrors the BenchmarkValidateInput_LargeDoc_NoCache
-// validator shape plus one oversized registered pattern that arms the gate.
+// validator shape plus one oversized registered pattern (33KB) that forces window growth and
+// arms the gate (overlapSize >= securityScanWindowSize) in scanWithRollingWindow.
 func newArmedGateValidator(cfg Config) *securityValidator {
 	sv := newSecurityValidator(
 		cfg.MaxJSONSize, maxPathLength, cfg.MaxNestingDepthSecurity,
@@ -1163,10 +1165,11 @@ func newArmedGateValidator(cfg Config) *securityValidator {
 	return sv
 }
 
-// BenchmarkValidateInput_ArmedGate measures large-document validation with the fragment gate
-// armed: every rolling validation runs hasPatternFragments over the full document,
-// and with the round-2 table the benign trigger words above force a second full-document pattern
-// scan. Group A tightens the fragment table so this workload stops paying the second scan.
+// BenchmarkValidateInput_ArmedGate measures large-document validation with the gate armed:
+// the dominant cost is window over-scan (~2.27x doc bytes — the price of straddle coverage for
+// the 33KB registered pattern; overlap math is not reducible without changing coverage), plus
+// the armed full-document probe. Since the probe was fused into the rolling pass's first-hit
+// flags, the probe pass is free and the benchmark guards the remaining over-scan.
 func BenchmarkValidateInput_ArmedGate(b *testing.B) {
 	doc := genRealisticTriggerDoc()
 	sv := newArmedGateValidator(DefaultConfig())

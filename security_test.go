@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1447,7 +1448,7 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 
 	for _, w := range corpus {
 		want := legacyErr(w)
-		got := sv.scanWindowForPatterns(w, nil) // nil = empty global snapshot
+		_, got := sv.scanWindowForPatterns(w, nil) // nil = empty global snapshot
 
 		switch {
 		case want == nil && got == nil:
@@ -3454,5 +3455,353 @@ func TestHasEnforcedPatternOccurrence(t *testing.T) {
 				t.Errorf("hasEnforcedPatternOccurrence(%q) = %v, want %v", tt.doc, got, tt.want)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// P1-2(b): indexInDangerousContext fast-jump equivalence
+// ============================================================================
+
+// indexInDangerousContextRef is the pre-fast-jump byte-walk implementation of
+// indexInDangerousContext, kept verbatim as the equivalence reference for
+// TestIndexInDangerousContext_FastJumpEquivalence.
+func (sv *securityValidator) indexInDangerousContextRef(s, pattern string, from int) int {
+	n := len(pattern)
+	for i := from; i+n <= len(s); i++ {
+		if internal.IsMatchPatternIgnoreCase(s[i:i+n], pattern) &&
+			sv.isDangerousContextIgnoreCase(s, i, n) {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestIndexInDangerousContext_FastJumpEquivalence pins that the fastIndexIgnoreCase-jump
+// rewrite returns exactly what the byte-walk reference returns: same comparator, so the
+// occurrence set is identical; the context check is unchanged.
+func TestIndexInDangerousContext_FastJumpEquivalence(t *testing.T) {
+	sv := newSecurityValidator(1<<30, maxPathLength, 200, false, false, false, nil, 100000, 100000)
+
+	// Deterministic pseudo-random docs over an alphabet mixing pattern fragments,
+	// word characters, and context delimiters, so matches land in benign, dangerous,
+	// and straddling positions alike.
+	alphabets := []string{
+		"onerror(myevalx <script>jAVAsCrIpT:abc",
+		"EvAl( onError <IFrame> document. proto_():;",
+		"vbscript:x onload= constructor[ __proto__.function(",
+	}
+	rng := rand.New(rand.NewSource(42))
+	for ai, alphabet := range alphabets {
+		for round := 0; round < 30; round++ {
+			size := 1 + rng.Intn(300)
+			buf := make([]byte, size)
+			for i := range buf {
+				buf[i] = alphabet[rng.Intn(len(alphabet))]
+			}
+			doc := string(buf)
+			for _, dp := range dangerousPatterns {
+				for from := 0; from <= len(doc); from++ {
+					got := sv.indexInDangerousContext(doc, dp.pattern, from)
+					want := sv.indexInDangerousContextRef(doc, dp.pattern, from)
+					if got != want {
+						t.Fatalf("alphabet %d round %d doc %q pattern %q from %d: got %d, want %d",
+							ai, round, doc, dp.pattern, from, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	// Crafted boundary cases: benign word-internal first hit, delimiter-anchored hits,
+	// document-edge occurrences, and empty/short search suffixes.
+	crafted := []struct {
+		doc     string
+		pattern string
+	}{
+		{"myonerrorx", "onerror"},
+		{"x eval(y", "eval("},
+		{"<script>alert(1)</script>", "<script"},
+		{"javascript:", "javascript:"},
+		{"ajavascript:", "javascript:"},
+		{"javascript", "javascript:"},
+		{"xx", "onerror"},
+		{"", "onerror"},
+	}
+	for _, c := range crafted {
+		for from := 0; from <= len(c.doc); from++ {
+			got := sv.indexInDangerousContext(c.doc, c.pattern, from)
+			want := sv.indexInDangerousContextRef(c.doc, c.pattern, from)
+			if got != want {
+				t.Fatalf("crafted %q pattern %q from %d: got %d, want %d", c.doc, c.pattern, from, got, want)
+			}
+		}
+	}
+}
+
+// ============================================================================
+// P1-2(a): armed-gate probe fusion
+// ============================================================================
+
+// newP004ArmedValidator mirrors newArmedGateValidator locally: production shape plus one
+// oversized registered pattern that arms scanWithRollingWindow's gate
+// (overlapSize >= securityScanWindowSize), with the validation cache disabled.
+func newP004ArmedValidator(extraPattern string, disableDefaults bool) *securityValidator {
+	sv := newSecurityValidator(
+		1<<30, maxPathLength, 200, false, disableDefaults, false,
+		toInternalPatterns([]DangerousPattern{{Pattern: extraPattern, Name: "p004-armed"}}),
+		100000, 100000,
+	)
+	sv.disableValidationCache()
+	return sv
+}
+
+// p004Pad places payload at pos inside a total-size benign filler.
+func p004Pad(payload string, pos, total int) string {
+	// Space filler: a non-word char before the payload keeps context checks decisive
+	// (a letter would exempt word-internal payloads from the dangerous-context rule).
+	b := make([]byte, total)
+	for i := range b {
+		b[i] = ' '
+	}
+	if pos+len(payload) <= total {
+		copy(b[pos:], payload)
+	}
+	return string(b)
+}
+
+// TestP004_ArmedGateProbeFusion pins the fused armed-gate probe: the OR of per-window
+// first-hit flags equals the standalone full-document probe, and gate verdicts are
+// unchanged for benign-context-only, dangerous, straddle-region, and
+// disableDefaultPatterns documents.
+func TestP004_ArmedGateProbeFusion(t *testing.T) {
+	armed := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), false)
+	total := securityScanWindowSize * 5 // ~160KB: well past 2x the grown window
+
+	t.Run("fusedFlagEqualsProbe", func(t *testing.T) {
+		// Reproduce the engine's window slicing and OR the flags the fusion consumes;
+		// the result must equal the standalone probe on the same document.
+		docs := []string{
+			p004Pad("myonerrorx", 33000, total),
+			p004Pad("myonerrorx", 70000, total),
+			p004Pad("clean as it gets", 40000, total),
+			p004Pad("myonerrorx", 33000, total) + strings.Repeat("z", 100) + "eval(function(){})",
+		}
+		overlap := (securityScanWindowSize + 232) + 8
+		windowSize := overlap + securityScanWindowSize
+		for _, doc := range docs {
+			globalPats := liveGlobalPatterns()
+			orFlag := false
+			for offset := 0; offset < len(doc); offset += windowSize - overlap {
+				found, err := armed.scanWindowForPatterns(doc[offset:min(offset+windowSize, len(doc))], globalPats)
+				if err != nil {
+					t.Fatalf("window scan errored: %v", err)
+				}
+				orFlag = orFlag || found
+			}
+			probe := armed.hasEnforcedPatternOccurrence(doc)
+			if orFlag != probe {
+				t.Fatalf("fused OR flag %v != probe %v for doc len %d", orFlag, probe, len(doc))
+			}
+		}
+	})
+
+	t.Run("benignContextClean", func(t *testing.T) {
+		// "myonerrorx" holds a word-internal onerror (probe true, context benign) spread
+		// across multiple windows: gate fires, round-2 re-declines, verdict stays clean.
+		doc := p004Pad("myonerrorx", 33000, total)
+		doc = doc[:70000] + "myonerrorx" + doc[70010:]
+		if err := armed.validateJSONSecurityOptimized(doc); err != nil {
+			t.Fatalf("benign-context occurrences must stay clean: %v", err)
+		}
+	})
+
+	t.Run("dangerousContextErrors", func(t *testing.T) {
+		doc := p004Pad("eval(function(){})", 70000, total)
+		if err := armed.validateJSONSecurityOptimized(doc); err == nil {
+			t.Fatal("context-dangerous eval( occurrence must be rejected")
+		}
+	})
+
+	t.Run("straddleRegionCaught", func(t *testing.T) {
+		// Payload past the first window's end (only later windows cover it) must be caught:
+		// pins the stride continuation the gate's coverage argument relies on.
+		doc := p004Pad("eval(function(){})", 70000, total)
+		doc = doc[:65900] + "eval(function(){})" + doc[65918:]
+		if err := armed.validateJSONSecurityOptimized(doc); err == nil {
+			t.Fatal("payload beyond the first window must be caught")
+		}
+	})
+
+	t.Run("disableDefaultPatternsFallback", func(t *testing.T) {
+		// Defaults disabled: no first-hits are recorded, so the gate falls back to the
+		// standalone probe; a benign onerror occurrence still arms and round-2 (critical-only)
+		// must keep the verdict clean, while a critical pattern anywhere is rejected.
+		disabled := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), true)
+		benign := p004Pad("myonerrorx", 33000, total)
+		if err := disabled.validateJSONSecurityOptimized(benign); err != nil {
+			t.Fatalf("disabled-defaults benign doc must stay clean: %v", err)
+		}
+		hostile := p004Pad("__proto__.pollution", 70000, total)
+		if err := disabled.validateJSONSecurityOptimized(hostile); err == nil {
+			t.Fatal("disabled-defaults critical-pattern doc must be rejected")
+		}
+	})
+}
+
+// ============================================================================
+// P1-3: securityFieldsMatch — cached-validator routing for equal per-call cfgs
+// ============================================================================
+
+// TestSecurityFieldsMatch pins the equivalence gate of the per-call-cfg cached-validator
+// routing: only an exact match of the eight validator-shaping fields (patterns by value,
+// order-sensitive; nil≡empty; Level included — deliberately over-strict because
+// toInternalPatterns drops it) may share the baked validator.
+func TestSecurityFieldsMatch(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	base := DefaultConfig()
+	if !p.securityFieldsMatch(&base) {
+		t.Fatal("identical DefaultConfig must match")
+	}
+
+	// Each validator-shaping field, singly perturbed, must break the match.
+	perturbs := []struct {
+		name string
+		mut  func(c *Config)
+	}{
+		{"MaxJSONSize", func(c *Config) { c.MaxJSONSize = 1 << 20 }},
+		{"MaxNestingDepthSecurity", func(c *Config) { c.MaxNestingDepthSecurity = 10 }},
+		{"FullSecurityScan", func(c *Config) { c.FullSecurityScan = true }},
+		{"DisableDefaultPatterns", func(c *Config) { c.DisableDefaultPatterns = true }},
+		{"DetectDuplicateKeys", func(c *Config) { c.DetectDuplicateKeys = true }},
+		{"MaxObjectKeys", func(c *Config) { c.MaxObjectKeys = 5 }},
+		{"MaxArrayElements", func(c *Config) { c.MaxArrayElements = 5 }},
+		{"AdditionalDangerousPatterns", func(c *Config) {
+			c.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "mu-777", Name: "extra"}}
+		}},
+	}
+	for _, pt := range perturbs {
+		c := DefaultConfig()
+		pt.mut(&c)
+		if p.securityFieldsMatch(&c) {
+			t.Errorf("%s perturbation must break securityFieldsMatch", pt.name)
+		}
+	}
+
+	// nil vs empty patterns are equal.
+	empty := DefaultConfig()
+	empty.AdditionalDangerousPatterns = []DangerousPattern{}
+	if !p.securityFieldsMatch(&empty) {
+		t.Error("nil vs empty AdditionalDangerousPatterns must match")
+	}
+
+	// Order-sensitive patterns.
+	ordered := DefaultConfig()
+	ordered.AdditionalDangerousPatterns = []DangerousPattern{
+		{Pattern: "aa-1", Name: "one"}, {Pattern: "bb-2", Name: "two"},
+	}
+	swapped := DefaultConfig()
+	swapped.AdditionalDangerousPatterns = []DangerousPattern{
+		{Pattern: "bb-2", Name: "two"}, {Pattern: "aa-1", Name: "one"},
+	}
+	if p.securityFieldsMatch(&ordered) || p.securityFieldsMatch(&swapped) {
+		t.Fatal("non-nil patterns must NOT match the nil-pattern baseline")
+	}
+	// Against a processor BAKED with the ordered slice, the swapped order must NOT match.
+	p2, err := New(func() Config {
+		c := DefaultConfig()
+		c.AdditionalDangerousPatterns = []DangerousPattern{
+			{Pattern: "aa-1", Name: "one"}, {Pattern: "bb-2", Name: "two"},
+		}
+		return c
+	}())
+	if err != nil {
+		t.Fatalf("New(ordered): %v", err)
+	}
+	defer p2.Close()
+	if !p2.securityFieldsMatch(&ordered) {
+		t.Error("same baked patterns must match")
+	}
+	if p2.securityFieldsMatch(&swapped) {
+		t.Error("order-swapped patterns must NOT match")
+	}
+
+	// Level-only difference stays transient (== includes Level; toInternalPatterns drops it).
+	leveled := DefaultConfig()
+	leveled.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "aa-1", Name: "one", Level: 1}}
+	leveled2 := DefaultConfig()
+	leveled2.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "aa-1", Name: "one", Level: 2}}
+	if leveled.AdditionalDangerousPatterns[0] == leveled2.AdditionalDangerousPatterns[0] {
+		t.Fatal("Level-only difference must compare unequal (over-strict is safe)")
+	}
+}
+
+// TestSecurityFieldsMatch_BehaviorParity pins that an equal per-call cfg validates identically
+// to the no-cfg path — accept/reject decisions must not move for either clean or violating
+// documents now that equal cfgs share the baked validator's cache.
+func TestSecurityFieldsMatch_BehaviorParity(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	equal := DefaultConfig()
+	clean := `{"user":{"name":"Alice","roles":["a","b"]},"n":1}`
+	hostile := `{"k":"` + strings.Repeat("x", 64) + `"} eval(function(){})`
+
+	for _, doc := range []string{clean, hostile} {
+		want, wantErr := ValidWithConfig(doc)
+		got, gotErr := ValidWithConfig(doc, equal)
+		if (wantErr == nil) != (gotErr == nil) || want != got {
+			t.Errorf("verdict drift for %q: no-cfg (%v,%v) vs equal-cfg (%v,%v)", doc, want, wantErr, got, gotErr)
+		}
+		// Repeat the equal-cfg call: exercises the shared baked cache path.
+		got2, gotErr2 := ValidWithConfig(doc, equal)
+		if got2 != got || (gotErr == nil) != (gotErr2 == nil) {
+			t.Errorf("repeat equal-cfg call drifted for %q", doc)
+		}
+		// A DIFFERENT cfg (tighter depth) must keep its strict transient behavior.
+		strict := DefaultConfig()
+		strict.MaxNestingDepthSecurity = 2
+		strictOK, _ := ValidWithConfig(doc, strict)
+		baseOK, _ := ValidWithConfig(doc)
+		if doc == clean && strictOK == baseOK {
+			// clean is depth-3, so the strict depth-2 cfg must reject what the base accepts.
+			t.Errorf("strict cfg must differ from base on clean doc: strict=%v base=%v", strictOK, baseOK)
+		}
+	}
+}
+
+// TestP13_UnequalPatternsEnforced is the end-to-end security pin for P1-3: a per-call cfg with an EXTRA pattern must keep its transient
+// (non-shared) validator — the doc violating ONLY that pattern must be rejected
+// under the cfg and accepted without it.
+func TestP13_UnequalPatternsEnforced(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+	cfg := DefaultConfig()
+	cfg.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "mu-777", Name: "audit-probe"}}
+	doc := `{"k":"value with mu-777 inside"}`
+
+	without, errWithout := ValidWithConfig(doc)
+	with, errWith := ValidWithConfig(doc, cfg)
+	if !without || errWithout != nil {
+		t.Fatalf("no-cfg must accept: %v %v", without, errWithout)
+	}
+	if with || errWith == nil {
+		t.Fatalf("cfg with extra pattern must REJECT (transient path enforced): %v %v", with, errWith)
+	}
+	// Repeat: verdicts must be stable across calls.
+	for range 5 {
+		if w, _ := ValidWithConfig(doc); !w {
+			t.Fatal("no-cfg verdict drifted")
+		}
+		if w, _ := ValidWithConfig(doc, cfg); w {
+			t.Fatal("cfg verdict drifted")
+		}
 	}
 }

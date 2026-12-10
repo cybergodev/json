@@ -885,7 +885,8 @@ func (sv *securityValidator) validateJSONSecurityFull(jsonStr string) error {
 	if err := sv.checkCriticalPatterns(jsonStr); err != nil {
 		return err
 	}
-	return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+	_, err := sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+	return err
 }
 
 // validateJSONSecurityAfterCritical is validateJSONSecurityFull for the optimized path's
@@ -894,7 +895,8 @@ func (sv *securityValidator) validateJSONSecurityFull(jsonStr string) error {
 // case-insensitive sweep and goes straight to the window scan. The small-document and
 // FullSecurityScan entries keep the gate.
 func (sv *securityValidator) validateJSONSecurityAfterCritical(jsonStr string) error {
-	return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+	_, err := sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+	return err
 }
 
 // validateJSONSecurityOptimized performs optimized security validation for large JSON strings.
@@ -905,8 +907,9 @@ func (sv *securityValidator) validateJSONSecurityAfterCritical(jsonStr string) e
 //  3. Suspicious character density check — forces a full scan when high density is detected
 //  4. Rolling window scanning with complete coverage — window overlap equals the longest pattern
 //     length, so there are NO GAPS between windows
-//  5. Pattern fragment detection — a suspicious fragment triggers a FULL-document rescan (every
-//     fragment occurrence costs one O(n) sweep, not a targeted one)
+//  5. Armed-gate masking net — when a registered pattern is at least one default window long,
+//     the fused first-hit flags arm one whole-document rescan as belt-and-braces (skipped when
+//     disableDefaultPatterns records nothing; that mode keeps a standalone probe pass)
 //
 // SECURITY NOTE: the DEFAULT (FullSecurityScan=false) already guarantees 100% coverage
 // via the rolling window and is typically FASTER on clean input, since the indicator checks can
@@ -1004,7 +1007,8 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 
 	// For smaller JSON, just scan it all
 	if jsonLen <= windowSize*2 {
-		return sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+		_, err := sv.scanWindowForPatterns(jsonStr, liveGlobalPatterns())
+		return err
 	}
 
 	// Snapshot the global registry ONCE per validation pass instead of paying an RLock plus two
@@ -1016,16 +1020,23 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 
 	// Rolling window scan with overlap - guarantees 100% coverage.
 	// usedByteStride tracks whether the byte-advance fallback below ever
-	// fired — the coverage argument for skipping the fragment second pass
+	// fired — the coverage argument for the gate's masking net
 	// relies on the normal stride math.
 	usedByteStride := false
+	// enforcedSeen ORs the per-window first-hit flags of the default branch: windows tile the
+	// document and a window flag means some built-in pattern occurs inside it, so the OR is
+	// exactly hasEnforcedPatternOccurrence(jsonStr) — the armed gate consumes it instead of a
+	// separate full-document probe pass (window errors short-circuit before the gate anyway).
+	enforcedSeen := false
 	for offset := 0; offset < jsonLen; {
 		end := min(offset+windowSize, jsonLen)
 
 		window := jsonStr[offset:end]
-		if err := sv.scanWindowForPatterns(window, globalPats); err != nil {
+		found, err := sv.scanWindowForPatterns(window, globalPats)
+		if err != nil {
 			return err
 		}
+		enforcedSeen = enforcedSeen || found
 
 		// Move to next window, but overlap by the max pattern length
 		nextOffset := offset + windowSize - overlapSize
@@ -1049,12 +1060,23 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 	// as a masking net and is armed when a pattern is at least as long as the default window (the
 	// window-growth path — the only reachable arming condition: the growth rule above keeps
 	// windowSize > overlapSize, so the byte-stride fallback cannot trigger; its branch stays
-	// as belt-and-braces if that invariant is ever relaxed). Coverage caveat: the trigger probe
-	// scans enforced (built-in) patterns only — custom/global patterns are not probed here
-	// and rely on the overlap math alone. See hasEnforcedPatternOccurrence.
+	// as belt-and-braces if that invariant is ever relaxed). Coverage caveat: the probe covers
+	// enforced (built-in) patterns only — custom/global patterns are not probed here
+	// and rely on the overlap math alone.
+	//
+	// PERF (P1-2): the probe is FUSED into the loop above — enforcedSeen is the OR of the same
+	// matcher/table's per-window first-hit flags, so it equals hasEnforcedPatternOccurrence
+	// without a second full-document sweep. disableDefaultPatterns records no first-hits, so
+	// that mode falls back to the standalone probe.
 	if usedByteStride || overlapSize >= securityScanWindowSize {
-		if sv.hasEnforcedPatternOccurrence(jsonStr) {
-			return sv.scanWindowForPatterns(jsonStr, globalPats)
+		seen := enforcedSeen
+		if sv.disableDefaultPatterns {
+			seen = sv.hasEnforcedPatternOccurrence(jsonStr)
+		}
+		if seen {
+			if _, err := sv.scanWindowForPatterns(jsonStr, globalPats); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1085,15 +1107,19 @@ func liveGlobalPatterns() []dangerousPattern {
 	return toInternalPatterns(globals)
 }
 
-// scanWindowForPatterns scans a single window for dangerous patterns. When disableDefaultPatterns
-// is true, only critical patterns are scanned (the non-critical HTML/event-handler patterns
-// are skipped). Critical patterns (__proto__, constructor, prototype) are always enforced.
+// scanWindowForPatterns scans a single window for dangerous patterns and reports whether any
+// BUILT-IN (enforced) pattern recorded a first-hit in the window — the same signal
+// hasEnforcedPatternOccurrence computes document-wide, fused here so scanWithRollingWindow's
+// armed gate needs no separate full-document probe pass. When disableDefaultPatterns is true,
+// only critical patterns are scanned (the non-critical HTML/event-handler patterns
+// are skipped) and the reported flag is always false — that mode records no first-hits.
+// Critical patterns (__proto__, constructor, prototype) are always enforced.
 // The enforcing gate for them is checkCriticalPatterns — every caller of this function runs it
 // first over the WHOLE string with no word-boundary exemption, so the critical entries
 // in the loops below are unreachable defense-in-depth (a context-DANGEROUS subset of occurrences
 // checkCriticalPatterns already rejected); they must stay in case a future change drops the gate.
 // globalPats is the caller's snapshot of globally-registered patterns (see liveGlobalPatterns).
-func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []dangerousPattern) error {
+func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []dangerousPattern) (enforcedFound bool, err error) {
 	if sv.disableDefaultPatterns {
 		// Only scan critical patterns when defaults are disabled.
 		// All occurrences context-checked (see the reporting
@@ -1101,11 +1127,11 @@ func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []d
 		for _, cp := range criticalPatterns {
 			if idx := fastIndexIgnoreCase(window, cp.pattern); idx != -1 {
 				if sv.indexInDangerousContext(window, cp.pattern, idx) >= 0 {
-					return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", cp.name))
+					return false, newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", cp.name))
 				}
 			}
 		}
-		return sv.scanCustomPatterns(window, globalPats)
+		return false, sv.scanCustomPatterns(window, globalPats)
 	}
 
 	// Single-pass scan: record each pattern's FIRST case-insensitive occurrence in one pass over
@@ -1133,17 +1159,17 @@ func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []d
 	for i := range first {
 		first[i] = -1
 	}
-	scanWindowPatterns(window, first)
+	found := scanWindowPatterns(window, first)
 	for i, dp := range dangerousPatterns {
 		idx := int(first[i])
 		if idx < 0 {
 			continue
 		}
 		if sv.indexInDangerousContext(window, dp.pattern, idx) >= 0 {
-			return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
+			return true, newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
 		}
 	}
-	return sv.scanCustomPatterns(window, globalPats)
+	return found, sv.scanCustomPatterns(window, globalPats)
 }
 
 // scanCustomPatterns scans a window for config-supplied and globally-registered
@@ -1293,11 +1319,23 @@ func (sv *securityValidator) isDangerousContextIgnoreCase(s string, idx, pattern
 // so the extra pass costs one window sweep per benignly-occurring pattern, not per pattern.
 func (sv *securityValidator) indexInDangerousContext(s, pattern string, from int) int {
 	n := len(pattern)
-	for i := from; i+n <= len(s); i++ {
-		if internal.IsMatchPatternIgnoreCase(s[i:i+n], pattern) &&
-			sv.isDangerousContextIgnoreCase(s, i, n) {
-			return i
+	if n == 0 {
+		return -1 // unreachable today (callers only pass patterns with a recorded hit); old loop panicked here
+	}
+	// PERFORMANCE: jump between occurrences via fastIndexIgnoreCase (IndexByte-driven) instead of
+	// calling IsMatchPatternIgnoreCase at every byte — the same folded comparator, so the
+	// occurrence set is identical; on the armed round-2 whole-document sweep this turned a
+	// ~15x-baseline pass into a single existence pass per occurrence run.
+	for i := from; i+n <= len(s); {
+		idx := fastIndexIgnoreCase(s[i:], pattern)
+		if idx < 0 {
+			return -1
 		}
+		pos := i + idx
+		if sv.isDangerousContextIgnoreCase(s, pos, n) {
+			return pos
+		}
+		i = pos + 1
 	}
 	return -1
 }

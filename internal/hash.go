@@ -115,9 +115,8 @@ func HashStringFNV1a(s string) uint64 {
 
 // HashBytesFNV1a computes FNV-1a hash for a byte slice. This is a fast, non-cryptographic hash
 // function suitable for cache keys. PERFORMANCE: Uses 8-byte batch loading for ~40% improvement.
-// CORRECTNESS: the <16-byte fast path MUST match HashStringFNV1a byte-for-byte — the two are used
-// as shard keys for the same intern table (Intern stores under HashStringFNV1a, InternBytes
-// probes under HashBytesFNV1a).
+// CORRECTNESS: the <16-byte fast path MUST match HashStringFNV1a byte-for-byte — callers hash
+// the same logical key through either entry point and both must land in the same shard.
 func HashBytesFNV1a(b []byte) uint64 {
 	h := FNVOffsetBasis
 	n := len(b)

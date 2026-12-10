@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2227,5 +2228,102 @@ func TestProcessor_StreamJSONLParallel_BreakCleanStop(t *testing.T) {
 	// far short of the full 5000 lines.
 	if c := atomic.LoadInt64(&count); c >= n {
 		t.Errorf("delivered %d lines, want early stop", c)
+	}
+}
+
+// ============================================================================
+// FAST LINE PARSER INTEGRATION (P0-1)
+// The reflection-free fast line parser handles these lines; the tests pin the
+// stdlib-parity contracts through the public API so a parser change that
+// drifts from encoding/json semantics fails loudly here.
+// ============================================================================
+
+// TestStreamJSONL_FastLine_StdlibParity pins type-for-type and value-for-value
+// parity with encoding/json on lines the fast parser accepts: duplicate keys
+// (last wins), escape/surrogate decoding, and float64 number semantics
+// (including big integers beyond float64 integer precision and negative zero).
+func TestStreamJSONL_FastLine_StdlibParity(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer processor.Close()
+
+	input := `{"dup":"first","dup":"second","esc":"caf\u00e9 \ud83d\ude00","n":12.75}
+{"big":12345678901234567890,"neg":"\ud800","arr":["\u0000",true,null]}`
+	var std []map[string]any
+	for _, line := range strings.Split(input, "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("stdlib rejected fixture line: %v", err)
+		}
+		std = append(std, m)
+	}
+
+	var got []map[string]any
+	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+		data, ok := item.GetData().(map[string]any)
+		if !ok {
+			t.Errorf("line %d: data is %T, want map[string]any", lineNum, item.GetData())
+		}
+		got = append(got, data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(got) != len(std) {
+		t.Fatalf("got %d lines, want %d", len(got), len(std))
+	}
+	for i := range std {
+		if !reflect.DeepEqual(got[i], std[i]) {
+			t.Errorf("line %d parity mismatch:\n got %#v\nwant %#v", i+1, got[i], std[i])
+		}
+	}
+	// Explicit type pins the suite already relies on elsewhere.
+	if got[0]["n"] != float64(12.75) {
+		t.Errorf("n = %T (%#v), want float64", got[0]["n"], got[0]["n"])
+	}
+}
+
+// TestStreamJSONL_FastLine_RetainedStrings pins the never-alias-the-scanner
+// contract: strings retained from an early line must survive every later Scan
+// (the serial engine reuses the scanner buffer per line).
+func TestStreamJSONL_FastLine_RetainedStrings(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer processor.Close()
+
+	input := `{"v":"first-\u00e9"}
+{"v":"second"}
+{"v":"third"}`
+	var retained []string
+	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+		if lineNum == 1 {
+			retained = append(retained, item.GetString("v"))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(retained) != 1 || retained[0] != "first-é" {
+		t.Fatalf("retained = %#v, want [%q]", retained, "first-é")
+	}
+}
+
+// TestNDJSON_NonObjectErrorText pins the historical stdlib-derived error text: NDJSON non-object line keeps the historical stdlib-derived error text.
+func TestNDJSON_NonObjectErrorText(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+	nd := NewNDJSONProcessor(DefaultConfig())
+	err := nd.ProcessReader(strings.NewReader("[1,2]\n"), func(lineNum int, obj map[string]any) error { return nil })
+	if err == nil {
+		t.Fatal("expected error for non-object line")
+	}
+	if !strings.Contains(err.Error(), "cannot unmarshal array into Go value of type map[string]interface {}") {
+		t.Fatalf("error text drifted: %v", err)
 	}
 }

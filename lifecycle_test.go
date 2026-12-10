@@ -1364,17 +1364,6 @@ func TestConcurrentCacheSafety(t *testing.T) {
 			},
 		},
 		{
-			name:        "KeyInternMap",
-			concurrency: 20,
-			iterations:  100,
-			workload: func(_, _ int) error {
-				for _, key := range []string{"id", "name", "value", "timestamp", "metadata"} {
-					internal.GlobalKeyIntern.Intern(key)
-				}
-				return nil
-			},
-		},
-		{
 			name:        "DefaultProcessor",
 			concurrency: 20,
 			iterations:  1,

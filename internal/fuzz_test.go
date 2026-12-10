@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -164,70 +166,6 @@ func FuzzIsComplexPath(f *testing.F) {
 }
 
 // ============================================================================
-// FUZZ TESTS FOR STRING INTERNING
-// ============================================================================
-
-// FuzzStringIntern tests StringIntern.Intern with random strings
-func FuzzStringIntern(f *testing.F) {
-	seeds := []string{
-		"",
-		"a",
-		"key",
-		"user_name",
-		"camelCase",
-		"PascalCase",
-		"with spaces",
-		"with\nnewline",
-		"with\ttab",
-		"unicode中文",
-		"emoji🎉",
-		string(make([]byte, 300)), // long string
-	}
-
-	for _, seed := range seeds {
-		f.Add(seed)
-	}
-
-	f.Fuzz(func(t *testing.T, input string) {
-		si := NewStringIntern(1024 * 1024)
-		result := si.Intern(input)
-		_ = result
-
-		// Test InternBytes as well
-		resultBytes := si.InternBytes([]byte(input))
-		_ = resultBytes
-	})
-}
-
-// FuzzKeyIntern tests KeyIntern.Intern with random strings
-func FuzzKeyIntern(f *testing.F) {
-	seeds := []string{
-		"",
-		"id",
-		"userName",
-		"created_at",
-		"CamelCase",
-		"123numeric",
-		"_underscore",
-		"unicode键",
-	}
-
-	for _, seed := range seeds {
-		f.Add(seed)
-	}
-
-	f.Fuzz(func(t *testing.T, input string) {
-		ki := NewKeyIntern()
-		result := ki.Intern(input)
-		_ = result
-
-		// Test InternBytes as well
-		resultBytes := ki.InternBytes([]byte(input))
-		_ = resultBytes
-	})
-}
-
-// ============================================================================
 // FUZZ TESTS FOR ARRAY UTILITIES
 // ============================================================================
 
@@ -299,4 +237,41 @@ func BenchmarkParsePath_Complex(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ParsePath(input)
 	}
+}
+
+// FuzzFastLineParity pins FastLineParser's one-directional stdlib contract:
+// every line the parser accepts must decode to exactly what
+// json.Unmarshal(line, &any) produces; bails carry no constraint (the caller
+// falls back to stdlib). Seeds cover the documented parity edges — escapes,
+// surrogate pairs, number ranges, whitespace, trailing junk — so any future
+// stdlib semantic drift surfaces here first.
+func FuzzFastLineParity(f *testing.F) {
+	seeds := []string{
+		`{}`, `[]`, `null`, `true`, `false`, `0`, `-0`, `1`, `-1`,
+		`{"a":1,"b":[1,2,{"c":"d"}]}`,
+		`"plain"`, `"esc \" \ \/ \b \f \n \r \t"`,
+		`"\u0041"`, `"\u0000"`, `"\ud800\udc00"`, `"\ud83d\ude00"`,
+		`"\ud800"`, `"\udc00"`, `"\ud800\ud8ff"`, `"\ud800A"`,
+		`"\uZZZZ"`, `"\u00"`, `"bad \q"`, `"unterminated`,
+		`12.75`, `1e999`, `1e-999`, `9223372036854775807`, `-9223372036854775808`,
+		`12345678901234567890`, `01`, `1.`, `1e`, `-`, `+1`,
+		`  42  `, `{"a":1} x`, `{`, `[1,]`, `{"a":"x","a":"y"}`,
+		"\"a\x01b\"", "\"\xff\xfe\"",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, line []byte) {
+		got, ok := NewFastLineParser().ParseLineAny(line)
+		if !ok {
+			return // bail: caller re-decodes with stdlib; nothing to assert
+		}
+		var want any
+		if err := json.Unmarshal(line, &want); err != nil {
+			t.Fatalf("parser accepted a line stdlib rejects: %q (stdlib: %v)", line, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("parity mismatch for %q:\n got %#v\nwant %#v", line, got, want)
+		}
+	})
 }

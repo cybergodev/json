@@ -25,6 +25,37 @@ func (p *Processor) validateInput(jsonString string) error {
 	return p.securityValidator.validateJSONInput(jsonString)
 }
 
+// additionalPatternsEqual reports whether two AdditionalDangerousPatterns slices carry the same
+// patterns: nil and empty compare equal, otherwise element-wise == (order-sensitive), mirroring
+// the value semantics of api.go's configFieldList entry.
+func additionalPatternsEqual(a, b []DangerousPattern) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// securityFieldsMatch reports whether cfg's validator-shaping fields equal the processor's baked
+// configuration, i.e. whether p.securityValidator is EXACTLY the validator a transient
+// per-call build would produce (maxPathLength is a package const on both sides — not compared).
+// Options are post-Validate() clamped copies at every call site (prepareOperation validates
+// after prepareOptions), so the comparison reads clamped values with no staleness window.
+func (p *Processor) securityFieldsMatch(cfg *Config) bool {
+	return cfg.MaxJSONSize == p.config.MaxJSONSize &&
+		cfg.MaxNestingDepthSecurity == p.config.MaxNestingDepthSecurity &&
+		cfg.FullSecurityScan == p.config.FullSecurityScan &&
+		cfg.DisableDefaultPatterns == p.config.DisableDefaultPatterns &&
+		cfg.DetectDuplicateKeys == p.config.DetectDuplicateKeys &&
+		cfg.MaxObjectKeys == p.config.MaxObjectKeys &&
+		cfg.MaxArrayElements == p.config.MaxArrayElements &&
+		additionalPatternsEqual(cfg.AdditionalDangerousPatterns, p.config.AdditionalDangerousPatterns)
+}
+
 // validateInputForOptions validates jsonStr against the effective security limits: per-call
 // options when the caller supplied a Config, otherwise the processor's baked-in config.
 //
@@ -37,11 +68,14 @@ func (p *Processor) validateInput(jsonString string) error {
 //
 // The branching keys off the shared &defaultConfigSingleton sentinel — exactly
 // the value prepareOptions returns when len(cfg)==0 — so the common no-cfg hot
-// path stays on the cached p.securityValidator with no allocation. The per-call
-// path builds a transient, cache-less validator from options (Valid is not a hot
-// path; cfg'd Get/Set/Delete are less common than the no-cfg path).
+// path stays on the cached p.securityValidator with no allocation. A per-call cfg whose eight
+// validator-shaping fields equal the baked ones (securityFieldsMatch) routes to the same cached
+// validator: sharing its validation cache is exactly equivalent because MaxJSONSize is
+// re-checked before the cache lookup and the global pattern-generation counter covers registry
+// changes (a cfg with DIFFERENT patterns must not share — the generation counter does not track
+// per-config patterns). Any other cfg builds a transient, cache-less validator.
 func (p *Processor) validateInputForOptions(jsonStr string, options *Config) error {
-	if options == &defaultConfigSingleton {
+	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.validateInput(jsonStr)
 	}
 	sv := newSecurityValidator(
@@ -69,7 +103,7 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 // and the per-call-cfg transient validator (whose cache is disabled anyway, so the shared hash
 // only replaces its internal computation). jsonHash MUST equal hashStringToUint64(jsonStr).
 func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
-	if options == &defaultConfigSingleton {
+	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
 	sv := newSecurityValidator(
