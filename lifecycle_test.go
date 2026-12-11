@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -707,12 +706,7 @@ func TestGEN001Review_SkipValidationZeroCacheKeyInert(t *testing.T) {
 // memory) are properly cleaned up and not leaked.
 // ============================================================================
 
-// countGoroutines returns the current number of goroutines
-func countGoroutines() int {
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond) // Allow goroutines to settle
-	return runtime.NumGoroutine()
-}
+// countGoroutines moved to test_helpers_test.go (FIX-001 shared hub; also used by audit_regression_test.go).
 
 // ============================================================================
 // PROCESSOR CLOSE TESTS
@@ -1595,5 +1589,49 @@ func TestGovernance_StreamJSONLFamily(t *testing.T) {
 				t.Fatalf("%s visited %d items, want %d", tt.name, got, tt.lines)
 			}
 		})
+	}
+}
+
+// TestProcessorCloseDrainTimeout pins the CloseTimedOut protocol (processor_lifecycle.go):
+// an operation still in flight past closeOperationTimeout makes Close leave resources
+// untouched, flip the state to CloseTimedOut (rejecting every new operation), and return
+// without error. Slow by design (one closeOperationTimeout drain) — skipped in -short.
+func TestProcessorCloseDrainTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("5s closeOperationTimeout drain — skipped in -short")
+	}
+
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Simulate an in-flight governed op: hold the activeOps counter above zero
+	// (synchronously, so Close cannot race an unstarted goroutine) for longer
+	// than closeOperationTimeout, then release it after Close gave up.
+	atomic.AddInt64(&p.activeOps, 1)
+	time.AfterFunc(closeOperationTimeout+500*time.Millisecond, func() {
+		atomic.AddInt64(&p.activeOps, -1)
+	})
+
+	start := time.Now()
+	if err := p.Close(); err != nil {
+		t.Errorf("Close() on drain timeout must return nil (deferred teardown), got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < closeOperationTimeout {
+		t.Fatalf("Close returned after %v — the drain did not wait for the in-flight op", elapsed)
+	}
+	if !p.IsClosed() {
+		t.Error("processor must report closed after a timed-out drain")
+	}
+	if got := atomic.LoadInt32(&p.state); got != processorStateCloseTimedOut {
+		t.Errorf("state = %d, want processorStateCloseTimedOut (in-flight ops must not be torn down mid-flight)", got)
+	}
+
+	// After the op drains, the deferred teardown releases the resources — run it
+	// here so the test does not leak the processor's cleanup goroutines.
+	p.finishDeferredTeardown()
+	if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+		t.Errorf("state after deferred teardown = %d, want processorStateClosed", got)
 	}
 }

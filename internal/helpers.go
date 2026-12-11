@@ -36,10 +36,10 @@ func (m MergeMode) String() string {
 	}
 }
 
-// DeepMerge recursively merges two JSON values using union merge strategy
+// deepMerge recursively merges two JSON values using union merge strategy
 // (default). Currently test-only.
 // Delegates to DeepMergeWithMode.
-func DeepMerge(base, override any) any {
+func deepMerge(base, override any) any {
 	return DeepMergeWithMode(base, override, MergeUnion)
 }
 
@@ -356,8 +356,8 @@ func mergeArraysDifference(baseArray, overrideArray []any) []any {
 	return result
 }
 
-// ArrayItemKey generates a unique key for array item deduplication
-// PERFORMANCE: Use strconv for integer formatting, avoid fmt.Sprintf for common types
+// ArrayItemKey generates a unique key for array item deduplication.
+// PERFORMANCE: Use strconv for integer formatting, avoid fmt.Sprintf for common types.
 func ArrayItemKey(item any) string {
 	switch v := item.(type) {
 	case string:
@@ -409,19 +409,13 @@ func FormatNumberForDedup(f float64) string {
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-// IsArrayPath checks if a path contains array access
-//
-// Currently test-only.
-func IsArrayPath(path string) bool {
-	return strings.Contains(path, "[") && strings.Contains(path, "]")
-}
-
-// IndexIgnoreCase finds a pattern in s case-insensitively without allocation This is a shared
-// utility function used by multiple packages for security pattern matching PERFORMANCE: candidate
-// positions are located by strings.IndexByte, whose SIMD scan runs at memmove speed, instead
-// of one folded compare per byte. A case-insensitive first byte can only match its own
-// upper/lower ASCII variants, so the earliest IndexByte hit of either variant is always
-// at or before the next true candidate — no match can be skipped.
+// IndexIgnoreCase finds a pattern in s case-insensitively without allocation.
+// This is a shared utility function used by multiple packages for security pattern matching.
+// PERFORMANCE: candidate positions are located by strings.IndexByte,
+// whose SIMD scan runs at memmove speed, instead of one folded compare per byte.
+// A case-insensitive first byte can only match its own upper/lower ASCII variants,
+// so the earliest IndexByte hit of either variant is always at or before the next true candidate;
+// no match can be skipped.
 func IndexIgnoreCase(s, pattern string) int {
 	plen := len(pattern)
 	if plen == 0 {
@@ -513,10 +507,9 @@ func matchPatternIgnoreCaseFast(s, pattern string) bool {
 	return true
 }
 
-// FoldLowerASCII lowercases a byte if it is an ASCII letter, and returns it
-// unchanged otherwise. OR-ing 0x20 unconditionally is NOT a case fold: it
-// rewrites other bytes ('[' matches '{', '@' matches '`'), producing false
-// matches for non-letter patterns.
+// FoldLowerASCII lowercases a byte if it is an ASCII letter, and returns it unchanged otherwise.
+// OR-ing 0x20 unconditionally is NOT a case fold: it rewrites other bytes
+// ('[' matches '{', '@' matches '`'), producing false matches for non-letter patterns.
 func FoldLowerASCII(c byte) byte {
 	if c >= 'A' && c <= 'Z' {
 		return c | 0x20
@@ -544,14 +537,15 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 
 // CleanupNullValues recursively removes null values and empty containers from JSON data.
 // When compactArrays is true, null elements are also removed from arrays.
-// Empty STRING values are removed too — the IsNilOrEmpty filter treats ""
-// as empty. User-visible via Processor.Delete's CleanupNulls option.
+// Empty STRING values are removed too — the IsNilOrEmpty filter treats "" as empty.
+// User-visible via Processor.Delete's CleanupNulls option.
 //
-// CONTRACT (copy-on-write): subtrees with nothing to clean are returned as-is, so the result MAY
-// ALIAS input subtrees (and, for a fully clean input, the input itself). Callers must not mutate
-// the result in place. The only production caller (Processor.Delete) freshly parses the tree
-// per operation and immediately re-encodes it, which the aliasing is safe for; any future caller
-// that mutates the result must deep-copy first.
+// CONTRACT (copy-on-write): subtrees with nothing to clean are returned as-is,
+// so the result MAY ALIAS input subtrees (and, for a fully clean input, the input itself).
+// Callers must not mutate the result in place.
+// The only production caller (Processor.Delete) freshly parses the tree per operation,
+// and immediately re-encodes it, which the aliasing is safe for;
+// any future caller that mutates the result must deep-copy first.
 func CleanupNullValues(data any, compactArrays bool) any {
 	cleaned, _ := cleanupNullValuesCOW(data, compactArrays)
 	return cleaned

@@ -22,10 +22,11 @@ type ParallelIterator struct {
 	closed  atomic.Bool
 }
 
-// NewParallelIterator creates a new parallel iterator. The optional cfg parameter allows
-// customization using the unified Config pattern. The worker count is cfg.MaxConcurrency;
-// a non-positive value resolves to DefaultMaxConcurrency, matching Config.Validate's library-wide
-// rule for MaxConcurrency.
+// NewParallelIterator creates a new parallel iterator.
+// The optional cfg parameter allows customization using the unified Config pattern.
+// The worker count is cfg.MaxConcurrency;
+// a non-positive value resolves to DefaultMaxConcurrency,
+// matching Config.Validate's library-wide rule for MaxConcurrency.
 //
 // Example:
 //
@@ -63,9 +64,9 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 	}
 }
 
-// ForEach processes each element in parallel using the provided function
-// The function receives the index and value of each element
-// Returns the first error encountered, or nil if all operations succeed
+// ForEach processes each element in parallel using the provided function.
+// The function receives the index and value of each element.
+// Returns the first error encountered, or nil if all operations succeed.
 func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 	return it.ForEachWithContext(context.Background(), fn)
 }
@@ -224,15 +225,15 @@ feed:
 	return
 }
 
-// ForEachWithContext processes each element in parallel with context support for cancellation
-// The function receives the index and value of each element
-// Returns the first error encountered, or ctx.Err() if context is cancelled
+// ForEachWithContext processes each element in parallel with context support for cancellation.
+// The function receives the index and value of each element.
+// Returns the first error encountered, or ctx.Err() if context is cancelled.
 func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int, any) error) error {
 	return forEachParallel(ctx, it, it.data, fn, "parallel iterator worker")
 }
 
-// ForEachBatch processes elements in batches in parallel
-// Each batch is processed by a single goroutine
+// ForEachBatch processes elements in batches in parallel.
+// Each batch is processed by a single goroutine.
 //
 // Errors:
 //   - the first error returned by fn across all batches
@@ -241,13 +242,13 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 	return it.ForEachBatchWithContext(context.Background(), batchSize, fn)
 }
 
-// ForEachBatchWithContext processes elements in batches with context support for cancellation
-// Each batch is processed by a single goroutine
+// ForEachBatchWithContext processes elements in batches with context support for cancellation.
+// Each batch is processed by a single goroutine.
 //
-// MEMORY: batch headers are materialized up front (one slice header per batch) and the job
-// channel is sized to the element count — together about 72 bytes of transient allocation
-// per element at batchSize=1. Prefer a realistic batchSize (or the lazy serial BatchIterator)
-// for very large arrays.
+// MEMORY: batch headers are materialized up front (one slice header per batch),
+// and the job channel is sized to the element count —
+// together about 72 bytes of transient allocation per element at batchSize=1.
+// Prefer a realistic batchSize (or the lazy serial BatchIterator) for very large arrays.
 //
 // Errors:
 //   - the first error returned by fn across all batches
@@ -271,8 +272,8 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 	return forEachParallel(ctx, it, batches, fn, "parallel iterator batch worker")
 }
 
-// Map applies a transformation function to each element in parallel
-// Returns a new slice with the transformed values
+// Map applies a transformation function to each element in parallel.
+// Returns a new slice with the transformed values.
 //
 // Errors:
 //   - the first error returned by transform (returned with a nil slice)
@@ -311,14 +312,15 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 	return result, nil
 }
 
-// Filter filters elements in parallel using a predicate function. Returns a new slice
-// with elements that pass the predicate, preserving the input order (results land in preallocated
-// slots keyed by index, like Map — appending under a mutex would return
-// completion order instead).
+// Filter filters elements in parallel using a predicate function.
+// Returns a new slice with elements that pass the predicate,
+// preserving the input order (results land in preallocated slots keyed by index, like Map —
+// appending under a mutex would return completion order instead).
 //
-// Filter has no error return: if the iterator is closed concurrently, the result covers only
-// the elements evaluated before the close and a warning is logged (use ForEachWithContext
-// when completeness must be observable as an error).
+// Filter has no error return: if the iterator is closed concurrently,
+// the result covers only the elements evaluated before the close,
+// and a warning is logged;
+// use ForEachWithContext when completeness must be observable as an error.
 func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	slots := make([]any, len(it.data))
 	kept := make([]bool, len(it.data))
@@ -352,10 +354,12 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	return result
 }
 
-// Close releases resources associated with the ParallelIterator. Signals any running goroutines
-// to stop; it does NOT join them — an in-flight ForEach call joins its own workers via wg.Wait
-// before returning, and a callback already running simply finishes. Safe to call from multiple
-// goroutines — uses CAS to prevent double-close panic.
+// Close releases resources associated with the ParallelIterator.
+// Signals any running goroutines to stop;
+// it does NOT join them —
+// an in-flight ForEach call joins its own workers via wg.Wait before returning,
+// and a callback already running simply finishes.
+// Safe to call from multiple goroutines — uses CAS to prevent double-close panic.
 func (it *ParallelIterator) Close() {
 	if it.closed.CompareAndSwap(false, true) {
 		close(it.done)

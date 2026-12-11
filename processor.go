@@ -66,9 +66,10 @@ type processorMetrics struct {
 	enabled          bool // Flag to enable/disable metrics collection
 }
 
-// New creates a JSON processor from the given configuration, or from DefaultConfig() when none
-// is supplied. Invalid configuration returns an error (see Config.Validate); always call Close()
-// when done to release resources.
+// New creates a JSON processor from the given configuration,
+// or from DefaultConfig() when none is supplied.
+// Invalid configuration returns an error (see Config.Validate);
+// always call Close() when done to release resources.
 //
 // Example:
 //
@@ -90,7 +91,12 @@ type processorMetrics struct {
 func New(cfg ...Config) (*Processor, error) {
 	var config Config
 	if len(cfg) > 0 {
-		config = cfg[0]
+		// CONCURRENCY: deep-copy the caller's config (Clone) so the processor never aliases
+		// caller-owned maps/slices (CustomEscapes, CustomTypeEncoders, CustomValidators,
+		// AllowedFileDirs) — a post-New caller-side mutation would otherwise race concurrent
+		// reads, and Validate's in-place clamping would rewrite the caller's map.
+		// New is a cold path; Clone allocates only for non-nil reference fields.
+		config = *cfg[0].Clone()
 	} else {
 		config = DefaultConfig()
 	}
@@ -463,7 +469,15 @@ type sharedOpTail struct {
 // non-nil (skipping the two defers below), then the metrics defer when metrics is non-nil,
 // then the hooks After defer when hooks is non-empty — preserving the historical unwind
 // order (hooks → metrics → releaseConfig → endGovernedOp).
-func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, options *Config) (*sharedOpTail, error) {
+// zeroSharedOpTail is the shared read-only empty tail handed out when metrics are disabled and
+// no hooks apply — the default configuration. Every caller only READS the returned tail's
+// fields (all nil/empty here), so sharing one zero value removes the per-operation heap
+// allocation beginSharedOpTail otherwise pays on the Get/GetMultiple/SetMultiple hot path.
+// It must never be written through: any caller needing to populate fields gets a fresh
+// &sharedOpTail{} below.
+var zeroSharedOpTail sharedOpTail
+
+func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, value any, options *Config) (*sharedOpTail, error) {
 	// Per-call custom parser: delegate (see delegateForPerCallParser). The delegation-aware
 	// order used by Delete/Set is the reference — nothing below runs on this path.
 	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
@@ -474,23 +488,39 @@ func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, opti
 		return &sharedOpTail{delegate: q}, nil
 	}
 
-	// Increment operation counter for statistics — AFTER delegation, so p does not count
-	// an op it hands off to q (and q counts the same op itself).
+	// Rate limiting AFTER the delegation check, BEFORE counting — the Set/Delete order: a
+	// delegated op hands off to q and consumes neither this processor's rate window nor its
+	// stats. No-op unless operationWindow > 0 (disabled by default).
+	if p.metrics.operationWindow > 0 {
+		if err := p.checkRateLimit(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Increment operation counter for statistics — AFTER delegation and rate limiting, so p
+	// does not count an op it hands off to q (and q counts the same op itself).
 	p.incrementOperationCount()
 
 	// Metrics + slow-operation-log epilogue handles — the caller registers the defer
 	// (defers must live in the caller's frame for the named-return error flag).
-	tail := &sharedOpTail{metrics: p.beginOpMetrics()}
+	// PERFORMANCE: with metrics disabled and no hooks (the default), reuse the shared
+	// zero-value tail instead of allocating one per operation.
+	metrics := p.beginOpMetrics()
+	hooks := p.hooksForOptions(options)
+	if metrics == nil && len(hooks) == 0 {
+		return &zeroSharedOpTail, nil
+	}
+	tail := &sharedOpTail{metrics: metrics, hooks: hooks}
 
 	// Run registered hooks around the operation. A Before hook may abort the operation
 	// by returning an error; an After hook may observe or transform the result/error.
 	// Per-call cfg.Hooks are merged with the processor's hooks (hooksForOptions).
-	tail.hooks = p.hooksForOptions(options)
 	if len(tail.hooks) > 0 {
 		tail.hookCtx = HookContext{
 			Operation: operation,
 			JSONStr:   jsonStr,
 			Path:      pathLabel,
+			Value:     value,
 			Config:    options,
 			StartTime: time.Now(),
 		}
@@ -533,7 +563,7 @@ func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *
 			}
 		}
 	} else {
-		if err := p.validateInputEssential(jsonStr); err != nil {
+		if err := p.validateInputEssentialFor(jsonStr, options); err != nil {
 			return err
 		}
 		// SkipValidation skips input size/depth/security checks for performance,
@@ -542,7 +572,7 @@ func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *
 		// index like "arr[xyz]" is coerced to index 0 and overwrites existing
 		// data, and an out-of-range index can trigger multi-GB allocations.
 		if !isSimplePropertyAccess(path) {
-			if err := internal.ValidatePath(path); err != nil {
+			if err := p.validatePathForOptions(path, options); err != nil {
 				return newPathError(path, err.Error(), ErrInvalidPath)
 			}
 		}

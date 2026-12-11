@@ -29,7 +29,7 @@ func TestDeepMerge_Primitives(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMerge(tt.base, tt.override)
+			result := deepMerge(tt.base, tt.override)
 			if result != tt.expected {
 				t.Errorf("expected %v, got %v", tt.expected, result)
 			}
@@ -78,7 +78,7 @@ func TestDeepMerge_Objects(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMerge(tt.base, tt.override)
+			result := deepMerge(tt.base, tt.override)
 			resultMap, ok := result.(map[string]any)
 			if !ok {
 				t.Fatalf("expected map, got %T", result)
@@ -128,7 +128,7 @@ func TestDeepMerge_Arrays(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := DeepMerge(tt.base, tt.override)
+			result := deepMerge(tt.base, tt.override)
 			resultArr, ok := result.([]any)
 			if !ok {
 				t.Fatalf("expected array, got %T", result)
@@ -160,7 +160,7 @@ func TestDeepMerge_DeepNesting(t *testing.T) {
 		},
 	}
 
-	result := DeepMerge(base, override)
+	result := deepMerge(base, override)
 	resultMap := result.(map[string]any)
 	level1 := resultMap["level1"].(map[string]any)
 	level2 := level1["level2"].(map[string]any)
@@ -271,33 +271,6 @@ func TestFormatNumberForDedup(t *testing.T) {
 // ============================================================================
 
 // ============================================================================
-// IsArrayPath TESTS
-// ============================================================================
-
-func TestIsArrayPath(t *testing.T) {
-	tests := []struct {
-		path     string
-		expected bool
-	}{
-		{"", false},
-		{"users", false},
-		{"users[0]", true},
-		{"data.items[0].name", true},
-		{"items[]", true},
-		{"no.array", false},
-		{"only[bracket", false},
-		{"only]bracket", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.path, func(t *testing.T) {
-			result := IsArrayPath(tt.path)
-			if result != tt.expected {
-				t.Errorf("IsArrayPath(%q) = %v, expected %v", tt.path, result, tt.expected)
-			}
-		})
-	}
-}
 
 // TestIsSlicePath was deleted together with the dead IsSlicePath production
 // function in the FIX-001 cleanup (zero non-test callers repo-wide).
@@ -401,7 +374,7 @@ func TestDeepMerge_ComplexScenario(t *testing.T) {
 		},
 	}
 
-	result := DeepMerge(base, override)
+	result := deepMerge(base, override)
 	resultMap := result.(map[string]any)
 
 	user := resultMap["user"].(map[string]any)
@@ -445,7 +418,7 @@ func BenchmarkDeepMerge(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = DeepMerge(base, override)
+		_ = deepMerge(base, override)
 	}
 }
 
@@ -1095,7 +1068,7 @@ func TestDeepMerge_NonObjectOverride(t *testing.T) {
 		base := map[string]any{"a": 1}
 		override := map[string]any{"a": map[string]any{"b": 2}}
 
-		result := DeepMerge(base, override)
+		result := deepMerge(base, override)
 		resultMap := result.(map[string]any)
 
 		_, ok := resultMap["a"].(map[string]any)

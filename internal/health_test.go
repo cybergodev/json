@@ -295,7 +295,7 @@ func TestHealthStatus_GetSummary_Healthy(t *testing.T) {
 		},
 	}
 
-	summary := status.GetSummary()
+	summary := status.getSummary()
 
 	if !strings.Contains(summary, "HEALTHY") {
 		t.Error("summary should contain HEALTHY")
@@ -325,7 +325,7 @@ func TestHealthStatus_GetSummary_Unhealthy(t *testing.T) {
 		},
 	}
 
-	summary := status.GetSummary()
+	summary := status.getSummary()
 
 	if !strings.Contains(summary, "UNHEALTHY") {
 		t.Error("summary should contain UNHEALTHY")
@@ -345,7 +345,7 @@ func TestHealthStatus_GetSummary_EmptyChecks(t *testing.T) {
 		Checks:    map[string]CheckResult{},
 	}
 
-	summary := status.GetSummary()
+	summary := status.getSummary()
 
 	if !strings.Contains(summary, "HEALTHY") {
 		t.Error("summary should contain HEALTHY even with no checks")
@@ -366,7 +366,7 @@ func TestHealthStatus_GetFailedChecks_AllHealthy(t *testing.T) {
 		},
 	}
 
-	failed := status.GetFailedChecks()
+	failed := status.getFailedChecks()
 
 	if len(failed) != 0 {
 		t.Errorf("expected no failed checks, got %v", failed)
@@ -383,7 +383,7 @@ func TestHealthStatus_GetFailedChecks_SomeFailed(t *testing.T) {
 		},
 	}
 
-	failed := status.GetFailedChecks()
+	failed := status.getFailedChecks()
 
 	if len(failed) != 2 {
 		t.Errorf("expected 2 failed checks, got %d: %v", len(failed), failed)
@@ -412,7 +412,7 @@ func TestHealthStatus_GetFailedChecks_AllFailed(t *testing.T) {
 		},
 	}
 
-	failed := status.GetFailedChecks()
+	failed := status.getFailedChecks()
 
 	if len(failed) != 3 {
 		t.Errorf("expected 3 failed checks, got %d", len(failed))
@@ -446,7 +446,7 @@ func TestHealthCheck_Integration(t *testing.T) {
 
 	status := hc.CheckHealth()
 	if !status.Healthy {
-		t.Errorf("expected system to be healthy, failed checks: %v", status.GetFailedChecks())
+		t.Errorf("expected system to be healthy, failed checks: %v", status.getFailedChecks())
 	}
 	for _, check := range []string{"metrics", "memory", "error_rate"} {
 		if c, ok := status.Checks[check]; !ok {
@@ -483,7 +483,7 @@ func TestHealthCheck_Integration_FailingSystem(t *testing.T) {
 		t.Error("expected system to be unhealthy with high error rate")
 	}
 
-	failed := status.GetFailedChecks()
+	failed := status.getFailedChecks()
 	if len(failed) == 0 {
 		t.Error("expected some failed checks")
 	}
@@ -500,7 +500,7 @@ func TestHealthCheck_Integration_FailingSystem(t *testing.T) {
 		t.Error("expected 'error_rate' in failed checks")
 	}
 
-	summary := status.GetSummary()
+	summary := status.getSummary()
 	t.Logf("Health Summary (Unhealthy):\n%s", summary)
 }
 
@@ -583,7 +583,7 @@ func BenchmarkGetSummary(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = status.GetSummary()
+		_ = status.getSummary()
 	}
 }
 
@@ -599,6 +599,6 @@ func BenchmarkGetFailedChecks(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = status.GetFailedChecks()
+		_ = status.getFailedChecks()
 	}
 }

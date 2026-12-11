@@ -68,8 +68,8 @@ func BenchmarkUnifiedTypeConversion(b *testing.B) {
 	}
 }
 
-// TestAdvancedPathoperations tests advanced path features
-func TestAdvancedPathoperations(t *testing.T) {
+// TestAdvancedPathOperations tests advanced path features
+func TestAdvancedPathOperations(t *testing.T) {
 	helper := newTestHelper(t)
 
 	t.Run("WildcardAccess", func(t *testing.T) {
@@ -1810,20 +1810,6 @@ func TestResourceManager(t *testing.T) {
 			t.Errorf("OperationCount = %d after 100 successful Gets, want >= 100", stats.OperationCount)
 		}
 	})
-}
-
-// TestRootDataTypeConversionError tests the rootDataTypeConversionError type
-func TestRootDataTypeConversionError(t *testing.T) {
-	err := &rootDataTypeConversionError{
-		requiredType: "object",
-		requiredSize: 100,
-		currentType:  "string",
-	}
-
-	expectedMsg := "root data type conversion required: from string to object (size: 100)"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
 }
 
 // TestSchemaComprehensive pins DefaultSchema's zero-constraint contract.

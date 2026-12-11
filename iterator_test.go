@@ -17,60 +17,7 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// equalValues is the consolidated comparator for decoded-JSON test values across this package's
-// tests (it replaces the former per-file compareValues / compareResults / numericEqual trio):
-// numeric leaves compare by value across all Go numeric types (int, float32/64, json.Number,
-// Number — so a parsed Number("1") equals 1.0), composites compare with reflect.DeepEqual (which
-// never panics on nested composites, unlike the old map branch's == on interface values),
-// and every other scalar requires identical type and value.
-func equalValues(a, b any) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	if af, ok := numericValue(a); ok {
-		bf, ok2 := numericValue(b)
-		return ok2 && af == bf
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-// numericValue widens any Go numeric leaf (including the library's Number and json.Number)
-// to float64; non-numeric values report false.
-func numericValue(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case int8:
-		return float64(n), true
-	case int16:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case uint:
-		return float64(n), true
-	case uint8:
-		return float64(n), true
-	case uint16:
-		return float64(n), true
-	case uint32:
-		return float64(n), true
-	case uint64:
-		return float64(n), true
-	case float32:
-		return float64(n), true
-	case float64:
-		return n, true
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
-	case Number:
-		f, err := n.Float64()
-		return f, err == nil
-	}
-	return 0, false
-}
+// equalValues / numericValue moved to test_helpers_test.go (FIX-001 shared hub).
 
 // ============================================================================
 // Benchmark Tests
@@ -1987,6 +1934,35 @@ func TestForeachReturn(t *testing.T) {
 	// Input-shape rows: the wrapper iterates whatever the root is — array
 	// elements with their integer indices, and scalars/empty objects with zero
 	// callbacks — and re-marshals the untouched root.
+	t.Run("processor method mirrors package function", func(t *testing.T) {
+		processor, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer processor.Close()
+
+		count := 0
+		result, err := processor.ForeachReturn(`{"items":[1,2,3]}`, func(key any, item *IterableValue) {
+			count++
+		})
+		if err != nil {
+			t.Fatalf("processor.ForeachReturn error: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("count = %d, want 1 (just 'items' key)", count)
+		}
+		if result == "" {
+			t.Fatal("processor.ForeachReturn should return a non-empty JSON string")
+		}
+		var check map[string]any
+		if err := json.Unmarshal([]byte(result), &check); err != nil {
+			t.Fatalf("result is not valid JSON: %v", err)
+		}
+		if items, ok := check["items"].([]any); !ok || len(items) != 3 {
+			t.Errorf(`result["items"] = %v, want the original 3-element array`, check["items"])
+		}
+	})
+
 	t.Run("root array yields indexed elements", func(t *testing.T) {
 		var keys []int
 		result, err := ForeachReturn(`[1,2,3]`, func(key any, item *IterableValue) {

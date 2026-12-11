@@ -99,13 +99,21 @@ var dangerousPatterns = []dangerousPattern{
 	{"__defineSetter__", "setter definition"},
 }
 
-// criticalPatterns are always fully scanned regardless of JSON size
-// These patterns are too dangerous to miss due to sampling
-var criticalPatterns = []dangerousPattern{
-	{"__proto__", "prototype pollution"},
-	{"constructor[", "constructor access"},
-	{"prototype.", "prototype manipulation"},
-}
+// criticalPatternCount is the size of the always-reject critical prefix of
+// dangerousPatterns (the prototype-pollution trio, matched case-insensitively
+// with no word-boundary exemption by checkCriticalPatterns).
+const criticalPatternCount = 3
+
+// expectedCriticalPatterns pins the identity of that prefix; init fails fast if the
+// head of dangerousPatterns drifts, so the derived criticalPatterns below can never
+// silently become the wrong trio.
+var expectedCriticalPatterns = [...]string{"__proto__", "constructor[", "prototype."}
+
+// criticalPatterns are always fully scanned regardless of JSON size —
+// these patterns are too dangerous to miss due to sampling. Derived from the
+// head of dangerousPatterns, not hand-copied, so the two lists cannot drift
+// (init asserts the prefix identity).
+var criticalPatterns = dangerousPatterns[:criticalPatternCount]
 
 // prefilteredPattern pairs a dangerous pattern with its case-folded second byte
 // so the single-pass scanner can reject first-byte coincidences with a single compare
@@ -159,6 +167,16 @@ func init() {
 	}
 	for _, c := range []byte("<>();=&") {
 		suspiciousDensityTable[c] = 1
+	}
+	// Pin the critical prefix (see criticalPatterns): fail fast at startup rather than
+	// silently changing what checkCriticalPatterns treats as always-reject.
+	if len(dangerousPatterns) < len(expectedCriticalPatterns) {
+		panic("json: dangerousPatterns lost its critical prefix")
+	}
+	for i, want := range expectedCriticalPatterns {
+		if dangerousPatterns[i].pattern != want {
+			panic("json: dangerousPatterns critical prefix drifted at " + want)
+		}
 	}
 }
 
@@ -289,9 +307,10 @@ func (r *patternRegistry) clear() {
 	globalPatternGeneration.Add(1)             // stale validation-cache entries
 }
 
-// RegisterDangerousPattern adds a pattern to the global registry. Patterns registered here
-// are checked in addition to default patterns, and the registration takes effect for documents
-// already held in any processor's validation cache — their entries are re-scanned on next use.
+// RegisterDangerousPattern adds a pattern to the global registry.
+// Patterns registered here are checked in addition to default patterns,
+// and the registration takes effect for documents already in any processor's validation cache —
+// their entries are re-scanned on next use.
 //
 // Example:
 //
@@ -301,9 +320,10 @@ func (r *patternRegistry) clear() {
 //	    Level:   json.PatternLevelCritical,
 //	})
 //
-// LIMITATION: patterns at least securityScanWindowSize (32KB) long are scanned with a byte-stride
-// window sweep; keep patterns well below that length — dangerous-pattern signatures are short
-// substrings by nature.
+// LIMITATION: patterns at least securityScanWindowSize
+// (32KB) long are scanned with a byte-stride window sweep;
+// keep patterns well below that length —
+// dangerous-pattern signatures are short substrings by nature.
 func RegisterDangerousPattern(pattern DangerousPattern) {
 	globalPatternRegistry.add(pattern)
 }
@@ -475,9 +495,11 @@ type securityValidator struct {
 	// semantics. Rejection surfaces as ErrDuplicateKey.
 	detectDuplicateKeys bool
 	// cache holds the validation-result cache (security_cache.go), composed
-	// rather than embedded. Nil means "never created": the cache
-	// object itself and its map are both allocated lazily on the first
-	// successfully validated input (see cacheForStore). Transient
+	// rather than embedded. Nil means "never created": the cache object is
+	// CAS-allocated by the first validation call that passes the early size/empty
+	// guards (validateJSONInput reads the disabled flag before pattern scanning,
+	// regardless of the validation outcome), while the entry map is created on the
+	// first successful store (see cacheForStore/store). Transient
 	// one-shot validators opt out via disableValidationCache —
 	// without the opt-out the lazy CAS would allocate a cache + entry per call,
 	// contradicting the zero-allocation contract and pinning large inputs
@@ -969,6 +991,24 @@ func (sv *securityValidator) checkCriticalPatterns(jsonStr string) error {
 	return nil
 }
 
+// guardMutationResultCritical re-gates a Set-family RESULT document on the critical
+// prototype-pollution patterns (case-insensitive, no word-boundary exemption — the same
+// verdict rules as checkCriticalPatterns). SECURITY: input validation already rejects any
+// INPUT carrying these patterns, so the only way a mutation result can contain one is via
+// the write side — the path, the value, or a root replace. Without this gate Set could emit
+// a document the library itself refuses to read back, moving the pollution vector from the
+// read path (blocked) to the write path (open). Callers honoring SkipValidation must not
+// invoke this guard — SkipValidation is the documented stdlib-exact opt-out — while
+// DisableDefaultPatterns keeps critical patterns enforced, matching the input funnel.
+func guardMutationResultCritical(op, path, result string) error {
+	for _, cp := range criticalPatterns {
+		if internal.IndexIgnoreCase(result, cp.pattern) >= 0 {
+			return newOperationPathError(op, path, fmt.Sprintf("mutation result contains dangerous pattern: %s", cp.name), ErrSecurityViolation)
+		}
+	}
+	return nil
+}
+
 // hasIndicatorChars checks if the JSON contains any characters commonly found in dangerous
 // patterns PERFORMANCE: Uses pre-built map for O(1) lookup per character
 func (sv *securityValidator) hasIndicatorChars(jsonStr string) bool {
@@ -1345,8 +1385,8 @@ func (sv *securityValidator) indexInDangerousContext(s, pattern string, from int
 // more comprehensive checks including recursive URL decoding and Unicode lookalikes.
 // This function focuses on JSON path-specific security concerns.
 func (sv *securityValidator) validatePathSecurity(path string) error {
-	// Normalize the path using Unicode NFC to detect homograph attacks
-	// This ensures that visually similar characters are normalized
+	// NFC-fold canonically equivalent spellings so the byte-level checks below stay
+	// stable across composed/decomposed forms; distinct code points (homoglyphs) are NOT merged.
 	// PERFORMANCE: Skip NFC normalization for pure ASCII paths (common case)
 	normalizedPath := path
 	if !isAllASCII(path) {

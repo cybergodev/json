@@ -3,6 +3,7 @@ package internal
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -272,6 +273,29 @@ func FuzzFastLineParity(f *testing.F) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("parity mismatch for %q:\n got %#v\nwant %#v", line, got, want)
+		}
+	})
+}
+
+// FuzzPathValidateParseAgreement is the fuzz twin of TestPathValidateParseAgreement
+// (path_test.go): validator acceptance must never contradict parser acceptance.
+func FuzzPathValidateParseAgreement(f *testing.F) {
+	seeds := []string{
+		"a", "a.b", "a[0]", "a[1:2]", "a[*]", "obj{x}", "obj{x,y}",
+		"/a/b", `a\.b`, `a\[0]`, `a\{b\}`, "a]b", "a[0]b", "obj{}", "obj{",
+		"a[1:3:0]", "a[1:2:3:4]", "//", "a..b", "", " ", "\\",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, path string) {
+		if strings.Contains(path, "\x00") {
+			t.Skip() // NUL is rejected before grammar by the security layer
+		}
+		vErr := ValidatePath(path)
+		_, pErr := ParsePath(path)
+		if vErr == nil && pErr != nil {
+			t.Errorf("validator accepted but parser rejected %q: %v", path, pErr)
 		}
 	})
 }

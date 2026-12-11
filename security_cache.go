@@ -128,6 +128,8 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	// SECURITY: the cache key is a non-cryptographic hash pair and is therefore
 	// collision-constructible. A hash collision must NOT be trusted as "already
 	// validated" — compare the exact input before skipping any security checks.
+	// (runtime.memequal already short-circuits pointer-identical strings, so the
+	// repeated-same-document hot case costs no full scan.)
 	if entry.input != jsonStr {
 		return false
 	}

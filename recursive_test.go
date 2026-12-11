@@ -1416,7 +1416,7 @@ func TestRecursiveProcessor_FindTargetArray(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := rp.findTargetArrayForDistributedOp(tt.input)
+			result := rp.findTargetArrayForDistributedOp(tt.input, 0)
 			if tt.want == -1 {
 				if result != nil {
 					t.Errorf("expected nil, got %v", result)
@@ -1490,7 +1490,7 @@ func TestRecursiveProcessor_DeepFlattenResults(t *testing.T) {
 			4,
 		}
 		var flattened []any
-		rp.deepFlattenResults(input, &flattened)
+		rp.deepFlattenResults(input, &flattened, 0)
 		if len(flattened) != 4 {
 			t.Errorf("len = %d, want 4", len(flattened))
 		}
@@ -1505,7 +1505,7 @@ func TestRecursiveProcessor_DeepFlattenResults(t *testing.T) {
 	t.Run("no nesting", func(t *testing.T) {
 		input := []any{"a", "b"}
 		var flattened []any
-		rp.deepFlattenResults(input, &flattened)
+		rp.deepFlattenResults(input, &flattened, 0)
 		if len(flattened) != 2 {
 			t.Errorf("len = %d, want 2", len(flattened))
 		}

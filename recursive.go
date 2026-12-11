@@ -105,7 +105,7 @@ func (urp *recursiveProcessor) runFlatExtractTwoPhase(data any, segments []inter
 	// Phase 2 prep: flatten the pre-flat results.
 	var flattened []any
 	if resultArray, ok := preFlatResult.([]any); ok {
-		urp.deepFlattenResults(resultArray, &flattened)
+		urp.deepFlattenResults(resultArray, &flattened, 0)
 	} else {
 		flattened = []any{preFlatResult}
 	}
@@ -191,7 +191,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 
 			for _, item := range container {
 				// Find the actual target array for distributed op
-				targetArray := urp.findTargetArrayForDistributedOp(item)
+				targetArray := urp.findTargetArrayForDistributedOp(item, 0)
 				if targetArray != nil {
 					// Apply index op to this array
 					index := internal.NormalizeIndex(segment.Index, len(targetArray))
@@ -508,8 +508,9 @@ func reserveCreateBudget(budget *int64, n int64) error {
 // last-segment handlers in handleArraySliceSegmentUnified so neither hand-rolls
 // a step-direction-dependent loop: a plain `for i := start; i < end; i += step`
 // only handles positive step and panics on negative step (i decrements below 0
-// and indexes container[-1]). startVal/endVal are the caller-resolved defaults
-// used when the segment omits start/end.
+// and indexes container[-1]). startVal/endVal are used only when the segment
+// explicitly carries start/end; omitted fields stay nil and
+// PerformArraySliceIndices' direction-aware defaults take over.
 func sliceSegmentIndices(container []any, segment internal.PathSegment, startVal, endVal int) []int {
 	var startPtr, endPtr, stepPtr *int
 	if segment.HasStart() {
@@ -526,6 +527,25 @@ func sliceSegmentIndices(container []any, segment internal.PathSegment, startVal
 	return internal.PerformArraySliceIndices(len(container), startPtr, endPtr, stepPtr)
 }
 
+// buildSlicePtrs assembles the start/end/step pointer triple for the PerformArraySlice
+// family from a caller-resolved start/end baseline: a pointer is set only when the segment
+// explicitly carries the field, and step gets its own copy of segment.Step when present.
+// Unlike sliceSegmentIndices, step 0 is NOT normalized here — the Get-side slice paths pass
+// it through and the slice helpers yield an empty result (the parser rejects [a:b:0] anyway).
+func buildSlicePtrs(segment internal.PathSegment, startVal, endVal int) (startPtr, endPtr, stepPtr *int) {
+	if segment.HasStart() {
+		startPtr = &startVal
+	}
+	if segment.HasEnd() {
+		endPtr = &endVal
+	}
+	if segment.HasStep() {
+		stepVal := segment.Step
+		stepPtr = &stepVal
+	}
+	return
+}
+
 // handleArraySliceSegmentUnified handles array slice segments for all ops
 func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
@@ -540,7 +560,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 			errs := make([]error, 0, 4)
 
 			for _, item := range container {
-				targetArray := urp.findTargetArrayForDistributedOp(item)
+				targetArray := urp.findTargetArrayForDistributedOp(item, 0)
 				if targetArray == nil {
 					continue // Skip non-array items
 				}
@@ -561,17 +581,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 					switch op {
 					case opGet:
 						// Use the array utils for proper slicing with step support
-						var startPtr, endPtr, stepPtr *int
-						if segment.HasStart() {
-							startPtr = &startVal
-						}
-						if segment.HasEnd() {
-							endPtr = &endVal
-						}
-						if segment.HasStep() {
-							stepVal := segment.Step
-							stepPtr = &stepVal
-						}
+						startPtr, endPtr, stepPtr := buildSlicePtrs(segment, startVal, endVal)
 						sliceResult := internal.PerformArraySlice(targetArray, startPtr, endPtr, stepPtr)
 						results = append(results, sliceResult)
 					case opSet:
@@ -592,17 +602,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 						return nil, fmt.Errorf("path segments after a distributed slice are not supported for set/delete")
 					}
 					// Recursively process next segment on sliced result
-					var startPtr, endPtr, stepPtr *int
-					if segment.HasStart() {
-						startPtr = &startVal
-					}
-					if segment.HasEnd() {
-						endPtr = &endVal
-					}
-					if segment.HasStep() {
-						stepVal := segment.Step
-						stepPtr = &stepVal
-					}
+					startPtr, endPtr, stepPtr := buildSlicePtrs(segment, startVal, endVal)
 					sliceResult := internal.PerformArraySlice(targetArray, startPtr, endPtr, stepPtr)
 
 					result, err := urp.processRecursivelyAtSegmentsWithOptions(sliceResult, segments, segmentIndex+1, op, value, createPaths, budget)
@@ -650,17 +650,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 			switch op {
 			case opGet:
 				// Use the array utils for proper slicing with step support
-				var startPtr, endPtr, stepPtr *int
-				if segment.HasStart() {
-					startPtr = &startVal
-				}
-				if segment.HasEnd() {
-					endPtr = &endVal
-				}
-				if segment.HasStep() {
-					stepVal := segment.Step
-					stepPtr = &stepVal
-				}
+				startPtr, endPtr, stepPtr := buildSlicePtrs(segment, startVal, endVal)
 				return internal.PerformArraySlice(container, startPtr, endPtr, stepPtr), nil
 			case opSet:
 				// Out-of-range slice write. The recursive engine cannot
@@ -709,17 +699,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		// via negative step) by routing through PerformArraySlice, matching the last-segment
 		// opGet path above. A plain container[start:end] would silently drop step, so a[0:6:2].b
 		// would descend into elements 0..5 instead of 0,2,4.
-		var startPtr, endPtr, stepPtr *int
-		if segment.HasStart() {
-			startPtr = &startVal
-		}
-		if segment.HasEnd() {
-			endPtr = &endVal
-		}
-		if segment.HasStep() {
-			stepVal := segment.Step
-			stepPtr = &stepVal
-		}
+		startPtr, endPtr, stepPtr := buildSlicePtrs(segment, startVal, endVal)
 		slicedContainer := internal.PerformArraySlice(container, startPtr, endPtr, stepPtr)
 
 		if len(slicedContainer) == 0 {
@@ -949,7 +929,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 			// Apply flattening if this was a flat extraction
 			if isFlat && len(results) > 0 {
 				var flattened []any
-				urp.deepFlattenResults(results, &flattened)
+				urp.deepFlattenResults(results, &flattened, 0)
 				return flattened, nil
 			}
 
@@ -1233,17 +1213,7 @@ func (urp *recursiveProcessor) handleExtractThenSlice(data any, extractSegment, 
 		// instead of a plain extractedResults[start:end], which would silently drop step (e.g.
 		// items{tags}[0:5:2]) and never reverse (e.g. items{tags}[::-1]). PerformArraySlice
 		// normalizes bounds itself, so no explicit range/empty guards are needed here.
-		var startPtr, endPtr, stepPtr *int
-		if sliceSegment.HasStart() {
-			startPtr = &startVal
-		}
-		if sliceSegment.HasEnd() {
-			endPtr = &endVal
-		}
-		if sliceSegment.HasStep() {
-			stepVal := sliceSegment.Step
-			stepPtr = &stepVal
-		}
+		startPtr, endPtr, stepPtr := buildSlicePtrs(sliceSegment, startVal, endVal)
 		slicedData := internal.PerformArraySlice(extractedResults, startPtr, endPtr, stepPtr)
 
 		// Check if this is the last op (extract + slice)
@@ -1514,8 +1484,15 @@ func (urp *recursiveProcessor) combineErrors(errs []error) error {
 }
 
 // findTargetArrayForDistributedOp finds the actual target array for distributed ops
-// This handles nested array structures that may result from extraction ops
-func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any) []any {
+// This handles nested array structures that may result from extraction ops.
+// SECURITY: depth-guarded like every other data-driven walk (deepCopyMaxDepth) — a
+// self-referential []any tree would otherwise recurse unbounded (unreachable through normal
+// API flow, which only passes parse trees; past the cap the walk fail-opens to nil and the
+// caller skips the element, matching the nil-not-a-target contract).
+func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any, depth int) []any {
+	if depth > deepCopyMaxDepth {
+		return nil
+	}
 	// If item is directly an array, return it
 	if arr, ok := item.([]any); ok {
 		// Check if this array contains only one element that is also an array
@@ -1531,7 +1508,7 @@ func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any) []any {
 					}
 					if _, ok := nestedArr[0].([]any); ok {
 						// Another level of nesting, recurse
-						return urp.findTargetArrayForDistributedOp(nestedArr)
+						return urp.findTargetArrayForDistributedOp(nestedArr, depth+1)
 					}
 					// This is the target array containing primitive values (like strings)
 					return nestedArr
@@ -1576,12 +1553,18 @@ func (urp *recursiveProcessor) deepFlattenDistributedResults(results []any) []an
 }
 
 // deepFlattenResults recursively flattens nested arrays into a single flat array
-// This is used for flat: extraction syntax to completely flatten all nested structures
-func (urp *recursiveProcessor) deepFlattenResults(results []any, flattened *[]any) {
+// This is used for flat: extraction syntax to completely flatten all nested structures.
+// SECURITY: depth-guarded like every other data-driven walk (deepCopyMaxDepth) — past the
+// cap deeper levels stay unflattened (fail-open truncation; parse trees cannot reach it
+// without violating ParsedJSON.Data()'s no-mutation contract).
+func (urp *recursiveProcessor) deepFlattenResults(results []any, flattened *[]any, depth int) {
+	if depth > deepCopyMaxDepth {
+		return
+	}
 	for _, result := range results {
 		if resultArray, ok := result.([]any); ok {
 			// Recursively flatten nested arrays
-			urp.deepFlattenResults(resultArray, flattened)
+			urp.deepFlattenResults(resultArray, flattened, depth+1)
 		} else {
 			// Add non-array items directly
 			*flattened = append(*flattened, result)

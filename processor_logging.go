@@ -13,19 +13,12 @@ import (
 // (sanitizePath/sanitizeError) and shared truncation. Split out of processor_stats.go (AD-002
 // M#2) — logging, not stats.
 
-// logError logs an error with structured logging
-func (p *Processor) logError(ctx context.Context, operation, path string, err error) {
-	p.logErrorInternal(ctx, operation, path, err, true)
-}
-
-// logErrorExcluded logs a lifecycle rejection WITHOUT feeding the metrics error_rate. Use
-// for cancellations and other pre-op rejections that the error counters deliberately exclude:
-// recording them here as well made GetHealthStatus report a rising error_rate while ErrorCount
-// stayed clean — two contradicting signals for the same events.
+// logErrorExcluded logs an operation failure via structured logging, with sensitive-data
+// redaction. It is the only production logging entry: no operation path calls a recording
+// variant, so MetricsCollector.RecordError/errorsByType is not fed from here — GetHealthStatus's
+// error_rate reads FailedOps instead, and feeding cancellations here as well made it report a
+// rising error_rate while ErrorCount stayed clean (two contradicting signals for the same events).
 func (p *Processor) logErrorExcluded(ctx context.Context, operation, path string, err error) {
-	p.logErrorInternal(ctx, operation, path, err, false)
-}
-func (p *Processor) logErrorInternal(ctx context.Context, operation, path string, err error, record bool) {
 	// getLogger never returns nil (SetLogger and New both store non-nil; a nil receiver falls
 	// back to slog.Default), so no nil guard is needed.
 	logger := p.getLogger()
@@ -34,12 +27,6 @@ func (p *Processor) logErrorInternal(ctx context.Context, operation, path string
 	var jsonErr *JsonsError
 	if errors.As(err, &jsonErr) && jsonErr.Err != nil {
 		errorType = jsonErr.Err.Error()
-	}
-
-	// New always creates metrics (the derefs below rely on it), so only the
-	// collector handle needs a guard here.
-	if record && p.metrics.collector != nil {
-		p.metrics.collector.RecordError(errorType)
 	}
 
 	sanitizedPath := sanitizePath(path)

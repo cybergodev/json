@@ -52,9 +52,10 @@ const (
 )
 
 // FastLineParser decodes single complete JSON lines without reflection.
-// A parser instance is NOT safe for concurrent use: give each stream — and
-// each parallel worker goroutine — its own instance so the key cache stays
-// warm without any locking. Strings in results are always freshly allocated
+// A parser instance is NOT safe for concurrent use: give each stream —
+// and each parallel worker goroutine —
+// its own instance so the key cache stays warm without any locking.
+// Strings in results are always freshly allocated,
 // and never alias the input line (serial JSONL paths pass scanner.Bytes(),
 // whose backing buffer is reused by the next Scan).
 type FastLineParser struct {
@@ -71,9 +72,9 @@ func NewFastLineParser() *FastLineParser {
 	return &FastLineParser{keyCache: make(map[string]string, 64)}
 }
 
-// ParseLineAny decodes line as a single JSON value. ok=false means the parser
-// does not guarantee exact json.Unmarshal-into-any parity for this line (or
-// stdlib would reject it) — the caller must fall back to json.Unmarshal.
+// ParseLineAny decodes line as a single JSON value.
+// ok=false means the parser does not guarantee exact json.Unmarshal-into-any parity for this line,
+// or stdlib would reject it — the caller must fall back to json.Unmarshal.
 func (p *FastLineParser) ParseLineAny(line []byte) (any, bool) {
 	i := skipJSONLineWS(line, 0)
 	// Empty / whitespace-only: stdlib errors ("unexpected end of JSON input").

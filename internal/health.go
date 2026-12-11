@@ -21,15 +21,18 @@ type HealthChecker struct {
 
 // HealthCheckerConfig holds configuration for health checker
 type HealthCheckerConfig struct {
-	MaxMemoryBytes      uint64
+	// MaxMemoryBytes is the memory usage limit for the memory check; <= 0 uses the default (1GB).
+	MaxMemoryBytes uint64
+	// MaxErrorRatePercent is the error rate limit in percent;
+	// outside (0, 100] the default (10%) applies.
 	MaxErrorRatePercent float64
 }
 
 // NewHealthChecker creates a new health checker with optional custom thresholds.
-// Invalid thresholds are silently replaced by the defaults — MaxMemoryBytes
-// <= 0 falls back to defaultMaxMemoryBytes, and MaxErrorRatePercent outside
-// (0, 100] falls back to defaultMaxErrorRatePercent. The caller cannot
-// distinguish "configured" from "ignored"; there is no error return.
+// Invalid thresholds are silently replaced by the defaults —
+// MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes,
+// and MaxErrorRatePercent outside (0, 100] falls back to defaultMaxErrorRatePercent.
+// The caller cannot distinguish "configured" from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
 	maxMemory := uint64(defaultMaxMemoryBytes)
 	maxErrorRate := defaultMaxErrorRatePercent
@@ -175,21 +178,26 @@ func (hc *HealthChecker) checkErrorRates(snapshot Metrics) CheckResult {
 
 // HealthStatus represents the health status of the processor
 type HealthStatus struct {
-	Timestamp time.Time              `json:"timestamp"`
-	Healthy   bool                   `json:"healthy"`
-	Checks    map[string]CheckResult `json:"checks"`
+	// Timestamp is the time the status was computed.
+	Timestamp time.Time `json:"timestamp"`
+	// Healthy is the overall verdict: true when every check in Checks passed.
+	Healthy bool `json:"healthy"`
+	// Checks holds the per-check results keyed by check name ("metrics", "memory", "error_rate").
+	Checks map[string]CheckResult `json:"checks"`
 }
 
 // CheckResult represents the result of a single health check
 type CheckResult struct {
-	Healthy bool   `json:"healthy"`
+	// Healthy reports whether this check passed.
+	Healthy bool `json:"healthy"`
+	// Message is a human-readable description of the check outcome.
 	Message string `json:"message"`
 }
 
-// GetSummary returns a formatted summary of the health status
+// getSummary returns a formatted summary of the health status
 //
 // Currently test-only: the root package converts internal.HealthStatus to its own type.
-func (hs *HealthStatus) GetSummary() string {
+func (hs *HealthStatus) getSummary() string {
 	status := "HEALTHY"
 	if !hs.Healthy {
 		status = "UNHEALTHY"
@@ -221,10 +229,10 @@ func (hs *HealthStatus) GetSummary() string {
 	return b.String()
 }
 
-// GetFailedChecks returns a list of failed health check names
+// getFailedChecks returns a list of failed health check names
 //
 // Currently test-only.
-func (hs *HealthStatus) GetFailedChecks() []string {
+func (hs *HealthStatus) getFailedChecks() []string {
 	var failed []string
 	for name, result := range hs.Checks {
 		if !result.Healthy {

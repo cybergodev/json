@@ -5,8 +5,8 @@ package internal
 // ParsePath is the single canonical parser on both layers — root splitPath
 // delegates to it directly.
 
-// IsComplexPath checks if a path contains complex patterns
-// Single scan instead of multiple Contains calls
+// IsComplexPath checks if a path contains complex patterns.
+// Single scan instead of multiple Contains calls.
 func IsComplexPath(path string) bool {
 	for i := 0; i < len(path); i++ {
 		c := path[i]

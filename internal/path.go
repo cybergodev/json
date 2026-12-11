@@ -158,7 +158,7 @@ func evictPathCacheEntries() {
 	}
 }
 
-// EscapeJSONPointer escapes special characters for JSON Pointer
+// EscapeJSONPointer escapes special characters for JSON Pointer.
 // Uses single-pass algorithm to avoid multiple allocations
 //
 // Currently test-only: production pointer handling only DECODES
@@ -196,7 +196,7 @@ func EscapeJSONPointer(s string) string {
 	return sb.String()
 }
 
-// UnescapeJSONPointer unescapes JSON Pointer special characters
+// UnescapeJSONPointer unescapes JSON Pointer special characters.
 // Uses single-pass algorithm to avoid multiple allocations
 func UnescapeJSONPointer(s string) string {
 	// Fast path: check if unescaping is needed
@@ -234,10 +234,10 @@ func UnescapeJSONPointer(s string) string {
 	return sb.String()
 }
 
-// HasEscapeSequence checks if path contains backslash escape sequences.
+// hasEscapeSequence checks if path contains backslash escape sequences.
 // Currently test-only: the parser scans escapes inline.
 // PERFORMANCE: Single scan, returns early on first match
-func HasEscapeSequence(path string) bool {
+func hasEscapeSequence(path string) bool {
 	pathLen := len(path)
 	for i := 0; i < pathLen; i++ {
 		if path[i] == '\\' && i+1 < pathLen {
@@ -251,8 +251,8 @@ func HasEscapeSequence(path string) bool {
 	return false
 }
 
-// UnescapePathSegment unescapes special characters in a path segment
-// Handles: \. \\ \[ \] \{ \}
+// UnescapePathSegment unescapes special characters in a path segment.
+// Handles: \. \\ \[ \] \{ \}.
 // PERFORMANCE: Fast path for segments without backslash
 func UnescapePathSegment(segment string) string {
 	segmentLen := len(segment)
@@ -317,23 +317,35 @@ type PathSegmentFlags uint8
 
 // Bit flags for PathSegment fields to avoid pointer allocations
 const (
+	// FlagIsNegative marks an ArrayIndexSegment whose index counts from the end of the array.
 	FlagIsNegative PathSegmentFlags = 1 << iota
+	// FlagIsWildcard marks a wildcard segment.
 	FlagIsWildcard
+	// FlagIsFlat marks an ExtractSegment as a flat extraction.
 	FlagIsFlat
+	// FlagHasStart marks an ArraySliceSegment with an explicit start value in Index.
 	FlagHasStart
+	// FlagHasEnd marks an ArraySliceSegment with an explicit end value in End.
 	FlagHasEnd
+	// FlagHasStep marks an ArraySliceSegment with an explicit step value in Step.
 	FlagHasStep
 )
 
-// PathSegment represents a single segment in a JSON path
+// PathSegment represents a single segment in a JSON path.
 // Optimized to avoid pointer allocations by using direct values and bit flags
 type PathSegment struct {
-	Type  PathSegmentType
-	Key   string           // Used for PropertySegment and ExtractSegment
-	Index int              // Used for ArrayIndexSegment and slice start
-	End   int              // Direct value for ArraySliceSegment
-	Step  int              // Direct value for ArraySliceSegment
-	Flags PathSegmentFlags // Bit-packed flags
+	// Type is the segment kind (a PathSegmentType constant).
+	Type PathSegmentType
+	// Key is the property name, used for PropertySegment and ExtractSegment.
+	Key string
+	// Index is the array index, used for ArrayIndexSegment and as the slice start value.
+	Index int
+	// End is the direct slice end value for ArraySliceSegment.
+	End int
+	// Step is the direct slice step value for ArraySliceSegment.
+	Step int
+	// Flags are the bit-packed PathSegmentFlags carrying slice presence and segment options.
+	Flags PathSegmentFlags
 }
 
 // HasStart returns true if slice has a start value
@@ -345,42 +357,50 @@ func (ps *PathSegment) HasEnd() bool { return ps.Flags&FlagHasEnd != 0 }
 // HasStep returns true if slice has a step value
 func (ps *PathSegment) HasStep() bool { return ps.Flags&FlagHasStep != 0 }
 
-// IsNegativeIndex returns true if Index is negative.
+// isNegativeIndex returns true if Index is negative.
 // Currently test-only (production reads the FlagIsNegative bit directly).
-func (ps *PathSegment) IsNegativeIndex() bool { return ps.Flags&FlagIsNegative != 0 }
+func (ps *PathSegment) isNegativeIndex() bool { return ps.Flags&FlagIsNegative != 0 }
 
-// IsWildcardSegment returns true for WildcardSegment.
+// isWildcardSegment returns true for WildcardSegment.
 // Currently test-only (production checks Type directly).
-func (ps *PathSegment) IsWildcardSegment() bool { return ps.Flags&FlagIsWildcard != 0 }
+func (ps *PathSegment) isWildcardSegment() bool { return ps.Flags&FlagIsWildcard != 0 }
 
 // IsFlatExtract returns true for flat extraction
 func (ps *PathSegment) IsFlatExtract() bool { return ps.Flags&FlagIsFlat != 0 }
 
-// GetStart returns the start value and whether it was set.
+// getStart returns the start value and whether it was set.
 // Currently test-only (production reads HasStart/Index directly).
-func (ps *PathSegment) GetStart() (int, bool) { return ps.Index, ps.HasStart() }
+func (ps *PathSegment) getStart() (int, bool) { return ps.Index, ps.HasStart() }
 
-// GetEnd returns the end value and whether it was set.
+// getEnd returns the end value and whether it was set.
 // Currently test-only (production reads HasEnd/End directly).
-func (ps *PathSegment) GetEnd() (int, bool) { return ps.End, ps.HasEnd() }
+func (ps *PathSegment) getEnd() (int, bool) { return ps.End, ps.HasEnd() }
 
-// GetStep returns the step value and whether it was set.
+// getStep returns the step value and whether it was set.
 // Currently test-only (production reads HasStep/Step directly).
-func (ps *PathSegment) GetStep() (int, bool) { return ps.Step, ps.HasStep() }
+func (ps *PathSegment) getStep() (int, bool) { return ps.Step, ps.HasStep() }
 
 // PathSegmentType represents the type of path segment
 type PathSegmentType int
 
 // Path segment type constants for the kind field of PathSegment.
 const (
+	// PropertySegment accesses a map key by property name.
 	PropertySegment PathSegmentType = iota
+	// ArrayIndexSegment accesses an array element by index; a negative index counts from the end.
 	ArrayIndexSegment
+	// ArraySliceSegment applies a Python-style start:end:step slice to an array.
 	ArraySliceSegment
+	// WildcardSegment matches every element of an array or every value of an object.
 	WildcardSegment
+	// RecursiveSegment is the recursive-descent segment type.
 	RecursiveSegment
+	// FilterSegment is the filter-expression segment type.
 	FilterSegment
-	ExtractSegment // For extract operations
-	AppendSegment  // For append operations [+] syntax
+	// ExtractSegment performs an extract operation ({key} syntax).
+	ExtractSegment
+	// AppendSegment appends a value to an array ([+] syntax).
+	AppendSegment
 )
 
 // String returns the string representation of PathSegmentType
@@ -417,16 +437,16 @@ func (ps PathSegment) TypeString() string {
 // Currently test-only conveniences: the parser builds segments via struct
 // literals. Do not call from production code.
 
-// NewPropertySegment creates a property access segment
-func NewPropertySegment(key string) PathSegment {
+// newPropertySegment creates a property access segment
+func newPropertySegment(key string) PathSegment {
 	return PathSegment{
 		Type: PropertySegment,
 		Key:  key,
 	}
 }
 
-// NewArrayIndexSegment creates an array index access segment
-func NewArrayIndexSegment(index int) PathSegment {
+// newArrayIndexSegment creates an array index access segment
+func newArrayIndexSegment(index int) PathSegment {
 	var flags PathSegmentFlags
 	if index < 0 {
 		flags |= FlagIsNegative
@@ -438,7 +458,7 @@ func NewArrayIndexSegment(index int) PathSegment {
 	}
 }
 
-// NewArraySliceSegment creates an array slice access segment
+// NewArraySliceSegment creates an array slice access segment.
 // Accepts direct values instead of pointers to avoid heap allocations.
 func NewArraySliceSegment(start, end, step int, hasStart, hasEnd, hasStep bool) PathSegment {
 	var flags PathSegmentFlags
@@ -503,10 +523,11 @@ var emptyPathSegments = make([]PathSegment, 0)
 // ParsePath parses a JSON path string into segments.
 // PERFORMANCE: fast path for simple single-property access.
 //
-// CONCURRENCY: results are cached process-wide. The returned slice may be shared
-// across goroutines via that cache — callers MUST NOT modify its elements. Appending is safe:
-// cached slices are stored with cap == len, so an append reallocates instead of writing
-// into the shared backing array.
+// CONCURRENCY: results are cached process-wide.
+// The returned slice may be shared across goroutines via that cache —
+// callers MUST NOT modify its elements. Appending is safe:
+// cached slices are stored with cap == len,
+// so an append reallocates instead of writing into the shared backing array.
 func ParsePath(path string) ([]PathSegment, error) {
 	if path == "" {
 		return emptyPathSegments, nil
@@ -548,16 +569,8 @@ func ParsePath(path string) ([]PathSegment, error) {
 				// Single segment with no special chars. Branch on numeric/wildcard
 				// to match multi-segment dot-notation (parseDotNotation) and JSON
 				// Pointer behavior: a bare "0" equals "[0]", a bare "*" equals "[*]".
-				if index, ok := ParseIntFast(path); ok {
-					var flags PathSegmentFlags
-					if index < 0 {
-						flags |= FlagIsNegative
-					}
-					segments = []PathSegment{{
-						Type:  ArrayIndexSegment,
-						Index: index,
-						Flags: flags,
-					}}
+				if seg, ok := indexTokenSegment(path); ok {
+					segments = []PathSegment{seg}
 				} else if path == "*" {
 					segments = []PathSegment{{
 						Type:  WildcardSegment,
@@ -580,12 +593,6 @@ func ParsePath(path string) ([]PathSegment, error) {
 	// Cache the result
 	setCachedPathSegments(path, segments)
 	return segments, nil
-}
-
-// ParseComplexSegment parses a complex segment that may contain mixed syntax.
-// Currently test-only wrapper (production calls parseComplexSegment directly).
-func ParseComplexSegment(part string) ([]PathSegment, error) {
-	return parseComplexSegment(part)
 }
 
 // parseDotNotation parses dot notation paths like "user.name" or "users[0].name"
@@ -637,17 +644,10 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 					// agrees with the slow path below, which skips them.
 					continue
 				}
-				// Numeric index, bare wildcard ("*"), or property name.
-				if index, ok := ParseIntFast(part); ok {
-					var flags PathSegmentFlags
-					if index < 0 {
-						flags |= FlagIsNegative
-					}
-					segments[idx] = PathSegment{
-						Type:  ArrayIndexSegment,
-						Index: index,
-						Flags: flags,
-					}
+				// Numeric index, bare wildcard ("*"), or property name — one token,
+				// one addressing, on every syntax form (indexTokenSegment).
+				if seg, ok := indexTokenSegment(part); ok {
+					segments[idx] = seg
 				} else if part == "*" {
 					segments[idx] = PathSegment{
 						Type:  WildcardSegment,
@@ -746,17 +746,10 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 			}
 			segments = append(segments, propSegments...)
 		} else {
-			// Use fast parser to avoid strconv.Atoi error allocations
-			if index, ok := ParseIntFast(part); ok {
-				var flags PathSegmentFlags
-				if index < 0 {
-					flags |= FlagIsNegative
-				}
-				segments = append(segments, PathSegment{
-					Type:  ArrayIndexSegment,
-					Index: index,
-					Flags: flags,
-				})
+			// Numeric index or property name (indexTokenSegment — canonical-token
+			// rule shared with the pointer parser: "01" is the object key "01").
+			if seg, ok := indexTokenSegment(part); ok {
+				segments = append(segments, seg)
 			} else if part == "*" {
 				segments = append(segments, PathSegment{
 					Type:  WildcardSegment,
@@ -1123,7 +1116,13 @@ func parseArrayAccess(arrayPart string) (PathSegment, error) {
 		}, nil
 	}
 
-	// Simple index access - use fast parser to avoid strconv error allocations
+	// Simple index access - use fast parser to avoid strconv error allocations.
+	// Canonical-token gate first: "01" is not an element index under the RFC 6901 rule
+	// (see IsCanonicalIndexToken), and bracket syntax carries no property form, so a
+	// non-canonical digit token fails loudly instead of silently addressing element 1.
+	if !IsCanonicalIndexToken(arrayPart) {
+		return PathSegment{}, fmt.Errorf("invalid array index '%s'", arrayPart)
+	}
 	index, ok := ParseIntFast(arrayPart)
 	if !ok {
 		return PathSegment{}, fmt.Errorf("invalid array index '%s'", arrayPart)
@@ -1227,6 +1226,51 @@ func parseSliceAccess(slicePart string) (PathSegment, error) {
 	}, nil
 }
 
+// indexTokenSegment builds the ArrayIndexSegment for a canonical index token ("0", "7",
+// "-3" — no leading zeros, per IsCanonicalIndexToken). ok=false when the token is not a
+// canonical index; the caller then falls through to its wildcard/property branches. The
+// canonical-token rule is funneled through here so one token addresses one way on every
+// syntax form (fast single-segment path, parseDotNotation fast/slow, parseJSONPointer).
+func indexTokenSegment(token string) (PathSegment, bool) {
+	index, ok := ParseIntFast(token)
+	if !ok || !IsCanonicalIndexToken(token) {
+		return PathSegment{}, false
+	}
+	var flags PathSegmentFlags
+	if index < 0 {
+		flags |= FlagIsNegative
+	}
+	return PathSegment{Type: ArrayIndexSegment, Index: index, Flags: flags}, true
+}
+
+// IsCanonicalIndexToken reports whether s is a canonical array-index token,
+// under the RFC 6901 §3 rule parseJSONPointer enforces:
+// digit-only, no leading zero ("0" stays index 0; "01" is the object key "01").
+// Negative tokens ("-1", "-01") keep the library's documented from-the-end extension.
+// Every element-addressing parser (dot fast/slow paths, single-segment shortcut,
+// bracket indices) and the Set/Delete walkers route through this predicate,
+// so one token addresses one target on every operation.
+func IsCanonicalIndexToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	digits := s
+	if s[0] == '-' {
+		digits = s[1:]
+		if digits == "" {
+			return false
+		}
+	} else if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // parseJSONPointer parses JSON Pointer format paths like "/users/0/name"
 func parseJSONPointer(path string) ([]PathSegment, error) {
 	if path == "/" {
@@ -1247,20 +1291,12 @@ func parseJSONPointer(path string) ([]PathSegment, error) {
 		// Unescape JSON Pointer special characters using helper
 		part = UnescapeJSONPointer(part)
 
-		// Try to parse as numeric index using fast parser. RFC 6901 §3 reserves index
-		// interpretation for canonical digit-only tokens — "01" is the object key "01",
-		// never index 1 (leading zeros rejected; "0" alone stays index 0). Negative
-		// tokens keep the library's documented from-the-end extension.
-		if index, ok := ParseIntFast(part); ok && !(len(part) > 1 && part[0] == '0') {
-			var flags PathSegmentFlags
-			if index < 0 {
-				flags |= FlagIsNegative
-			}
-			segments = append(segments, PathSegment{
-				Type:  ArrayIndexSegment,
-				Index: index,
-				Flags: flags,
-			})
+		// Numeric index or property access. RFC 6901 §3 reserves index interpretation
+		// for canonical digit-only tokens — "01" is the object key "01", never index 1
+		// (leading zeros rejected; "0" alone stays index 0). Negative tokens keep the
+		// library's documented from-the-end extension.
+		if seg, ok := indexTokenSegment(part); ok {
+			segments = append(segments, seg)
 			continue
 		}
 
@@ -1626,33 +1662,15 @@ func (ps PathSegment) String() string {
 	}
 }
 
-// IsArrayAccess returns true if this segment accesses an array.
+// isArrayAccess returns true if this segment accesses an array.
 // Currently test-only (production switches on Type directly).
-func (ps PathSegment) IsArrayAccess() bool {
+func (ps PathSegment) isArrayAccess() bool {
 	return ps.Type == ArrayIndexSegment || ps.Type == ArraySliceSegment || ps.Type == WildcardSegment
 }
 
-// GetArrayIndex returns the array index, handling negative indices. Currently test-only
-// (production normalizes via normalizeNegativeIndex-style helpers).
-func (ps PathSegment) GetArrayIndex(arrayLength int) (int, error) {
-	if ps.Type != ArrayIndexSegment {
-		return 0, fmt.Errorf("not an array index segment")
-	}
-
-	index := ps.Index
-	if index < 0 {
-		index = arrayLength + index
-	}
-
-	if index < 0 || index >= arrayLength {
-		return 0, fmt.Errorf("array index %d out of bounds (length %d)", ps.Index, arrayLength)
-	}
-
-	return index, nil
-}
-
-// ParseAndValidateArrayIndex parses a string as an array index and validates it against array
-// length Returns the index and true if successful, 0 and false otherwise
+// ParseAndValidateArrayIndex parses a string as an array index,
+// and validates it against array length. Returns the index and true if successful,
+// 0 and false otherwise.
 func ParseAndValidateArrayIndex(s string, arrayLength int) (int, bool) {
 	index, ok := ParseArrayIndex(s)
 	if !ok {

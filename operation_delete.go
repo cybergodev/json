@@ -107,12 +107,14 @@ func (p *Processor) navigateToParent(data any, segments []string) (any, string, 
 				return nil, "", fmt.Errorf("path not found: %s: %w", segment, ErrPathNotFound)
 			}
 		case []any:
-			if index, ok := internal.ParseAndValidateArrayIndex(segment, len(v)); ok {
+			if index, ok := internal.ParseAndValidateArrayIndex(segment, len(v)); ok && internal.IsCanonicalIndexToken(segment) {
 				current = v[index]
 			} else {
 				// Get distributes property reads across array
 				// elements ("g.a"); this walker only accepts numeric indexes —
 				// say so instead of reporting the property as a bad index.
+				// IsCanonicalIndexToken puts non-canonical digit tokens ("01") in
+				// the same class: they are object keys, not element addresses.
 				return nil, "", fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", segment)
 			}
 		default:
@@ -162,7 +164,9 @@ func (p *Processor) deletePropertyValue(current any, property string) error {
 		// internal.ParseArrayIndex, not strconv.Atoi — RFC 6901 indices are unsigned
 		// digits, so "+5" is a property key here, and a lone Atoi pre-gate would accept
 		// it only for deleteArrayElement's identical parse to reject it one call later.
-		if _, ok := internal.ParseArrayIndex(property); ok {
+		// IsCanonicalIndexToken puts non-canonical digit tokens ("01") in the same
+		// property-key class — matching the Get pointer parser on every syntax form.
+		if _, ok := internal.ParseArrayIndex(property); ok && internal.IsCanonicalIndexToken(property) {
 			return p.deleteArrayElement(current, property)
 		}
 		// Get distributes property reads across array
@@ -184,7 +188,6 @@ func (p *Processor) deletePropertyFromContainer(current any, property string) er
 }
 
 func (p *Processor) deleteArrayElement(current any, indexStr string) error {
-	// PERFORMANCE: Use fastParseInt instead of strconv.Atoi
 	index, ok := internal.ParseArrayIndex(indexStr)
 	if !ok {
 		return fmt.Errorf("invalid array index: %s", indexStr)

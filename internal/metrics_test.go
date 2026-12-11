@@ -249,7 +249,7 @@ func TestMetricsCollector_GetSummary(t *testing.T) {
 	mc.RecordCacheHit()
 	mc.RecordCacheMiss()
 
-	summary := mc.GetSummary()
+	summary := mc.getSummary()
 	for _, want := range []string{
 		"Operations: 1 total (1 successful, 0 failed)",
 		"Cache: 2 hits, 1 misses",

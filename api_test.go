@@ -2067,6 +2067,90 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 // stability, configFieldList reflection guards, recursive-engine basics.
 // ============================================================================
 
+// TestGetCompiled_WildcardDistribution pins the compiled-path engine's non-terminal
+// wildcard distribution contract (the recursive engine's "positional correspondence"
+// rules, mirrored in internal navigateSegments): (1) container elements distribute the
+// tail and CONTAINER elements whose tail navigation fails are SKIPPED; (2) non-container
+// elements (nulls, scalars) keep a NIL SLOT when the tail starts with a property, slice,
+// or wildcard segment; (3) a successful nil (explicit JSON null) is KEPT, not skipped.
+func TestGetCompiled_WildcardDistribution(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		path string
+		want string // marshaled result; "" = expect error
+	}{
+		{
+			name: "container elements distribute the tail",
+			doc:  `{"items":[{"name":"a"},{"name":"b"}]}`,
+			path: "items[*].name",
+			want: `["a","b"]`,
+		},
+		{
+			name: "scalar elements keep nil slots (positional correspondence)",
+			doc:  `{"items":[1,"two",null]}`,
+			path: "items[*].name",
+			want: `[null,null,null]`,
+		},
+		{
+			name: "mixed containers and scalars",
+			doc:  `{"items":[{"name":"a"},5,null,{"name":"b"}]}`,
+			path: "items[*].name",
+			want: `["a",null,null,"b"]`,
+		},
+		{
+			name: "container with missing key is skipped",
+			doc:  `{"items":[{"name":"a"},{"other":1},null]}`,
+			path: "items[*].name",
+			want: `["a",null]`,
+		},
+		{
+			name: "terminal wildcard returns all values",
+			doc:  `{"items":[1,"two",null]}`,
+			path: "items[*]",
+			want: `[1,"two",null]`,
+		},
+		{
+			name: "object wildcard iterates sorted keys",
+			doc:  `{"obj":{"b":2,"a":1,"c":3}}`,
+			path: "obj[*]",
+			want: `[1,2,3]`,
+		},
+		{
+			name: "wildcard over scalar errors",
+			doc:  `{"x":5}`,
+			path: "x[*]",
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cp, err := CompilePath(tt.path)
+			if err != nil {
+				t.Fatalf("CompilePath(%q): %v", tt.path, err)
+			}
+			got, err := GetCompiled(tt.doc, cp)
+			if tt.want == "" {
+				if err == nil {
+					t.Fatalf("GetCompiled(%q) over %s: expected error, got %v", tt.path, tt.doc, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetCompiled(%q) over %s: %v", tt.path, tt.doc, err)
+			}
+			out, merr := Marshal(got)
+			if merr != nil {
+				t.Fatalf("marshal result: %v", merr)
+			}
+			if string(out) != tt.want {
+				t.Errorf("result = %s, want %s", out, tt.want)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // HASH CUSTOM ESCAPES TESTS
 // ============================================================================

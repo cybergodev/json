@@ -600,6 +600,11 @@ func TestHandlePropertyAccess_Types(t *testing.T) {
 		{"any-key map miss", map[any]any{"k": 2}, "x", nil, false},
 		{"array index in range", []any{7, 8}, "1", 8, true},
 		{"array index out of range", []any{7}, "5", nil, false},
+		// RFC 6901 canonical-token rule: "01" is the object key "01", never element 1
+		// (same rule as parseJSONPointer and the Set/Delete walkers). Negative tokens
+		// stay rejected here — this accessor serves extract fields, which are keys.
+		{"array leading-zero token is a key", []any{7, 8}, "01", nil, false},
+		{"array negative token", []any{7, 8}, "-1", nil, false},
 		{"array non-numeric property", []any{7}, "k", nil, false},
 		{"struct field", struct{ X int }{9}, "X", 9, true},
 		{"struct missing field", struct{ X int }{9}, "Y", nil, false},
@@ -1919,6 +1924,38 @@ func TestConfig_Warnings(t *testing.T) {
 			t.Fatalf("kept entry = %q", cfg.CustomEscapes['b'])
 		}
 	})
+
+	// customEscapesEscapeText rows drive validEscapeText (config.go) through every
+	// backslash-shape branch: a replacement's backslashes must each start a COMPLETE
+	// JSON escape sequence or the entry is dropped (it would be written verbatim into
+	// a quoted JSON string).
+	t.Run("customEscapesEscapeTextShapes", func(t *testing.T) {
+		tests := []struct {
+			name string
+			esc  string // replacement text for rune 'e'
+			kept bool
+		}{
+			{"no backslash kept", "<e>", true},
+			{"complete simple escape kept", `\n`, true},
+			{"escaped backslash kept", `\\`, true},
+			{"complete unicode escape kept", `A`, true},
+			{"unicode escape at end kept", `xA`, true},
+			{"trailing lone backslash dropped", `x\`, false},
+			{"unicode escape too short dropped", `\u41`, false},
+			{"unicode escape bad hex dropped", `\u00ZZ`, false},
+			{"unknown escape letter dropped", `\q`, false},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.CustomEscapes = map[rune]string{'e': tt.esc}
+				_ = cfg.ValidateWithWarnings()
+				if _, ok := cfg.CustomEscapes['e']; ok != tt.kept {
+					t.Errorf("replacement %q kept=%v, want kept=%v", tt.esc, ok, tt.kept)
+				}
+			})
+		}
+	})
 }
 
 // TestPath_ConvertJSONNumber pins the number-conversion branches
@@ -2059,7 +2096,7 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 	})
 
 	t.Run("logArms", func(t *testing.T) {
-		// processor_stats.go logError/logOperation: RecordError, sensitive-path
+		// processor_logging.go logErrorExcluded/logOperation: sensitive-path
 		// sanitization, truncation, and the slow-operation warning arm.
 		p, err := New(Config{EnableMetrics: true})
 		if err != nil {
@@ -2067,7 +2104,7 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 		}
 		defer p.Close()
 
-		p.logError(ctx, "get", "users.password.x", &JsonsError{Err: ErrPathNotFound})
+		p.logErrorExcluded(ctx, "get", "users.password.x", &JsonsError{Err: ErrPathNotFound})
 		p.logOperation(ctx, "get", strings.Repeat("a", 150), slowOperationThreshold+time.Hour)
 		p.logOperation(ctx, "get", "a", time.Millisecond)
 		p.putPathSegments(nil)

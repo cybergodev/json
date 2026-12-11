@@ -70,8 +70,6 @@
 go get github.com/cybergodev/json
 ```
 
-**Requirements**: Go 1.26 or later (as specified in `go.mod`)
-
 **Import**:
 
 ```go

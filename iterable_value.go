@@ -82,6 +82,9 @@ func newIterableValue(data any) *IterableValue {
 
 // GetData returns the underlying data
 func (iv *IterableValue) GetData() any {
+	if iv == nil {
+		return nil
+	}
 	return iv.data
 }
 
@@ -111,6 +114,12 @@ func (iv *IterableValue) Get(path string) any {
 // distinction (resolveValue/Exists/IsNull) must use lookup. Resolution order and semantics
 // are identical to Get's historical behavior; only the found signal is new.
 func (iv *IterableValue) lookup(path string) (any, bool) {
+	// NIL SAFETY (house convention, see Processor): a nil receiver reports a miss —
+	// guards here cover Get/Exists/IsNull/IsEmpty and the whole typed-accessor family,
+	// which all funnel through lookup/resolveValue.
+	if iv == nil {
+		return nil, false
+	}
 	if path == "" || path == "." {
 		return iv.data, true
 	}
@@ -144,12 +153,19 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 				part := path[start:i]
 				// A bare numeric dot part is array-index grammar in the canonical parser
 				// ("items.0.id" == "items[0].id"), so a map-only descent would silently miss
-				// array elements that Get resolves. Index arrays on numeric parts; numeric parts
-				// on MAPS keep key semantics (the recursive engine's documented {"0":"x"}
-				// behavior).
+				// array elements that Get resolves. The grammar matches the compiled path's
+				// indexTokenSegment exactly: negative dot indexes count from the end
+				// (NormalizeIndex), non-canonical digit tokens ("01") keep property-key
+				// semantics and never match array elements — one token, one addressing, on
+				// both layers. Numeric parts on MAPS keep key semantics (the recursive
+				// engine's documented {"0":"x"} behavior).
 				if arr, ok := current.([]any); ok {
 					idx, isIdx := internal.ParseArrayIndex(part)
-					if !isIdx || idx < 0 || idx >= len(arr) {
+					if !isIdx || !internal.IsCanonicalIndexToken(part) {
+						return nil, false
+					}
+					idx = internal.NormalizeIndex(idx, len(arr))
+					if idx < 0 || idx >= len(arr) {
 						return nil, false
 					}
 					current = arr[idx]
@@ -189,6 +205,9 @@ func (iv *IterableValue) getSimpleValue(key string) (any, bool) {
 // distinguish "missing" from "existing JSON null" (a dotted null leaf must report
 // found=true). For simple paths, does a direct map lookup.
 func (iv *IterableValue) resolveValue(key string) (any, bool) {
+	if iv == nil {
+		return nil, false
+	}
 	switch getPathType(key) {
 	case pathTypeComplex:
 		return iv.lookup(key)
@@ -271,8 +290,9 @@ func (iv *IterableValue) GetWithDefault(key string, defaultValue any) any {
 }
 
 // GetStringWithDefault returns a string value by key or path with a default fallback.
-// Conversion is lenient, matching GetString: non-string values (numbers, bools) convert
-// to their string form; the default only applies to missing/null/unconvertible values.
+// Conversion is lenient, matching GetString:
+// non-string values (numbers, bools) convert to their string form;
+// the default only applies to missing/null/unconvertible values.
 func (iv *IterableValue) GetStringWithDefault(key string, defaultValue string) string {
 	return getTypedValueWithDefault(iv, key, func(v any) (string, bool) {
 		return convertToString(v), true
@@ -302,6 +322,9 @@ func (iv *IterableValue) Exists(key string) bool {
 
 // IsNullData checks if the whole value is null (for backward compatibility).
 func (iv *IterableValue) IsNullData() bool {
+	if iv == nil {
+		return true
+	}
 	return iv.data == nil
 }
 
@@ -318,7 +341,7 @@ func (iv *IterableValue) IsNull(key string) bool {
 
 // IsEmptyData checks if the whole value is empty (for backward compatibility).
 func (iv *IterableValue) IsEmptyData() bool {
-	if iv.data == nil {
+	if iv == nil || iv.data == nil {
 		return true
 	}
 	switch v := iv.data.(type) {
@@ -342,10 +365,16 @@ func (iv *IterableValue) IsEmpty(key string) bool {
 	return isEmptyOrZero(val)
 }
 
-// ForeachNested iterates over nested JSON structures with a path. Resolution uses the
-// same full path grammar as Get (dot keys, numeric dot parts, bracket indices) via
-// lookup; an unresolvable path is a silent zero-invocation return (void semantics).
+// ForeachNested iterates over nested JSON structures with a path.
+// Resolution uses the same full path grammar as Get (dot keys, numeric dot parts,
+// bracket indices) via lookup;
+// an unresolvable path is a silent zero-invocation return (void semantics).
 func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *IterableValue)) {
+	// NIL SAFETY: a nil receiver is a zero-invocation return, matching the
+	// unresolvable-path semantics below.
+	if iv == nil {
+		return
+	}
 	var data = iv.data
 
 	if path != "" && path != "." {
@@ -359,22 +388,29 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 	foreachNestedOnValue(data, fn)
 }
 
-// Release drops the value's data reference immediately, letting large parsed
-// payloads be garbage-collected before the iteration finishes.
+// Release drops the value's data reference immediately,
+// letting large parsed payloads be garbage-collected before the iteration finishes.
 //
-// WHEN this matters: iterator.go's Foreach family pools every value as soon as its callback
-// returns, and the chunked JSONL APIs (StreamJSONLChunked, ForeachFileChunked) pool
-// after each BATCH callback — under those APIs the values handed to callbacks are recycled
-// and must not be retained past the callback. The serial JSONL APIs (StreamJSONL and friends) do
-// NOT pool: their values are caller-owned and safe to retain.
+// WHEN this matters:
+// iterator.go's Foreach family pools every value as soon as its callback returns,
+// and the chunked JSONL APIs (StreamJSONLChunked,
+// ForeachFileChunked) pool after each BATCH callback —
+// under those APIs the values handed to callbacks are recycled,
+// and must not be retained past the callback.
+// The serial JSONL APIs (StreamJSONL and friends) do NOT pool:
+// their values are caller-owned and safe to retain.
 //
-// Release is mark-only — it does NOT return the object to the pool. Under concurrent iteration
-// a callback's Put could race another goroutine's Get (resetting the pool guard), turning
-// the owning loop's own later put into a second Put of an object in active use. Instead
-// the owning loop alone recycles the value after the callback returns, with the data already
-// cleared. On the non-pooling serial APIs Release is safe too: it simply clears
-// the caller-owned value's data.
+// Release is mark-only — it does NOT return the object to the pool.
+// Under concurrent iteration,
+// a callback's Put could race another goroutine's Get (resetting the pool guard),
+// turning the owning loop's own later put into a second Put of an object in active use.
+// Instead the owning loop alone recycles the value after the callback returns,
+// with the data already cleared. On the non-pooling serial APIs Release is safe too:
+// it simply clears the caller-owned value's data.
 func (iv *IterableValue) Release() {
+	if iv == nil {
+		return
+	}
 	iv.data = nil
 }
 

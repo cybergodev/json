@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ============================================================================
@@ -548,6 +549,36 @@ func TestForeachFileChunked(t *testing.T) {
 		// 10 items with chunk size 3 = 4 batches (3, 3, 3, 1)
 		if batches != 4 {
 			t.Errorf("Expected 4 batches, got %d", batches)
+		}
+		if totalItems != 10 {
+			t.Errorf("Expected 10 total items, got %d", totalItems)
+		}
+	})
+
+	// The chunk pre-allocation is capped at the array length: chunkSize is a raw caller
+	// argument with no Validate clamp, so an unbounded make would allocate O(chunkSize)
+	// memory up front (1<<30 pointers → 8GB) before iterating a 10-element file.
+	t.Run("HugeChunkSizeCappedAtArrayLength", func(t *testing.T) {
+		tempDir := t.TempDir()
+		filePath := filepath.Join(tempDir, "test.json")
+
+		err := os.WriteFile(filePath, []byte(`[1,2,3,4,5,6,7,8,9,10]`), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write test file: %v", err)
+		}
+
+		batches := 0
+		totalItems := 0
+		err = processor.ForeachFileChunked(filePath, 1<<30, func(chunk []*IterableValue) error {
+			batches++
+			totalItems += len(chunk)
+			return nil
+		})
+		if err != nil {
+			t.Errorf("ForeachFileChunked failed: %v", err)
+		}
+		if batches != 1 {
+			t.Errorf("Expected 1 batch (chunk larger than the array), got %d", batches)
 		}
 		if totalItems != 10 {
 			t.Errorf("Expected 10 total items, got %d", totalItems)
@@ -1317,3 +1348,72 @@ func TestNDJSONProcessor_LineSecurityScan(t *testing.T) {
 		t.Fatalf("err = %v, want ErrSecurityViolation", err)
 	}
 }
+
+// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box):
+// a symlink FileInfo whose target cannot be statted skips the size check (no error),
+// one whose target IS statted adopts the target's size, and an over-max real file errors.
+func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
+	const max = 8
+
+	proc, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Close() }()
+
+	t.Run("unreachableSymlinkTargetSkipsCheck", func(t *testing.T) {
+		// ModeSymlink FileInfo for a path that does not exist: os.Stat fails and the
+		// size check is skipped rather than failing the validation.
+		info := fakeFileInfo{name: "link", size: 999, mode: os.ModeSymlink}
+		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing"), info, max); err != nil {
+			t.Fatalf("unreachable symlink target must skip the size check, got %v", err)
+		}
+	})
+
+	t.Run("reachableSymlinkTargetAdoptsTargetSize", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.json")
+		if err := os.WriteFile(target, []byte("0123456789"), 0o600); err != nil { // 10 bytes > max
+			t.Fatal(err)
+		}
+		// On Windows the file itself statts back as a regular file, which is exactly
+		// the statted-info branch we want without needing symlink privileges.
+		info := fakeFileInfo{name: "link", size: 1, mode: os.ModeSymlink}
+		err := proc.validatePathFileSize(target, info, max)
+		if err == nil {
+			t.Fatal("symlink resolving to an over-max target must error")
+		}
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("oversizedRegularFileErrors", func(t *testing.T) {
+		info := fakeFileInfo{name: "big.json", size: 999, mode: 0}
+		err := proc.validatePathFileSize("irrelevant", info, max)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("withinLimitPasses", func(t *testing.T) {
+		info := fakeFileInfo{name: "ok.json", size: 4, mode: 0}
+		if err := proc.validatePathFileSize("irrelevant", info, max); err != nil {
+			t.Fatalf("within-limit file must pass, got %v", err)
+		}
+	})
+}
+
+// fakeFileInfo is a minimal os.FileInfo for white-box size-validation probes.
+type fakeFileInfo struct {
+	name string
+	size int64
+	mode os.FileMode
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }

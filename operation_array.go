@@ -63,9 +63,10 @@ func (p *Processor) isArrayIndex(segment string) bool {
 	// Parse via ParseArrayIndex, not strconv.Atoi — Atoi accepts "+5", but a "+N" segment
 	// is a property key everywhere (RFC 6901 indices are digits without sign), so treating it
 	// as an index here would build an array container that the following navigation
-	// step then rejects.
+	// step then rejects. IsCanonicalIndexToken extends the same rule to leading zeros:
+	// "01" is the object key "01", so a created intermediate container for it is a map.
 	_, ok := internal.ParseArrayIndex(segment)
-	return ok
+	return ok && internal.IsCanonicalIndexToken(segment)
 }
 
 // navigateToArrayIndexWithNegative resolves one array-index segment during path traversal. It

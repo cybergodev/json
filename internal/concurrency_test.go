@@ -73,7 +73,7 @@ func TestP002_CacheManagerTTLExpiryChurn(t *testing.T) {
 			default:
 			}
 			cm.Delete(keys[i%len(keys)])
-			cm.CleanExpiredCache()
+			cm.cleanExpiredCache()
 			i++
 		}
 	}()

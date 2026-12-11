@@ -17,8 +17,9 @@ import (
 // Implement this interface to replace the default encoder entirely.
 //
 // Deprecated: not wired — Config.CustomEncoder is never invoked by the encoding pipeline,
-// so implementations of this interface have no effect. The interface is retained only for v1 API
-// compatibility. Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
+// so implementations of this interface have no effect.
+// The interface is retained only for v1 API compatibility.
+// Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
 type CustomEncoder interface {
 	// Encode converts a Go value to JSON string.
 	// Returns an error if value cannot be encoded.
@@ -28,8 +29,9 @@ type CustomEncoder interface {
 // TypeEncoder handles encoding for specific reflect.Types.
 //
 // Deprecated: not wired — Config.CustomTypeEncoders is never consulted by the encoding pipeline,
-// so implementations of this interface have no effect. The interface is retained only for v1 API
-// compatibility. Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
+// so implementations of this interface have no effect.
+// The interface is retained only for v1 API compatibility.
+// Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
 type TypeEncoder interface {
 	// Encode converts a specific type to its JSON representation.
 	// Return the JSON string (including quotes for strings) or an error.
@@ -42,10 +44,10 @@ type TypeEncoder interface {
 
 // Validator validates JSON input before processing.
 //
-// Deprecated: not wired — validators registered via Config.CustomValidators
-// or AddValidator are never executed by any public operation. The interface
-// is retained only for v1 API compatibility. Use Hook (Config.AddHook,
-// Before) for pre-operation checks.
+// Deprecated: not wired —
+// Config.CustomValidators and AddValidator are never consulted by any public operation.
+// The interface is retained only for v1 API compatibility.
+// Use Hook (Config.AddHook, Before) for pre-operation checks.
 type Validator interface {
 	// Validate checks JSON string for issues.
 	// Returns nil if valid, or an error describing the problem.
@@ -58,21 +60,23 @@ type Validator interface {
 
 // PatternLevel represents the severity level of a dangerous pattern.
 //
-// SECURITY: currently metadata only — the scanner never consults the level, and any registered
-// pattern (custom or global) blocks unconditionally on a match, including Info and Warning.
-// The two lower levels are reserved for future tiered enforcement; the built-in patterns carry no
-// level and behave as PatternLevelCritical. See docs/SECURITY.md (Dangerous Pattern Detection).
+// SECURITY: currently metadata only — the scanner never consults the level,
+// and any registered pattern (custom or global) blocks unconditionally on a match,
+// including Info and Warning.
+// The two lower levels are reserved for future tiered enforcement;
+// the built-in patterns carry no level and behave as PatternLevelCritical.
+// See docs/SECURITY.md (Dangerous Pattern Detection).
 type PatternLevel int
 
 const (
-	// PatternLevelCritical marks patterns that pose immediate security risks (e.g., prototype
-	// pollution). Intended to always block — currently all levels block
-	// on a match (see PatternLevel).
+	// PatternLevelCritical marks patterns that pose immediate security risks
+	// (e.g., prototype pollution).
+	// Intended to always block — currently all levels block on a match (see PatternLevel).
 	PatternLevelCritical PatternLevel = iota
 
-	// PatternLevelWarning marks patterns that may indicate malicious intent
-	// but have legitimate uses. Intended: blocks in strict mode, warns
-	// otherwise — not yet enforced (see PatternLevel).
+	// PatternLevelWarning marks patterns that may indicate malicious intent.
+	// These patterns have legitimate uses.
+	// Intended: blocks in strict mode, warns otherwise — not yet enforced (see PatternLevel).
 	PatternLevelWarning
 
 	// PatternLevelInfo marks audit/tracking patterns.
@@ -126,14 +130,15 @@ type HookContext struct {
 	// (hooks fire only on path operations; Marshal/Unmarshal do not invoke them)
 	Operation string
 
-	// JSONStr is the input JSON string (may be empty for marshal).
+	// JSONStr is the input JSON string (may be empty when the caller supplies an
+	// empty input string).
 	//
 	// SECURITY WARNING: This field may contain sensitive data (passwords,
 	// tokens, API keys, PII). Do NOT log this value. Only inspect specific
 	// paths if needed. Use Operation and Path for logging purposes.
 	JSONStr string
 
-	// Path is the target path (may be empty for marshal/unmarshal).
+	// Path is the target path (empty for root-level operations).
 	Path string
 
 	// Value is the value for set operations.
@@ -146,6 +151,10 @@ type HookContext struct {
 	// logging) — once the operation returns the object's reference fields are cleared and it
 	// is recycled into the pool, then overwritten by an unrelated call. Copy out any fields
 	// a hook needs to keep.
+	//
+	// With no per-call cfg supplied, this points at the shared immutable default-config
+	// singleton. Hooks MUST NOT write through the pointer in either case: a write to the
+	// singleton would poison every no-cfg operation process-wide.
 	Config *Config
 
 	// StartTime is when the operation started (set before After is called).

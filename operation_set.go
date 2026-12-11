@@ -1017,8 +1017,10 @@ func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, se
 	case []any:
 		// Parse via ParseArrayIndex, not strconv.Atoi — Atoi accepts "+5" (RFC 6901 indices
 		// are digits without sign), so a "+N" segment is a property key everywhere, never
-		// an array index.
-		if index, ok := internal.ParseArrayIndex(segment); ok {
+		// an array index. IsCanonicalIndexToken applies the same rule to leading zeros:
+		// "01" is the object key "01", never index 1 — matching the Get pointer parser
+		// (internal.parseJSONPointer) so one token addresses one target on every operation.
+		if index, ok := internal.ParseArrayIndex(segment); ok && internal.IsCanonicalIndexToken(segment) {
 			// Negative pointer indices resolve from the end — the same token must mean
 			// the same element in Get, Delete and Set (e.g. "/m/-1/0" reads the first
 			// element of the last sub-array on every operation).
@@ -1068,8 +1070,9 @@ func (p *Processor) setJSONPointerFinalValue(current any, segment string, value 
 		return nil
 	case []any:
 		// ParseArrayIndex, not strconv.Atoi — see the navigation
-		// site above ("+5" is a property key, not an RFC 6901 array index).
-		if index, ok := internal.ParseArrayIndex(segment); ok {
+		// site above ("+5" is a property key, not an RFC 6901 array index);
+		// IsCanonicalIndexToken extends the rule to leading zeros ("01" is a key).
+		if index, ok := internal.ParseArrayIndex(segment); ok && internal.IsCanonicalIndexToken(segment) {
 			// Negative pointer indices resolve from the end, mirroring the navigation
 			// site above and Get/Delete on the same syntax ("/arr/-1" is the last
 			// element on every operation; previously Set alone rejected the token).

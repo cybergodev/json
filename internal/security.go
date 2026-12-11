@@ -11,7 +11,7 @@ func IsValidJSONPrimitive(s string) bool {
 	return s == "true" || s == "false" || s == "null" || IsValidJSONNumber(s)
 }
 
-// IsValidJSONNumber validates if a string represents a valid JSON number format
+// IsValidJSONNumber validates if a string represents a valid JSON number format,
 // according to RFC 8259. Supports integers, decimals, and scientific notation.
 func IsValidJSONNumber(s string) bool {
 	if len(s) == 0 {

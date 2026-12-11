@@ -47,7 +47,7 @@ func TestGetEncoderWithSize(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := GetEncoderWithSize(tt.hint)
+			e := getEncoderWithSize(tt.hint)
 			if e == nil {
 				t.Fatal("GetEncoderWithSize returned nil")
 			}
@@ -878,71 +878,46 @@ func TestFastEncoder_EncodeMap(t *testing.T) {
 	}
 }
 
-func TestFastEncoder_EncodeMapStringString(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := map[string]string{"a": "1", "b": "2"}
-	err := e.EncodeMapStringString(input)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+// TestFastEncoder_EncodeTypedMaps consolidates the former per-type map tests
+// (EncodeMapStringString / EncodeMapStringInt / EncodeMapStringInt64 /
+// EncodeMapStringFloat64): every typed map entry point must round-trip through
+// stdlib with identical keys and values.
+func TestFastEncoder_EncodeTypedMaps(t *testing.T) {
+	tests := []struct {
+		name   string
+		encode func(e *FastEncoder) error
+		want   map[string]any
+	}{
+		{"string", func(e *FastEncoder) error {
+			return e.EncodeMapStringString(map[string]string{"a": "1", "b": "2"})
+		}, map[string]any{"a": "1", "b": "2"}},
+		{"int", func(e *FastEncoder) error {
+			return e.EncodeMapStringInt(map[string]int{"a": 1, "b": 2})
+		}, map[string]any{"a": float64(1), "b": float64(2)}},
+		{"int64", func(e *FastEncoder) error {
+			return e.EncodeMapStringInt64(map[string]int64{"a": 1, "b": 2})
+		}, map[string]any{"a": float64(1), "b": float64(2)}},
+		{"float64", func(e *FastEncoder) error {
+			return e.EncodeMapStringFloat64(map[string]float64{"a": 1.5, "b": 2.5})
+		}, map[string]any{"a": 1.5, "b": 2.5}},
 	}
 
-	var result map[string]string
-	err = json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := GetEncoder()
+			defer PutEncoder(e)
 
-func TestFastEncoder_EncodeMapStringInt(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := map[string]int{"a": 1, "b": 2}
-	err := e.EncodeMapStringInt(input)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-
-	var result map[string]int
-	err = json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeMapStringInt64(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := map[string]int64{"a": 1, "b": 2}
-	err := e.EncodeMapStringInt64(input)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-
-	var result map[string]int64
-	err = json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeMapStringFloat64(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := map[string]float64{"a": 1.5, "b": 2.5}
-	err := e.EncodeMapStringFloat64(input)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-
-	var result map[string]float64
-	err = json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
+			if err := tt.encode(e); err != nil {
+				t.Fatalf("encode errored: %v", err)
+			}
+			var result map[string]any
+			if err := json.Unmarshal(e.buf, &result); err != nil {
+				t.Fatalf("failed to unmarshal %q: %v", e.buf, err)
+			}
+			if !reflect.DeepEqual(result, tt.want) {
+				t.Errorf("round-trip = %#v, want %#v", result, tt.want)
+			}
+		})
 	}
 }
 
@@ -980,108 +955,48 @@ func TestFastEncoder_EncodeArray(t *testing.T) {
 	}
 }
 
-func TestFastEncoder_EncodeStringSlice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []string{"a", "b", "c"}
-	e.EncodeStringSlice(input)
-
-	var result []string
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-	if len(result) != 3 {
-		t.Errorf("expected 3 elements, got %d", len(result))
-	}
-}
-
-func TestFastEncoder_EncodeIntSlice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []int{1, 2, 3}
-	e.EncodeIntSlice(input)
-
-	var result []int
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeInt32Slice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []int32{1, 2, 3}
-	e.EncodeInt32Slice(input)
-
-	var result []int32
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeInt64Slice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []int64{1, 2, 3}
-	e.EncodeInt64Slice(input)
-
-	var result []int64
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeUint64Slice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []uint64{1, 2, 3}
-	e.EncodeUint64Slice(input)
-
-	var result []uint64
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
-
-func TestFastEncoder_EncodeFloatSlice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []float64{1.1, 2.2, 3.3}
-	if err := e.EncodeFloatSlice(input); err != nil {
-		t.Fatalf("EncodeFloatSlice errored: %v", err)
+// TestFastEncoder_EncodeTypedSlices consolidates the former per-type slice tests
+// (EncodeStringSlice / EncodeIntSlice / EncodeInt32Slice / EncodeInt64Slice /
+// EncodeUint64Slice / EncodeFloatSlice / EncodeFloat32Slice): every typed slice
+// entry point must round-trip through stdlib with identical elements and length.
+func TestFastEncoder_EncodeTypedSlices(t *testing.T) {
+	tests := []struct {
+		name   string
+		encode func(e *FastEncoder) error
+		want   []any
+	}{
+		{"string", func(e *FastEncoder) error { e.EncodeStringSlice([]string{"a", "b", "c"}); return nil },
+			[]any{"a", "b", "c"}},
+		{"int", func(e *FastEncoder) error { e.EncodeIntSlice([]int{1, 2, 3}); return nil },
+			[]any{float64(1), float64(2), float64(3)}},
+		{"int32", func(e *FastEncoder) error { e.EncodeInt32Slice([]int32{1, 2, 3}); return nil },
+			[]any{float64(1), float64(2), float64(3)}},
+		{"int64", func(e *FastEncoder) error { e.EncodeInt64Slice([]int64{1, 2, 3}); return nil },
+			[]any{float64(1), float64(2), float64(3)}},
+		{"uint64", func(e *FastEncoder) error { e.EncodeUint64Slice([]uint64{1, 2, 3}); return nil },
+			[]any{float64(1), float64(2), float64(3)}},
+		{"float64", func(e *FastEncoder) error { return e.EncodeFloatSlice([]float64{1.5, 2.5, 3.5}) },
+			[]any{1.5, 2.5, 3.5}},
+		{"float32", func(e *FastEncoder) error { return e.EncodeFloat32Slice([]float32{1.5, 2.5, 3.5}) },
+			[]any{1.5, 2.5, 3.5}},
 	}
 
-	var result []float64
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := GetEncoder()
+			defer PutEncoder(e)
 
-func TestFastEncoder_EncodeFloat32Slice(t *testing.T) {
-	e := GetEncoder()
-	defer PutEncoder(e)
-
-	input := []float32{1.1, 2.2, 3.3}
-	if err := e.EncodeFloat32Slice(input); err != nil {
-		t.Fatalf("EncodeFloat32Slice errored: %v", err)
-	}
-
-	var result []float32
-	err := json.Unmarshal(e.buf, &result)
-	if err != nil {
-		t.Errorf("failed to unmarshal: %v", err)
+			if err := tt.encode(e); err != nil {
+				t.Fatalf("encode errored: %v", err)
+			}
+			var result []any
+			if err := json.Unmarshal(e.buf, &result); err != nil {
+				t.Fatalf("failed to unmarshal %q: %v", e.buf, err)
+			}
+			if !reflect.DeepEqual(result, tt.want) {
+				t.Errorf("round-trip = %#v, want %#v", result, tt.want)
+			}
+		})
 	}
 }
 
@@ -1165,73 +1080,39 @@ func TestFastEncoder_EncodeBase64(t *testing.T) {
 // FastParseInt TESTS
 // ============================================================================
 
+// TestFastParseInt consolidates the former TestFastParseInt, _Overflow, and
+// _BoundaryValues: parse results, exact error identity (ErrSyntax vs ErrRange),
+// and the int64 overflow boundaries in one table.
 func TestFastParseInt(t *testing.T) {
 	tests := []struct {
-		name        string
-		input       string
-		expected    int64
-		expectError bool
+		name    string
+		input   string
+		want    int64
+		wantErr error
 	}{
-		{"zero", "0", 0, false},
-		{"positive", "123", 123, false},
-		{"negative", "-456", -456, false},
-		{"large positive", "9223372036854775807", math.MaxInt64, false},
-		{"large negative", "-9223372036854775808", math.MinInt64, false},
-		{"empty", "", 0, true},
-		{"just minus", "-", 0, true},
-		{"invalid char", "12a3", 0, true},
-		{"with space", "12 3", 0, true},
-		{"with plus", "+123", 0, true}, // doesn't handle +
-	}
+		// Basic parse results
+		{"zero", "0", 0, nil},
+		{"positive", "123", 123, nil},
+		{"negative", "-456", -456, nil},
+		{"large positive", "9223372036854775807", math.MaxInt64, nil},
+		{"large negative", "-9223372036854775808", math.MinInt64, nil},
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := FastParseInt([]byte(tt.input))
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("expected error, got nil")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-				if result != tt.expected {
-					t.Errorf("expected %d, got %d", tt.expected, result)
-				}
-			}
-		})
-	}
-}
+		// Syntax errors (no value returned)
+		{"empty", "", 0, strconv.ErrSyntax},
+		{"just minus", "-", 0, strconv.ErrSyntax},
+		{"invalid char", "12a3", 0, strconv.ErrSyntax},
+		{"with space", "12 3", 0, strconv.ErrSyntax},
+		{"with plus", "+123", 0, strconv.ErrSyntax}, // doesn't handle +
 
-func TestFastParseInt_Overflow(t *testing.T) {
-	// Test positive overflow detection
-	_, err := FastParseInt([]byte("99999999999999999999999999999999999999999999"))
-	if err != strconv.ErrRange {
-		t.Errorf("expected ErrRange for huge positive, got %v", err)
-	}
+		// Magnitude overflow (SECURITY FIX: exact boundary detection)
+		{"huge positive", "99999999999999999999999999999999999999999999", 0, strconv.ErrRange},
+		{"huge negative", "-99999999999999999999999999999999999999999999", 0, strconv.ErrRange},
 
-	// Test negative overflow detection
-	_, err = FastParseInt([]byte("-99999999999999999999999999999999999999999999"))
-	if err != strconv.ErrRange {
-		t.Errorf("expected ErrRange for huge negative, got %v", err)
-	}
-}
-
-func TestFastParseInt_BoundaryValues(t *testing.T) {
-	// SECURITY FIX: Test boundary values for overflow detection
-	tests := []struct {
-		name        string
-		input       string
-		expected    int64
-		expectError error
-	}{
 		// MaxInt64 boundary
-		{"MaxInt64", "9223372036854775807", math.MaxInt64, nil},
 		{"MaxInt64+1", "9223372036854775808", 0, strconv.ErrRange},
 		{"MaxInt64+10", "9223372036854775817", 0, strconv.ErrRange},
 
 		// MinInt64 boundary (the critical case that was broken)
-		{"MinInt64", "-9223372036854775808", math.MinInt64, nil},
 		{"MinInt64-1", "-9223372036854775809", 0, strconv.ErrRange},
 		{"MinInt64-10", "-9223372036854775818", 0, strconv.ErrRange},
 
@@ -1247,17 +1128,11 @@ func TestFastParseInt_BoundaryValues(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := FastParseInt([]byte(tt.input))
-			if tt.expectError != nil {
-				if err != tt.expectError {
-					t.Errorf("expected error %v, got %v", tt.expectError, err)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-				if result != tt.expected {
-					t.Errorf("expected %d, got %d", tt.expected, result)
-				}
+			if err != tt.wantErr {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && result != tt.want {
+				t.Errorf("result = %d, want %d", result, tt.want)
 			}
 		})
 	}
@@ -1287,7 +1162,7 @@ func TestFastMarshal(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := FastMarshal(tt.input)
+			result, err := fastMarshal(tt.input)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -1319,137 +1194,11 @@ func TestFastMarshalToString(t *testing.T) {
 }
 
 // ============================================================================
-// GetStructEncoder TESTS
 // ============================================================================
-
-func TestGetStructEncoder(t *testing.T) {
-	type TestStruct struct {
-		Name   string `json:"name"`
-		Age    int    `json:"age"`
-		Hidden string `json:"-"` // "-" keeps struct field name
-		_      string // unexported, should be ignored (blank identifier to avoid unused warning)
-		Omit   string `json:"omit,omitempty"`
-	}
-
-	fields := GetStructEncoder(reflect.TypeOf(TestStruct{}))
-
-	// Should have 4 fields (Name, Age, Hidden, Omit) - private is unexported
-	// Note: json:"-" doesn't skip the field, it just uses the struct field name
-	if len(fields) != 4 {
-		t.Errorf("expected 4 fields, got %d", len(fields))
-	}
-
-	// Check field names
-	fieldNames := make(map[string]bool)
-	for _, f := range fields {
-		fieldNames[f.Name] = true
-	}
-
-	if !fieldNames["name"] {
-		t.Error("missing 'name' field")
-	}
-	if !fieldNames["age"] {
-		t.Error("missing 'age' field")
-	}
-	if !fieldNames["Hidden"] {
-		t.Error("missing 'Hidden' field (json:\"-\" keeps struct name)")
-	}
-	if !fieldNames["omit"] {
-		t.Error("missing 'omit' field")
-	}
-
-	// Check omitempty on Omit field
-	for _, f := range fields {
-		if f.Name == "omit" {
-			if !f.OmitEmpty {
-				t.Error("'omit' field should have OmitEmpty=true")
-			}
-		}
-	}
-}
-
-func TestGetStructEncoder_Caching(t *testing.T) {
-	type TestStruct struct {
-		Value int `json:"value"`
-	}
-
-	// Call twice, should return cached result
-	fields1 := GetStructEncoder(reflect.TypeOf(TestStruct{}))
-	fields2 := GetStructEncoder(reflect.TypeOf(TestStruct{}))
-
-	// Should be the same slice (cached)
-	if &fields1[0] != &fields2[0] {
-		t.Error("expected cached result, got different slices")
-	}
-}
-
-// ============================================================================
-// splitTag TESTS
-// ============================================================================
-
-func TestSplitTag(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected []string
-	}{
-		{"", []string{}},
-		{"name", []string{"name"}},
-		{"name,omitempty", []string{"name", "omitempty"}},
-		{"name,omitempty,string", []string{"name", "omitempty", "string"}},
-		{",omitempty", []string{"omitempty"}},
-		{"name,,omitempty", []string{"name", "omitempty"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := splitTag(tt.input)
-			if len(result) != len(tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, result)
-				return
-			}
-			for i, v := range result {
-				if v != tt.expected[i] {
-					t.Errorf("expected %v, got %v", tt.expected, result)
-					return
-				}
-			}
-		})
-	}
-}
-
 // TestIsValidUTF8 was deleted together with the dead IsValidUTF8 production
 // function in the FIX-001 cleanup (zero non-test callers).
 
 // ============================================================================
-// FastBufferPool TESTS
-// ============================================================================
-
-func TestGetFastBuffer(t *testing.T) {
-	buf := GetFastBuffer()
-	if buf == nil {
-		t.Fatal("GetFastBuffer returned nil")
-	}
-	if buf.Len() != 0 {
-		t.Errorf("expected empty buffer, got length %d", buf.Len())
-	}
-	PutFastBuffer(buf)
-}
-
-func TestPutFastBuffer(t *testing.T) {
-	// Test with nil (should not panic)
-	// Note: PutFastBuffer doesn't handle nil, so we skip that
-
-	// Test with small buffer (should be pooled)
-	buf := bytes.NewBuffer(make([]byte, 0, 512))
-	buf.WriteString("test")
-	PutFastBuffer(buf)
-
-	// Test with large buffer (should not be pooled)
-	largeBuf := bytes.NewBuffer(make([]byte, 0, 10000))
-	largeBuf.WriteString("test")
-	PutFastBuffer(largeBuf) // Should be discarded due to size
-}
-
 // ============================================================================
 // isIntegerFloat TESTS
 // ============================================================================
@@ -1634,7 +1383,7 @@ func BenchmarkFastMarshal(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = FastMarshal(data)
+		_, _ = fastMarshal(data)
 	}
 }
 
@@ -1711,14 +1460,14 @@ func TestFastEncoderPoolStateNeverLeaks(t *testing.T) {
 
 	t.Run("size-tiered checkouts are clean", func(t *testing.T) {
 		for _, hint := range []int{2048, 8192, 100_000} {
-			e := GetEncoderWithSize(hint)
+			e := getEncoderWithSize(hint)
 			e.SetMaxEncodeDepth(5)
 			e.depth = 1
 			PutEncoder(e)
 			if e.depth != 0 || e.maxDepthCap != 0 {
 				t.Errorf("hint %d: returned encoder dirty (depth=%d cap=%d)", hint, e.depth, e.maxDepthCap)
 			}
-			fresh := GetEncoderWithSize(hint)
+			fresh := getEncoderWithSize(hint)
 			if fresh.depth != 0 || fresh.effectiveMaxDepth() != MaxNestingDepth {
 				t.Errorf("hint %d: checkout dirty (depth=%d maxDepth=%d)", hint, fresh.depth, fresh.effectiveMaxDepth())
 			}
@@ -1734,63 +1483,7 @@ func TestFastEncoderPoolStateNeverLeaks(t *testing.T) {
 // Boundary tests for internal/fast_encoder.go low-coverage paths.
 // ============================================================================
 
-// --- ClearStructEncoderCache (fast_encoder.go:1435, 0% coverage) ---
-
-func TestClearStructEncoderCache(t *testing.T) {
-	type cached struct {
-		A int    `json:"a"`
-		B string `json:"b"`
-	}
-	// Encoding a struct populates the struct-encoder cache via getEncodeFn.
-	if _, err := FastMarshal(cached{A: 1, B: "x"}); err != nil {
-		t.Fatalf("FastMarshal err: %v", err)
-	}
-	// Clearing must not panic and must leave the cache usable.
-	ClearStructEncoderCache()
-	if _, err := FastMarshal(cached{A: 2, B: "y"}); err != nil {
-		t.Fatalf("FastMarshal after clear err: %v", err)
-	}
-	fields := GetStructEncoder(reflect.TypeOf(cached{}))
-	if len(fields) == 0 {
-		t.Error("GetStructEncoder returned empty fields after cache clear")
-	}
-}
-
-// --- isEmptyValue (fast_encoder.go:1580, 0% coverage) ---
-
-func TestIsEmptyValue(t *testing.T) {
-	tests := []struct {
-		name string
-		v    any
-		want bool
-	}{
-		{"zero int", 0, true},
-		{"nonzero int", 42, false},
-		{"empty string", "", true},
-		{"nonempty string", "x", false},
-		{"false", false, true},
-		{"true", true, false},
-		{"nil pointer", (*int)(nil), true},
-		{"non-nil pointer", ptrInt(7), false},
-		{"zero float", float64(0), true},
-		{"nan", math.NaN(), false},
-		{"empty slice", []int{}, true},
-		{"nonempty slice", []int{1}, false},
-		{"empty map", map[string]int{}, true},
-		{"nonempty map", map[string]int{"a": 1}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isEmptyValue(reflect.ValueOf(tt.v)); got != tt.want {
-				t.Errorf("isEmptyValue(%v) = %v, want %v", tt.v, got, tt.want)
-			}
-		})
-	}
-}
-
-func ptrInt(n int) *int { return &n }
-
-// --- getEncodeFn diverse field types (fast_encoder.go:1444, 5% coverage) ---
+// --- diverse field types (stdlib fallback path) ---
 
 func TestFastEncoder_DiverseFieldTypes(t *testing.T) {
 	type diverse struct {
@@ -1812,7 +1505,7 @@ func TestFastEncoder_DiverseFieldTypes(t *testing.T) {
 		U8: 8, U16: 16, U32: 32, U64: 64,
 		F32: 1.5, F64: 2.5, B: true, S: "hi",
 	}
-	got, err := FastMarshal(v)
+	got, err := fastMarshal(v)
 	if err != nil {
 		t.Fatalf("FastMarshal err: %v", err)
 	}
@@ -1822,7 +1515,7 @@ func TestFastEncoder_DiverseFieldTypes(t *testing.T) {
 	}
 }
 
-// --- EncodeArray error propagation (fast_encoder.go:980, 69%) ---
+// --- EncodeArray error propagation ---
 
 func TestFastEncoder_EncodeArray_ErrorPropagation(t *testing.T) {
 	e := GetEncoder()
@@ -1832,45 +1525,6 @@ func TestFastEncoder_EncodeArray_ErrorPropagation(t *testing.T) {
 	err := e.EncodeArray([]any{json.Number("not-a-number")})
 	if err == nil {
 		t.Error("expected EncodeArray to propagate error for invalid json.Number")
-	}
-}
-
-// --- GetStructEncoder + getEncodeFn (fast_encoder.go:1385/1444, 5% coverage) ---
-//
-// GetStructEncoder is exported public API; calling it builds per-field encoders via getEncodeFn
-// for every field type, and populates the cache that ClearStructEncoderCache empties.
-
-func TestGetStructEncoder_DiverseFields(t *testing.T) {
-	type nested struct {
-		X int `json:"x"`
-	}
-	type fields struct {
-		I8  int8           `json:"i8"`
-		I64 int64          `json:"i64"`
-		U8  uint8          `json:"u8"`
-		U64 uint64         `json:"u64"`
-		F32 float32        `json:"f32"`
-		F64 float64        `json:"f64"`
-		B   bool           `json:"b"`
-		S   string         `json:"s"`
-		Sl  []int          `json:"sl"`
-		M   map[string]int `json:"m"`
-		P   *int           `json:"p"`
-		N   nested         `json:"n"`
-	}
-	ft := reflect.TypeOf(fields{})
-	info := GetStructEncoder(ft)
-	if len(info) != 12 {
-		t.Fatalf("GetStructEncoder returned %d fields, want 12", len(info))
-	}
-	// Cached lookup returns the same entry without rebuilding.
-	if info2 := GetStructEncoder(ft); len(info2) != len(info) {
-		t.Error("cached GetStructEncoder returned a different field count")
-	}
-	// Clear empties the cache; a fresh rebuild still yields the same shape.
-	ClearStructEncoderCache()
-	if info3 := GetStructEncoder(ft); len(info3) != 12 {
-		t.Fatalf("after clear, GetStructEncoder returned %d fields, want 12", len(info3))
 	}
 }
 
@@ -1901,9 +1555,9 @@ func TestFastEncoder_TopLevelValues(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := FastMarshal(tt.v)
+			got, err := fastMarshal(tt.v)
 			if err != nil {
-				t.Fatalf("FastMarshal(%s) err: %v", tt.name, err)
+				t.Fatalf("fastMarshal(%s) err: %v", tt.name, err)
 			}
 			want, werr := json.Marshal(tt.v)
 			if werr != nil {
@@ -1963,124 +1617,7 @@ func TestFastEncoder_EncodeBase64_Large(t *testing.T) {
 	}
 }
 
-// --- getEncodeFn closure bodies (fast_encoder.go:1678, 24% coverage) ---
-//
-// GetStructEncoder builds per-field encoders via getEncodeFn, but the closures only execute
-// when the field is encoded. Encode every field kind directly — populated AND zero values (nil
-// pointer/map/slice/[]byte hit the "null" branches) — and compare against encoding/json. Types
-// without a specialized encoder get nil EncodeFn; the caller then uses EncodeValue, mirroring
 // the reflect.Struct consumer.
-
-func TestGetEncodeFn_FieldClosures(t *testing.T) {
-	type inner struct {
-		X int `json:"x"`
-	}
-	type diverse struct {
-		I8    int8               `json:"i8"`
-		I64   int64              `json:"i64"`
-		U8    uint8              `json:"u8"`
-		U64   uint64             `json:"u64"`
-		Up    uintptr            `json:"up"`
-		F32   float32            `json:"f32"`
-		F64   float64            `json:"f64"`
-		B     bool               `json:"b"`
-		S     string             `json:"s"`
-		Bs    []byte             `json:"bs"`
-		Sl    []int              `json:"sl"`
-		MSS   map[string]string  `json:"mss"`
-		MSI   map[string]int     `json:"msi"`
-		MSI64 map[string]int64   `json:"msi64"`
-		MSF   map[string]float64 `json:"msf"`
-		P     *int               `json:"p"`
-		N     inner              `json:"n"`
-	}
-	n := 7
-	zero := diverse{}
-	full := diverse{
-		I8: -8, I64: -64, U8: 8, U64: 64, Up: 3, F32: 1.5, F64: 2.5,
-		B: true, S: "hi",
-		Bs:    []byte("ab"),
-		Sl:    []int{1},
-		MSS:   map[string]string{"k": "v"},
-		MSI:   map[string]int{"k": 1},
-		MSI64: map[string]int64{"k": 1},
-		MSF:   map[string]float64{"k": 1.5},
-		P:     &n,
-		N:     inner{X: 9},
-	}
-
-	for _, v := range []diverse{full, zero} {
-		rv := reflect.ValueOf(v)
-		rt := rv.Type()
-		fields := GetStructEncoder(rt)
-		if len(fields) != rt.NumField() {
-			t.Fatalf("GetStructEncoder returned %d fields, want %d", len(fields), rt.NumField())
-		}
-
-		for _, f := range fields {
-			fv := rv.Field(f.Index)
-			want, werr := json.Marshal(fv.Interface())
-			if werr != nil {
-				t.Fatalf("stdlib marshal field %s err: %v", f.Name, werr)
-			}
-
-			e := GetEncoder()
-			var err error
-			if f.EncodeFn != nil {
-				err = f.EncodeFn(e, fv)
-			} else {
-				// Production contract for types without a specialized encoder.
-				err = e.EncodeValue(fv.Interface())
-			}
-			got := string(e.Bytes())
-			PutEncoder(e)
-
-			if err != nil {
-				t.Errorf("field %s (%s): %v", f.Name, f.Type, err)
-				continue
-			}
-			if got != string(want) {
-				t.Errorf("field %s (%s) mismatch:\n got %s\nwant %s", f.Name, f.Type, got, want)
-			}
-		}
-	}
-}
-
-// M6: GetStructEncoder/getEncodeFn used to recurse infinitely on a self-referential struct (cache
-// write happened after field construction, and the pointer/struct branches resolved children
-// eagerly). Deferred resolution must make the chain terminate and produce sane output.
-func TestGetStructEncoderRecursiveType_M6(t *testing.T) {
-	type Node struct {
-		Name string
-		Next *Node
-	}
-	ClearStructEncoderCache()
-	defer ClearStructEncoderCache()
-
-	n := &Node{Name: "leaf"}
-	root := &Node{Name: "root", Next: n}
-
-	fields := GetStructEncoder(reflect.TypeOf(Node{}))
-	if len(fields) != 2 {
-		t.Fatalf("expected 2 fields, got %d", len(fields))
-	}
-	for _, f := range fields {
-		if f.EncodeFn == nil {
-			t.Errorf("field %s has nil EncodeFn", f.Name)
-		}
-	}
-
-	// Encode a recursive value through the generated field encoders.
-	e := GetEncoder()
-	defer PutEncoder(e)
-	if err := e.EncodeValue(root); err != nil {
-		t.Fatalf("EncodeValue errored: %v", err)
-	}
-	var roundTrip map[string]any
-	if err := json.Unmarshal(e.buf, &roundTrip); err != nil {
-		t.Fatalf("output is not valid JSON: %v (%s)", err, e.buf)
-	}
-}
 
 // --- AD-002 P2 audit regression (consolidated from ad002_p2_test.go) ---
 
@@ -2105,19 +1642,6 @@ func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
 }
 
 // --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
-
-// R6 (m2): the option-only struct tag `json:","` must not panic the struct
-// encoder chain (splitTag drops empty segments — guard the index).
-type r6OptionOnlyTag struct {
-	X int `json:","` //nolint:staticcheck // SA5008: the malformed-looking tag is the point — stdlib accepts it, splitTag used to panic on it
-}
-
-func TestR6_GetStructEncoderOptionOnlyTag(t *testing.T) {
-	fields := GetStructEncoder(reflect.TypeOf(r6OptionOnlyTag{}))
-	if len(fields) != 1 || fields[0].Name != "X" {
-		t.Fatalf("option-only tag fields = %+v, want single field named X", fields)
-	}
-}
 
 // --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
 // ---
@@ -2352,7 +1876,7 @@ func TestFastEncoderUnsupportedFloat(t *testing.T) {
 	}
 }
 
-// TestFastEncoderReflectKinds drives getEncodeFn/encodeSlow through named
+// TestFastEncoderReflectKinds drives encodeSlow through named
 // (non-fast-switch) types, comparing output byte-for-byte with encoding/json.
 func TestFastEncoderReflectKinds(t *testing.T) {
 	type tStr string
@@ -2368,7 +1892,7 @@ func TestFastEncoderReflectKinds(t *testing.T) {
 	type gapInner struct {
 		X int `json:"x"`
 	}
-	// gapKitchen routes one field through every getEncodeFn branch: scalar
+	// gapKitchen routes one field through every encodeSlow branch: scalar
 	// kinds, pointer (nil + non-nil), byte slice, generic slice, the four
 	// specialized map types plus a generic map, nested struct, omitempty.
 	type gapKitchen struct {

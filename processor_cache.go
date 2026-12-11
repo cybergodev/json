@@ -103,7 +103,7 @@ func (p *Processor) validateAndCacheKey(op, jsonStr string, options *Config) (in
 	// the validation-skipping intent (the identity hash for a real key would re-scan
 	// the document anyway).
 	if p.effectiveSkipValidation(options) {
-		return internal.CacheKey{}, p.validateInputEssential(jsonStr)
+		return internal.CacheKey{}, p.validateInputEssentialFor(jsonStr, options)
 	}
 	if !p.config.EnableCache {
 		return internal.CacheKey{}, p.validateInputForOptions(jsonStr, options)

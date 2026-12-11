@@ -199,8 +199,10 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	return result, nil
 }
 
-// DeleteClean removes a value from JSON and cleans up the resulting null placeholders and empty
-// array slots. It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg')
+// DeleteClean removes a value from JSON.
+// It also cleans up the resulting null placeholders and empty array slots.
+// It is a convenience wrapper:
+// DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'),
 // where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
 func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 	cleanupOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {

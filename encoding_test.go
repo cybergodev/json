@@ -3993,10 +3993,17 @@ func TestProcessorBufferMethods_HTML(t *testing.T) {
 
 	t.Run("HTMLEscape", func(t *testing.T) {
 		var dst bytes.Buffer
-		src := []byte(`{"html":"<script>"}`)
+		src := []byte(`{"html":"<script>&done"}`)
 		processor.HTMLEscape(&dst, src)
 		if dst.Len() == 0 {
-			t.Error("HTMLEscape should write to dst")
+			t.Fatal("HTMLEscape should write to dst")
+		}
+		// The escaping itself is pinned, not just "wrote something": every
+		// raw <, >, & in a string value must come back as its six-character
+		// lowercase hex \u00XX sequence (the documented HTMLEscapeBytes form).
+		want := `{"html":"\u003cscript\u003e\u0026done"}`
+		if dst.String() != want {
+			t.Errorf("HTMLEscape output = %s, want %s", dst.String(), want)
 		}
 	})
 

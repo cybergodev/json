@@ -2,6 +2,7 @@ package json
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -39,49 +40,87 @@ func parseResult(t *testing.T, result string) map[string]any {
 // MergeJSON TESTS
 // ============================================================================
 
-func TestMergeJSON_Union(t *testing.T) {
-	base := `{"a": 1, "b": 2}`
-	override := `{"b": 3, "c": 4}`
-
-	result, err := MergeJSON(base, override)
-	if err != nil {
-		t.Fatalf("MergeJSON() error: %v", err)
+// TestMergeJSON_Modes consolidates the former single-case tests (Union,
+// NestedObjects, NestedIntersectionMode, MergeMany_Intersection,
+// MergeMany_Difference) into one table over the mode × arity matrix; each row
+// verifies the exact surviving keys and values.
+func TestMergeJSON_Modes(t *testing.T) {
+	tests := []struct {
+		name   string
+		run    func(t *testing.T) (string, error)
+		verify func(t *testing.T, m map[string]any)
+	}{
+		{"union contributes all keys, override wins", func(t *testing.T) (string, error) {
+			return MergeJSON(`{"a": 1, "b": 2}`, `{"b": 3, "c": 4}`)
+		}, func(t *testing.T, m map[string]any) {
+			if !numericEqual(m["a"], 1) || !numericEqual(m["b"], 3) || !numericEqual(m["c"], 4) {
+				t.Errorf("a/b/c = %v/%v/%v, want 1/3/4 (b overridden)", m["a"], m["b"], m["c"])
+			}
+		}},
+		{"union deep-merges nested objects", func(t *testing.T) (string, error) {
+			return MergeJSON(`{"db": {"host": "localhost", "port": 3306}}`, `{"db": {"port": 5432, "ssl": true}}`)
+		}, func(t *testing.T, m map[string]any) {
+			db, ok := m["db"].(map[string]any)
+			if !ok {
+				t.Fatalf("db = %v (%T), want an object", m["db"], m["db"])
+			}
+			if db["host"].(string) != "localhost" {
+				t.Errorf("db.host = %v, want localhost (survives)", db["host"])
+			}
+			if !numericEqual(db["port"], 5432) {
+				t.Errorf("db.port = %v, want 5432 (overridden)", db["port"])
+			}
+			if db["ssl"].(bool) != true {
+				t.Errorf("db.ssl = %v, want true (added)", db["ssl"])
+			}
+		}},
+		{"intersection keeps only recursively common keys", func(t *testing.T) (string, error) {
+			base := `{"common": {"a": 1, "b": 2}, "onlyA": 1}`
+			override := `{"common": {"a": 10, "c": 3}, "onlyB": 2}`
+			return MergeJSON(base, override, mergeModeConfig(MergeIntersection))
+		}, func(t *testing.T, m map[string]any) {
+			if len(m) != 1 {
+				t.Errorf("top level = %v, want only \"common\"", m)
+			}
+			common, ok := m["common"].(map[string]any)
+			if !ok {
+				t.Fatalf("common = %v (%T), want an object", m["common"], m["common"])
+			}
+			if len(common) != 1 || !numericEqual(common["a"], 10) {
+				t.Errorf("common = %v, want only a=10 (override wins)", common)
+			}
+		}},
+		{"MergeMany intersection keeps keys in every operand", func(t *testing.T) (string, error) {
+			return MergeMany([]string{
+				`{"a": 1, "b": 2, "c": 3}`,
+				`{"b": 20, "c": 30, "d": 40}`,
+				`{"b": 200, "c": 300, "e": 500}`,
+			}, mergeModeConfig(MergeIntersection))
+		}, func(t *testing.T, m map[string]any) {
+			if len(m) != 2 || !numericEqual(m["b"], 200) || !numericEqual(m["c"], 300) {
+				t.Errorf("result = %v, want b=200, c=300 (last operand wins)", m)
+			}
+		}},
+		{"MergeMany difference keeps keys unique to the first operand", func(t *testing.T) (string, error) {
+			return MergeMany([]string{
+				`{"a": 1, "b": 2, "c": 3}`,
+				`{"b": 2, "d": 4}`,
+			}, mergeModeConfig(MergeDifference))
+		}, func(t *testing.T, m map[string]any) {
+			if len(m) != 2 || !numericEqual(m["a"], 1) || !numericEqual(m["c"], 3) {
+				t.Errorf("result = %v, want a=1, c=3", m)
+			}
+		}},
 	}
 
-	resultMap := parseResult(t, result)
-
-	// Union should have all keys
-	if !numericEqual(resultMap["a"], 1) {
-		t.Errorf("expected a=1, got %v (type %T)", resultMap["a"], resultMap["a"])
-	}
-	if !numericEqual(resultMap["b"], 3) {
-		t.Errorf("expected b=3 (overridden), got %v (type %T)", resultMap["b"], resultMap["b"])
-	}
-	if !numericEqual(resultMap["c"], 4) {
-		t.Errorf("expected c=4, got %v (type %T)", resultMap["c"], resultMap["c"])
-	}
-}
-
-func TestMergeJSON_NestedObjects(t *testing.T) {
-	base := `{"db": {"host": "localhost", "port": 3306}}`
-	override := `{"db": {"port": 5432, "ssl": true}}`
-
-	result, err := MergeJSON(base, override)
-	if err != nil {
-		t.Fatalf("MergeJSON() error: %v", err)
-	}
-
-	resultMap := parseResult(t, result)
-
-	db := resultMap["db"].(map[string]any)
-	if db["host"].(string) != "localhost" {
-		t.Errorf("expected host=localhost, got %v", db["host"])
-	}
-	if !numericEqual(db["port"], 5432) {
-		t.Errorf("expected port=5432 (overridden), got %v", db["port"])
-	}
-	if db["ssl"].(bool) != true {
-		t.Errorf("expected ssl=true, got %v", db["ssl"])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tt.run(t)
+			if err != nil {
+				t.Fatalf("merge error: %v", err)
+			}
+			tt.verify(t, parseResult(t, result))
+		})
 	}
 }
 
@@ -421,51 +460,8 @@ func TestMergeMany_UnionAndOverride(t *testing.T) {
 	}
 }
 
-func TestMergeMany_Intersection(t *testing.T) {
-	json1 := `{"a": 1, "b": 2, "c": 3}`
-	json2 := `{"b": 20, "c": 30, "d": 40}`
-	json3 := `{"b": 200, "c": 300, "e": 500}`
-
-	cfg := mergeModeConfig(MergeIntersection)
-	result, err := MergeMany([]string{json1, json2, json3}, cfg)
-	if err != nil {
-		t.Fatalf("MergeMany() error: %v", err)
-	}
-
-	resultMap := parseResult(t, result)
-
-	// Only b and c are in all three
-	if len(resultMap) != 2 {
-		t.Errorf("expected 2 keys (b, c), got %d: %v", len(resultMap), resultMap)
-	}
-	if !numericEqual(resultMap["b"], 200) {
-		t.Errorf("expected b=200, got %v", resultMap["b"])
-	}
-}
-
-func TestMergeMany_Difference(t *testing.T) {
-	json1 := `{"a": 1, "b": 2, "c": 3}`
-	json2 := `{"b": 2, "d": 4}`
-
-	cfg := mergeModeConfig(MergeDifference)
-	result, err := MergeMany([]string{json1, json2}, cfg)
-	if err != nil {
-		t.Fatalf("MergeMany() error: %v", err)
-	}
-
-	resultMap := parseResult(t, result)
-
-	// Only a and c are in json1 but not in json2
-	if len(resultMap) != 2 {
-		t.Errorf("expected 2 keys (a, c), got %d: %v", len(resultMap), resultMap)
-	}
-	if !numericEqual(resultMap["a"], 1) {
-		t.Errorf("expected a=1, got %v", resultMap["a"])
-	}
-	if !numericEqual(resultMap["c"], 3) {
-		t.Errorf("expected c=3, got %v", resultMap["c"])
-	}
-}
+// TestMergeMany_Intersection / TestMergeMany_Difference folded into
+// TestMergeJSON_Modes (FIX-001 consolidation: single mode × arity matrix).
 
 func TestMergeMany_InsufficientArgs(t *testing.T) {
 	_, err := MergeMany(nil)
@@ -584,22 +580,11 @@ func mergeWideObject(keys int) string {
 			b.WriteString(",")
 		}
 		b.WriteString(`"k`)
-		b.WriteString(mergeItoa(i))
+		b.WriteString(strconv.Itoa(i))
 		b.WriteString(`":1`)
 	}
 	b.WriteString(`}`)
 	return b.String()
-}
-
-func mergeItoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var digits []byte
-	for ; i > 0; i /= 10 {
-		digits = append([]byte{byte('0' + i%10)}, digits...)
-	}
-	return string(digits)
 }
 
 // TestMergeJSON_EssentialLimits pins the GEN-001 must-fix: the merge family previously decoded

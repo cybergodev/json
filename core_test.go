@@ -41,6 +41,47 @@ func slicesEqual(a, b []any) bool {
 // SafeGet API Tests (migrated from api_access_test.go)
 // ============================================================================
 
+// TestTypeName_Labels pins the full AccessResult.Type label table: byte-identical
+// to fmt.Sprintf("%T") for every JSON value shape, with nil mapped to "null" and
+// the library's Number / stdlib json.Number both reporting "json.Number".
+func TestTypeName_Labels(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want string
+	}{
+		{"nil", nil, "null"},
+		{"bool", true, "bool"},
+		{"float64", 3.14, "float64"},
+		{"string", "x", "string"},
+		{"Number", Number("42"), "json.Number"},
+		{"stdjson.Number", json.Number("42"), "json.Number"},
+		{"object", map[string]any{"a": 1}, "map[string]interface {}"},
+		{"array", []any{1}, "[]interface {}"},
+		{"int64", int64(7), "int64"},
+		{"int", 7, "int"},
+		{"exotic type falls back to %T", struct{ A int }{1}, "struct { A int }"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeName(tc.v); got != tc.want {
+				t.Errorf("typeName(%v) = %q, want %q", tc.v, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end: SafeGet over a PreserveNumbers doc reports the Number label.
+	p, err := New(Config{PreserveNumbers: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	res := p.SafeGet(`{"n":42}`, "n")
+	if !res.Exists || res.Type != "json.Number" {
+		t.Errorf("SafeGet PreserveNumbers type = %q (exists=%v), want json.Number", res.Type, res.Exists)
+	}
+}
+
 func TestSafeGetAPI(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -2642,40 +2683,10 @@ func TestProcessor_ForeachNested(t *testing.T) {
 	}
 }
 
-// TestProcessor_ForeachReturn tests the ForeachReturn method
-func TestProcessor_ForeachReturn(t *testing.T) {
-	jsonStr := `{"items": [1, 2, 3]}`
-
-	processor, _ := New(DefaultConfig())
-	defer processor.Close()
-
-	count := 0
-	result, err := processor.ForeachReturn(jsonStr, func(key any, item *IterableValue) {
-		count++
-	})
-
-	if err != nil {
-		t.Errorf("ForeachReturn error: %v", err)
-	}
-
-	if count != 1 {
-		t.Errorf("ForeachReturn count = %d, want 1 (just 'items' key)", count)
-	}
-
-	if result == "" {
-		t.Error("ForeachReturn should return a non-empty JSON string")
-	}
-
-	// Result should be valid JSON representing the same data
-	var parsedResult, parsedOriginal any
-	if err := json.Unmarshal([]byte(result), &parsedResult); err != nil {
-		t.Errorf("ForeachReturn result is not valid JSON: %v", err)
-	}
-	if err := json.Unmarshal([]byte(jsonStr), &parsedOriginal); err != nil {
-		t.Fatalf("Test input is not valid JSON: %v", err)
-	}
-}
-
+// TestProcessor_ForeachReturn deleted (FIX-001): its assertions are a strict subset of
+// iterator_test.go TestForeachReturn, whose "processor method mirrors package function"
+// subtest now carries the Processor-method coverage (the old body also parsed both documents
+// without ever comparing them — dead assertions).
 // TestProcessor_ForeachVsPackageLevel tests that Processor methods work independently
 func TestProcessor_ForeachVsPackageLevel(t *testing.T) {
 	jsonStr := `{"items": [1, 2, 3]}`

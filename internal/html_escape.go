@@ -18,21 +18,21 @@ func init() {
 }
 
 // HTMLEscapeTo writes HTML-escaped JSON to the destination buffer.
-// Byte-level, like encoding/json.HTMLEscape: ranging over the string would
-// decode invalid UTF-8 bytes to U+FFFD and re-encode them as EF BF BD,
-// silently rewriting bytes that are not part of any escape rule.
-// Delegates to HTMLEscapeBytesTo over a zero-copy view — the escape loop only
-// READS the slice, per StringToBytes' contract — so the byte-level semantics
-// live in exactly one implementation.
+// Byte-level, like encoding/json.HTMLEscape:
+// ranging over the string would decode invalid UTF-8 bytes to U+FFFD,
+// and re-encode them as EF BF BD, silently rewriting bytes that are not part of any escape rule.
+// Delegates to HTMLEscapeBytesTo over a zero-copy view —
+// the escape loop only READS the slice, per StringToBytes' contract —
+// so the byte-level semantics live in exactly one implementation.
 func HTMLEscapeTo(dst *bytes.Buffer, s string) {
 	HTMLEscapeBytesTo(dst, StringToBytes(s))
 }
 
 // HTMLEscapeBytesTo writes HTML-escaped data to the destination buffer.
-// It is the byte-level implementation behind both entry points (string
-// callers go through HTMLEscapeTo): the JSONL batch encoder appends per-item
-// encodings straight into the shared output buffer, with no intermediate
-// string or pooled-slice copy.
+// It is the byte-level implementation behind both entry points.
+// String callers go through HTMLEscapeTo;
+// the JSONL batch encoder appends per-item encodings straight into the shared output buffer,
+// with no intermediate string or pooled-slice copy.
 func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 	n := len(data)
 	for i := 0; i < n; i++ {
@@ -102,9 +102,10 @@ var htmlEscapeBytesPool = sync.Pool{
 // works directly on byte slices to avoid string conversion.
 //
 // CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call on clean data.
-// Without a pre-check, clean data still produces correct (content-equal) output, just
-// through a wasted copy. The result is always a freshly allocated buffer (or the input itself
-// when empty), so it is always safe to pass to PutHTMLEscapeBytes.
+// Without a pre-check, clean data still produces correct (content-equal) output,
+// just through a wasted copy.
+// The result is always a freshly allocated buffer (or the input itself when empty),
+// so it is always safe to pass to PutHTMLEscapeBytes.
 func HTMLEscapeBytes(data []byte) []byte {
 	n := len(data)
 	if n == 0 {
@@ -164,9 +165,9 @@ func HTMLEscapeBytes(data []byte) []byte {
 // PutHTMLEscapeBytes returns a byte slice obtained from HTMLEscapeBytes to the pool.
 // Call this after using the result if you don't need it anymore.
 //
-// CONTRACT: pass only slices HTMLEscapeBytes returned. Every non-empty
-// result is a freshly allocated buffer and safe to pool; do not pass
-// caller-owned slices that never went through HTMLEscapeBytes.
+// CONTRACT: pass only slices HTMLEscapeBytes returned.
+// Every non-empty result is a freshly allocated buffer and safe to pool;
+// do not pass caller-owned slices that never went through HTMLEscapeBytes.
 func PutHTMLEscapeBytes(b []byte) {
 	// len == 0 rejects the empty-input alias — HTMLEscapeBytes returns the caller's own slice
 	// for empty input, and pooling it would let a later escape on another goroutine write

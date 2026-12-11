@@ -23,8 +23,8 @@ func ParseArrayIndex(property string) (int, bool) {
 // ParseSliceComponents parses a slice expression like "1:5:2" into start, end, step pointers.
 // Missing components are returned as nil.
 //
-// This delegates to parseSliceAccess — the single parser for the [start:end:step] syntax. Error
-// wording comes from the shared parser.
+// This delegates to parseSliceAccess — the single parser for the [start:end:step] syntax.
+// Error wording comes from the shared parser.
 func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 	seg, err := parseSliceAccess(slicePart)
 	if err != nil {
@@ -98,13 +98,13 @@ func PerformArraySlice(arr []any, start, end, step *int) []any {
 	return result
 }
 
-// PerformArraySliceIndices returns the ordered list of indices that PerformArraySlice would
-// visit, honoring both positive and negative step (Python-style reverse slicing, e.g. [::-1]).
+// PerformArraySliceIndices returns the ordered list of indices that PerformArraySlice would visit,
+// honoring both positive and negative step (Python-style reverse slicing, e.g. [::-1]).
 //
-// It exists so that opSet/opDelete can apply a value to — or mark for deletion — every element
-// a slice touches without hand-rolling a
-// step-direction-dependent loop. A naive `for i := start; i < end; i += step`
-// panics on negative step (i decrements below 0 and indexes container[-1]);
+// It exists so that opSet/opDelete can apply a value to — or mark for deletion —
+// every element a slice touches without hand-rolling a step-direction-dependent loop.
+// A naive `for i := start; i < end; i += step` panics on negative step —
+// i decrements below 0 and indexes container[-1];
 // routing through this helper keeps reverse slices safe.
 //
 // All returned indices are guaranteed to be within [0, length).

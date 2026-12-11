@@ -201,6 +201,13 @@ func (mc *MetricsCollector) Reset() {
 	// a cumulative total. Resetting it to 0 while operations are still running would push
 	// the counter negative on every subsequent EndConcurrentOperation.
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
+	// Drop the cached runtime.MemStats snapshot and its refresh timestamp: GetMetrics
+	// otherwise keeps reporting the pre-Reset process memory indefinitely — the refresh
+	// is driven by RecordOperation's interval check, so with no post-Reset operations
+	// the stale snapshot is never replaced. Storing 0 lets the next maybeRefreshMemStats
+	// CAS succeed immediately.
+	mc.lastMemStats.Store(0)
+	mc.cachedMemStats.Store(nil)
 	// Replace errorsByType and startTime atomically. GetMetrics() reads
 	// both under errorsMu.RLock(), so the writes must occur under the matching Lock to avoid
 	// a torn read of the multi-word time.Time (DATA RACE).
@@ -210,10 +217,10 @@ func (mc *MetricsCollector) Reset() {
 	mc.errorsMu.Unlock()
 }
 
-// GetSummary returns a formatted summary of metrics
+// getSummary returns a formatted summary of metrics
 //
 // Currently test-only: the root package renders its own Stats.
-func (mc *MetricsCollector) GetSummary() string {
+func (mc *MetricsCollector) getSummary() string {
 	metrics := mc.GetMetrics()
 
 	return fmt.Sprintf(`Metrics Summary:
@@ -253,30 +260,42 @@ func getCacheHitRate(hits, misses int64) float64 {
 type Metrics struct {
 	// Operation metrics
 	TotalOperations int64 `json:"total_operations"`
-	SuccessfulOps   int64 `json:"successful_ops"`
-	FailedOps       int64 `json:"failed_ops"`
-	CacheHits       int64 `json:"cache_hits"`
-	CacheMisses     int64 `json:"cache_misses"`
+	// SuccessfulOps counts operations recorded with success=true.
+	SuccessfulOps int64 `json:"successful_ops"`
+	// FailedOps counts operations recorded with success=false.
+	FailedOps int64 `json:"failed_ops"`
+	// CacheHits counts cache hits reported via RecordCacheHit.
+	CacheHits int64 `json:"cache_hits"`
+	// CacheMisses counts cache misses reported via RecordCacheMiss.
+	CacheMisses int64 `json:"cache_misses"`
 
 	// Performance metrics
 	TotalProcessingTime time.Duration `json:"total_processing_time"`
-	AvgProcessingTime   time.Duration `json:"avg_processing_time"`
-	MaxProcessingTime   time.Duration `json:"max_processing_time"`
-	MinProcessingTime   time.Duration `json:"min_processing_time"`
+	// AvgProcessingTime is the mean processing time per operation; 0 before the first operation.
+	AvgProcessingTime time.Duration `json:"avg_processing_time"`
+	// MaxProcessingTime is the longest recorded operation duration.
+	MaxProcessingTime time.Duration `json:"max_processing_time"`
+	// MinProcessingTime is the shortest recorded operation duration; 0 before the first record.
+	MinProcessingTime time.Duration `json:"min_processing_time"`
 
 	// Memory metrics
 	TotalMemoryAllocated int64 `json:"total_memory_allocated"`
-	PeakMemoryUsage      int64 `json:"peak_memory_usage"`
-	CurrentMemoryUsage   int64 `json:"current_memory_usage"`
+	// PeakMemoryUsage is the per-operation memory high-water mark, not the cumulative total.
+	PeakMemoryUsage int64 `json:"peak_memory_usage"`
+	// CurrentMemoryUsage is cumulative memory allocated across operations; it never decreases.
+	CurrentMemoryUsage int64 `json:"current_memory_usage"`
 
 	// Concurrency metrics
 	ActiveConcurrentOps int64 `json:"active_concurrent_ops"`
-	MaxConcurrentOps    int64 `json:"max_concurrent_ops"`
+	// MaxConcurrentOps is the peak number of in-flight operations observed.
+	MaxConcurrentOps int64 `json:"max_concurrent_ops"`
 
 	// Runtime metrics
 	RuntimeMemStats runtime.MemStats `json:"runtime_mem_stats"`
-	Uptime          time.Duration    `json:"uptime"`
-	ErrorsByType    map[string]int64 `json:"errors_by_type"`
+	// Uptime is the time since collector creation or the last Reset.
+	Uptime time.Duration `json:"uptime"`
+	// ErrorsByType counts recorded errors, keyed by error type.
+	ErrorsByType map[string]int64 `json:"errors_by_type"`
 }
 
 // minProcessingTimeToDuration converts the stored min value to time.Duration.

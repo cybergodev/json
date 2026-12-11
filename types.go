@@ -425,13 +425,13 @@ type Config struct {
 
 	// AdditionalDangerousPatterns adds security patterns beyond defaults.
 	// These are checked in addition to built-in patterns.
-	// SECURITY: Critical patterns (__proto__, constructor[, prototype.) are always
+	// SECURITY: Critical patterns (__proto__, "constructor[", "prototype.") are always
 	// enforced and cannot be disabled.
 	AdditionalDangerousPatterns []DangerousPattern
 
 	// DisableDefaultPatterns disables built-in warning-level security patterns
 	// (HTML tags, event handlers, etc.) but has no effect on critical patterns.
-	// SECURITY: Critical patterns (__proto__, constructor[, prototype.) are always
+	// SECURITY: Critical patterns (__proto__, "constructor[", "prototype.") are always
 	// enforced regardless of this setting. These patterns are too dangerous to disable.
 	DisableDefaultPatterns bool
 
@@ -467,8 +467,8 @@ func (c *Config) AddHook(hook Hook) {
 
 // AddValidator adds a custom validator to the configuration.
 //
-// Deprecated: validators are never executed by any public operation — added validators have no
-// effect. Use AddHook with a Before hook for pre-operation checks.
+// Deprecated: validators are never executed by any public operation —
+// added validators have no effect. Use AddHook with a Before hook for pre-operation checks.
 func (c *Config) AddValidator(validator Validator) {
 	if c == nil {
 		return
@@ -492,11 +492,11 @@ type ParsedJSON struct {
 
 // Data returns the underlying parsed data.
 //
-// CONTRACT: the returned tree is shared with the processor's parse cache and may be read
-// concurrently by other PreParse/GetFromParsed callers. It MUST NOT be mutated — doing so poisons
-// the cache for every reader (a data race under -race, silent corruption otherwise). Copy
-// the parts you need to change, or use GetFromParsed/Get, which return safe copies of extracted
-// values by default.
+// CONTRACT: the returned tree is shared with the processor's parse cache,
+// and may be read concurrently by other PreParse/GetFromParsed callers. It MUST NOT be mutated —
+// doing so poisons the cache for every reader (a data race under -race,
+// silent corruption otherwise). Copy the parts you need to change, or use GetFromParsed/Get,
+// which return safe copies of extracted values by default.
 func (p *ParsedJSON) Data() any {
 	if p == nil {
 		return nil
@@ -506,11 +506,11 @@ func (p *ParsedJSON) Data() any {
 
 // Release releases resources held by ParsedJSON.
 // After calling Release, Data() returns nil.
-// Call this when finished with a pre-parsed JSON document so the parsed tree
-// can be garbage-collected even while the ParsedJSON itself is still referenced.
-// Release is not synchronized against a concurrent
-// GetFromParsed on the SAME handle — the CONTRACT on Data covers concurrent
-// readers of the tree, not Release racing a read on the handle itself.
+// Call this when finished with a pre-parsed JSON document,
+// so the parsed tree can be garbage-collected even while the ParsedJSON itself is still referenced.
+// Release is not synchronized against a concurrent GetFromParsed on the SAME handle —
+// the CONTRACT on Data covers concurrent readers of the tree,
+// not Release racing a read on the handle itself.
 // Ensure no in-flight GetFromParsed on this *ParsedJSON when Release runs.
 func (p *ParsedJSON) Release() {
 	if p == nil {
@@ -635,22 +635,25 @@ type Marshaler interface {
 	MarshalJSON() ([]byte, error)
 }
 
-// Unmarshaler is the interface implemented by types that can unmarshal a JSON description
-// of themselves. Compatible with encoding/json.Unmarshaler.
+// Unmarshaler is the interface implemented by types
+// that can unmarshal a JSON description of themselves.
+// Compatible with encoding/json.Unmarshaler.
 type Unmarshaler interface {
 	// UnmarshalJSON decodes the JSON encoding of the receiver from data.
 	UnmarshalJSON(data []byte) error
 }
 
-// TextMarshaler is the interface implemented by types that can marshal themselves to a textual
-// form. Compatible with encoding.TextMarshaler.
+// TextMarshaler is the interface implemented by types
+// that can marshal themselves to a textual form.
+// Compatible with encoding.TextMarshaler.
 type TextMarshaler interface {
 	// MarshalText returns the textual form of the receiver, encoded as JSON string content.
 	MarshalText() ([]byte, error)
 }
 
-// TextUnmarshaler is the interface implemented by types that can unmarshal a textual
-// representation of themselves. Compatible with encoding.TextUnmarshaler.
+// TextUnmarshaler is the interface implemented by types
+// that can unmarshal a textual representation of themselves.
+// Compatible with encoding.TextUnmarshaler.
 type TextUnmarshaler interface {
 	// UnmarshalText decodes the receiver from JSON string content.
 	UnmarshalText(text []byte) error
@@ -699,8 +702,8 @@ func (e *SyntaxError) Error() string {
 	return e.msg
 }
 
-// UnmarshalTypeError describes a JSON value that was not appropriate for a value
-// of a specific Go type.
+// UnmarshalTypeError describes a JSON value
+// that was not appropriate for a value of a specific Go type.
 type UnmarshalTypeError struct {
 	// Value describes the JSON value: "bool", "array", "number -5", etc.
 	Value string
@@ -732,8 +735,7 @@ func (e *UnmarshalTypeError) Unwrap() error {
 	return e.Err
 }
 
-// UnsupportedTypeError is returned by Marshal when attempting
-// to encode an unsupported value type.
+// UnsupportedTypeError is returned by Marshal when attempting to encode an unsupported value type.
 type UnsupportedTypeError struct {
 	// Type is the unsupported Go type.
 	Type reflect.Type
@@ -747,8 +749,7 @@ func (e *UnsupportedTypeError) Error() string {
 	return "json: unsupported type: " + e.Type.String()
 }
 
-// UnsupportedValueError is returned by Marshal when attempting
-// to encode an unsupported value.
+// UnsupportedValueError is returned by Marshal when attempting to encode an unsupported value.
 type UnsupportedValueError struct {
 	// Value is the unsupported Go value.
 	Value reflect.Value
@@ -819,26 +820,14 @@ type propertyAccessResult struct {
 // They should not be used directly by external code.
 // ============================================================================
 
-// rootDataTypeConversionError signals that root data type conversion is needed
-type rootDataTypeConversionError struct {
-	requiredType string
-	requiredSize int
-	currentType  string
-}
-
-// Error returns a human-readable description of the required conversion.
-func (e *rootDataTypeConversionError) Error() string {
-	return fmt.Sprintf("root data type conversion required: from %s to %s (size: %d)",
-		e.currentType, e.requiredType, e.requiredSize)
-}
-
 // Schema represents a JSON schema for validation.
 // Supports a subset of JSON Schema Draft 7 for validating JSON structures.
 //
 // Build schemas with NewSchema(SchemaConfig{...}): the six range constraints (MinLength,
-// MaxLength, Minimum, Maximum, MinItems, MaxItems) are gated by internal has* flags that ONLY
-// NewSchema sets — a hand-written struct literal silently ignores those six fields (its other
-// fields DO apply, which makes the gap easy to miss). The example below teaches the working form:
+// MaxLength, Minimum, Maximum, MinItems,
+// MaxItems) are gated by internal has* flags that ONLY NewSchema sets —
+// a hand-written struct literal silently ignores those six fields (its other fields DO apply,
+// which makes the gap easy to miss). The example below teaches the working form:
 //
 //	schema := json.NewSchema(json.SchemaConfig{
 //	    Type:     "object",
@@ -963,8 +952,8 @@ type Schema struct {
 // ValidationError represents a schema validation error.
 // It includes the path where the error occurred and a descriptive message.
 //
-// ValidateSchema reports violations as its returned []ValidationError slice; its error return
-// carries only parse/setup failures. Inspect the slice, not the error:
+// ValidateSchema reports violations as its returned []ValidationError slice;
+// its error return carries only parse/setup failures. Inspect the slice, not the error:
 //
 //	violations, err := processor.ValidateSchema(jsonStr, schema)
 //	if err != nil {
@@ -994,8 +983,8 @@ func (ve *ValidationError) Error() string {
 // =============================================================================
 
 // Result represents a type-safe operation result with comprehensive error handling.
-// It is a general-purpose result type that callers construct from any operation
-// to get Ok / Unwrap / UnwrapOr ergonomics.
+// It is a general-purpose result type:
+// callers construct it from any operation to get Ok / Unwrap / UnwrapOr ergonomics.
 //
 // Example:
 //
@@ -1006,8 +995,8 @@ func (ve *ValidationError) Error() string {
 //	// With default
 //	name = r.UnwrapOr("unknown")
 //
-// For the library's built-in typed getter — which returns T directly with a default-value
-// fallback — see GetTyped:
+// For the library's built-in typed getter —
+// which returns T directly with a default-value fallback — see GetTyped:
 //
 //	name := json.GetTyped[string](data, "user.name", "unknown")
 type Result[T any] struct {
@@ -1024,8 +1013,8 @@ func (r Result[T]) Ok() bool { return r.Error == nil && r.Exists }
 
 // Unwrap returns the value or zero value if there's an error or value doesn't exist.
 // It never panics: on error or missing path it returns the zero value of T.
-// To distinguish a genuine zero value from a missing/error case, inspect the Error
-// and Exists fields directly, or use UnwrapOr to supply a default.
+// To distinguish a genuine zero value from a missing/error case,
+// inspect the Error and Exists fields directly, or use UnwrapOr to supply a default.
 func (r Result[T]) Unwrap() T {
 	if r.Error != nil || !r.Exists {
 		var zero T
@@ -1156,11 +1145,11 @@ func (r AccessResult) AsFloat64() (float64, error) {
 }
 
 // AsBool safely converts the result to bool. Unlike the package-level conversion helpers,
-// this method is stricter and only accepts bool and string values; numeric "truthiness" is not
-// coerced here. For more permissive conversion (e.g., int to bool), use GetTyped[bool] on the
-// source document, or parse the string form of the value yourself (strconv.ParseBool).
-// Conversion failures wrap ErrTypeMismatch
-// so errors.Is works (matching AsString).
+// this method is stricter and only accepts bool and string values;
+// numeric "truthiness" is not coerced here. For more permissive conversion (e.g., int to bool),
+// use GetTyped[bool] on the source document,
+// or parse the string form of the value yourself (strconv.ParseBool).
+// Conversion failures wrap ErrTypeMismatch so errors.Is works (matching AsString).
 func (r AccessResult) AsBool() (bool, error) {
 	if !r.Exists {
 		return false, ErrPathNotFound
@@ -1201,8 +1190,8 @@ func DefaultSchema() *Schema {
 
 // SchemaConfig provides configuration options for creating a Schema.
 //
-// Constraint fields use pointers: nil means "not set" and the constraint is ignored. (The
-// equivalent Schema fields are gated by internal has* flags that only NewSchema sets —
+// Constraint fields use pointers: nil means "not set" and the constraint is ignored.
+// (The equivalent Schema fields are gated by internal has* flags that only NewSchema sets —
 // see Schema.)
 type SchemaConfig struct {
 	// Type is the expected JSON type: "object", "array", "string", "number",
@@ -1374,8 +1363,8 @@ func NewSchema(cfg SchemaConfig) *Schema {
 
 // NewSchemaWithConfig creates a new Schema with the provided configuration.
 //
-// Deprecated: NewSchemaWithConfig is functionally identical to NewSchema; use
-// NewSchema(cfg). It will not be removed within v1.
+// Deprecated: NewSchemaWithConfig is functionally identical to NewSchema;
+// use NewSchema(cfg). It will not be removed within v1.
 func NewSchemaWithConfig(cfg SchemaConfig) *Schema {
 	return NewSchema(cfg)
 }
@@ -1406,18 +1395,18 @@ type MergeMode = internal.MergeMode
 
 // Merge mode constants - re-exported from internal package for public API
 const (
-	// MergeUnion performs union merge - combines all keys/elements (default)
-	// For objects: all keys from both, conflicts resolved by override value
-	// For arrays: all elements from both with deduplication
+	// MergeUnion performs union merge - combines all keys/elements (default).
+	// For objects: all keys from both, conflicts resolved by override value.
+	// For arrays: all elements from both with deduplication.
 	MergeUnion = internal.MergeUnion
 
-	// MergeIntersection performs intersection merge - only common keys/elements
-	// For objects: only keys present in both, values from override
-	// For arrays: only elements present in both arrays
+	// MergeIntersection performs intersection merge - only common keys/elements.
+	// For objects: only keys present in both, values from override.
+	// For arrays: only elements present in both arrays.
 	MergeIntersection = internal.MergeIntersection
 
-	// MergeDifference performs difference merge - keys/elements only in base
-	// For objects: keys in base but not in override
-	// For arrays: elements in base but not in override
+	// MergeDifference performs difference merge - keys/elements only in base.
+	// For objects: keys in base but not in override.
+	// For arrays: elements in base but not in override.
 	MergeDifference = internal.MergeDifference
 )

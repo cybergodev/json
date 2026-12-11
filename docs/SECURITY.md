@@ -33,6 +33,27 @@ The `cybergodev/json` library is designed with security as a core principle. It 
 
 ---
 
+## Stdlib Toolchain Advisory
+
+**Minimum patched toolchain for untrusted input: Go 1.27.5 or later.**
+
+`go.mod` declares the *feature* floor (Go 1.26.0), but the Go standard library itself carries
+security fixes independent of this repository. One advisory is currently reachable from this
+library's code paths:
+
+- **GO-2026-7038** — excessive memory consumption from unused JSON errors in `encoding/json`
+  decoding. Fixed in `encoding/json@go1.27.5`. Reachable where this library delegates decoding
+  to the standard library, e.g. `StreamObjectIterator.Next` (`iterator_stream.go`) and
+  `Processor.Indent` (`encoding_format.go`). The library's own default input caps
+  (`MaxJSONSize`, depth/container limits) bound the damage for bounded inputs, but the
+  streaming readers accept unbounded input by design — build with a patched toolchain.
+  <https://pkg.go.dev/vuln/GO-2026-7038>
+
+CI verifies against this minimum (`GO_VERSION` in `.github/workflows/ci.yml`); run
+`govulncheck ./...` locally to confirm your toolchain before shipping an untrusted-input service.
+
+---
+
 ## Security Features
 
 ### 1. Input Validation

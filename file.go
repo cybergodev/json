@@ -557,9 +557,9 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) erro
 	return nil
 }
 
-// MarshalToFile converts data to JSON and saves it to the specified file. Parent directories
-// are created if they don't exist. The supplied cfg is honored in full (indent, prefix, HTML
-// escaping, and other encoding options).
+// MarshalToFile converts data to JSON and saves it to the specified file.
+// Parent directories are created if they don't exist.
+// The supplied cfg is honored in full (indent, prefix, HTML escaping, and other encoding options).
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -578,8 +578,9 @@ func (p *Processor) MarshalToFile(path string, data any, cfg ...Config) error {
 	return p.writeFileJSON("marshal_to_file", path, data, cfg...)
 }
 
-// UnmarshalFromFile reads JSON data from the specified file and unmarshals it into the provided
-// value. The file path is validated for security before reading.
+// UnmarshalFromFile reads JSON data from the specified file,
+// and unmarshals it into the provided value.
+// The file path is validated for security before reading.
 //
 // Parameters:
 //   - path: JSON file to read
@@ -1126,9 +1127,9 @@ var (
 
 // NDJSONProcessor processes newline-delimited JSON files
 //
-// Deprecated: NDJSONProcessor duplicates the StreamJSONL family with a map[string]any callback
-// instead of *IterableValue. Use a Processor and StreamJSONL / StreamJSONLFile, which enforce
-// the same limits and offer typed access:
+// Deprecated: NDJSONProcessor duplicates the StreamJSONL family with a map[string]any callback,
+// not *IterableValue. Use a Processor and StreamJSONL / StreamJSONLFile,
+// which enforce the same limits and offer typed access:
 //
 //	p, err := json.New(cfg)
 //	if err != nil { return err }
@@ -1139,8 +1140,8 @@ var (
 //	    return nil
 //	})
 //
-// NDJSONProcessor will not be removed within v1; it is a permanent deprecated
-// alias of the functionality above.
+// NDJSONProcessor will not be removed within v1;
+// it is a permanent deprecated alias of the functionality above.
 type NDJSONProcessor struct {
 	bufferSize int
 	config     Config
@@ -1150,8 +1151,8 @@ type NDJSONProcessor struct {
 // The optional cfg parameter allows customization using the unified Config pattern.
 // When config is provided, cfg.JSONLBufferSize is used as the buffer size.
 //
-// Deprecated: use json.New(cfg) plus the StreamJSONL
-// family (StreamJSONL, StreamJSONLFile, and their per-call Config variants).
+// Deprecated: use json.New(cfg) plus the StreamJSONL family
+// (StreamJSONL, StreamJSONLFile, and their per-call Config variants).
 func NewNDJSONProcessor(cfg ...Config) *NDJSONProcessor {
 	var config Config
 	if len(cfg) > 0 {
@@ -1179,9 +1180,9 @@ func NewNDJSONProcessor(cfg ...Config) *NDJSONProcessor {
 
 // ProcessFile processes an NDJSON file line by line
 //
-// Deprecated: use Processor.StreamJSONLFile, which validates paths the same way and hands
-// the callback a *json.IterableValue (item.GetData() returns the decoded map
-// when a map[string]any is needed).
+// Deprecated: use Processor.StreamJSONLFile,
+// which validates paths the same way and hands the callback a *json.IterableValue
+// (item.GetData() returns the decoded map when a map[string]any is needed).
 //
 // Errors:
 //   - ErrSecurityViolation: filename is rejected by path-traversal validation
@@ -1212,10 +1213,10 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 // Deprecated: use Processor.StreamJSONL (same limits,
 // same JSONL config knobs, *IterableValue callback).
 //
-// The JSONL config knobs apply as they do for the StreamJSONL family: JSONLMaxLineSize caps
-// a single line (zero clamps to the 1MB default via jsonlScanLimits), JSONLMaxMemory (or
-// MaxMemory) caps total processed bytes, JSONLSkipComments skips comment lines, and blank lines
-// are always skipped.
+// The JSONL config knobs apply as they do for the StreamJSONL family:
+// JSONLMaxLineSize caps a single line (zero clamps to the 1MB default via jsonlScanLimits),
+// JSONLMaxMemory (or MaxMemory) caps total processed bytes, JSONLSkipComments skips comment lines,
+// and blank lines are always skipped.
 //
 // Errors:
 //   - a per-line error, wrapped with the line number, when a line exceeds the nesting-depth limit
@@ -1338,8 +1339,8 @@ func checkNestingDepth(data []byte, maxDepth int) error {
 //   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
 //   - any error returned by fn (item.Break() stops iteration without an error)
 //
-// cfg accepts an optional Config for per-call parsing and security-validation options, forwarded
-// to LoadFromFile and the underlying iteration.
+// cfg accepts an optional Config for per-call parsing and security-validation options,
+// forwarded to LoadFromFile and the underlying iteration.
 func (p *Processor) ForeachFile(filePath string, fn func(key any, item *IterableValue) error, cfg ...Config) error {
 	if err := p.checkClosed(); err != nil {
 		return err
@@ -1383,8 +1384,9 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 	return p.ForeachWithError(jsonStr, path, fn, cfg...)
 }
 
-// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches). It loads
-// and parses the whole file first, then delivers elements in chunks — memory is O(file size);
+// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
+// It loads and parses the whole file first,
+// then delivers elements in chunks — memory is O(file size);
 // for genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
 //
 // Example:
@@ -1397,10 +1399,10 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 //	    return nil
 //	})
 //
-// ITEM LIFETIME: chunk items are pooled *IterableValue objects, recycled as soon as fn
-// returns for that chunk — the same contract StreamJSONLChunked documents. Copy any data
-// a callback must retain past fn's return; a retained item is silently cleared and reused
-// by the next chunk.
+// ITEM LIFETIME: chunk items are pooled *IterableValue objects,
+// recycled as soon as fn returns for that chunk — the same contract StreamJSONLChunked documents.
+// Copy any data a callback must retain past fn's return;
+// a retained item is silently cleared and reused by the next chunk.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -1446,7 +1448,11 @@ func (p *Processor) ForeachFileChunked(filePath string, chunkSize int, fn func(c
 		}
 	}
 
-	chunk := make([]*IterableValue, 0, chunkSize)
+	// Cap the pre-allocation at the array length: a chunk can never exceed it, and chunkSize is
+	// a raw caller argument with no Validate clamp (Config.JSONLChunkSize's [100,10000] clamp
+	// does not apply here) — an unbounded cap would allocate O(chunkSize) memory up front
+	// (1<<30 → 8GB) regardless of the actual element count.
+	chunk := make([]*IterableValue, 0, min(chunkSize, len(arr)))
 	for _, item := range arr {
 		iv := getIterableValue(item)
 		chunk = append(chunk, iv)
@@ -1553,9 +1559,9 @@ func ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableV
 }
 
 // ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
-// NOTE: this loads and parses the WHOLE file first, then delivers
-// elements in chunks — memory is O(file size). For genuinely streaming
-// batch processing use StreamJSONLChunked on a JSONL reader.
+// NOTE: this loads and parses the WHOLE file first, then delivers elements in chunks —
+// memory is O(file size).
+// For genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
 //
 // Example:
 //
@@ -1567,8 +1573,8 @@ func ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableV
 //	    return nil
 //	})
 //
-// ITEM LIFETIME: chunk items are pooled and recycled after fn returns (see
-// Processor.ForeachFileChunked) — copy anything a callback must retain.
+// ITEM LIFETIME: chunk items are pooled and recycled after fn returns
+// (see Processor.ForeachFileChunked) — copy anything a callback must retain.
 //
 // Errors: see Processor.ForeachFileChunked.
 //

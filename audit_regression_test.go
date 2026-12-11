@@ -402,6 +402,22 @@ func (f *fixedKeyParser) ParsePath(path string) ([]internal.PathSegment, error) 
 	return []internal.PathSegment{{Type: internal.PropertySegment, Key: "custom"}}, nil
 }
 
+// errParser always fails with its fixed error — the custom-parser error-propagation probe.
+type errParser struct{ err error }
+
+func (e errParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	return nil, e.err
+}
+
+// sharedSliceParser hands back ONE slice it owns — any caller mutating the returned
+// segments corrupts the parser's stored value, which is exactly how the test detects
+// splitPath aliasing pooled/parser-owned storage instead of cloning.
+type sharedSliceParser struct{ segments []internal.PathSegment }
+
+func (s *sharedSliceParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	return s.segments, nil
+}
+
 func TestAD002_P1_C3_CompilePathHonorsCustomParser(t *testing.T) {
 	parser := &fixedKeyParser{}
 	p, err := New(Config{CustomPathParser: parser})
@@ -2236,32 +2252,14 @@ func TestSEC003_PanicThroughEncodeEntries(t *testing.T) {
 
 func TestSEC003_PanicFormatMapKey(t *testing.T) {
 	// A non-string-keyed map routes keys through formatMapKey, which invokes
-	// MarshalText on custom key types.
+	// MarshalText on custom key types. A marshaler PANIC there is recovered (no crash)
+	// and surfaces as a MarshalerError — map keys fail like values do (see the
+	// MarshalText value cases above); they never degrade into a placeholder key that
+	// would silently enter downstream data.
 	cfg := customEncodeCfg()
 	m := map[panicTextValue]int{{v: "key"}: 1}
-	out, err := Marshal(m, cfg)
-	if err != nil {
-		t.Fatalf("formatMapKey path swallows marshaler errors (and now panics): got %v", err)
-	}
-	// The panic inside MarshalText is recovered AND its error swallowed by the existing err ==
-	// nil fallback (same as before; the key degrades to k.String()). Assert no panic escaped
-	// and some key text was emitted: the output must be a single-entry object whose degraded key
-	// is non-empty and whose value survived.
-	var decoded map[string]any
-	if err := Unmarshal([]byte(out), &decoded); err != nil {
-		t.Fatalf("degraded output is not a JSON object (no key text emitted?): %v (out=%s)", err, out)
-	}
-	if len(decoded) != 1 {
-		t.Fatalf("expected exactly one degraded key entry, got %d: %s", len(decoded), out)
-	}
-	for k, v := range decoded {
-		if k == "" {
-			t.Fatal("empty key text emitted after marshaler panic")
-		}
-		if v != float64(1) {
-			t.Fatalf("value lost under the degraded key %q: %s", k, out)
-		}
-	}
+	_, err := Marshal(m, cfg)
+	assertMarshalerError(t, "formatMapKey", err, "marshaltext exploded")
 }
 
 func TestSEC003_GoodMarshalerUnaffected(t *testing.T) {
@@ -2872,6 +2870,114 @@ func TestAD002_RE_RFC6901LeadingZeroPointerTokens(t *testing.T) {
 	if err != nil || v != float64(20) {
 		t.Fatalf("Get /arr/-1 = %v err=%v, want 20", v, err)
 	}
+
+	// P0 extension: the canonical-token rule now holds on WRITE and DELETE paths too —
+	// "01" on an array must never silently address element 1 (it previously wrote or
+	// deleted the wrong element with no error). Every syntax form fails loudly, while
+	// canonical "1" and the negative extension keep working everywhere.
+	const doc = `{"arr":["zero","one"]}`
+	if s, err := Set(doc, "/arr/01", "Z"); err == nil {
+		t.Fatalf("Set /arr/01 silently addressed element 1: %s", s)
+	}
+	if s, err := Delete(doc, "/arr/01"); err == nil {
+		t.Fatalf("Delete /arr/01 silently addressed element 1: %s", s)
+	}
+	if s, err := Set(doc, "arr.01", "Z"); err == nil {
+		t.Fatalf("Set arr.01 silently addressed element 1: %s", s)
+	}
+	if s, err := Delete(doc, "arr.01"); err == nil {
+		t.Fatalf("Delete arr.01 silently addressed element 1: %s", s)
+	}
+	if _, err := Get(doc, "arr[01]"); err == nil {
+		t.Fatal("Get arr[01] silently addressed element 1; bracket syntax carries no key form, so it must error")
+	}
+	s, err = Set(doc, "/arr/1", "Z")
+	if err != nil || !strings.Contains(s, `"zero","Z"`) {
+		t.Fatalf("Set /arr/1 = %q err=%v, want element 1 replaced", s, err)
+	}
+	s, err = Set(doc, "arr.-1", "Z")
+	if err != nil || !strings.Contains(s, `"zero","Z"`) {
+		t.Fatalf("Set arr.-1 = %q err=%v, want last element replaced", s, err)
+	}
+	// A numeric-keyed object is reachable through the dot form now that "01" classifies
+	// as a property on every parser (pointer form already was; this closes the gap).
+	v, err = Get(`{"arr":{"01":"x"}}`, "arr.01")
+	if err != nil || v != "x" {
+		t.Fatalf("Get arr.01 (object) = %v err=%v, want x", v, err)
+	}
+}
+
+// TestAD002_P0_SetRootPathRejectsInvalidJSON pins the C1 fix: a root-path Set skips the
+// tree-building parse, and the security-validation funnel's structure check is only a
+// first/last-character heuristic — so a malformed document that passes the heuristic
+// (balanced brackets, { ... }) was silently replaced instead of returning ErrInvalidJSON
+// like every other entry point. All four shapes below are valid JSON to the heuristic
+// gates and invalid to the grammar.
+func TestAD002_P0_SetRootPathRejectsInvalidJSON(t *testing.T) {
+	for _, doc := range []string{`{invalid}`, `{"a" 1}`, `{,}`, `["x" "y"]`} {
+		result, err := Set(doc, "", "REPLACED")
+		if err == nil {
+			t.Fatalf("Set(%q, \"\") silently succeeded: %q", doc, result)
+		}
+		if !errors.Is(err, ErrInvalidJSON) {
+			t.Fatalf("Set(%q, \"\") err = %v, want ErrInvalidJSON", doc, err)
+		}
+		if result != doc {
+			t.Fatalf("Set(%q, \"\") result = %q, want the original document on failure", doc, result)
+		}
+	}
+
+	// Valid documents still replace on the root path (both paths of the gate).
+	result, err := Set(`{"a":1}`, "", map[string]any{"a": 2})
+	if err != nil || result != `{"a":2}` {
+		t.Fatalf("Set valid root replace = %q err=%v", result, err)
+	}
+
+	// SkipValidation keeps the tree-building parse as the only syntax gate — invalid
+	// input still errors there (parse is never skipped under SkipValidation).
+	if _, err := Set(`{invalid}`, "", "R", Config{SkipValidation: true}); !errors.Is(err, ErrInvalidJSON) {
+		t.Fatalf("SkipValidation root Set err = %v, want ErrInvalidJSON", err)
+	}
+	if result, err := Set(`{"a":1}`, "", map[string]any{"a": 9}, Config{SkipValidation: true}); err != nil || result != `{"a":9}` {
+		t.Fatalf("SkipValidation valid root replace = %q err=%v", result, err)
+	}
+}
+
+// TestAD002_P0_NilByteSliceRouteParity pins the C2 fix: the custom-encoder route emitted
+// a nil []byte as "" where the fast route (and encoding/json) emit null — two decode-
+// different results (nil vs empty slice) for the same value depending on which config
+// options selected the route. Both routes must agree for nil and non-nil empty slices.
+func TestAD002_P0_NilByteSliceRouteParity(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true // forces the custom-encoder route
+
+	for _, value := range []any{
+		map[string][]byte{"b": nil},
+		[]byte(nil),
+	} {
+		fast, err := Encode(value)
+		if err != nil {
+			t.Fatalf("Encode(%#v) fast route err = %v", value, err)
+		}
+		custom, err := Encode(value, cfg)
+		if err != nil {
+			t.Fatalf("Encode(%#v) custom route err = %v", value, err)
+		}
+		if fast != custom {
+			t.Fatalf("nil []byte route divergence: fast=%s custom=%s (both must be null)", fast, custom)
+		}
+		if !strings.Contains(fast, "null") {
+			t.Fatalf("nil []byte must encode as null, got %s", fast)
+		}
+	}
+
+	// A non-nil empty slice stays "" on both routes (distinct from null).
+	empty := map[string][]byte{"b": {}}
+	fast, _ := Encode(empty)
+	custom, _ := Encode(empty, cfg)
+	if fast != `{"b":""}` || custom != `{"b":""}` {
+		t.Fatalf("empty non-nil []byte = fast=%s custom=%s, want {\"b\":\"\"} on both", fast, custom)
+	}
 }
 
 func TestAD002_RE_SetMultipleEmptyUpdatesValidatesLikeGetMultiple(t *testing.T) {
@@ -2929,4 +3035,79 @@ func TestAD002_RE_FlatExtractionStrongSemantics(t *testing.T) {
 	if !ok || len(arr) != 3 || arr[0] != float64(1) || arr[2] != float64(3) {
 		t.Fatalf("flat extraction = %#v, want [1 2 3]", v)
 	}
+}
+
+// C3-adjacent: splitPath (path.go) is white-box table-driven here because its two
+// production callers (operation_set.go / path.go render funnel) short-circuit
+// CustomPathParser BEFORE delegating — the parser branch inside splitPath is
+// defense-in-depth for future callers. Pins: the parser's segments are cloned into
+// fresh storage (never pooled), its error propagates unchanged, and the built-in
+// path serves cache-shared segments or the wrapped parse error.
+func TestAD002_SPLIT_CustomParserFunnelParity(t *testing.T) {
+	scratch := make([]internal.PathSegment, 0, 8)
+
+	t.Run("parserResultClonedIntoFreshStorage", func(t *testing.T) {
+		owned := []internal.PathSegment{{Type: internal.PropertySegment, Key: "custom"}}
+		parser := &sharedSliceParser{segments: owned}
+		p, err := New(Config{CustomPathParser: parser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		got, err := p.splitPath("custom:syntax", scratch)
+		if err != nil {
+			t.Fatalf("splitPath: %v", err)
+		}
+		if len(got) != 1 || got[0].Key != "custom" {
+			t.Fatalf("segments = %+v, want the parser's single custom segment", got)
+		}
+		// The parser-owned slice must never leak into pooled storage: mutating the
+		// result must leave the parser's own segments untouched.
+		got[0].Key = "mutated"
+		if parser.segments[0].Key != "custom" {
+			t.Fatal("splitPath aliased the parser-owned slice instead of cloning")
+		}
+	})
+
+	t.Run("parserErrorPropagates", func(t *testing.T) {
+		wantErr := errors.New("parser exploded")
+		p, err := New(Config{CustomPathParser: errParser{wantErr}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.splitPath("anything", scratch); !errors.Is(err, wantErr) {
+			t.Fatalf("splitPath error = %v, want the parser's own error", err)
+		}
+	})
+
+	t.Run("builtinParseServesSegments", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		got, err := p.splitPath("user.name", scratch)
+		if err != nil {
+			t.Fatalf("splitPath: %v", err)
+		}
+		if len(got) != 2 || got[0].Key != "user" || got[1].Key != "name" {
+			t.Fatalf("segments = %+v, want user.name", got)
+		}
+	})
+
+	t.Run("builtinParseErrorWrapped", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.splitPath("a[1:3:0]", scratch); err == nil {
+			t.Fatal("splitPath with invalid built-in path must error")
+		}
+	})
 }
