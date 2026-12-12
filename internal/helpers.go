@@ -395,6 +395,17 @@ func ArrayItemKey(item any) string {
 		}
 		return fmt.Sprintf("a:%p", v)
 	default:
+		// Registered raw-number holders (the root package's Number — internal cannot import
+		// it, it self-registers via RegisterRawNumberType) dedupe NUMERICALLY like the
+		// float64 branch: a union over [1, 1.0] collapses equal values regardless of literal
+		// spelling, instead of splitting them into distinct "other:<literal>" text keys.
+		if toLiteral, ok := rawNumberTypes.Load(reflect.TypeOf(v)); ok {
+			lit := toLiteral.(func(any) string)(v)
+			if f, perr := strconv.ParseFloat(lit, 64); perr == nil {
+				return "n:" + FormatNumberForDedup(f)
+			}
+			return "n:" + lit
+		}
 		return fmt.Sprintf("other:%v", v)
 	}
 }

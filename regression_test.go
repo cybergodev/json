@@ -361,14 +361,14 @@ func TestD002R2_M5_BareWildcard(t *testing.T) {
 			t.Fatalf("M5: x.v=%v y.v=%v, want 99/99 (no literal '*' key should be created)", x, y)
 		}
 		// A literal "*" key must NOT have been created.
-		if lit, _ := Get(r, "*"); lit != nil {
-			// "*" is itself a wildcard now, so it distributes; ensure no key
-			// literally named "*" exists by checking the object shape.
-			obj, _ := Get(r, "")
-			if m, ok := obj.(map[string]any); ok {
-				if _, exists := m["*"]; exists {
-					t.Fatalf("M5: literal '*' key was created: %v", m)
-				}
+		// "*" is itself a wildcard now, so it distributes; ensure no key
+		// literally named "*" exists by checking the object shape. (The former
+		// `if lit, _ := Get(r, "*"); lit != nil` guard SKIPPED this check exactly
+		// when "*" regressed to a literal-key lookup — the guard is gone in FIX-001.)
+		obj, _ := Get(r, "")
+		if m, ok := obj.(map[string]any); ok {
+			if _, exists := m["*"]; exists {
+				t.Fatalf("M5: literal '*' key was created: %v", m)
 			}
 		}
 	})
@@ -422,9 +422,6 @@ func TestD002R2_M7_PerCallCreatePaths(t *testing.T) {
 	_, err := p.Set(`{"a":[1,2,3]}`, "a[0:10]", 99, cfg)
 	if err == nil {
 		t.Fatalf("M7: expected error for out-of-bounds slice with CreatePaths=false, got nil")
-	}
-	if !strings.Contains(err.Error(), "out of bounds") && !strings.Contains(err.Error(), "not found") {
-		t.Logf("M7 error: %v", err)
 	}
 
 	// Sanity: with CreatePaths=true (default, no cfg) extension still happens.
@@ -2364,12 +2361,11 @@ func TestD002Round10_SetMultipleRateLimit(t *testing.T) {
 	}
 }
 
-// TestD002Round10_SetFromParsedBakedCreatePaths pins the R10 D-006 fix: SetFromParsed no-cfg
-// resolves CreatePaths from the baked config — the singleton's true previously re-enabled path
-// creation on a processor built with CreatePaths=false. TestD002Round10_BakedCacheResults pins
-// the R10 D-006 fix: with no cfg, the processor's baked CacheResults governs result caching
-// (previously the singleton's true cached anyway). The parse cache (setCachedResultInternal)
-// is intentionally unaffected.
+// (The former SetFromParsedBakedCreatePaths coverage now lives in
+// audit_regression_test.go TestAD002_R5_SetFromParsedCreatePathsResolution.)
+// TestD002Round10_BakedCacheResults pins the R10 D-006 fix: with no cfg, the processor's baked
+// CacheResults governs result caching (previously the singleton's true cached anyway). The parse
+// cache (setCachedResultInternal) is intentionally unaffected.
 func TestD002Round10_BakedCacheResults(t *testing.T) {
 	off := DefaultConfig()
 	off.EnableCache = true
@@ -3444,25 +3440,11 @@ func TestPathEscapeBraceDoesNotSwallowDot(t *testing.T) {
 	}
 }
 
-func TestPathEscapeFullyEscapedBrace(t *testing.T) {
-	// a\{b\} — both braces escaped: single literal key "a{b}" (existing contract).
-	p := string([]byte{97, 92, 123, 98, 92, 125})
-
-	got, err := Get(`{"a{b}":"V"}`, p)
-	if err != nil || got != "V" {
-		t.Fatalf("Get(%q) = %v err=%v, want %q", p, got, err, "V")
-	}
-}
-
-func TestPathEscapeDotControlUnchanged(t *testing.T) {
-	// a\.b — escaped dot stays one literal key (documented baseline, unchanged).
-	p := string([]byte{97, 92, 46, 98})
-
-	got, err := Get(`{"a.b":"V"}`, p)
-	if err != nil || got != "V" {
-		t.Fatalf("Get(%q) = %v err=%v, want %q", p, got, err, "V")
-	}
-}
+// TestPathEscapeFullyEscapedBrace and TestPathEscapeDotControlUnchanged were deleted in the
+// FIX-001 dedupe: the escaped-brace read (a\{b\}) is a strict subset of
+// audit_regression_test.go TestAD002_P0_CR2_EscapedBracketBraceKeysAreAddressable, and the
+// escaped-dot read (a\.b) is pinned 3x over — audit CR2's control row, core_test.go
+// TestPathEscapeIntegration, and the M20 parser-parity corpus.
 
 func TestPathEscapeMixedDotAndBracket(t *testing.T) {
 	// a\.b\[0].c — escaped dot and escaped bracket are data; the plain dot splits.

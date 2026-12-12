@@ -5,13 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -987,65 +985,11 @@ func TestErrorTypes_NilReceiver_Boundary(t *testing.T) {
 	}
 }
 
-// TestErrorTypes_Branches_Boundary covers the non-nil value branches of the error types
-// (non-pointer vs pointer target, struct/field path, sourceFunc).
-func TestErrorTypes_Branches_Boundary(t *testing.T) {
-	t.Run("InvalidUnmarshalError nil/non-pointer/pointer Type", func(t *testing.T) {
-		var ptr int
-		for _, tc := range []struct {
-			name string
-			typ  reflect.Type
-		}{
-			{"nil", nil},
-			{"non-pointer", reflect.TypeOf(0)},
-			{"pointer", reflect.TypeOf(&ptr)},
-		} {
-			if got := (&InvalidUnmarshalError{Type: tc.typ}).Error(); got == "" {
-				t.Errorf("%s Type: empty Error()", tc.name)
-			}
-		}
-	})
-
-	t.Run("UnmarshalTypeError with and without struct/field", func(t *testing.T) {
-		base := &UnmarshalTypeError{Value: "number", Type: reflect.TypeOf(0)}
-		if got := base.Error(); got == "" {
-			t.Error("base: empty Error()")
-		}
-		withField := &UnmarshalTypeError{Value: "number", Type: reflect.TypeOf(0), Struct: "Foo", Field: "Bar"}
-		if got := withField.Error(); !strings.Contains(got, "Foo.Bar") {
-			t.Errorf("withField: Error() = %q, want struct.field path", got)
-		}
-	})
-
-	t.Run("SyntaxError with message", func(t *testing.T) {
-		if got := (&SyntaxError{msg: "bad token"}).Error(); got != "bad token" {
-			t.Errorf("SyntaxError = %q, want %q", got, "bad token")
-		}
-	})
-
-	t.Run("UnsupportedType/Value with payload", func(t *testing.T) {
-		if got := (&UnsupportedTypeError{Type: reflect.TypeOf(0)}).Error(); !strings.Contains(got, "int") {
-			t.Errorf("UnsupportedTypeError = %q", got)
-		}
-		if got := (&UnsupportedValueError{Str: "NaN"}).Error(); !strings.Contains(got, "NaN") {
-			t.Errorf("UnsupportedValueError = %q", got)
-		}
-	})
-
-	t.Run("MarshalerError default and explicit sourceFunc", func(t *testing.T) {
-		blank := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom")}
-		if got := blank.Error(); !strings.Contains(got, "MarshalJSON") {
-			t.Errorf("blank sourceFunc: Error() = %q, want default MarshalJSON", got)
-		}
-		named := &MarshalerError{Type: reflect.TypeOf(0), Err: errors.New("boom"), sourceFunc: "MarshalText"}
-		if got := named.Error(); !strings.Contains(got, "MarshalText") {
-			t.Errorf("explicit sourceFunc: Error() = %q, want MarshalText", got)
-		}
-		if u := named.Unwrap(); u == nil || u.Error() != "boom" {
-			t.Errorf("MarshalerError.Unwrap = %v, want boom", u)
-		}
-	})
-}
+// TestErrorTypes_Branches_Boundary was deleted in the FIX-001 dedupe: every subtest asserted
+// only non-empty / Contains, strictly weaker than types_test.go's exact-message pins
+// (TestInvalidUnmarshalError, TestUnmarshalTypeError, TestSyntaxError, TestUnsupportedTypeError,
+// TestUnsupportedValueError, TestMarshalerError). The nil-receiver Error() coverage stays in
+// TestErrorTypes_NilReceiver_Boundary.
 
 // ----------------------------------------------------------------------------
 // Nil-receiver guards on Config/ParsedJSON helpers.
@@ -1113,22 +1057,9 @@ func TestProcessor_Semaphore_Boundary(t *testing.T) {
 // --- Integer overflow edge cases ---
 
 func TestIntegerOverflow_Boundary(t *testing.T) {
-	t.Run("large integer in JSON", func(t *testing.T) {
-		jsonStr := `{"big": 9223372036854775807}`
-		val, err := Get(jsonStr, "big")
-		if err != nil {
-			t.Fatalf("Get failed: %v", err)
-		}
-		// JSON numbers decode to float64; the magnitude must survive.
-		f, ok := val.(float64)
-		if !ok {
-			t.Fatalf("expected float64 for large int, got %T (%v)", val, val)
-		}
-		if f <= 9e18 {
-			t.Errorf("large int magnitude lost: got %v, want > 9e18", f)
-		}
-	})
-
+	// The former "large integer in JSON" subtest was deleted in the FIX-001 dedupe —
+	// core_test.go TestBoundaryConditions/NumericBoundaries pins the same MaxInt64 literal
+	// with the exact rounded value.
 	t.Run("large float that can't fit in int", func(t *testing.T) {
 		_, ok := convertToInt(float64(math.MaxFloat64))
 		if ok {
@@ -1155,16 +1086,8 @@ func TestDeepNesting_Boundary(t *testing.T) {
 		}
 	})
 
-	t.Run("deep path with value assertion", func(t *testing.T) {
-		deep := `{"a":{"b":{"c":{"d":{"e":"deep"}}}}}`
-		got, err := Get(deep, "a.b.c.d.e")
-		if err != nil {
-			t.Fatalf("Get deep path failed: %v", err)
-		}
-		if got != "deep" {
-			t.Errorf("deep path = %v, want deep", got)
-		}
-	})
+	// The former "deep path with value assertion" subtest was deleted in the FIX-001
+	// dedupe — a 5-level fixed path is trivially covered by every happy-path Get table.
 
 	t.Run("chained array indices", func(t *testing.T) {
 		deep := `{"a":[[[1,2],[3,4]],[[5,6],[7,8]]]}`
@@ -1195,15 +1118,9 @@ func TestEmptyInput_Boundary(t *testing.T) {
 		}
 	})
 
-	t.Run("null value in JSON", func(t *testing.T) {
-		val, err := Get(`{"a":null}`, "a")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if val != nil {
-			t.Errorf("val = %v, want nil", val)
-		}
-	})
+	// The former "null value in JSON" subtest was deleted in the FIX-001 dedupe —
+	// "Get of a JSON null returns (nil, nil)" is pinned by core_test.go
+	// TestBoundaryConditions/NullValue and TestNullAndMissingFields.
 
 	t.Run("empty path returns root", func(t *testing.T) {
 		result, err := Get(`{"key":"value"}`, "")
@@ -1328,43 +1245,9 @@ func TestEncodingEdgeCases_Boundary(t *testing.T) {
 // --- Concurrent access edge cases ---
 
 func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
-	t.Run("PreParse then concurrent GetFromParsed", func(t *testing.T) {
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer p.Close()
-
-		parsed, err := p.PreParse(`{"x":1,"y":2,"z":3}`)
-		if err != nil {
-			t.Fatalf("PreParse failed: %v", err)
-		}
-		defer parsed.Release()
-
-		// Read from parsed data concurrently (the former version of this subtest ran a serial
-		// loop despite its name).
-		var wg sync.WaitGroup
-		errs := make(chan error, 10)
-		for i := 0; i < 10; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				val, err := p.GetFromParsed(parsed, "x")
-				if err != nil {
-					errs <- err
-					return
-				}
-				if val != float64(1) {
-					errs <- fmt.Errorf("val = %v, want 1", val)
-				}
-			}()
-		}
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			t.Error(err)
-		}
-	})
+	// The former "PreParse then concurrent GetFromParsed" subtest was deleted in the
+	// FIX-001 dedupe: lifecycle_test.go TestP002_PreParseSharedTreeContract pins the same
+	// concurrent read contract with mutation-poisoning and shared-results checks on top.
 
 	t.Run("rapid create and close", func(t *testing.T) {
 		for i := 0; i < 50; i++ {
@@ -1460,14 +1343,9 @@ func TestConfigEdgeCases_Boundary(t *testing.T) {
 		}
 	})
 
-	t.Run("MaxCacheSize zero with EnableCache", func(t *testing.T) {
-		cfg := DefaultConfig()
-		cfg.MaxCacheSize = 0
-		cfg.EnableCache = true
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("Validate failed: %v", err)
-		}
-	})
+	// The former "MaxCacheSize zero with EnableCache" subtest was deleted in the FIX-001
+	// dedupe: core_test.go TestConfigValidate_Clamps pins the same verbatim-preservation
+	// contract with a MaxCacheSize assertion on top.
 }
 
 // ============================================================================
@@ -1643,101 +1521,14 @@ func TestJSONLMemLimit(t *testing.T) {
 // calls are used for unexported pure helpers; everything else goes through the public API.
 // ============================================================================
 
-// TestHelpers_Conversions pins the type-arm branches of the conversion
-// helpers (helpers.go convertToUint64/convertToFloat64/convertToBool).
-func TestHelpers_Conversions(t *testing.T) {
-	t.Run("convertToUint64Arms", func(t *testing.T) {
-		tests := []struct {
-			name  string
-			in    any
-			want  uint64
-			valid bool
-		}{
-			{name: "float32Exact", in: float32(7), want: 7, valid: true},
-			{name: "float32Fraction", in: float32(7.5), valid: false},
-			{name: "float64Exact", in: float64(9), want: 9, valid: true},
-			{name: "float64Fraction", in: 9.5, valid: false},
-			{name: "float64Overflow", in: 1e30, valid: false},
-			{name: "stringDecimal", in: "12", want: 12, valid: true},
-			{name: "stringJunk", in: "abc", valid: false},
-			{name: "boolTrue", in: true, want: 1, valid: true},
-			{name: "boolFalse", in: false, valid: true},
-			{name: "jsonNumber", in: json.Number("42"), want: 42, valid: true},
-			{name: "jsonNumberMaxUint64", in: json.Number("18446744073709551615"), want: ^uint64(0), valid: true},
-			{name: "jsonNumberNegative", in: json.Number("-1"), valid: false},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				got, ok := convertToUint64(tc.in)
-				if ok != tc.valid {
-					t.Fatalf("ok = %v, want %v (got %d)", ok, tc.valid, got)
-				}
-				if ok && got != tc.want {
-					t.Fatalf("value = %d, want %d", got, tc.want)
-				}
-			})
-		}
-	})
+// TestHelpers_Conversions was folded into types_test.go's conversion tables in the FIX-001
+// dedupe: its rows were ~60% duplicates of TestConvertToBool / TestConvertToFloat64 /
+// TestConvertToUint64; the unique arms (float32 shapes, 1e30 overflow, MaxUint64 Number,
+// string NaN/Inf, library Number) moved into those tables.
 
-	t.Run("convertToFloat64Arms", func(t *testing.T) {
-		tests := []struct {
-			name  string
-			in    any
-			want  float64
-			valid bool
-		}{
-			{name: "uint64", in: uint64(7), want: 7, valid: true},
-			{name: "uint", in: uint(8), want: 8, valid: true},
-			{name: "stringFloat", in: "2.5", want: 2.5, valid: true},
-			{name: "stringNaN", in: "NaN", valid: false},
-			{name: "stringInf", in: "Inf", valid: false},
-			{name: "stringJunk", in: "abc", valid: false},
-			{name: "boolTrue", in: true, want: 1, valid: true},
-			{name: "boolFalse", in: false, valid: true},
-			{name: "jsonNumber", in: json.Number("3.5"), want: 3.5, valid: true},
-			{name: "libraryNumber", in: Number("4.5"), want: 4.5, valid: true},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				got, ok := convertToFloat64(tc.in)
-				if ok != tc.valid {
-					t.Fatalf("ok = %v, want %v (got %v)", ok, tc.valid, got)
-				}
-				if ok && got != tc.want {
-					t.Fatalf("value = %v, want %v", got, tc.want)
-				}
-			})
-		}
-	})
-
-	t.Run("convertToBoolArms", func(t *testing.T) {
-		tests := []struct {
-			name  string
-			in    any
-			want  bool
-			valid bool
-		}{
-			{name: "boolPassthrough", in: true, want: true, valid: true},
-			{name: "float32NonZero", in: float32(0.5), want: true, valid: true},
-			{name: "float32Zero", in: float32(0), valid: true},
-			{name: "float64NonZero", in: 2.5, want: true, valid: true},
-			{name: "stringTrue", in: "true", want: true, valid: true},
-			{name: "stringOne", in: "1", want: true, valid: true},
-			{name: "stringJunk", in: "abc", valid: false},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				got, ok := convertToBool(tc.in)
-				if ok != tc.valid {
-					t.Fatalf("ok = %v, want %v (got %v)", ok, tc.valid, got)
-				}
-				if ok && got != tc.want {
-					t.Fatalf("value = %v, want %v", got, tc.want)
-				}
-			})
-		}
-	})
-}
+// TestHelpers_CopyAndNormalize pins the deep-copy and nil-container
+// normalization arms (helpers.go deepCopyValueWithDepth, deepCopySubtreeWithDepth,
+// convertLibraryNumbersWithDepth, normalizeNilContainersAtDepth).
 
 // TestHelpers_CopyAndNormalize pins the deep-copy and nil-container
 // normalization arms (helpers.go deepCopyValueWithDepth, deepCopySubtreeWithDepth,
@@ -1836,27 +1627,9 @@ func TestHelpers_CopyAndNormalize(t *testing.T) {
 		}
 	})
 
-	t.Run("isEmptyOrZeroArms", func(t *testing.T) {
-		// helpers.go isEmptyOrZero: zero-valued scalars, empty containers,
-		// numeric-zero Number literals, and the default arm.
-		zeroCases := []any{
-			nil, "", 0, int8(0), int16(0), int32(0), int64(0),
-			uint(0), uint8(0), uint16(0), uint32(0), uint64(0),
-			float32(0), 0.0, false,
-			json.Number("0"), Number("0"), Number("0.0"),
-			[]any{}, map[string]any{}, map[any]any{},
-		}
-		for _, v := range zeroCases {
-			if !isEmptyOrZero(v) {
-				t.Fatalf("isEmptyOrZero(%#v) = false, want true", v)
-			}
-		}
-		for _, v := range []any{"x", 1, true, []any{1}, json.Number("junk"), struct{}{}} {
-			if isEmptyOrZero(v) {
-				t.Fatalf("isEmptyOrZero(%#v) = true, want false", v)
-			}
-		}
-	})
+	// The former isEmptyOrZeroArms subtest was folded into types_test.go
+	// TestIsEmptyOrZero_Boundary (FIX-001): its 30-row zero/nonzero corpus was ~90%
+	// duplicated there; the two unique rows (Number("0.0"), json.Number("junk")) moved.
 }
 
 // TestConfig_Warnings pins ValidateWithWarnings arms (config.go): nil
@@ -2152,34 +1925,9 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 		}
 	})
 
-	t.Run("warmupCacheArms", func(t *testing.T) {
-		// processor_stats.go WarmupCache: closed processor, invalid JSON input,
-		// invalid path accounting, and the cfg-forwarding Get call.
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		_ = p.Close()
-		if _, err := p.WarmupCache(`{}`, []string{"a"}); err == nil {
-			t.Fatal("expected closed-processor error")
-		}
-
-		p2, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p2.Close()
-		if _, err := p2.WarmupCache("notjson", []string{"a"}); err == nil {
-			t.Fatal("expected invalid-JSON error")
-		}
-		res, err := p2.WarmupCache(`{"a":1}`, []string{"a", strings.Repeat("b", 5000)}, Config{})
-		if err != nil {
-			t.Fatalf("WarmupCache: %v", err)
-		}
-		if res.Failed != 1 || res.Successful != 1 {
-			t.Fatalf("warmup result = %#v", res)
-		}
-	})
+	// The former warmupCacheArms subtest was folded into core_test.go
+	// TestWarmupCache_BoundaryPaths (FIX-001): closedProcessorRejected + cfgForwardingMixedResult
+	// moved there; its invalid-JSON arm duplicated the existing invalidJSONRejected subtest.
 
 	t.Run("checkRateLimitDisabled", func(t *testing.T) {
 		// processor_stats.go checkRateLimit: disabled window returns nil.
@@ -2645,21 +2393,9 @@ func TestSecurity(t *testing.T) {
 		}
 	})
 
-	t.Run("structureLimits", func(t *testing.T) {
-		// security.go structure limits: object-key and array-element caps
-		// are enforced during validation.
-		pSmall, err := New(Config{MaxObjectKeys: 2, MaxArrayElements: 2})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer pSmall.Close()
-		if _, err := pSmall.Get(`{"a":1,"b":2,"c":3}`, "a"); err == nil {
-			t.Fatal("expected object-key limit error")
-		}
-		if _, err := pSmall.Get(`{"a":[1,2,3]}`, "a"); err == nil {
-			t.Fatal("expected array-element limit error")
-		}
-	})
+	// The former structureLimits subtest was deleted in the FIX-001 dedupe:
+	// security_test.go TestValidateContainerCounts_PublicAPI pins the same object-key /
+	// array-element caps with the exact ErrSizeLimit sentinel and at-limit accept controls.
 }
 
 // TestAPI_PackageLevel pins the package-level delegation arms (api.go)

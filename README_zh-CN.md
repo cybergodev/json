@@ -3,7 +3,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
+![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
 > 一个线程安全的 Go JSON 库：`encoding/json` 兼容签名、基于路径的访问、流式处理，
@@ -219,7 +219,7 @@ result, err = json.Set(data, "user.profile.level", "gold")
 
 // 若要求路径必须已存在，可在该次调用中关闭自动创建：
 _, err = json.Set(data, "user.profile.level", "gold", json.Config{CreatePaths: false})
-// -> 报错：property 'profile' not found
+// -> 报错包含：property 'profile' not found
 
 // SetCreate 强制开启路径创建，不受配置影响：
 result, err = json.SetCreate(data, "user.profile.level", "gold")
@@ -330,7 +330,9 @@ fmt.Println(jsonStr, err)
 ### JSON 工具
 
 ```go
-// 比较两个 JSON 字符串
+// 比较两个 JSON 字符串。
+// 包级别无配置形式会跳过安全校验（文档化的快速路径）；
+// 处理不受信任的输入时，请传入 cfg 或改用 Processor 方法。
 equal, _ := json.CompareJSON(json1, json2)
 
 // 并集合并（默认）— 合并所有键
@@ -734,7 +736,7 @@ err = processor.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(line
 fmt.Println(err)
 ```
 
-### 钩子 (Hooks)
+### 钩子（Hooks）
 
 ```go
 processor, _ := json.New(json.DefaultConfig())
@@ -1000,7 +1002,7 @@ if errors.As(err, &jsonErr) {
 | [4_error_handling](examples/4_error_handling/main.go) | 错误处理模式 |
 | [5_encoding_options](examples/5_encoding_options/main.go) | 编码配置 |
 | [6_validation](examples/6_validation/main.go) | Schema 验证 |
-| [7_type_conversion](examples/7_type_conversion/main.go) | 类型转换 |
+| [7_type_conversion](examples/7_type_conversion/main.go) | 类型转换、Result[T] |
 | [8_helper_functions](examples/8_helper_functions/main.go) | 辅助工具 |
 | [9_iterator_functions](examples/9_iterator_functions/main.go) | 迭代模式 |
 | [10_file_operations](examples/10_file_operations/main.go) | 文件 I/O |
@@ -1009,8 +1011,8 @@ if errors.As(err, &jsonErr) {
 | [13_batch_operations](examples/13_batch_operations/main.go) | 批量处理与缓存 |
 | [14_streaming_iterators](examples/14_streaming_iterators/main.go) | 流式迭代器 |
 | [15_jsonl_processing](examples/15_jsonl_processing/main.go) | JSONL 格式处理 |
-| [16_hooks_and_security](examples/16_hooks_and_security/main.go) | 钩子与安全模式 |
-| [17_advanced_patterns](examples/17_advanced_patterns/main.go) | PreParse、CompiledPath、高级模式 |
+| [16_hooks_and_security](examples/16_hooks_and_security/main.go) | 钩子（AddHook + Config.Hooks）与安全模式 |
+| [17_advanced_patterns](examples/17_advanced_patterns/main.go) | PreParse、CompiledPath、包级别辅助函数 |
 
 ```bash
 # 运行单个示例（需要 build tag）

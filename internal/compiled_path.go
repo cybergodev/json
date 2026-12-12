@@ -437,8 +437,13 @@ type CompiledPathCache struct {
 // globalCompiledPathCache is the global cache for compiled paths
 var globalCompiledPathCache = NewCompiledPathCache(1000)
 
-// NewCompiledPathCache creates a new compiled path cache
+// NewCompiledPathCache creates a new compiled path cache. A negative maxSize is clamped
+// to 0: make's map hint tolerates negatives, but the orderTail ring's modulo and the
+// insert-time capacity check would misbehave on a negative max.
 func NewCompiledPathCache(maxSize int) *CompiledPathCache {
+	if maxSize < 0 {
+		maxSize = 0
+	}
 	return &CompiledPathCache{
 		paths: make(map[string]*CompiledPath, maxSize),
 		order: make([]string, max(maxSize, 0)),

@@ -1145,3 +1145,22 @@ func TestPathValidateParseAgreement(t *testing.T) {
 		}
 	}
 }
+
+// NewCompiledPathCache clamps a negative maxSize to the zero-capacity form: the map hint
+// tolerates negatives but the ring math (orderTail's modulo) does not, and the insert-time
+// guard treats max<=0 as "compile, return, never insert".
+func TestCompiledPathCache_NegativeMaxSizeClamped(t *testing.T) {
+	c := NewCompiledPathCache(-5)
+	cp, err := c.Get("user.profile.name")
+	if err != nil {
+		t.Fatalf("Get on negative-cap cache: %v", err)
+	}
+	if len(cp.Segments()) == 0 {
+		t.Fatal("compiled path has no segments")
+	}
+	cp.Release()
+	// Repeat: a zero-capacity cache must not poison itself across calls.
+	if _, err := c.Get("user.profile.name"); err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
+}

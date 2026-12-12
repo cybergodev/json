@@ -460,5 +460,6 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 //	processor.HTMLEscape(&buf, []byte(`{"url":"<script>alert(1)</script>"}`))
 func (p *Processor) HTMLEscape(dst *bytes.Buffer, src []byte, cfg ...Config) {
 	_ = cfg // Config not used; character-level escaping requires no re-encoding
-	internal.HTMLEscapeTo(dst, string(src))
+	// Byte path directly — HTMLEscapeTo(string(src)) would copy the whole input first.
+	internal.HTMLEscapeBytesTo(dst, src)
 }

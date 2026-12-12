@@ -135,6 +135,10 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 		if err != nil {
 			return nil, false
 		}
+		// The cache hands out an independent clone that must return to its pool — without
+		// Release every complex-path query (e.g. item.GetInt("items[0].x") inside a Foreach
+		// callback) leaks one CompiledPath+segments allocation per call.
+		defer cp.Release()
 		result, err := cp.Get(iv.data)
 		if err != nil {
 			return nil, false
@@ -144,34 +148,39 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 		return result, true
 	}
 
-	// Fast path for simple paths - avoid strings.Split allocation
+	// Fast path for simple dot paths - avoid strings.Split allocation.
+	// Splits on UNESCAPED dots only and unescapes each property part, mirroring the
+	// canonical parser's escape model (smartSplitPath + UnescapePathSegment): keys
+	// containing \. \\ \[ \] \{ \} resolve identically on both layers. This loop
+	// previously split on raw dots and silently missed escaped keys that Get resolves
+	// (TestPathEscapeIntegration pins Get's side).
 	current := iv.data
-	start := 0
-	for i := 0; i <= len(path); i++ {
-		if i == len(path) || path[i] == '.' {
-			if i > start {
-				part := path[start:i]
-				// A bare numeric dot part is array-index grammar in the canonical parser
-				// ("items.0.id" == "items[0].id"), so a map-only descent would silently miss
-				// array elements that Get resolves. The grammar matches the compiled path's
-				// indexTokenSegment exactly: negative dot indexes count from the end
-				// (NormalizeIndex), non-canonical digit tokens ("01") keep property-key
-				// semantics and never match array elements — one token, one addressing, on
-				// both layers. Numeric parts on MAPS keep key semantics (the recursive
-				// engine's documented {"0":"x"} behavior).
-				if arr, ok := current.([]any); ok {
-					idx, isIdx := internal.ParseArrayIndex(part)
-					if !isIdx || !internal.IsCanonicalIndexToken(part) {
-						return nil, false
-					}
-					idx = internal.NormalizeIndex(idx, len(arr))
-					if idx < 0 || idx >= len(arr) {
-						return nil, false
-					}
-					current = arr[idx]
-					start = i + 1
-					continue
+	rest := path
+	for rest != "" {
+		dot := internal.IndexUnescapedSpecial(rest, ".")
+		if part := rest[:dot]; part != "" {
+			if strings.IndexByte(part, '\\') >= 0 {
+				part = internal.UnescapePathSegment(part)
+			}
+			// A bare numeric dot part is array-index grammar in the canonical parser
+			// ("items.0.id" == "items[0].id"), so a map-only descent would silently miss
+			// array elements that Get resolves. The grammar matches the compiled path's
+			// indexTokenSegment exactly: negative dot indexes count from the end
+			// (NormalizeIndex), non-canonical digit tokens ("01") keep property-key
+			// semantics and never match array elements — one token, one addressing, on
+			// both layers. Numeric parts on MAPS keep key semantics (the recursive
+			// engine's documented {"0":"x"} behavior).
+			if arr, ok := current.([]any); ok {
+				idx, isIdx := internal.ParseArrayIndex(part)
+				if !isIdx || !internal.IsCanonicalIndexToken(part) {
+					return nil, false
 				}
+				idx = internal.NormalizeIndex(idx, len(arr))
+				if idx < 0 || idx >= len(arr) {
+					return nil, false
+				}
+				current = arr[idx]
+			} else {
 				obj, ok := current.(map[string]any)
 				if !ok {
 					return nil, false
@@ -182,39 +191,27 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 				}
 				current = val
 			}
-			start = i + 1
 		}
+		if dot == len(rest) {
+			break
+		}
+		rest = rest[dot+1:]
 	}
 	// A found null leaf arrives here as (nil, true) — the distinction resolveValue needs.
 	return current, true
 }
 
-// getSimpleValue retrieves a raw value from the underlying data by simple key lookup.
-// Returns (value, true) if found, (nil, false) otherwise.
-func (iv *IterableValue) getSimpleValue(key string) (any, bool) {
-	obj, ok := iv.data.(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	val, exists := obj[key]
-	return val, exists
-}
-
-// resolveValue retrieves a value by key or path, handling both simple and complex paths.
-// For complex paths, delegates to iv.lookup() — NOT Get, whose nil return cannot
-// distinguish "missing" from "existing JSON null" (a dotted null leaf must report
-// found=true). For simple paths, does a direct map lookup.
+// resolveValue resolves a key or path for the typed-accessor family. Everything routes
+// through iv.lookup(): it is the only resolver that handles map keys, canonical
+// array-index parts, and root access under one grammar. Routing "simple" keys to a
+// map-only shortcut silently missed array-root elements Get resolves — a bare "0"
+// returned miss from GetInt/Exists/IsNull while Get resolved it (found now also
+// distinguishes "missing" from "existing JSON null": a null leaf reports found=true).
 func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	if iv == nil {
 		return nil, false
 	}
-	switch getPathType(key) {
-	case pathTypeComplex:
-		return iv.lookup(key)
-	case pathTypeSimple:
-		return iv.getSimpleValue(key)
-	}
-	return nil, false
+	return iv.lookup(key)
 }
 
 // getTypedValue resolves a value and applies a type conversion function. Returns the converted

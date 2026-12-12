@@ -8,12 +8,10 @@ import (
 
 // SafeGet performs a type-safe get operation with comprehensive error handling.
 // Accepts optional Config for controlling validation, security, and caching behavior.
+// An empty path is root access, mirroring Get — the result wraps the whole document.
 func (p *Processor) SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 	// Validate inputs
 	if jsonStr == "" {
-		return AccessResult{Exists: false}
-	}
-	if path == "" {
 		return AccessResult{Exists: false}
 	}
 
@@ -453,7 +451,7 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	}
 	defer releaseConfig(options)
 
-	if err := p.validatePath(path); err != nil {
+	if err := p.validatePathForOptions(path, options); err != nil {
 		return nil, err
 	}
 
@@ -515,7 +513,7 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	}
 	defer releaseConfig(options)
 
-	if err := p.validatePath(path); err != nil {
+	if err := p.validatePathForOptions(path, options); err != nil {
 		return nil, err
 	}
 

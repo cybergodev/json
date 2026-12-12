@@ -5,22 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"sort"
 	"strconv"
-	"strings"
 	"sync"
-
-	"github.com/cybergodev/json/internal"
-)
-
-// pathType represents the complexity level of a path
-type pathType int
-
-const (
-	// pathTypeSimple indicates a single key with no dots or brackets
-	pathTypeSimple pathType = iota
-	// pathTypeComplex indicates a path containing dots or brackets
-	pathTypeComplex
 )
 
 // IteratorControl represents control flags for iteration operations.
@@ -38,126 +24,6 @@ const (
 	// IteratorBreak stops iteration entirely
 	IteratorBreak
 )
-
-// pathTypeCacheShard represents a single shard of the path type cache
-// PERFORMANCE: Sharding reduces lock contention for concurrent access
-// SECURITY: a size limit with deterministic hash-based eviction prevents
-// unbounded growth (the eviction is NOT least-recently-used; see getPathType below).
-type pathTypeCacheShard struct {
-	mu      sync.RWMutex
-	entries map[string]pathType
-	size    int
-}
-
-// pathTypeCacheShards is a sharded cache for path type results
-// Using 16 shards for good distribution with minimal overhead
-var pathTypeCacheShards [16]pathTypeCacheShard
-
-// maxEntriesPerShard limits the number of entries per shard to prevent memory exhaustion
-const maxEntriesPerShard = 256
-
-// init initializes the path type cache shards
-func init() {
-	for i := range pathTypeCacheShards {
-		pathTypeCacheShards[i].entries = make(map[string]pathType, 64)
-		pathTypeCacheShards[i].size = 0
-	}
-}
-
-// clearPathTypeCache clears the global path type cache.
-// Called during processor shutdown to prevent memory accumulation from cached path types.
-func clearPathTypeCache() {
-	for i := range pathTypeCacheShards {
-		shard := &pathTypeCacheShards[i]
-		shard.mu.Lock()
-		shard.entries = make(map[string]pathType, 64)
-		shard.size = 0
-		shard.mu.Unlock()
-	}
-}
-
-// getPathTypeShard returns the shard for a path using FNV-1a hash
-func getPathTypeShard(path string) *pathTypeCacheShard {
-	h := internal.HashStringFNV1a(path)
-	return &pathTypeCacheShards[h&15]
-}
-
-// getPathType determines if a path is simple or complex Simple paths are single keys with no dots
-// or brackets SECURITY: a size limit with eviction prevents unbounded memory growth Double-check
-// after upgrading to the write lock prevents a race between RLock and Lock Eviction
-// is deterministic (hash-based) to avoid unpredictable map iteration This classifier feeds
-// IterableValue.resolveValue. A path classified complex here is served by IterableValue.Get,
-// whose own classifier (isComplexPathIterator) recognizes only '[' / ']' — so {…} and wildcard
-// paths degrade to literal-key lookups on IterableValue even though Processor.Get treats them
-// as path syntax. See isComplexPathIterator.
-func getPathType(path string) pathType {
-	// Check cache first (only for short paths to avoid memory bloat)
-	if len(path) <= 64 {
-		shard := getPathTypeShard(path)
-
-		// Fast path: read lock only
-		shard.mu.RLock()
-		if pt, ok := shard.entries[path]; ok {
-			shard.mu.RUnlock()
-			return pt
-		}
-		shard.mu.RUnlock()
-
-		// Calculate path type (no lock needed)
-		var pt pathType
-		if strings.ContainsAny(path, ".[]") {
-			pt = pathTypeComplex
-		} else {
-			pt = pathTypeSimple
-		}
-
-		// Slow path: write lock with double-check to prevent duplicate entries
-		shard.mu.Lock()
-
-		// Double-check: another goroutine may have filled the entry
-		if existing, ok := shard.entries[path]; ok {
-			shard.mu.Unlock()
-			return existing
-		}
-
-		// Evict entries if shard is full using deterministic hash-based eviction
-		if shard.size >= maxEntriesPerShard {
-			evictCount := maxEntriesPerShard / 2
-
-			// Collect keys for deterministic eviction
-			keys := make([]string, 0, len(shard.entries))
-			for k := range shard.entries {
-				keys = append(keys, k)
-			}
-
-			// Sort by hash value for deterministic eviction order
-			sort.Slice(keys, func(i, j int) bool {
-				return internal.HashStringFNV1a(keys[i]) < internal.HashStringFNV1a(keys[j])
-			})
-
-			// Evict entries with lowest hash values
-			for i := 0; i < evictCount && i < len(keys); i++ {
-				delete(shard.entries, keys[i])
-			}
-			shard.size -= min(evictCount, len(keys))
-		}
-
-		shard.entries[path] = pt
-		shard.size++
-		shard.mu.Unlock()
-
-		return pt
-	}
-
-	var pt pathType
-	if strings.ContainsAny(path, ".[]") {
-		pt = pathTypeComplex
-	} else {
-		pt = pathTypeSimple
-	}
-
-	return pt
-}
 
 // Iterator represents an iterator over JSON data for sequential access,
 // supporting both arrays and objects. It is safe for use by a single goroutine;
@@ -230,7 +96,11 @@ func (it *Iterator) initKeysOnce() {
 // Returns true if the iterator has not reached the end of the data.
 // For arrays, checks if position < array length.
 // For objects, checks if position < number of keys.
+// NIL SAFETY (house convention, see Processor): a nil iterator reports no elements.
 func (it *Iterator) HasNext() bool {
+	if it == nil {
+		return false
+	}
 	if arr, ok := it.data.([]any); ok {
 		return it.position < len(arr)
 	}
@@ -246,6 +116,7 @@ func (it *Iterator) HasNext() bool {
 // Returns (value, true) if an element is available, or (nil, false) at the end.
 // For arrays, returns the array element at the current position.
 // For objects, returns the value at the current key position.
+// NIL SAFETY: a nil iterator reports no elements.
 func (it *Iterator) Next() (any, bool) {
 	if !it.HasNext() {
 		return nil, false
@@ -288,6 +159,9 @@ func (it *Iterator) Next() (any, bool) {
 //	iter.Reset() // Clear cached keys
 //	iter.ResetWith(data2) // Reuse iterator with new data
 func (it *Iterator) Reset() {
+	if it == nil {
+		return
+	}
 	it.data = nil
 	it.position = 0
 	// Clear cached keys to release memory
@@ -310,6 +184,9 @@ func (it *Iterator) Reset() {
 //	iter.ResetWith(data2) // Reuse iterator with new data
 //	// ... iterate over data2 ...
 func (it *Iterator) ResetWith(data any) {
+	if it == nil {
+		return
+	}
 	it.data = data
 	it.position = 0
 	// Clear cached keys to release memory
@@ -454,7 +331,8 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 			path := string(buf)
 			iv := getIterableValue(item)
 			ctrl := fn(i, iv, path)
-			iv.data = nil
+			// No pre-clear: putIterableValue clears data (single clearing point —
+			// walkIterableElements' contract applies here too).
 			putIterableValue(iv)
 			if ctrl == IteratorBreak {
 				return nil
@@ -472,7 +350,7 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 			path := string(buf)
 			iv := getIterableValue(val)
 			ctrl := fn(key, iv, path)
-			iv.data = nil
+			// No pre-clear: putIterableValue clears data (single clearing point).
 			putIterableValue(iv)
 			if ctrl == IteratorBreak {
 				return nil
@@ -578,31 +456,55 @@ func foreachNestedOnValue(data any, fn func(key any, item *IterableValue)) {
 	foreachNestedOnValueDepth(data, fn, 0)
 }
 
-// foreachNestedOnValueDepth is the depth-tracked implementation of foreachNestedOnValue.
-func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), depth int) {
+// walkNestedIterableElements visits every direct element of data (arrays by index, maps in
+// sorted-key order), then RECURSES into each element before moving on — the nested-iteration
+// traversal shared by the void and error ForeachNested kernels, which previously hand-copied
+// the same 40-line body. visit returns (stop, err): stop=true halts the whole walk cleanly
+// (Break — clean stop, no error); a non-nil err propagates upstream. A pooled IterableValue
+// is taken per element and recycled after visit AND the recursion complete (putIterableValue
+// clears data — callers never pre-clear). Depth past foreachNestedMaxDepth returns
+// errNestedDepthLimit; the void kernel discards it (silent skip), the error kernel propagates.
+func walkNestedIterableElements(data any, depth int, visit func(key any, item *IterableValue) (stop bool, err error)) error {
 	if depth > foreachNestedMaxDepth {
-		return
+		return fmt.Errorf("foreach nested depth limit exceeded: maximum depth is %d", foreachNestedMaxDepth)
 	}
 	switch v := data.(type) {
 	case []any:
 		for i, item := range v {
 			iv := getIterableValue(item)
-			fn(i, iv)
-			foreachNestedOnValueDepth(item, fn, depth+1)
-			iv.data = nil
+			stop, err := visit(i, iv)
+			if !stop {
+				err = walkNestedIterableElements(item, depth+1, visit)
+			}
 			putIterableValue(iv)
+			if stop || err != nil {
+				return err
+			}
 		}
 	case map[string]any:
 		// Deterministic callback order: sorted keys, not randomized map order.
 		for _, key := range sortedMapKeys(v) {
 			val := v[key]
 			iv := getIterableValue(val)
-			fn(key, iv)
-			foreachNestedOnValueDepth(val, fn, depth+1)
-			iv.data = nil
+			stop, err := visit(key, iv)
+			if !stop {
+				err = walkNestedIterableElements(val, depth+1, visit)
+			}
 			putIterableValue(iv)
+			if stop || err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
+
+// foreachNestedOnValueDepth is the depth-tracked implementation of foreachNestedOnValue.
+func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), depth int) {
+	_ = walkNestedIterableElements(data, depth, func(key any, item *IterableValue) (bool, error) {
+		fn(key, item)
+		return false, nil // void signature: no break, no error — visit everything
+	})
 }
 
 // foreachWithIterableValueError iterates with error-returning callback
@@ -644,52 +546,16 @@ func foreachNestedOnValueError(data any, fn func(key any, item *IterableValue) e
 // foreachNestedOnValueErrorDepth is the depth-tracked
 // implementation of foreachNestedOnValueError.
 func foreachNestedOnValueErrorDepth(data any, fn func(key any, item *IterableValue) error, depth int) error {
-	if depth > foreachNestedMaxDepth {
-		return fmt.Errorf("foreach nested depth limit exceeded: maximum depth is %d", foreachNestedMaxDepth)
-	}
-	switch v := data.(type) {
-	case []any:
-		for i, item := range v {
-			iv := getIterableValue(item)
-			err := fn(i, iv)
-			if err != nil {
-				iv.data = nil
-				putIterableValue(iv)
-				if errors.Is(err, errBreak) {
-					return nil
-				}
-				return err
-			}
-			err = foreachNestedOnValueErrorDepth(item, fn, depth+1)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				return err
-			}
+	return walkNestedIterableElements(data, depth, func(key any, item *IterableValue) (bool, error) {
+		err := fn(key, item)
+		if err == nil {
+			return false, nil
 		}
-	case map[string]any:
-		// Deterministic callback order: sorted keys, not randomized map order.
-		for _, key := range sortedMapKeys(v) {
-			val := v[key]
-			iv := getIterableValue(val)
-			err := fn(key, iv)
-			if err != nil {
-				iv.data = nil
-				putIterableValue(iv)
-				if errors.Is(err, errBreak) {
-					return nil
-				}
-				return err
-			}
-			err = foreachNestedOnValueErrorDepth(val, fn, depth+1)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				return err
-			}
+		if errors.Is(err, errBreak) {
+			return true, nil // Break is not an error — clean stop
 		}
-	}
-	return nil
+		return true, err
+	})
 }
 
 // ============================================================================
@@ -738,7 +604,11 @@ func NewBatchIterator(data []any, cfg ...Config) *BatchIterator {
 }
 
 // NextBatch returns the next batch of elements. Returns nil when no more batches are available.
+// NIL SAFETY (house convention, see Processor): a nil iterator has no batches.
 func (it *BatchIterator) NextBatch() []any {
+	if it == nil {
+		return nil
+	}
 	if it.current >= len(it.data) {
 		return nil
 	}
@@ -755,11 +625,17 @@ func (it *BatchIterator) NextBatch() []any {
 
 // HasNext returns true if there are more batches to process
 func (it *BatchIterator) HasNext() bool {
+	if it == nil {
+		return false
+	}
 	return it.current < len(it.data)
 }
 
 // Reset resets the iterator to the beginning
 func (it *BatchIterator) Reset() {
+	if it == nil {
+		return
+	}
 	it.current = 0
 }
 
@@ -767,6 +643,9 @@ func (it *BatchIterator) Reset() {
 // Returns 0 if batch size is not positive: same-package constructors may build the
 // struct directly with a zero/negative batchSize (NewBatchIterator clamps only its own path).
 func (it *BatchIterator) TotalBatches() int {
+	if it == nil {
+		return 0
+	}
 	if it.batchSize <= 0 {
 		return 0
 	}
@@ -775,11 +654,17 @@ func (it *BatchIterator) TotalBatches() int {
 
 // CurrentIndex returns the current position in the array
 func (it *BatchIterator) CurrentIndex() int {
+	if it == nil {
+		return 0
+	}
 	return it.current
 }
 
 // Remaining returns the number of remaining elements
 func (it *BatchIterator) Remaining() int {
+	if it == nil {
+		return 0
+	}
 	if it.current >= len(it.data) {
 		return 0
 	}

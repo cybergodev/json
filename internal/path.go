@@ -288,16 +288,20 @@ func UnescapePathSegment(segment string) string {
 	return sb.String()
 }
 
-// escapedPathChars are the bytes a single backslash escapes in path syntax —
-// the documented escape table \. \\ \[ \] \{ \}.
-const escapedPathChars = ".\\[]{}"
+// EscapedPathChars are the bytes a single backslash escapes in path syntax —
+// the documented escape table \. \\ \[ \] \{ \}. Exported so the root package's
+// routing predicates apply the same escape model when scanning paths.
+const EscapedPathChars = ".\\[]{}"
 
-// indexUnescapedSpecial returns the byte index of the first UNESCAPED occurrence of any byte
+// escapedPathChars is the in-package alias kept for existing call sites.
+const escapedPathChars = EscapedPathChars
+
+// IndexUnescapedSpecial returns the byte index of the first UNESCAPED occurrence of any byte
 // in targets within s. A backslash escapes the byte following it only when that byte
 // is in escapedPathChars — the same escape model as smartSplitPath and UnescapePathSegment,
-// so every layer answers "which characters are syntax" identically. Returns len(s) when no
-// unescaped target exists.
-func indexUnescapedSpecial(s, targets string) int {
+// so every layer (parser, IterableValue.lookup, callers of this helper) answers
+// "which characters are syntax" identically. Returns len(s) when no unescaped target exists.
+func IndexUnescapedSpecial(s, targets string) int {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '\\' && i+1 < len(s) && strings.IndexByte(escapedPathChars, s[i+1]) >= 0 {
@@ -924,7 +928,7 @@ func smartSplitPath(path string) []string {
 func parsePropertyWithArray(part string) ([]PathSegment, error) {
 	var segments []PathSegment
 
-	bracketIndex := indexUnescapedSpecial(part, "[")
+	bracketIndex := IndexUnescapedSpecial(part, "[")
 	if bracketIndex > 0 {
 		propertyName := part[:bracketIndex]
 		segments = append(segments, PathSegment{
@@ -942,7 +946,7 @@ func parsePropertyWithArray(part string) ([]PathSegment, error) {
 
 		// remaining[0] is the unescaped '[' (guaranteed above), so the first
 		// unescaped ']' is this group's closer; an escaped \] inside is data.
-		closeBracket := indexUnescapedSpecial(remaining, "]")
+		closeBracket := IndexUnescapedSpecial(remaining, "]")
 		if closeBracket == len(remaining) {
 			return nil, fmt.Errorf("missing closing bracket in '%s'", remaining)
 		}
@@ -970,7 +974,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 		if strings.HasPrefix(remaining, "{") {
 			// An escaped \} inside is data — the closer is the first
 			// UNESCAPED '}' (remaining[0] is '{', not a target).
-			braceEnd := indexUnescapedSpecial(remaining, "}")
+			braceEnd := IndexUnescapedSpecial(remaining, "}")
 			if braceEnd == len(remaining) {
 				return nil, fmt.Errorf("missing closing brace in '%s'", remaining)
 			}
@@ -1025,7 +1029,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 		if strings.HasPrefix(remaining, "[") {
 			// Escape-aware closer scan (same rationale as the brace
 			// scan above; remaining[0] is the unescaped '[').
-			bracketEnd := indexUnescapedSpecial(remaining, "]")
+			bracketEnd := IndexUnescapedSpecial(remaining, "]")
 			if bracketEnd == len(remaining) {
 				return nil, fmt.Errorf("missing closing bracket in '%s'", remaining)
 			}
@@ -1050,7 +1054,7 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 		// If we reach here, it's a property name at the beginning Find the next special character
 		// — escaped \[ / \{ are data, so a part like `a\{b\}` finds NO special character
 		// and stays one literal property instead of splitting at the escaped brace.
-		nextSpecial := indexUnescapedSpecial(remaining, "[{")
+		nextSpecial := IndexUnescapedSpecial(remaining, "[{")
 
 		// Reaching here means remaining does not start with '[' or '{' (both
 		// handled above), so nextSpecial is always > 0: consume the property

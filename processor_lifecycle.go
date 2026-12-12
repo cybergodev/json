@@ -110,8 +110,8 @@ func (p *Processor) releaseProcessorResources() {
 	p.hasHooks.Store(false)
 	p.hooksMu.Unlock()
 
-	// NOTE: Global caches (pathTypeCache) are NOT cleared
-	// here because they are shared across ALL processor instances. Clearing them
+	// NOTE: Global caches (the config-processor cache, the compiled-path cache) are NOT
+	// cleared here because they are shared across ALL processor instances. Clearing them
 	// in individual Close() would invalidate caches for other active processors.
 	// Use ShutdownGlobalProcessor() for complete cleanup at application shutdown.
 
@@ -221,6 +221,11 @@ func (p *Processor) snapshotHooks() hookChain {
 // from that cfg honors it with the same semantics the package-level API already guarantees
 // via its cache bypass. Returns (nil, nil) when no delegation is needed. Callers own the returned
 // processor's Close (safe and immediate: it never has in-flight ops of its own).
+//
+// COST: the delegation path is deliberately cold — each delegated call pays a full processor
+// construction (New: 40+ field Config clone, CacheManager shard allocation, securityValidator,
+// recursiveProcessor, ID formatting) plus a Close. Per-call-cfg CustomPathParser users should
+// prefer a processor built once with the parser baked in (New(cfg)) for hot paths.
 func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error) {
 	if options == nil || options.CustomPathParser == nil || p.config.CustomPathParser != nil {
 		return nil, nil

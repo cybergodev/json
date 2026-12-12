@@ -605,17 +605,26 @@ func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
 }
 
 // validateEssentialLimits is the validator-free form of the essential
-// DoS-floor checks (size, nesting depth, per-container caps, opt-in duplicate
-// keys) for callers that hold effective limits but no securityValidator
-// instance. maxJSONSize <= 0 disables the size check.
-func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
+// checkSizeAndEmpty is the shared oversize/empty floor of the input validators — one
+// implementation keeps verdicts and error values identical across the essential, cached,
+// and keyed entry points (previously three hand-copied guards that could drift).
+func checkSizeAndEmpty(jsonStr string, maxJSONSize int64) error {
 	// Always enforce size limit — prevents memory exhaustion
 	if maxJSONSize > 0 && int64(len(jsonStr)) > maxJSONSize {
 		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), maxJSONSize)
 	}
-
 	if len(jsonStr) == 0 {
 		return newOperationError("validate_json_input", "JSON string cannot be empty", ErrInvalidJSON)
+	}
+	return nil
+}
+
+// DoS-floor checks (size, nesting depth, per-container caps, opt-in duplicate
+// keys) for callers that hold effective limits but no securityValidator
+// instance. maxJSONSize <= 0 disables the size check.
+func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
+	if err := checkSizeAndEmpty(jsonStr, maxJSONSize); err != nil {
+		return err
 	}
 
 	// Always enforce nesting depth and per-container size in one pass — depth prevents stack
@@ -628,15 +637,12 @@ func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth,
 // validateJSONInput performs comprehensive JSON input validation with enhanced security.
 // PERFORMANCE: Uses caching to avoid repeated validation of the same JSON string.
 func (sv *securityValidator) validateJSONInput(jsonStr string) error {
-	// Early guards duplicated from validateJSONInputWithKey (idempotent): reject oversize
+	// Early guards shared with validateJSONInputWithKey (idempotent): reject oversize
 	// and empty input BEFORE paying the full-document identity hash — oversize-rejected
 	// inputs and disabled-cache validators never consult or store the key, so hashing
 	// them is a wasted full scan on every cfg'd operation.
-	if sv.maxJSONSize > 0 && int64(len(jsonStr)) > sv.maxJSONSize {
-		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), sv.maxJSONSize)
-	}
-	if len(jsonStr) == 0 {
-		return newOperationError("validate_json_input", "JSON string cannot be empty", ErrInvalidJSON)
+	if err := checkSizeAndEmpty(jsonStr, sv.maxJSONSize); err != nil {
+		return err
 	}
 	if sv.cacheForStore().disabled {
 		// Disabled cache: the key is never consulted — skip the hash. The length-only
@@ -660,12 +666,8 @@ func (sv *securityValidator) validateJSONInputWithKey(jsonStr string, cacheKey v
 	// maxJSONSize <= 0 disables the size check, matching validateEssentialLimits — unreachable
 	// with Validate()-clamped constructors, but a raw zero-valued validator must not reject
 	// all input with a nonsense "exceeds maximum 0 bytes".
-	if sv.maxJSONSize > 0 && int64(len(jsonStr)) > sv.maxJSONSize {
-		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), sv.maxJSONSize)
-	}
-
-	if len(jsonStr) == 0 {
-		return newOperationError("validate_json_input", "JSON string cannot be empty", ErrInvalidJSON)
+	if err := checkSizeAndEmpty(jsonStr, sv.maxJSONSize); err != nil {
+		return err
 	}
 
 	// PERFORMANCE: Check cache for previously validated JSON strings
@@ -1739,7 +1741,13 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 							containerErr = newOperationError("validate_container_counts",
 								fmt.Sprintf("duplicate object key %q", truncateString(key, errDisplayMaxLen)), ErrDuplicateKey)
 						}
-					} else {
+					} else if !top.countExceeded {
+						// M-4: skip inserts once the frame breached its cap — keySet stays
+						// bounded by ~maxObjectKeys during the scan instead of growing with
+						// the document. The LOOKUP above still runs, so duplicates of
+						// pre-breach keys keep being detected; only a duplicate of a
+						// post-breach key (never inserted) degrades to the close-time count
+						// error — still a rejection, fail-closed.
 						top.keySet[key] = struct{}{}
 					}
 				}
@@ -1756,7 +1764,7 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 						top.keyStart = i + 1
 					}
 				}
-				noteValueStart(stack)
+				noteValueStartBounded(stack, maxObjectKeys, maxArrayElements)
 			}
 			// PERFORMANCE: bulk-skip the string body — most bytes of real JSON are string content
 			// with no structural role, and stepping the state machine per byte dominated
@@ -1803,7 +1811,7 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 			}
 			if checkContainers {
 				// A container open is itself a value start in its parent...
-				noteValueStart(stack)
+				noteValueStartBounded(stack, maxObjectKeys, maxArrayElements)
 				// ...then descend into the new container.
 				stack = append(stack, containerFrame{
 					isArray:        c == '[',
@@ -1840,7 +1848,7 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 			// consecutiveOpens — the nesting scan handles it as a matched case, not the default),
 			// but the container scan counts it as the leading byte of a primitive value.
 			if checkContainers {
-				noteValueStart(stack)
+				noteValueStartBounded(stack, maxObjectKeys, maxArrayElements)
 			}
 
 		case internal.JSONScanComma:
@@ -1866,7 +1874,7 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 			// Whitespace is structural; any other byte is the leading byte of a primitive value
 			// (digit, '-', 't'/'f'/'n', etc.).
 			if checkContainers && !isSpace(c) {
-				noteValueStart(stack)
+				noteValueStartBounded(stack, maxObjectKeys, maxArrayElements)
 			}
 		}
 	}
@@ -1886,6 +1894,13 @@ type containerFrame struct {
 	isArray        bool
 	count          int  // direct children (keys or elements) seen so far
 	expectingChild bool // true after '{', '[', or ',': the next value is a new child
+	// countExceeded is set when count first exceeds the frame's per-container cap
+	// (noteValueStartBounded). It gates keySet inserts only — the duplicate-key
+	// LOOKUP keeps running (duplicates of pre-breach keys are still found) and the
+	// verdict itself stays at container close, so error identity and message are
+	// unchanged. Capping inserts bounds scan-time memory for flat-but-wide objects
+	// instead of letting keySet grow with the document.
+	countExceeded bool
 	// Duplicate-key detection (Config.DetectDuplicateKeys): for an object frame, keyStart >= 0
 	// marks a key string currently being scanned (set when '"' opens a string in key position,
 	// i.e. while expectingChild) and keySet holds the keys already closed in this object. Unused
@@ -1904,6 +1919,33 @@ func noteValueStart(stack []containerFrame) {
 	if top.expectingChild {
 		top.count++
 		top.expectingChild = false
+	}
+}
+
+// noteValueStartBounded is noteValueStart plus per-container breach marking: when the
+// increment first exceeds the frame's cap, the frame's countExceeded flag latches and
+// stops further keySet inserts (scan-time memory cap for DetectDuplicateKeys). Verdicts
+// are untouched — the container-close check still produces the error with the final
+// count, keeping verdict and message identical to the unbounded scan.
+func noteValueStartBounded(stack []containerFrame, maxObjectKeys, maxArrayElements int) {
+	if len(stack) == 0 {
+		return
+	}
+	top := &stack[len(stack)-1]
+	if !top.expectingChild {
+		return
+	}
+	top.count++
+	top.expectingChild = false
+	if top.countExceeded {
+		return
+	}
+	if top.isArray {
+		if maxArrayElements > 0 && top.count > maxArrayElements {
+			top.countExceeded = true
+		}
+	} else if maxObjectKeys > 0 && top.count > maxObjectKeys {
+		top.countExceeded = true
 	}
 }
 

@@ -733,20 +733,28 @@ func TestForeachWrappers(t *testing.T) {
 		// ForeachWithError: error-returning callback over a resolved path.
 		{"WithError/successful array iteration", `{"items":[1,2,3]}`, "items", foreachWithErrorWrapper, false, false, 0, false, 3, nil, nil},
 		{"WithError/callback error propagates", `{"items":[10,20,30]}`, "items", foreachWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"WithError/break over object stops", `{"data":{"b":2,"a":1,"c":3}}`, "data", foreachWithErrorWrapper, false, false, 1, false, 1, nil, []string{"a"}},
 		{"WithError/invalid JSON errors", `{invalid}`, ".", foreachWithErrorWrapper, true, false, 0, false, 0, nil, nil},
 		{"WithError/invalid path errors", `{"items":[1,2,3]}`, "nonexistent", foreachWithErrorWrapper, true, false, 0, false, 0, nil, nil},
 		// ForeachNestedWithError: recursive walk of the whole document.
 		{"NestedWithError/recursive count", `{"a":1,"b":{"c":2}}`, "", foreachNestedWithErrorWrapper, false, false, 0, false, 3, nil, nil},
-		{"NestedWithError/callback error propagates", `{"items":[1,2,3]}`, "", foreachNestedWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"NestedWithError/error at map level propagates", `{"a":1,"b":2}`, "", foreachNestedWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"NestedWithError/error inside array propagates", `{"items":[1,2,3]}`, "", foreachNestedWithErrorWrapper, true, true, 0, false, 0, nil, nil},
+		{"NestedWithError/break at map level stops", `{"a":1,"b":2}`, "", foreachNestedWithErrorWrapper, false, false, 1, false, 1, nil, []string{"a"}},
+		{"NestedWithError/break inside array stops", `[1,2,3]`, "", foreachNestedWithErrorWrapper, false, false, 2, false, 2, nil, nil},
 		{"NestedWithError/flat object", `{"x":10,"y":20}`, "", foreachNestedWithErrorWrapper, false, false, 0, false, 2, nil, nil},
 		{"NestedWithError/invalid JSON errors", "bad json", "", foreachNestedWithErrorWrapper, true, false, 0, false, 0, nil, nil},
 		// ForeachWithPathAndIterator: currentPath tracking + break control.
 		{"PathIterator/path tracking over array", `{"items":[{"id":1},{"id":2},{"id":3}]}`, "items", foreachWithPathIteratorWrapper, false, false, 0, false, 3, []string{"[0]", "[1]", "[2]"}, nil},
 		{"PathIterator/break stops iteration", `{"items":[10,20,30,40,50]}`, "items", foreachWithPathIteratorWrapper, false, false, 1, false, 1, []string{"[0]"}, nil},
+		{"PathIterator/break over object stops", `{"data":{"b":2,"a":1}}`, "data", foreachWithPathIteratorWrapper, false, false, 1, false, 1, nil, []string{"a"}},
+		{"PathIterator/non-iterable scalar errors", `{"value":42}`, "value", foreachWithPathIteratorWrapper, true, false, 0, false, 0, nil, nil},
 		// ForeachWithPathAndControl: break/continue over raw values.
 		{"PathControl/break after first returns nil error", `{"items":[1,2,3,4,5]}`, "items", foreachWithPathControlWrapper, false, false, 1, false, 1, nil, nil},
+		{"PathControl/break over object stops", `{"data":{"b":2,"a":1}}`, "data", foreachWithPathControlWrapper, false, false, 1, false, 1, nil, []string{"a"}},
 		{"PathControl/continue visits all", `{"items":[10,20,30]}`, "items", foreachWithPathControlWrapper, false, false, 0, true, 3, nil, nil},
 		{"PathControl/non-iterable scalar errors", `{"value":42}`, "value", foreachWithPathControlWrapper, true, false, 0, false, 0, nil, nil},
+		{"PathControl/invalid path errors", `{"items":[1,2,3]}`, "nonexistent", foreachWithPathControlWrapper, true, false, 0, false, 0, nil, nil},
 		{"PathControl/object keys in sorted order", `{"data":{"b":2,"a":1,"c":3}}`, "data", foreachWithPathControlWrapper, false, false, 0, false, 3, nil, []string{"a", "b", "c"}},
 	}
 
@@ -763,6 +771,12 @@ func TestForeachWrappers(t *testing.T) {
 			case foreachWithErrorWrapper:
 				err = ForeachWithError(tt.jsonStr, tt.path, func(key any, item *IterableValue) error {
 					count++
+					if k, ok := key.(string); ok {
+						keys = append(keys, k)
+					}
+					if tt.breakAfter > 0 && count >= tt.breakAfter {
+						return item.Break()
+					}
 					if tt.callbackErr && count > 1 {
 						return fmt.Errorf("callback error at item %d", count)
 					}
@@ -771,7 +785,13 @@ func TestForeachWrappers(t *testing.T) {
 			case foreachNestedWithErrorWrapper:
 				err = ForeachNestedWithError(tt.jsonStr, func(key any, item *IterableValue) error {
 					count++
-					if tt.callbackErr {
+					if k, ok := key.(string); ok {
+						keys = append(keys, k)
+					}
+					if tt.breakAfter > 0 && count >= tt.breakAfter {
+						return item.Break()
+					}
+					if tt.callbackErr && count > 1 {
 						return fmt.Errorf("nested callback error")
 					}
 					return nil
@@ -780,6 +800,9 @@ func TestForeachWrappers(t *testing.T) {
 				err = ForeachWithPathAndIterator(tt.jsonStr, tt.path, func(key any, item *IterableValue, currentPath string) IteratorControl {
 					count++
 					paths = append(paths, currentPath)
+					if k, ok := key.(string); ok {
+						keys = append(keys, k)
+					}
 					if tt.breakAfter > 0 && count >= tt.breakAfter {
 						return IteratorBreak
 					}
@@ -825,6 +848,80 @@ func TestForeachWrappers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestForeach_CallbackPanicContracts pins the serial Foreach kernels' callback-panic
+// policy split: the void signature (Foreach) recovers, logs, and stops silently —
+// indistinguishable from a completed run — while the WithError-family twin
+// (ForeachWithPathAndIterator) surfaces the panic as an error. Parallel-iterator
+// callback panics are pinned by TestParallelIteratorPanicRecovery.
+func TestForeach_CallbackPanicContracts(t *testing.T) {
+	t.Run("VoidForeachSilentlyStops", func(t *testing.T) {
+		visited := 0
+		Foreach(`[1,2,3,4]`, func(key any, item *IterableValue) {
+			visited++
+			if visited == 2 {
+				panic("boom from void callback")
+			}
+		})
+		// No panic escaped (the test would fail otherwise); iteration stopped at the
+		// panicking element — visited never reached 4.
+		if visited != 2 {
+			t.Fatalf("visited = %d; want 2 (stop at the panicking element)", visited)
+		}
+	})
+
+	t.Run("WithErrorVariantSurfacesPanic", func(t *testing.T) {
+		err := ForeachWithPathAndIterator(`{"items":[1,2,3]}`, "items", func(key any, item *IterableValue, currentPath string) IteratorControl {
+			panic("boom from iterator callback")
+		})
+		if err == nil || !strings.Contains(err.Error(), "foreach callback panicked") {
+			t.Fatalf("err = %v; want the callback-panic error", err)
+		}
+	})
+
+	t.Run("WithErrorPlainSurfacesPanic", func(t *testing.T) {
+		err := ForeachWithError(`{"items":[1,2,3]}`, "items", func(key any, item *IterableValue) error {
+			panic("boom from plain error callback")
+		})
+		if err == nil || !strings.Contains(err.Error(), "foreach callback panicked") {
+			t.Fatalf("err = %v; want the callback-panic error", err)
+		}
+	})
+
+	t.Run("NestedWithErrorSurfacesPanic", func(t *testing.T) {
+		err := ForeachNestedWithError(`{"items":[1,2,3]}`, func(key any, item *IterableValue) error {
+			panic("boom from nested error callback")
+		})
+		if err == nil || !strings.Contains(err.Error(), "foreach nested callback panicked") {
+			t.Fatalf("err = %v; want the nested callback-panic error", err)
+		}
+	})
+
+	t.Run("PathControlSurfacesPanic", func(t *testing.T) {
+		err := ForeachWithPathAndControl(`{"items":[1,2,3]}`, "items", func(key any, value any) IteratorControl {
+			panic("boom from control callback")
+		})
+		if err == nil || !strings.Contains(err.Error(), "foreach callback panicked") {
+			t.Fatalf("err = %v; want the callback-panic error", err)
+		}
+	})
+
+	t.Run("VoidForeachNestedSilentlyStops", func(t *testing.T) {
+		visited := 0
+		// Sorted root keys visit "a" (the array) first, then its element 0 panics —
+		// exercising the nested array walk before the stop.
+		ForeachNested(`{"a":[1,2],"c":3}`, func(key any, item *IterableValue) {
+			visited++
+			if visited == 2 {
+				panic("boom from nested void callback")
+			}
+		})
+		// No panic escaped; the recursive walk stopped at the panicking element.
+		if visited != 2 {
+			t.Fatalf("visited = %d; want 2 (stop at the panicking element)", visited)
+		}
+	})
 }
 
 // TestParallelIteratorCloseCoverage was removed in the FIX-001 test consolidation:
@@ -949,110 +1046,6 @@ func TestGetBoolWithDefault(t *testing.T) {
 	// by TestIterableValueTypedGetters's GetBoolWithDefault rows.
 }
 
-// TestForeachWithPathAndControl tests break and continue control flow.
-func TestForeachWithPathAndControl(t *testing.T) {
-	tests := []struct {
-		name       string
-		jsonStr    string
-		path       string
-		breakAfter int
-		expectErr  bool
-	}{
-		{
-			name:       "break after first item",
-			jsonStr:    `{"items":[1,2,3,4,5]}`,
-			path:       "items",
-			breakAfter: 1,
-		},
-		{
-			name:       "iterate all without break",
-			jsonStr:    `{"items":[1,2,3]}`,
-			path:       "items",
-			breakAfter: 0,
-		},
-		{
-			name:      "invalid path returns error",
-			jsonStr:   `{"items":[1,2]}`,
-			path:      "nonexistent",
-			expectErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			count := 0
-			err := ForeachWithPathAndControl(tt.jsonStr, tt.path, func(key any, value any) IteratorControl {
-				count++
-				if tt.breakAfter > 0 && count >= tt.breakAfter {
-					return IteratorBreak
-				}
-				return IteratorNormal
-			})
-
-			if tt.expectErr {
-				if err == nil {
-					t.Error("expected error, got nil")
-				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-
-			if tt.breakAfter > 0 && count != tt.breakAfter {
-				t.Errorf("callback called %d times, want %d (break after)", count, tt.breakAfter)
-			}
-		})
-	}
-
-	t.Run("break returns nil error", func(t *testing.T) {
-		err := ForeachWithPathAndControl(`{"items":[1,2,3]}`, "items", func(key any, value any) IteratorControl {
-			return IteratorBreak
-		})
-		if err != nil {
-			t.Errorf("IteratorBreak should return nil error, got: %v", err)
-		}
-	})
-
-	t.Run("IteratorContinue does not stop iteration", func(t *testing.T) {
-		count := 0
-		err := ForeachWithPathAndControl(`{"items":[10,20,30]}`, "items", func(key any, value any) IteratorControl {
-			count++
-			return IteratorContinue
-		})
-		if err != nil {
-			t.Errorf("unexpected error: %v", err)
-		}
-		if count != 3 {
-			t.Errorf("IteratorContinue: callback called %d times, want 3", count)
-		}
-	})
-
-	t.Run("non-iterable value returns error", func(t *testing.T) {
-		err := ForeachWithPathAndControl(`{"value":42}`, "value", func(key any, value any) IteratorControl {
-			return IteratorNormal
-		})
-		if err == nil {
-			t.Error("expected error for non-iterable value, got nil")
-		}
-	})
-
-	t.Run("iterate over object keys", func(t *testing.T) {
-		var keys []string
-		err := ForeachWithPathAndControl(`{"data":{"a":1,"b":2,"c":3}}`, "data", func(key any, value any) IteratorControl {
-			keys = append(keys, key.(string))
-			return IteratorNormal
-		})
-		if err != nil {
-			t.Errorf("unexpected error: %v", err)
-		}
-		if len(keys) != 3 {
-			t.Errorf("got %d keys, want 3", len(keys))
-		}
-	})
-}
-
 // ============================================================================
 // ParallelIterator TESTS (merged from parallel_iterator_test.go)
 // ============================================================================
@@ -1124,24 +1117,49 @@ func TestParallelIteratorForEach(t *testing.T) {
 			t.Fatalf("unexpected error for empty data: %v", err)
 		}
 	})
-}
 
-// TestD002R4_ParallelIteratorMapNoMutex pins the Map mutex removal (moved
-// from regression_test.go in the FIX-001 consolidation): distinct-index
-// writes are safe without a mutex; the result must be complete and ordered.
-func TestD002R4_ParallelIteratorMapNoMutex(t *testing.T) {
-	it := NewParallelIterator([]any{1, 2, 3, 4, 5})
-	defer it.Close()
-	res, err := it.Map(func(i int, v any) (any, error) { return i * 2, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res) != 5 || res[0] != 0 || res[4] != 8 {
-		t.Errorf("Map result = %v, want [0 2 4 6 8]", res)
-	}
+	t.Run("NonPositiveWorkersFallBackToDefault", func(t *testing.T) {
+		// Same fallback rule as Config.Validate: cfg.MaxConcurrency <= 0 means "use
+		// the default", never a zero-worker iterator.
+		iter := NewParallelIterator([]any{1, 2, 3}, Config{MaxConcurrency: -1})
+		defer iter.Close()
+
+		var processed atomic.Int64
+		if err := iter.ForEach(func(idx int, val any) error {
+			processed.Add(1)
+			return nil
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := processed.Load(); got != 3 {
+			t.Errorf("processed %d items, want 3", got)
+		}
+	})
 }
 
 func TestParallelIteratorMap(t *testing.T) {
+	// IndexedDoubles pins the Map mutex removal (moved from regression_test.go's
+	// TestD002R4_ParallelIteratorMapNoMutex in the FIX-001 consolidation):
+	// distinct-index writes are safe without a mutex; the result must be complete
+	// and ordered — every slot is checked, not just the ends.
+	t.Run("IndexedDoubles", func(t *testing.T) {
+		it := NewParallelIterator([]any{1, 2, 3, 4, 5})
+		defer it.Close()
+		res, err := it.Map(func(i int, v any) (any, error) { return i * 2, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := []any{0, 2, 4, 6, 8}
+		if len(res) != len(expected) {
+			t.Fatalf("Map result len = %d, want %d", len(res), len(expected))
+		}
+		for i, v := range expected {
+			if res[i] != v {
+				t.Errorf("Map result[%d] = %v, want %v", i, res[i], v)
+			}
+		}
+	})
+
 	t.Run("MultiplyByTwo", func(t *testing.T) {
 		data := []any{float64(1), float64(2), float64(3), float64(4), float64(5)}
 		cfg := DefaultConfig()
@@ -1192,6 +1210,22 @@ func TestParallelIteratorMap(t *testing.T) {
 			t.Errorf("expected nil result on error, got %v", result)
 		}
 	})
+
+	t.Run("ClosedBeforeStartRefusesPartialResult", func(t *testing.T) {
+		// ForEach reports Close as success (Close wins over recorded errors), so Map
+		// counts transformations itself: a pre-closed iterator delivers nothing, and
+		// Map must refuse to return an empty slice as a successful transformation.
+		it := NewParallelIterator([]any{1, 2, 3, 4})
+		it.Close()
+
+		res, err := it.Map(func(idx int, v any) (any, error) { return v, nil })
+		if err == nil || !strings.Contains(err.Error(), "closed before completion") {
+			t.Fatalf("Map after Close = %v, %v; want the incomplete error", res, err)
+		}
+		if res != nil {
+			t.Fatalf("Map after Close must not return a partial slice, got %v", res)
+		}
+	})
 }
 
 func TestParallelIteratorFilter(t *testing.T) {
@@ -1220,6 +1254,19 @@ func TestParallelIteratorFilter(t *testing.T) {
 			if !resultSet[e] {
 				t.Errorf("expected %d in result", e)
 			}
+		}
+	})
+
+	t.Run("ClosedBeforeStartKeepsNothing", func(t *testing.T) {
+		// Filter has no error return: a pre-closed iterator evaluates nothing, the
+		// incompleteness is surfaced via the documented warning log, and the result
+		// covers only evaluated elements — i.e. none.
+		it := NewParallelIterator([]any{1, 2, 3})
+		it.Close()
+
+		result := it.Filter(func(idx int, val any) bool { return true })
+		if len(result) != 0 {
+			t.Fatalf("Filter after Close kept %v; want empty (nothing evaluated)", result)
 		}
 	})
 }
@@ -1666,6 +1713,41 @@ func TestBatchIterator(t *testing.T) {
 		}
 	})
 
+	t.Run("NoCfgUsesDefaultMaxBatchSize", func(t *testing.T) {
+		// No-cfg resolves DefaultConfig: MaxBatchSize 2000 swallows all 150 items
+		// into one batch. NewBatchIterator clamps only its own path (TotalBatches
+		// pins the direct-struct non-positive branch separately).
+		data := make([]any, 150)
+		for i := range data {
+			data[i] = i
+		}
+
+		iter := NewBatchIterator(data)
+		sizes := []int{}
+		for iter.HasNext() {
+			sizes = append(sizes, len(iter.NextBatch()))
+		}
+		if len(sizes) != 1 || sizes[0] != 150 {
+			t.Errorf("batch sizes = %v; want [150] (single default-sized batch)", sizes)
+		}
+	})
+
+	t.Run("NonPositiveSizeClampsTo100", func(t *testing.T) {
+		data := make([]any, 150)
+		for i := range data {
+			data[i] = i
+		}
+
+		iter := NewBatchIterator(data, Config{MaxBatchSize: -5})
+		sizes := []int{}
+		for iter.HasNext() {
+			sizes = append(sizes, len(iter.NextBatch()))
+		}
+		if len(sizes) != 2 || sizes[0] != 100 || sizes[1] != 50 {
+			t.Errorf("batch sizes = %v; want [100 50] (non-positive clamps to 100)", sizes)
+		}
+	})
+
 	t.Run("SingleItem", func(t *testing.T) {
 		data := []any{"only"}
 		cfg := DefaultConfig()
@@ -2029,15 +2111,16 @@ func TestForeachReturn(t *testing.T) {
 }
 
 // TestIterableValueReleaseDoubleGuard covers Release's double-put guard: a second Release
-// on an already-released value must be a no-op, not a second pool.Put of the same instance.
+// on an already-released value must be a no-op, not a second pool.Put of the same instance,
+// and the payload must stay cleared afterwards (the owning loop recycles with data already nil;
+// the concurrent double-release variant is pinned by TestGEN001_IterableValuePoolConcurrentRelease).
 func TestIterableValueReleaseDoubleGuard(t *testing.T) {
 	iv := newIterableValue(map[string]any{"a": 1})
 	iv.Release()
 	iv.Release() // must not panic or double-put the pooled value
-
-	// A released value handed out again by the pool must still be usable.
-	iv2 := newIterableValue([]any{1, 2})
-	iv2.Release()
+	if got := iv.Get("a"); got != nil {
+		t.Errorf("Get after double Release = %v, want nil (payload stays cleared)", got)
+	}
 }
 
 // TestBatchIterator_TotalBatches merges the NewBatchIterator-level table with the former
@@ -2083,9 +2166,9 @@ func TestBatchIterator_TotalBatches(t *testing.T) {
 	}
 }
 
-// TestStreamIterator_TopLevelShapes pins the top-level document shapes of StreamIterator:
-// an object document (or any non-array delimiter) is rejected with the expects-a-JSON-array
-// error, and a bare scalar is yielded once as a single element.
+// TestStreamIterator_TopLevelShapes pins the object-document rejection of StreamIterator
+// (any non-array delimiter must surface the expects-a-JSON-array error); the scalar-yields-once
+// contract lives in TestStreamIteratorSingleValue's table.
 func TestStreamIterator_TopLevelShapes(t *testing.T) {
 	t.Run("objectDocumentRejected", func(t *testing.T) {
 		it := NewStreamIterator(strings.NewReader(`{"a":1}`))
@@ -2094,19 +2177,6 @@ func TestStreamIterator_TopLevelShapes(t *testing.T) {
 		}
 		if it.Err() == nil || !strings.Contains(it.Err().Error(), "expects a JSON array") {
 			t.Errorf("Err = %v, want the expects-a-JSON-array error", it.Err())
-		}
-	})
-
-	t.Run("scalarYieldsOnce", func(t *testing.T) {
-		it := NewStreamIterator(strings.NewReader(`42`))
-		if !it.Next() {
-			t.Fatalf("Next on a scalar must yield once, Err = %v", it.Err())
-		}
-		if v := it.Value(); v != float64(42) {
-			t.Errorf("Value = %v, want 42", v)
-		}
-		if it.Next() {
-			t.Error("scalar must yield exactly once")
 		}
 	})
 }
@@ -2139,9 +2209,10 @@ func (e *errAfterNReader) Read(p []byte) (int, error) {
 
 // TestStreamIterators_EmptyAndTruncatedContracts pins the documented end-of-stream contracts:
 // StreamIterator ends an EMPTY stream cleanly with Err()==nil while StreamObjectIterator reports
-// io.EOF for the same input (check per-type, not cross-engine); truncation inside both shapes
-// surfaces as an error, never a clean end; and a non-positive BufferSize falls back
-// to the engine default.
+// io.EOF for the same input (check per-type, not cross-engine); a non-positive BufferSize falls
+// back to the engine default. Truncation-inside-a-shape (elements delivered then an error) and
+// the size-limit probe path have their stronger pins in TestStreamIteratorMalformedInput and
+// jsonl_test.go's TestStreamObjectIterator_NextBranches.
 func TestStreamIterators_EmptyAndTruncatedContracts(t *testing.T) {
 	t.Run("empty array stream ends cleanly with nil error", func(t *testing.T) {
 		it := NewStreamIterator(strings.NewReader(``))
@@ -2160,32 +2231,6 @@ func TestStreamIterators_EmptyAndTruncatedContracts(t *testing.T) {
 		}
 		if !errors.Is(it.Err(), io.EOF) {
 			t.Errorf("Err = %v, want io.EOF (documented sister contract)", it.Err())
-		}
-	})
-
-	t.Run("truncated array surfaces after its elements", func(t *testing.T) {
-		it := NewStreamIterator(strings.NewReader(`[1`))
-		if !it.Next() {
-			t.Fatalf("truncated array must still yield its element, Err = %v", it.Err())
-		}
-		if it.Next() {
-			t.Fatal("truncated array must not yield past its elements")
-		}
-		if it.Err() == nil {
-			t.Error("truncation must surface as an error, not a clean end")
-		}
-	})
-
-	t.Run("truncated object surfaces after its pairs", func(t *testing.T) {
-		it := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
-		if !it.Next() {
-			t.Fatalf("truncated object must still yield its pair, Err = %v", it.Err())
-		}
-		if it.Next() {
-			t.Fatal("truncated object must not yield past its pairs")
-		}
-		if it.Err() == nil {
-			t.Error("truncation must surface as an error, not a clean end")
 		}
 	})
 
@@ -2226,4 +2271,243 @@ func TestStreamIterators_EmptyAndTruncatedContracts(t *testing.T) {
 			t.Fatalf("got %v, want the underlying sentinel from the probe path", err)
 		}
 	})
+
+	t.Run("truncated array tail surfaces the closing-bracket decode error", func(t *testing.T) {
+		// "[1" : More() goes false at EOF and the closing-bracket Token() fails —
+		// the error must be latched (not swallowed as a clean end).
+		it := NewStreamIterator(strings.NewReader(`[1`))
+		if !it.Next() || it.Value() != float64(1) {
+			t.Fatalf("first element = yielded %v; want 1", it.Value())
+		}
+		if it.Next() {
+			t.Fatal("truncated tail must not yield a second element")
+		}
+		if it.Err() == nil {
+			t.Fatal("Err = nil; want the closing-bracket decode error")
+		}
+	})
+
+	t.Run("truncated object tail surfaces the closing-brace decode error", func(t *testing.T) {
+		it := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
+		if !it.Next() || it.Key() != "a" || it.Value() != float64(1) {
+			t.Fatalf("first pair = %q/%v; want a/1", it.Key(), it.Value())
+		}
+		if it.Next() {
+			t.Fatal("truncated tail must not yield a second pair")
+		}
+		if it.Err() == nil {
+			t.Fatal("Err = nil; want the closing-brace decode error")
+		}
+	})
+
+	t.Run("nil inner reader surfaces as the family error", func(t *testing.T) {
+		// NewStreamIterator wraps any reader it is given; a nil io.Reader must
+		// surface as the family's normal error on first Next, not a panic inside
+		// the decoder chain.
+		it := NewStreamIterator(nil)
+		if it.Next() {
+			t.Fatal("nil inner reader must not yield")
+		}
+		if err := it.Err(); err == nil || !strings.Contains(err.Error(), "reader cannot be nil") {
+			t.Fatalf("Err = %v; want the nil-reader error", err)
+		}
+	})
+
+	t.Run("always-empty source after the size limit hits the probe bound", func(t *testing.T) {
+		// A source that keeps returning (0, nil) — legal per io.Reader — must still
+		// terminate once the size cap is reached: the at-limit probe loop bounds the
+		// spin at maxConsecutiveEmptyProbes and surfaces io.ErrNoProgress (bufio
+		// convention). "[1" at limit 2 exhausts remain mid-document, forcing the
+		// decoder's next read through the probe path (which fires before the first
+		// element validates on this Go build's decoder).
+		r := &spinForeverAfterBytes{data: []byte("[1")}
+		it := NewStreamIterator(r, smallStreamCfg(2))
+		if err := collectStream(it); !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("Err = %v; want io.ErrNoProgress from the probe bound", err)
+		}
+		if it.Index() != -1 {
+			t.Fatalf("Index = %d; want -1 (no element ever yielded)", it.Index())
+		}
+	})
+
+	t.Run("clean EOF exactly at the limit ends via the probe", func(t *testing.T) {
+		// Exactly-at-limit input is legal: the probe must distinguish a genuinely
+		// exhausted source (io.EOF from the probe, resurfaced by the decoder as a
+		// terminal decode error — this Go build reports "unexpected end of JSON
+		// input") from an oversized one (ErrSizeLimit — pinned by
+		// TestStreamIteratorSizeLimitBoundaries). The element before the cap yields.
+		r := &errAfterNReader{r: strings.NewReader("[1,"), n: 3, err: io.EOF}
+		it := NewStreamIterator(r, smallStreamCfg(3))
+		if !it.Next() || it.Value() != float64(1) {
+			t.Fatalf("first element = %v; want 1", it.Value())
+		}
+		err := collectStream(it)
+		if err == nil || errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("Err = %v; want a terminal non-size-limit error from the at-limit probe", err)
+		}
+	})
+
+	t.Run("reader dying at the closing token surfaces from the close", func(t *testing.T) {
+		// The source fails exactly where the closing bracket/brace read would come
+		// from: More() goes false and the close-consume Token() must latch the
+		// failure as Err() — never a clean end.
+		sentinel := errors.New("closing token reader failure")
+		r := &errAfterNReader{r: strings.NewReader("[]"), n: 1, err: sentinel}
+		it := NewStreamIterator(r, smallStreamCfg(1))
+		if it.Next() {
+			t.Fatal("an unclosable array must not yield")
+		}
+		if err := it.Err(); err == nil || errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("Err = %v; want the reader failure latched at the close", err)
+		}
+
+		sobj := &errAfterNReader{r: strings.NewReader("{}"), n: 1, err: sentinel}
+		oi := NewStreamObjectIterator(sobj, smallStreamCfg(1))
+		if oi.Next() {
+			t.Fatal("an unclosable object must not yield")
+		}
+		if err := oi.Err(); err == nil || errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("Err = %v; want the reader failure latched at the close", err)
+		}
+	})
+}
+
+// spinForeverAfterBytes yields its data, then reports (0, nil) forever — the io.Reader
+// contract's degenerate-but-legal spin, bounded only by sizeLimitedReader's probe loop.
+type spinForeverAfterBytes struct {
+	data   []byte
+	offset int
+}
+
+func (r *spinForeverAfterBytes) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, nil
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+// ============================================================================
+// IterableValue LOOKUP CONTRACTS (merged from iterable_value_lookup_test.go)
+// ============================================================================
+
+// TestIterableValueCanonicalIndexAlignment pins IterableValue.Get's simple-dot fast path to
+// the canonical index grammar the compiled path uses (indexTokenSegment): negative dot
+// indexes count from the end, non-canonical digit tokens ("01") keep property-key semantics
+// and never match array elements. Before the alignment the fast path rejected "-1" outright
+// and accepted "01" as index 1 — both diverging from Processor.Get on the same document
+// (silent data loss / wrong-element reads).
+func TestIterableValueCanonicalIndexAlignment(t *testing.T) {
+	doc := `[{"items":["a","b","c"],"zero":["x","y"],"nums":{"0":"zero-key"}}]`
+
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	// Processor.Get reference verdict — the alignment target (from-the-end read).
+	got, err := p.Get(doc, "[0].items.-1")
+	if err != nil || got != "c" {
+		t.Fatalf("Get([0].items.-1) = %v, %v; want c, nil", got, err)
+	}
+
+	// Iterate the wrapper array so item wraps the inner object and Get resolves from it.
+	_ = ForeachWithError(doc, "", func(_ any, item *IterableValue) error {
+		if v := item.Get("items.-1"); v != "c" {
+			t.Fatalf("IterableValue.Get(items.-1) = %v; want c (from-the-end like Get)", v)
+		}
+		if v := item.Get("items.0"); v != "a" {
+			t.Fatalf("IterableValue.Get(items.0) = %v; want a", v)
+		}
+		if v := item.Get("items.2"); v != "c" {
+			t.Fatalf("IterableValue.Get(items.2) = %v; want c", v)
+		}
+		// Non-canonical digit token: property-key semantics — arrays have no such key,
+		// so Get collapses to nil (and must NOT yield the index-1 misread "y").
+		if v := item.Get("zero.01"); v != nil {
+			t.Fatalf("IterableValue.Get(zero.01) = %v; want nil (01 is a key, not index 1)", v)
+		}
+		// Out-of-range after from-the-end normalization: nil, not a panic.
+		if v := item.Get("items.-99"); v != nil {
+			t.Fatalf("IterableValue.Get(items.-99) = %v; want nil", v)
+		}
+		// Numeric keys on maps keep key semantics ({"0":"zero-key"}).
+		if v := item.Get("nums.0"); v != "zero-key" {
+			t.Fatalf("IterableValue.Get(nums.0) = %v; want zero-key", v)
+		}
+		return nil
+	})
+}
+
+// TestIterableValueNilReceiverSafety pins the SEC-003 nil-receiver contract: every exported
+// IterableValue method tolerates a nil receiver (house convention — see Processor/JSONLWriter)
+// and returns the documented zero value instead of panicking. resolveValue/lookup guards cover
+// the whole typed-accessor family; GetData/IsNullData/IsEmptyData/ForeachNested/Release carry
+// their own.
+func TestIterableValueNilReceiverSafety(t *testing.T) {
+	var iv *IterableValue
+
+	if got := iv.GetData(); got != nil {
+		t.Errorf("nil GetData = %v, want nil", got)
+	}
+	if got := iv.Get("any"); got != nil {
+		t.Errorf("nil Get = %v, want nil", got)
+	}
+	if got := iv.GetString("k"); got != "" {
+		t.Errorf("nil GetString = %q, want empty", got)
+	}
+	if got := iv.GetInt("k"); got != 0 {
+		t.Errorf("nil GetInt = %d, want 0", got)
+	}
+	if got := iv.GetFloat64("k"); got != 0 {
+		t.Errorf("nil GetFloat64 = %v, want 0", got)
+	}
+	if got := iv.GetBool("k"); got {
+		t.Error("nil GetBool = true, want false")
+	}
+	if got := iv.GetArray("k"); got != nil {
+		t.Errorf("nil GetArray = %v, want nil", got)
+	}
+	if got := iv.GetObject("k"); got != nil {
+		t.Errorf("nil GetObject = %v, want nil", got)
+	}
+	if got := iv.GetWithDefault("k", "def"); got != "def" {
+		t.Errorf("nil GetWithDefault = %v, want def", got)
+	}
+	if got := iv.GetStringWithDefault("k", "def"); got != "def" {
+		t.Errorf("nil GetStringWithDefault = %q, want def", got)
+	}
+	if got := iv.GetIntWithDefault("k", 7); got != 7 {
+		t.Errorf("nil GetIntWithDefault = %d, want 7", got)
+	}
+	if got := iv.GetFloat64WithDefault("k", 1.5); got != 1.5 {
+		t.Errorf("nil GetFloat64WithDefault = %v, want 1.5", got)
+	}
+	if got := iv.GetBoolWithDefault("k", true); !got {
+		t.Error("nil GetBoolWithDefault = false, want true")
+	}
+	if iv.Exists("k") {
+		t.Error("nil Exists = true, want false")
+	}
+	if !iv.IsNull("k") {
+		t.Error("nil IsNull = false, want true (missing conflates with null)")
+	}
+	if !iv.IsNullData() {
+		t.Error("nil IsNullData = false, want true")
+	}
+	if !iv.IsEmptyData() {
+		t.Error("nil IsEmptyData = false, want true")
+	}
+	if !iv.IsEmpty("k") {
+		t.Error("nil IsEmpty = false, want true")
+	}
+	iv.ForeachNested("k", func(any, *IterableValue) {
+		t.Error("nil ForeachNested invoked the callback")
+	})
+	iv.Release() // must not panic
+	if iv.Break() == nil {
+		t.Error("nil Break = nil, want the break sentinel")
+	}
 }

@@ -200,6 +200,32 @@ func TestSaveToWriter(t *testing.T) {
 	})
 }
 
+// TestSEC003_LoadFromReaderSaveToWriterPanicNet pins the method-form recover nets on
+// LoadFromReader / SaveToWriter (file.go): a panic escaping the caller's io.Reader /
+// io.Writer surfaces as an errInternalPanic error — never crashes the caller. The
+// package-level wrappers and NDJSONProcessor.ProcessReader are netted separately
+// (TestSEC003_ReadPathPanicNet family); this covers the method forms.
+func TestSEC003_LoadFromReaderSaveToWriterPanicNet(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer processor.Close()
+
+	t.Run("LoadFromReader", func(t *testing.T) {
+		loaded, err := processor.LoadFromReader(panicOnReadReader{})
+		if loaded != "" {
+			t.Fatalf("LoadFromReader: expected empty result on panic, got %q", loaded)
+		}
+		assertPanicNetError(t, "LoadFromReader", err)
+	})
+
+	t.Run("SaveToWriter", func(t *testing.T) {
+		err := processor.SaveToWriter(panicOnWriteWriter{}, map[string]any{"a": 1})
+		assertPanicNetError(t, "SaveToWriter", err)
+	})
+}
+
 // TestMarshalToFile tests the MarshalToFile method
 func TestMarshalToFile(t *testing.T) {
 	processor, _ := New()
@@ -1280,30 +1306,9 @@ func TestFileOps(t *testing.T) {
 		}
 	})
 
-	t.Run("validatePathFileSizeArms", func(t *testing.T) {
-		// file.go validatePathFileSize: stat failure and the size bound.
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		// A nil FileInfo skips both arms; a symlinked path whose target is unreachable also
-		// returns nil (documented tolerance).
-		if err := p.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, 100); err != nil {
-			t.Fatalf("nil info must skip the size check, got %v", err)
-		}
-		small := filepath.Join(t.TempDir(), "small.json")
-		if err := os.WriteFile(small, []byte(`{"a":1}`), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		info, err := os.Stat(small)
-		if err != nil {
-			t.Fatalf("Stat: %v", err)
-		}
-		if err := p.validatePathFileSize(small, info, 3); err == nil {
-			t.Fatal("expected size-limit error")
-		}
-	})
+	// The former validatePathFileSizeArms subtest was folded into
+	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck (FIX-001):
+	// its nil-FileInfo arm moved there; the size-bound case duplicated oversizedRegularFileErrors.
 
 	t.Run("pathWithinDirArms", func(t *testing.T) {
 		// file.go pathWithinDir: prefix mismatch and sibling-directory
@@ -1368,6 +1373,12 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing"), info, max); err != nil {
 			t.Fatalf("unreachable symlink target must skip the size check, got %v", err)
 		}
+		// Folded from TestFileOps/validatePathFileSizeArms (FIX-001): a nil FileInfo also
+		// skips both arms — the only unique arm of the former subtest (its size-bound case
+		// is dominated by oversizedRegularFileErrors below).
+		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, max); err != nil {
+			t.Fatalf("nil info must skip the size check, got %v", err)
+		}
 	})
 
 	t.Run("reachableSymlinkTargetAdoptsTargetSize", func(t *testing.T) {
@@ -1417,3 +1428,17 @@ func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
 func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
+
+// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile (FIX-001):
+// the sole unique row of that test — a nil target into the package-level UnmarshalFromFile
+// must error, not panic. The valid-file and missing-file rows remain pinned by TestLoadFromFile
+// and the processor-level read-failure pin above.
+func TestUnmarshalFromFileNilTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := UnmarshalFromFile(path, nil); err == nil {
+		t.Error("UnmarshalFromFile with nil target should return error")
+	}
+}

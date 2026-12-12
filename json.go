@@ -128,12 +128,17 @@ func SetGlobalProcessor(processor *Processor) {
 	old := defaultProcessor.Swap(processor)
 	defaultProcessorMu.Unlock()
 
+	// Same-pointer reinstall: Swap put the very processor that was already global back in —
+	// closing it would shut down the processor this call just (re)installed, leaving global
+	// operations on a closed processor. Treat it as a no-op.
+	if old == processor || old == nil {
+		return
+	}
+
 	// Close the previous processor OUTSIDE the lock. Close() can block up to ~5s
 	// (waitForActiveOps) and would otherwise stall any concurrent getDefaultProcessor slow-path
 	// call that needs the mutex.
-	if old != nil {
-		_ = old.Close() // best-effort: the old processor is discarded either way
-	}
+	_ = old.Close() // best-effort: the old processor is discarded either way
 }
 
 // ShutdownGlobalProcessor closes and removes the global processor.
@@ -163,10 +168,6 @@ func ShutdownGlobalProcessor() {
 	if fb != nil {
 		_ = fb.Close() // best-effort cleanup
 	}
-
-	// Clear global caches that accumulate across processor instances.
-	// Safe to clear here because this is called only at application shutdown.
-	clearPathTypeCache()
 
 	// Close all cached processors and clear the config processor cache.
 	// Without this, processors in the config cache retain their caches, goroutines,

@@ -67,25 +67,9 @@ func TestSecurityValidation(t *testing.T) {
 			}
 
 			// Test 1: Quick size limit validation with small data
-			t.Run("QuickSizeLimit", func(t *testing.T) {
-				smallLimitConfig := SecurityConfig()
-				smallLimitConfig.MaxJSONSize = 100 * 1024 // 100KB limit for quick testing
-				processor, _ := New(smallLimitConfig)
-				defer processor.Close()
-
-				largeJSON := generateLargeJSON(150 * 1024) // 150KB (exceeds 100KB limit)
-
-				_, err := processor.Get(largeJSON, "data")
-				helper.AssertError(err)
-				if err != nil {
-					var jsonErr *JsonsError
-					if errors.As(err, &jsonErr) {
-						helper.AssertTrue(
-							jsonErr.Err == ErrSizeLimit || jsonErr.Err == errOperationFailed,
-							"Expected size limit error, got: %v", jsonErr.Err)
-					}
-				}
-			})
+			// The former QuickSizeLimit subtest was deleted in the FIX-001 dedupe:
+			// TestMaxJSONSizeExactBoundary pins the same MaxJSONSize comparison with the
+			// exact ErrSizeLimit sentinel and an at-limit accept control.
 
 			// Test 2: Real large data test (optimized with strings.Builder)
 			// SecurityConfig has conservative limits for untrusted input
@@ -96,7 +80,7 @@ func TestSecurityValidation(t *testing.T) {
 
 				// Generate 2MB of JSON (large enough to test, small enough to be fast)
 				// With optimized generateLargeJSON, this only takes ~0.5-1 second
-				largeJSON := generateLargeJSON(2 * 1024 * 1024) // 2MB (within 10MB limit)
+				largeJSON := genLargeJSONBytes(2 * 1024 * 1024) // 2MB (within 10MB limit)
 
 				// Should succeed since 2MB < 10MB limit
 				result, err := processor.Get(largeJSON, "data")
@@ -104,26 +88,15 @@ func TestSecurityValidation(t *testing.T) {
 				helper.AssertNotNil(result)
 
 				// Also test slightly above limit (12MB exceeds 10MB limit)
-				overLimitJSON := generateLargeJSON(12 * 1024 * 1024) // 12MB (exceeds 10MB limit)
+				overLimitJSON := genLargeJSONBytes(12 * 1024 * 1024) // 12MB (exceeds 10MB limit)
 				_, err = processor.Get(overLimitJSON, "data")
 				helper.AssertError(err)
 			})
 		})
 
-		t.Run("DeepNesting", func(t *testing.T) {
-			processor, _ := New(SecurityConfig())
-			defer processor.Close()
-
-			// Generate deeply nested JSON
-			deepJSON := genNestedJSON(50, "deep") // 50 levels
-
-			// SecurityConfig caps nesting at 30, so 50 levels must be rejected.
-			_, err := processor.Get(deepJSON, "a")
-			helper.AssertError(err)
-			if !errors.Is(err, ErrDepthLimit) {
-				t.Errorf("50-deep JSON under SecurityConfig: expected ErrDepthLimit, got %v", err)
-			}
-		})
+		// The former DeepNesting subtest was deleted in the FIX-001 dedupe:
+		// TestSecurityConfigNestingBoundary pins the exact 30/31 nesting boundary with the
+		// same ErrDepthLimit sentinel — if 31-deep is rejected, 50-deep is necessarily.
 	})
 
 	t.Run("SecurityConfigValidation", func(t *testing.T) {
@@ -430,10 +403,8 @@ func TestSecurityConfigNestingBoundary(t *testing.T) {
 }
 
 // Helper functions for test data generation
-
-func generateLargeJSON(size int) string {
-	return genLargeJSONBytes(size)
-}
+// (the former generateLargeJSON one-line alias of test_helpers genLargeJSONBytes was
+// inlined in the FIX-001 dedupe)
 
 // TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the path-traversal checks
 // (file.go). Moved here from coverage_test.go in the FIX-001 consolidation.
@@ -518,7 +489,7 @@ func TestSamplingBypassFixed(t *testing.T) {
 
 	t.Run("LegitimateLargeJSON", func(t *testing.T) {
 		// Ensure legitimate large JSON still passes
-		legitimateJSON := generateLargeJSON(100 * 1024) // 100KB
+		legitimateJSON := genLargeJSONBytes(100 * 1024) // 100KB
 
 		var result any
 		err := processor.Parse(legitimateJSON, &result)
@@ -2175,11 +2146,27 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 			expectError: true,
 		},
 		{
-			group:       "path-length",
-			windows:     false,
-			name:        "exactly max length",
-			filePath:    strings.Repeat("b", maxPathLength),
+			group:   "path-length",
+			windows: false,
+			name:    "exactly max length (absolute)",
+			// The cap applies to the RESOLVED (absolute) form, so at-cap acceptance is
+			// pinned with a platform-absolute path — Abs is the identity on it.
+			filePath: func() string {
+				if runtime.GOOS == "windows" {
+					return `C:\` + strings.Repeat("b", maxPathLength-8) + ".json" // 3 + fill + 5 = 5000
+				}
+				return "/" + strings.Repeat("b", maxPathLength-6) + ".json" // 1 + fill + 5 = 5000
+			}(),
 			expectError: false,
+		},
+		{
+			group:   "path-length",
+			windows: false,
+			name:    "relative at cap resolves over cap",
+			// A RELATIVE path at the cap grows by the working-directory prefix during Abs
+			// and is rejected against the resolved form (the length check moved after Abs).
+			filePath:    strings.Repeat("b", maxPathLength),
+			expectError: true,
 		},
 		{
 			group:       "path-length",
@@ -2428,10 +2415,9 @@ func TestPatternRegistryLenAndRestore(t *testing.T) {
 func TestConfigAddDangerousPattern_Method(t *testing.T) {
 	doc := `{"payload":"secret_marker_value"}`
 
-	t.Run("nilReceiverNoPanic", func(t *testing.T) {
-		var c *Config
-		c.AddDangerousPattern(DangerousPattern{Pattern: "x", Name: "n", Level: PatternLevelCritical})
-	})
+	// The former nilReceiverNoPanic subtest was deleted in the FIX-001 dedupe:
+	// boundary_test.go TestNilReceiverHelpers_Boundary pins the same nil-Config AddDangerousPattern
+	// guard alongside the nil AddHook/AddValidator arms.
 
 	t.Run("rejectsGet", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -4123,6 +4109,157 @@ func TestSEC003_IterationPanicNet(t *testing.T) {
 	})
 }
 
+// panicOnReadReader is an io.Reader whose Read always panics — the reader double for
+// the stream/LoadFromReader panic nets.
+type panicOnReadReader struct{}
+
+func (panicOnReadReader) Read(p []byte) (int, error) { panic("boom from reader") }
+
+// panicOnWriteWriter is an io.Writer whose Write always panics — the writer double
+// for the SaveToWriter panic net.
+type panicOnWriteWriter struct{}
+
+func (panicOnWriteWriter) Write(p []byte) (int, error) { panic("boom from writer") }
+
+// TestSEC003_StreamIteratorReaderPanicNet pins the recover nets in StreamIterator.Next
+// and StreamObjectIterator.Next: a panic escaping the caller's io.Reader must surface
+// via Err() as an errInternalPanic error and latch done — never crash the caller.
+// The happy-path subtest proves the net is per-iterator state, not a poisoned global.
+func TestSEC003_StreamIteratorReaderPanicNet(t *testing.T) {
+	t.Run("StreamIterator", func(t *testing.T) {
+		it := NewStreamIterator(panicOnReadReader{})
+		if it.Next() {
+			t.Fatal("a panicking reader must not yield an element")
+		}
+		assertPanicNetError(t, "StreamIterator.Next", it.Err())
+		// done latched: repeated Next stays false with the same error.
+		if it.Next() {
+			t.Fatal("done must latch after a recovered panic")
+		}
+		assertPanicNetError(t, "StreamIterator.Next", it.Err())
+	})
+
+	t.Run("StreamObjectIterator", func(t *testing.T) {
+		it := NewStreamObjectIterator(panicOnReadReader{})
+		if it.Next() {
+			t.Fatal("a panicking reader must not yield a pair")
+		}
+		assertPanicNetError(t, "StreamObjectIterator.Next", it.Err())
+		if it.Next() {
+			t.Fatal("done must latch after a recovered panic")
+		}
+	})
+
+	t.Run("HappyPathAfterNet", func(t *testing.T) {
+		// A clean iterator constructed after a net firing is unaffected: the recover
+		// state lives on the fired iterator, so element delivery and the clean
+		// empty-array contract stay intact.
+		it := NewStreamIterator(strings.NewReader(`[1,2]`))
+		var got []any
+		for it.Next() {
+			got = append(got, it.Value())
+		}
+		if it.Err() != nil || len(got) != 2 {
+			t.Fatalf("vals = %v, Err = %v; want [1 2] with nil Err", got, it.Err())
+		}
+		empty := NewStreamIterator(strings.NewReader(``))
+		if empty.Next() || empty.Err() != nil {
+			t.Fatalf("empty = yielded/%v; want no yield with nil Err (clean end)", empty.Err())
+		}
+	})
+}
+
+// TestSEC003_NilReceiverMatrix pins the nil-receiver guards across all five iterator
+// types (house convention, see Processor): a nil receiver degrades to the type's
+// zero-value answer instead of panicking. Constructors never return nil, so these
+// guards serve callers that store iterators in nullable fields or pass results of
+// nil-typed pointer variables directly.
+func TestSEC003_NilReceiverMatrix(t *testing.T) {
+	t.Run("Iterator", func(t *testing.T) {
+		var it *Iterator
+		if it.HasNext() {
+			t.Fatal("nil Iterator.HasNext = true; want false")
+		}
+		if v, ok := it.Next(); v != nil || ok {
+			t.Fatalf("nil Iterator.Next = %v/%v; want nil/false", v, ok)
+		}
+		it.Reset()        // must not panic
+		it.ResetWith(nil) // must not panic
+	})
+
+	t.Run("BatchIterator", func(t *testing.T) {
+		var it *BatchIterator
+		if b := it.NextBatch(); b != nil {
+			t.Fatalf("nil BatchIterator.NextBatch = %v; want nil", b)
+		}
+		if it.HasNext() {
+			t.Fatal("nil BatchIterator.HasNext = true; want false")
+		}
+		it.Reset() // must not panic
+		if got := it.TotalBatches(); got != 0 {
+			t.Fatalf("nil BatchIterator.TotalBatches = %d; want 0", got)
+		}
+		if got := it.CurrentIndex(); got != 0 {
+			t.Fatalf("nil BatchIterator.CurrentIndex = %d; want 0", got)
+		}
+		if got := it.Remaining(); got != 0 {
+			t.Fatalf("nil BatchIterator.Remaining = %d; want 0", got)
+		}
+	})
+
+	t.Run("StreamIterator", func(t *testing.T) {
+		var it *StreamIterator
+		if it.Next() {
+			t.Fatal("nil StreamIterator.Next = true; want false")
+		}
+		if v := it.Value(); v != nil {
+			t.Fatalf("nil StreamIterator.Value = %v; want nil", v)
+		}
+		if got := it.Index(); got != -1 {
+			t.Fatalf("nil StreamIterator.Index = %d; want -1 (no element ever yielded)", got)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("nil StreamIterator.Err = %v; want nil", err)
+		}
+	})
+
+	t.Run("StreamObjectIterator", func(t *testing.T) {
+		var it *StreamObjectIterator
+		if it.Next() {
+			t.Fatal("nil StreamObjectIterator.Next = true; want false")
+		}
+		if k := it.Key(); k != "" {
+			t.Fatalf("nil StreamObjectIterator.Key = %q; want empty", k)
+		}
+		if v := it.Value(); v != nil {
+			t.Fatalf("nil StreamObjectIterator.Value = %v; want nil", v)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("nil StreamObjectIterator.Err = %v; want nil", err)
+		}
+	})
+
+	t.Run("ParallelIterator", func(t *testing.T) {
+		var it *ParallelIterator
+		if err := it.ForEach(func(int, any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEach = %v; want nil", err)
+		}
+		if err := it.ForEachWithContext(context.Background(), func(int, any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEachWithContext = %v; want nil", err)
+		}
+		if err := it.ForEachBatchWithContext(context.Background(), 2, func(int, []any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEachBatchWithContext = %v; want nil", err)
+		}
+		if m, err := it.Map(func(int, any) (any, error) { return nil, nil }); m != nil || err != nil {
+			t.Fatalf("nil ParallelIterator.Map = %v/%v; want nil/nil", m, err)
+		}
+		if f := it.Filter(func(int, any) bool { return true }); f != nil {
+			t.Fatalf("nil ParallelIterator.Filter = %v; want nil", f)
+		}
+		it.Close() // must not panic
+	})
+}
+
 // TestSEC003_PackageChannelGuards pins the recover guards on the shared
 // package-level helpers by injecting panicking closures. No global processor
 // state is touched.
@@ -4194,10 +4331,9 @@ func TestSEC003_FormatPathPanicNet(t *testing.T) {
 		_ = p.Indent(buf, []byte(`{"a":1}`), "", "  ")
 	})
 
-	t.Run("ForeachReturn", func(t *testing.T) {
-		_, err := p.ForeachReturn(`{"a":1}`, func(key any, item *IterableValue) {})
-		assertPanicNetError(t, "ForeachReturn", err)
-	})
+	// The former ForeachReturn subtest was deleted in the FIX-001 dedupe — the identical
+	// call/assert lives in TestSEC003_IterationPanicNet (ForeachReturn is an iteration API,
+	// not a format-path one).
 }
 
 // TestSEC003_CompiledPathAndToken pins the internal-layer nets reachable

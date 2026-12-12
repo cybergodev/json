@@ -5,6 +5,18 @@ import (
 	"sync"
 )
 
+// Escape-sequence literals shared by every emitter in the library — html_escape's post-passes,
+// the fast encoder's fused escape, and the root package's custom encoder. One source keeps the
+// byte-level sequences identical across encoders instead of hand-maintained copies.
+const (
+	EscLT          = "\\u003c"
+	EscGT          = "\\u003e"
+	EscAMP         = "\\u0026"
+	EscLineSep     = "\\u2028"
+	EscParaSep     = "\\u2029"
+	EscReplacement = "\\ufffd"
+)
+
 // needsHTMLEscapeTable is a pre-computed lookup table for bytes that need HTML escaping. Index
 // is the byte value. Set for '<' (0x3C), '>' (0x3E), '&' (0x26), and 0xE2 (U+2028/U+2029 prefix).
 // PERFORMANCE: Replaces 24 per-byte comparisons with a single table lookup per byte.
@@ -39,18 +51,18 @@ func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 		c := data[i]
 		switch c {
 		case '<':
-			dst.WriteString("\\u003c")
+			dst.WriteString(EscLT)
 		case '>':
-			dst.WriteString("\\u003e")
+			dst.WriteString(EscGT)
 		case '&':
-			dst.WriteString("\\u0026")
+			dst.WriteString(EscAMP)
 		case 0xE2:
 			// U+2028 (E2 80 A8) / U+2029 (E2 80 A9)
 			if i+2 < n && data[i+1] == 0x80 && (data[i+2] == 0xA8 || data[i+2] == 0xA9) {
 				if data[i+2] == 0xA8 {
-					dst.WriteString("\\u2028")
+					dst.WriteString(EscLineSep)
 				} else {
-					dst.WriteString("\\u2029")
+					dst.WriteString(EscParaSep)
 				}
 				i += 2
 				continue
@@ -125,20 +137,20 @@ func HTMLEscapeBytes(data []byte) []byte {
 		c := data[i]
 		switch c {
 		case '<':
-			*result = append(*result, '\\', 'u', '0', '0', '3', 'c')
+			*result = append(*result, EscLT...)
 		case '>':
-			*result = append(*result, '\\', 'u', '0', '0', '3', 'e')
+			*result = append(*result, EscGT...)
 		case '&':
-			*result = append(*result, '\\', 'u', '0', '0', '2', '6')
+			*result = append(*result, EscAMP...)
 		case 0xE2:
 			// Check for U+2028 or U+2029
 			if i+2 < n && data[i+1] == 0x80 {
 				if data[i+2] == 0xA8 {
-					*result = append(*result, '\\', 'u', '2', '0', '2', '8')
+					*result = append(*result, EscLineSep...)
 					i += 2
 					continue
 				} else if data[i+2] == 0xA9 {
-					*result = append(*result, '\\', 'u', '2', '0', '2', '9')
+					*result = append(*result, EscParaSep...)
 					i += 2
 					continue
 				}

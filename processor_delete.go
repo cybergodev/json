@@ -2,7 +2,6 @@ package json
 
 import (
 	"errors"
-	"time"
 )
 
 // Delete removes a value from JSON at the specified path.
@@ -34,52 +33,31 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 	defer p.endGovernedOp()
 	defer releaseConfig(options)
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser).
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return jsonStr, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.Delete(jsonStr, path)
+	// Shared governed-op prologue (delegation → rate limit → count → metrics → hooks) —
+	// the same funnel Get/GetMultiple/SetMultiple run, replacing the former hand-rolled copy
+	// so the steps cannot drift. Before-abort accounting is unchanged: the funnel records the
+	// failed metrics sample itself, matching this method's former metrics-defer unwind, and
+	// increments the error counter. Delete has no operation value — the funnel's Value is nil,
+	// the same zero value the former HookContext carried.
+	tail, tailErr := p.beginSharedOpTail(opNameDelete, jsonStr, path, nil, options)
+	if tailErr != nil {
+		return jsonStr, tailErr
 	}
-
-	// Rate limiting + metrics timing, matching Get/Set. Both are no-ops
-	// by default (operationWindow=0, EnableMetrics=false).
-	if p.metrics.operationWindow > 0 {
-		if err := p.checkRateLimit(); err != nil {
-			return jsonStr, err
-		}
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.Delete(jsonStr, path)
 	}
-
-	// Count the operation for stats — see Set for the rationale. Error returns
-	// below increment the error counter, as Get does.
-	p.incrementOperationCount()
-
 	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics.
-	if m := p.beginOpMetrics(); m != nil {
-		defer func() { m.endOpMetrics(p, "delete", path, err != nil) }()
+	if tail.metrics != nil {
+		defer func() { tail.metrics.endOpMetrics(p, opNameDelete, path, err != nil) }()
 	}
-
 	// Run registered hooks around the operation. A Before hook may abort; an After hook may
 	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged
-	// with the processor's hooks (hooksForOptions).
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: opNameDelete,
-			JSONStr:   jsonStr,
-			Path:      path,
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, hookErr
-		}
+	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
+	// (hooksForOptions — done inside the funnel).
+	if len(tail.hooks) > 0 {
 		defer func() {
-			result, err = hc.executeAfterString(hookCtx, result, err)
+			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
 		}()
 	}
 

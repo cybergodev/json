@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cybergodev/json/internal"
 )
@@ -52,56 +51,32 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	defer p.endGovernedOp()
 	defer releaseConfig(options)
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser).
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return jsonStr, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.Set(jsonStr, path, value)
+	// Shared governed-op prologue (delegation → rate limit → count → metrics → hooks) —
+	// the same funnel Get/GetMultiple/SetMultiple run, replacing the former hand-rolled copy
+	// so the steps cannot drift. Before-abort accounting is unchanged: the funnel records the
+	// failed metrics sample itself, matching this method's former metrics-defer unwind, and
+	// increments the error counter.
+	tail, tailErr := p.beginSharedOpTail(opNameSet, jsonStr, path, value, options)
+	if tailErr != nil {
+		return jsonStr, tailErr
 	}
-
-	// Rate limiting, matching Get, so writes are rate-limited like reads.
-	// No-op unless operationWindow > 0
-	// (disabled by default).
-	if p.metrics.operationWindow > 0 {
-		if err := p.checkRateLimit(); err != nil {
-			return jsonStr, err
-		}
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.Set(jsonStr, path, value)
 	}
-
-	// Count the operation for stats, so writes are reported in GetStats like reads. Failure paths
-	// below increment the error counter, as Get does.
-	p.incrementOperationCount()
-
 	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics. Writes on large
 	// documents are the paths most likely to exceed the threshold, so they get the same
 	// Debug/Warn signal reads already emit.
-	if m := p.beginOpMetrics(); m != nil {
-		defer func() { m.endOpMetrics(p, "set", path, err != nil) }()
+	if tail.metrics != nil {
+		defer func() { tail.metrics.endOpMetrics(p, opNameSet, path, err != nil) }()
 	}
-
 	// Run registered hooks around the operation. A Before hook may abort; an After hook may
 	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged
-	// with the processor's hooks (hooksForOptions).
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: opNameSet,
-			JSONStr:   jsonStr,
-			Path:      path,
-			Value:     value,
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, hookErr
-		}
+	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
+	// (hooksForOptions — done inside the funnel).
+	if len(tail.hooks) > 0 {
 		defer func() {
-			result, err = hc.executeAfterString(hookCtx, result, err)
+			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
 		}()
 	}
 

@@ -9,10 +9,10 @@ import (
 	"unsafe"
 )
 
-// MarshalJSON marshals a value to JSON string with optional pretty printing.
+// marshalJSON marshals a value to JSON string with optional pretty printing.
 //
-// Currently test-only: MarshalJSONToBytes is the live path.
-func MarshalJSON(value any, pretty bool, prefix, indent string) (string, error) {
+// Test-only (benchmark/table callers live in encoding_test.go): MarshalJSONToBytes is the live production path.
+func marshalJSON(value any, pretty bool, prefix, indent string) (string, error) {
 	resultBytes, err := MarshalJSONToBytes(value, pretty, prefix, indent)
 	if err != nil {
 		return "", err

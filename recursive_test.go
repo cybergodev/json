@@ -108,6 +108,26 @@ func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
 			path: "[3:]",
 			want: []any{3, 4},
 		},
+		// Rows folded from TestRecursiveProcessor_SliceWithStep and
+		// TestRecursiveProcessor_ArraySliceOnMap (FIX-001), tightened from len-only
+		// assertions to exact values.
+		{
+			name: "slice with step visits every step-th index",
+			data: []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+			path: "[0:10:3]",
+			want: []any{0, 3, 6, 9},
+		},
+		{
+			name: "slice on nested array under a map",
+			data: map[string]any{
+				"outer": map[string]any{
+					"a": []any{1, 2, 3, 4},
+					"b": []any{5, 6, 7, 8},
+				},
+			},
+			path: "outer.a[1:3]",
+			want: []any{2, 3},
+		},
 		{
 			name: "object in array",
 			data: map[string]any{
@@ -874,14 +894,11 @@ func TestRecursiveProcessor_EmptyContainers(t *testing.T) {
 			},
 		},
 		{
-			name: "delete from empty map",
-			data: map[string]any{},
-			path: "key",
-			op:   opDelete,
-			check: func(t *testing.T, result any) {
-				t.Helper()
-				// Should not error, just no-op
-			},
+			name:    "delete from empty map is a no-op",
+			data:    map[string]any{},
+			path:    "key",
+			op:      opDelete,
+			wantErr: false, // no error, no result to check
 		},
 	}
 
@@ -1003,26 +1020,8 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 // Array slice with step
 // ============================================================================
 
-func TestRecursiveProcessor_SliceWithStep(t *testing.T) {
-	processor, rp := helperRP(t)
-	defer processor.Close()
-
-	t.Run("slice with step", func(t *testing.T) {
-		data := []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-		result, err := rp.processRecursively(data, "[0:10:3]", opGet, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("expected []any, got %T", result)
-		}
-		// Step 3 from 0..10: indices 0, 3, 6, 9 -> values 0, 3, 6, 9
-		if len(arr) != 4 {
-			t.Errorf("len = %d, want 4", len(arr))
-		}
-	})
-}
+// TestRecursiveProcessor_SliceWithStep and TestRecursiveProcessor_ArraySliceOnMap were
+// folded into TestRecursiveProcessor_GetOperation_Table as exact-value rows (FIX-001).
 
 // ============================================================================
 // Error paths and type mismatches
@@ -1550,6 +1549,19 @@ func TestRecursiveProcessor_ExtractMultipleFieldsFromMap(t *testing.T) {
 			fields: []string{"a", ""},
 			want:   map[string]any{"a": 1},
 		},
+		// Rows folded from TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases (FIX-001).
+		{
+			name:   "empty source map returns nil",
+			source: map[string]any{},
+			fields: []string{"a"},
+			want:   nil,
+		},
+		{
+			name:   "all empty field names returns nil",
+			source: map[string]any{"a": 1},
+			fields: []string{"", ""},
+			want:   nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1614,57 +1626,14 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 
 // ============================================================================
 // Array slice segment on non-array types
+// (TestRecursiveProcessor_ArraySliceOnMap folded into GetOperation_Table, FIX-001)
 // ============================================================================
-
-func TestRecursiveProcessor_ArraySliceOnMap(t *testing.T) {
-	processor, rp := helperRP(t)
-	defer processor.Close()
-
-	t.Run("slice on map values containing arrays", func(t *testing.T) {
-		data := map[string]any{
-			"outer": map[string]any{
-				"a": []any{1, 2, 3, 4},
-				"b": []any{5, 6, 7, 8},
-			},
-		}
-
-		result, err := rp.processRecursively(data, "outer.a[1:3]", opGet, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("expected []any, got %T", result)
-		}
-		if len(arr) != 2 {
-			t.Errorf("len = %d, want 2", len(arr))
-		}
-	})
-}
 
 // ============================================================================
 // extractMultipleFieldsFromMap edge cases
+// (TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases folded into the main
+// table below, FIX-001)
 // ============================================================================
-
-func TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases(t *testing.T) {
-	processor, rp := helperRP(t)
-	defer processor.Close()
-
-	t.Run("empty source map", func(t *testing.T) {
-		result := rp.extractMultipleFieldsFromMap(map[string]any{}, []string{"a"})
-		if result != nil {
-			t.Errorf("expected nil for empty map, got %v", result)
-		}
-	})
-
-	t.Run("all empty field names", func(t *testing.T) {
-		source := map[string]any{"a": 1}
-		result := rp.extractMultipleFieldsFromMap(source, []string{"", ""})
-		if result != nil {
-			t.Errorf("expected nil for all-empty field names, got %v", result)
-		}
-	})
-}
 
 // ============================================================================
 // compareResults reports want/got mismatches via the shared equalValues
@@ -1706,9 +1675,7 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Set error: %v", err)
 		}
-		if result == "" {
-			t.Error("result should not be empty")
-		}
+		assertJSONEqual(t, `{"matrix":[99,[3,4]]}`, result)
 	})
 
 	t.Run("get from map with array values", func(t *testing.T) {
@@ -1722,8 +1689,8 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 		if !ok {
 			t.Fatalf("result is %T, want []any", result)
 		}
-		if len(arr) != 2 {
-			t.Errorf("length = %d, want 2", len(arr))
+		if len(arr) != 2 || arr[0] != float64(1) || arr[1] != float64(3) {
+			t.Errorf("data[0] = %#v, want first element of each array [1 3]", arr)
 		}
 	})
 
@@ -1764,105 +1731,50 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 	})
 }
 
-// TestRecursiveProcessor_WildcardArray tests handleWildcardSegmentUnified with arrays
-func TestRecursiveProcessor_WildcardArray(t *testing.T) {
-	t.Run("get all array elements", func(t *testing.T) {
-		json := `{"items":[1,2,3]}`
-		result, err := Get(json, "items[*]")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 3 {
-			t.Errorf("length = %d, want 3", len(arr))
-		}
-	})
-
-	t.Run("set all array elements", func(t *testing.T) {
-		json := `{"items":[1,2,3]}`
-		result, err := Set(json, "items[*]", 0)
-		if err != nil {
-			t.Fatalf("Set error: %v", err)
-		}
-		assertJSONEqual(t, `{"items":[0,0,0]}`, result)
-	})
-
-	t.Run("delete all array elements", func(t *testing.T) {
-		json := `{"items":[1,2,3]}`
-		_, err := Delete(json, "items[*]")
-		if err != nil {
-			t.Fatalf("Delete error: %v", err)
-		}
-	})
-
-	t.Run("wildcard with nested path", func(t *testing.T) {
-		json := `{"items":[{"x":1},{"x":2}]}`
-		result, err := Get(json, "items[*].x")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 {
-			t.Errorf("length = %d, want 2", len(arr))
-		}
-	})
-}
-
-// TestRecursiveProcessor_WildcardMap tests handleWildcardSegmentUnified with maps
-func TestRecursiveProcessor_WildcardMap(t *testing.T) {
-	t.Run("get all map values", func(t *testing.T) {
-		json := `{"data":{"a":1,"b":2}}`
-		result, err := Get(json, "data[*]")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 {
-			t.Errorf("length = %d, want 2", len(arr))
-		}
-	})
-
-	t.Run("set all map values", func(t *testing.T) {
-		json := `{"data":{"a":1,"b":2}}`
-		result, err := Set(json, "data[*]", 9)
-		if err != nil {
-			t.Fatalf("Set error: %v", err)
-		}
-		assertJSONEqual(t, `{"data":{"a":9,"b":9}}`, result)
-	})
-
-	t.Run("delete all map values", func(t *testing.T) {
-		json := `{"data":{"a":1,"b":2}}`
-		result, err := Delete(json, "data[*]")
-		if err != nil {
-			t.Fatalf("Delete error: %v", err)
-		}
-		assertJSONEqual(t, `{"data":{}}`, result)
-	})
-
-	t.Run("wildcard map with nested path", func(t *testing.T) {
-		json := `{"outer":{"a":{"x":1},"b":{"x":2}}}`
-		result, err := Get(json, "outer[*].x")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 {
-			t.Errorf("length = %d, want 2", len(arr))
-		}
-	})
+// TestRecursiveProcessor_WildcardOps folds the former TestRecursiveProcessor_WildcardArray
+// and TestRecursiveProcessor_WildcardMap into one exact-output table (FIX-001) over
+// handleWildcardSegmentUnified: every Get row asserts values, not just length, and the
+// formerly result-discarded array delete pins the emptied container.
+func TestRecursiveProcessor_WildcardOps(t *testing.T) {
+	tests := []struct {
+		name  string
+		op    string // "get" | "set" | "delete"
+		json  string
+		path  string
+		value any // set rows only
+		want  string
+	}{
+		{name: "array get all elements", op: "get", json: `{"items":[1,2,3]}`, path: "items[*]", want: `[1,2,3]`},
+		{name: "array set all elements", op: "set", json: `{"items":[1,2,3]}`, path: "items[*]", value: 0, want: `{"items":[0,0,0]}`},
+		{name: "array delete all elements", op: "delete", json: `{"items":[1,2,3]}`, path: "items[*]", want: `{"items":[]}`},
+		{name: "array wildcard with nested path", op: "get", json: `{"items":[{"x":1},{"x":2}]}`, path: "items[*].x", want: `[1,2]`},
+		{name: "map get all values", op: "get", json: `{"data":{"a":1,"b":2}}`, path: "data[*]", want: `[1,2]`},
+		{name: "map set all values", op: "set", json: `{"data":{"a":1,"b":2}}`, path: "data[*]", value: 9, want: `{"data":{"a":9,"b":9}}`},
+		{name: "map delete all values", op: "delete", json: `{"data":{"a":1,"b":2}}`, path: "data[*]", want: `{"data":{}}`},
+		{name: "map wildcard with nested path", op: "get", json: `{"outer":{"a":{"x":1},"b":{"x":2}}}`, path: "outer[*].x", want: `[1,2]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var result string
+			var err error
+			switch tt.op {
+			case "get":
+				var v any
+				v, err = Get(tt.json, tt.path)
+				if err == nil {
+					result = mustMarshalForTest(t, v)
+				}
+			case "set":
+				result, err = Set(tt.json, tt.path, tt.value)
+			case "delete":
+				result, err = Delete(tt.json, tt.path)
+			}
+			if err != nil {
+				t.Fatalf("%s error: %v", tt.op, err)
+			}
+			assertJSONEqual(t, tt.want, result)
+		})
+	}
 }
 
 // TestRecursiveProcessor_ExtractThenSlice pins the DELETE semantics of the {extract}[slice]
@@ -1910,17 +1822,8 @@ func TestRecursiveProcessor_ArrayIndex_Boundary(t *testing.T) {
 			t.Errorf("expected nil-or-error for array index on object, got (%v, %v)", v, err)
 		}
 	})
-	t.Run("oob_index_extends_with_createPaths", func(t *testing.T) {
-		// Default config has CreatePaths=true: OOB index extends the array.
-		r, err := Set(`{"a":[1,2]}`, "a[5]", 99)
-		if err != nil {
-			t.Fatalf("Set err: %v", err)
-		}
-		v, _ := Get(r, "a[5]")
-		if v != float64(99) {
-			t.Errorf("a[5] = %v, want 99", v)
-		}
-	})
+	// The former oob_index_extends_with_createPaths subtest was deleted in the FIX-001
+	// dedupe — a[5] extension is pinned exactly (three times over) by TestSetArrayExtension.
 	t.Run("slice_delete", func(t *testing.T) {
 		r, err := Delete(`{"a":[1,2,3]}`, "a[0:1]")
 		if err != nil {
@@ -2045,8 +1948,15 @@ func TestRecursiveProcessor_Extract_Boundary(t *testing.T) {
 		}
 	})
 	t.Run("extract_then_slice_on_non_container", func(t *testing.T) {
-		// {extract}[slice] on a non-container (JSON number) must not panic.
-		_, _ = Get("42", "{tags}[0:1]")
+		// {extract}[slice] on a non-container (JSON number) must not panic: it surfaces
+		// the extract type error (the former body discarded both results, so only the
+		// no-panic half was pinned).
+		v, err := Get("42", "{tags}[0:1]")
+		if err == nil {
+			t.Errorf("expected the extract type error, got result %v", v)
+		} else if !strings.Contains(err.Error(), "cannot extract from type") {
+			t.Errorf("err = %v, want the cannot-extract-from-type error", err)
+		}
 	})
 	t.Run("extract_then_slice_set", func(t *testing.T) {
 		r, err := Set(`{"items":[{"tags":["a","b"]}]}`, "items{tags}[0:1]", "x")

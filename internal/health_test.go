@@ -602,3 +602,48 @@ func BenchmarkGetFailedChecks(b *testing.B) {
 		_ = status.getFailedChecks()
 	}
 }
+
+// getSummary / getFailedChecks moved here from health.go (AD-002 P2): they are test-only
+// helpers — the root package converts internal.HealthStatus to its own type — so they live
+// beside their only callers instead of in production code.
+func (hs *HealthStatus) getSummary() string {
+	status := "HEALTHY"
+	if !hs.Healthy {
+		status = "UNHEALTHY"
+	}
+
+	// Pre-calculate size for better performance
+	estimatedSize := 100 + len(hs.Checks)*80
+	var b strings.Builder
+	b.Grow(estimatedSize)
+
+	b.WriteString("Health Status: ")
+	b.WriteString(status)
+	b.WriteString(" (checked at ")
+	b.WriteString(hs.Timestamp.Format(time.RFC3339))
+	b.WriteString(")\n")
+
+	for checkName, result := range hs.Checks {
+		if result.Healthy {
+			b.WriteString("  ✓ ")
+		} else {
+			b.WriteString("  ✗ ")
+		}
+		b.WriteString(checkName)
+		b.WriteString(": ")
+		b.WriteString(result.Message)
+		b.WriteByte('\n')
+	}
+
+	return b.String()
+}
+
+func (hs *HealthStatus) getFailedChecks() []string {
+	var failed []string
+	for name, result := range hs.Checks {
+		if !result.Healthy {
+			failed = append(failed, name)
+		}
+	}
+	return failed
+}

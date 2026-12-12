@@ -300,7 +300,14 @@ func (enc *Encoder) Encode(v any) (err error) {
 			encoder.SetHTMLEscape(true)
 		}
 		err := encoder.EncodeValue(v)
-		if err == nil {
+		// SetEscapeHTML(false) with a TYPED leaf inside a JSON-native root: the eligibility
+		// gate above checks only the root, but the leaf routes through the fast encoder's
+		// stdlib fallback, which always HTML-escapes — writing the fast output would mix raw
+		// native segments with escaped typed segments in one document. Discard it and take
+		// the full path below, which applies EscapeHTML=false uniformly. (escapeHTML-on
+		// sessions ignore the flag — stdlib's escaping matches the fused mode there.)
+		mixedEscapeOutput := err == nil && !enc.escapeHTML && encoder.SlowPathUsed()
+		if err == nil && !mixedEscapeOutput {
 			data := encoder.Bytes()
 			// Rare fixup: a json.RawMessage carried raw HTML bytes — fused
 			// string escaping cannot cover it, so post-pass the whole output.
@@ -336,7 +343,8 @@ func (enc *Encoder) Encode(v any) (err error) {
 			internal.PutEncoder(encoder)
 			return err
 		}
-		// Fast path failed, fall through to full encoding
+		// Fast path failed (or produced a mixed-escape document under
+		// SetEscapeHTML(false)), fall through to full encoding
 		internal.PutEncoder(encoder)
 	}
 
@@ -2430,7 +2438,7 @@ func (e *customEncoder) encodeString(s string) error {
 						// marshaled through the stdlib fallback diverges byte-wise from
 						// library-native routes (decoded VALUE is identical either way).
 						// The escape text is kept for v1 output stability.
-						e.buffer.WriteString("\\ufffd")
+						e.buffer.WriteString(internal.EscReplacement)
 						i += size - 1
 						continue
 					}
@@ -2441,12 +2449,12 @@ func (e *customEncoder) encodeString(s string) error {
 					// BEFORE WriteRune — emitting both the rune
 					// and the escape would double-write.
 					if r == 0x2028 {
-						e.buffer.WriteString(`\u2028`)
+						e.buffer.WriteString(internal.EscLineSep)
 						i += size - 1
 						continue
 					}
 					if r == 0x2029 {
-						e.buffer.WriteString(`\u2029`)
+						e.buffer.WriteString(internal.EscParaSep)
 						i += size - 1
 						continue
 					}
@@ -2469,7 +2477,7 @@ func (e *customEncoder) encodeString(s string) error {
 				// instead of the raw U+FFFD encoding. TOOLCHAIN NOTE: this
 				// parity holds on json/v1 toolchains — json/v2-backed stdlib
 				// emits the raw bytes (see the sibling note above).
-				e.buffer.WriteString("\\ufffd")
+				e.buffer.WriteString(internal.EscReplacement)
 				continue
 			}
 			if err := e.escapeRune(r); err != nil {

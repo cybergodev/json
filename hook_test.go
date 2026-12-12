@@ -72,44 +72,12 @@ type orderRecord struct {
 // ============================================================================
 
 func TestAddHook(t *testing.T) {
-	t.Run("HookFiresDuringGet", func(t *testing.T) {
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer p.Close()
-
-		var beforeCalled bool
-		var afterCalled bool
-
-		p.AddHook(&HookFunc{
-			BeforeFn: func(ctx HookContext) error {
-				beforeCalled = true
-				return nil
-			},
-			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
-				afterCalled = true
-				return result, err
-			},
-		})
-
-		// The hook must fire during a REAL Get. Direct chain-level behavior is covered
-		// by TestHookChainOrdering (ordering)
-		// and TestExecuteAfterStringHookResultCoercion (string coercion).
-		if _, err := p.Get(`{"key":"value"}`, "key"); err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		if !beforeCalled {
-			t.Error("Before hook did not fire during Get")
-		}
-		if !afterCalled {
-			t.Error("After hook did not fire during Get")
-		}
-	})
-
+	// The former HookFiresDuringGet subtest was deleted in the FIX-001 dedupe:
+	// TestHookChainOrdering drives the same real Get with three hooks and asserts the exact
+	// before/after sequences — if ordering holds, single-hook firing holds a fortiori.
 	t.Run("NilProcessorDoesNotPanic", func(t *testing.T) {
 		var p *Processor
-		// Should not panic.
+		// Should not panic. Sole exerciser of AddHook on a nil receiver.
 		p.AddHook(&HookFunc{})
 	})
 
@@ -306,19 +274,9 @@ func TestLoggingHook(t *testing.T) {
 // ============================================================================
 
 func TestTimingHook(t *testing.T) {
-	t.Run("BeforeReturnsNilNoBeforeFn", func(t *testing.T) {
-		recorder := &mockRecorder{}
-		hook := TimingHook(recorder)
-
-		ctx := HookContext{
-			Operation: "get",
-			Path:      "test",
-		}
-
-		if err := hook.Before(ctx); err != nil {
-			t.Errorf("Before should return nil when BeforeFn is not set, got: %v", err)
-		}
-	})
+	// The former BeforeReturnsNilNoBeforeFn subtest was deleted in the FIX-001 dedupe:
+	// TimingHook wraps HookFunc with only AfterFn, so it re-asserted the HookFunc nil-BeforeFn
+	// contract already pinned by TestHookChainExecution/HookFuncNilBeforeFnReturnsNil.
 
 	t.Run("AfterRecordsDuration", func(t *testing.T) {
 		recorder := &mockRecorder{}
@@ -447,28 +405,9 @@ func TestValidationHook(t *testing.T) {
 		}
 	})
 
-	t.Run("AfterReturnsOriginalResultAndError", func(t *testing.T) {
-		hook := ValidationHook(func(jsonStr, path string) error { return nil })
-
-		ctx := HookContext{Operation: "set", StartTime: time.Now()}
-		result, err := hook.After(ctx, "original", nil)
-
-		if result != "original" {
-			t.Errorf("expected 'original' result, got %v", result)
-		}
-		if err != nil {
-			t.Errorf("expected nil error, got %v", err)
-		}
-
-		testErr := errors.New("some error")
-		result, err = hook.After(ctx, "data", testErr)
-		if result != "data" {
-			t.Errorf("expected 'data' result, got %v", result)
-		}
-		if err != testErr {
-			t.Errorf("expected error to pass through, got %v", err)
-		}
-	})
+	// The former AfterReturnsOriginalResultAndError subtest was deleted in the FIX-001 dedupe:
+	// ValidationHook wraps HookFunc with only BeforeFn, so its After passthrough re-asserted the
+	// HookFunc nil-AfterFn contract pinned by TestHookChainExecution/HookFuncNilAfterFnReturnsOriginal.
 }
 
 // ============================================================================

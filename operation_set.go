@@ -65,20 +65,22 @@ func (p *Processor) isSimpleArraySlicePath(path string) bool {
 	}
 
 	// Check if it's a simple property.array[slice] pattern
-	// Count the number of bracket pairs
-	openBrackets := strings.Count(path, "[")
-	closeBrackets := strings.Count(path, "]")
+	// Count UNESCAPED bracket pairs — an escaped \[ is key DATA (the canonical parser
+	// unescapes it), so raw counting misroutes keys like `a\[b][0:2]` away from the walker
+	// and its slice-extension support. Same escape model as isPreciseComplexPath.
+	openBrackets := countUnescaped(path, '[')
+	closeBrackets := countUnescaped(path, ']')
 
 	// Should have exactly one bracket pair for simple slice
 	if openBrackets != 1 || closeBrackets != 1 {
 		return false
 	}
 
-	// Find the bracket positions
-	bracketStart := strings.Index(path, "[")
-	bracketEnd := strings.Index(path, "]")
+	// Find the bracket positions (unescaped occurrences only)
+	bracketStart := internal.IndexUnescapedSpecial(path, "[")
+	bracketEnd := internal.IndexUnescapedSpecial(path, "]")
 
-	if bracketStart == -1 || bracketEnd == -1 || bracketEnd <= bracketStart {
+	if bracketStart == len(path) || bracketEnd == len(path) || bracketEnd <= bracketStart {
 		return false
 	}
 
@@ -146,24 +148,65 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	}
 
 	// Check if it's a simple pattern like "property[index]" or "property.subprop[index]"
-	// Count the number of bracket pairs
-	openBrackets := strings.Count(path, "[")
-	closeBrackets := strings.Count(path, "]")
+	// Count UNESCAPED bracket pairs — an escaped \[ is key DATA (the canonical parser
+	// unescapes it), so raw counting misroutes keys like `a\[b][0]` away from the walker
+	// and its array-extension support. Same escape model as isPreciseComplexPath.
+	openBrackets := countUnescaped(path, '[')
+	closeBrackets := countUnescaped(path, ']')
 
 	// Should have exactly one bracket pair for simple index access
 	if openBrackets != 1 || closeBrackets != 1 {
 		return false
 	}
 
-	// Find the bracket positions
-	bracketStart := strings.Index(path, "[")
-	bracketEnd := strings.Index(path, "]")
+	// Find the bracket positions (unescaped occurrences only)
+	bracketStart := internal.IndexUnescapedSpecial(path, "[")
+	bracketEnd := internal.IndexUnescapedSpecial(path, "]")
 
-	if bracketStart == -1 || bracketEnd == -1 || bracketEnd <= bracketStart {
+	if bracketStart == len(path) || bracketEnd == len(path) || bracketEnd <= bracketStart {
 		return false
 	}
 
 	return true
+}
+
+// countUnescaped counts occurrences of target that are not escaped by a preceding backslash
+// (the documented \. \\ \[ \] \{ \} escape model — a backslash escapes the next byte only
+// when that byte is itself escapable syntax).
+func countUnescaped(path string, target byte) int {
+	count := 0
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' && i+1 < len(path) && strings.IndexByte(internal.EscapedPathChars, path[i+1]) >= 0 {
+			i++ // escaped char is data — skip the pair
+			continue
+		}
+		if path[i] == target {
+			count++
+		}
+	}
+	return count
+}
+
+// errExtensionOutOfRange reports a user-supplied index/slice end outside [0, maxArrayExtension]
+// — the extend helpers' bound. kind is the bounded quantity's label; the message bytes are the
+// single source for every site so the wording cannot drift.
+func errExtensionOutOfRange(kind string, v int) error {
+	return &JsonsError{
+		Op:      "array_extension",
+		Message: fmt.Sprintf("%s %d out of allowed range [0, %d]", kind, v, maxArrayExtension),
+		Err:     ErrSizeLimit,
+	}
+}
+
+// errExtensionExceeded reports a value beyond maxArrayExtension on the create-path funnels.
+// path carries the failing segment when the branch knows it ("" omits the field).
+func errExtensionExceeded(op, kind string, v int, path string) error {
+	return &JsonsError{
+		Op:      op,
+		Path:    path,
+		Message: fmt.Sprintf("%s %d exceeds maximum %d", kind, v, maxArrayExtension),
+		Err:     ErrSizeLimit,
+	}
 }
 
 func (p *Processor) setValueWithSegments(data any, segments []internal.PathSegment, value any, createPaths bool) error {
@@ -459,11 +502,7 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 	// would allocate a multi-GB slice via make([]any, end) with end taken directly
 	// from the path.
 	if end < 0 || end > maxArrayExtension {
-		return &JsonsError{
-			Op:      "array_extension",
-			Message: fmt.Sprintf("slice end %d out of allowed range [0, %d]", end, maxArrayExtension),
-			Err:     ErrSizeLimit,
-		}
+		return errExtensionOutOfRange("slice end", end)
 	}
 
 	// Never grow an array for an empty range — the write loop below would run zero iterations
@@ -531,8 +570,17 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 		return nil
 
 	case []any:
-		// Parent is array - this would be for nested array access Normalize negative parent
-		// indices via the shared write-back helper.
+		// Mirror appendAndSetParent: only an explicit index segment addresses an element of an
+		// array parent — a property (or slice/extract) segment here is a routing bug, and its
+		// zero-value Index would silently extend element 0 of the wrong container. Unreachable
+		// via the built-in routing (a property segment against an array parent errors in the
+		// walker's navigation; multi-bracket paths route to the recursive engine), but a
+		// CustomPathParser supplies segments directly.
+		if arrayContainerSegment.Type != internal.ArrayIndexSegment {
+			return fmt.Errorf("invalid segment type %s for array parent in extend operation (use explicit element indexes for array parents)",
+				arrayContainerSegment.Type.String())
+		}
+		// Normalize negative parent indices via the shared write-back helper.
 		parentIndex := arrayContainerSegment.Index
 		normalized, nerr := resolveParentArrayIndex(parentIndex, len(v))
 		if nerr != nil {
@@ -569,11 +617,7 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 	// SECURITY: bound memory amplification from a user-supplied index. Without this, Set(
 	// `{"a":[]}` , "a/9999999999", v) would allocate a multi-GB slice.
 	if targetIndex < 0 || targetIndex > maxArrayExtension {
-		return &JsonsError{
-			Op:      "array_extension",
-			Message: fmt.Sprintf("array index %d out of allowed range [0, %d]", targetIndex, maxArrayExtension),
-			Err:     ErrSizeLimit,
-		}
+		return errExtensionOutOfRange("array index", targetIndex)
 	}
 
 	// For array extension, we need to navigate to the parent of the array container
@@ -628,8 +672,16 @@ func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.Pat
 		return nil
 
 	case []any:
-		// Parent is array - this would be for nested array access
-		// The arrayContainerSegment.Index should give us the parent array index
+		// Mirror appendAndSetParent: only an explicit index segment addresses an element of an
+		// array parent — a property (or slice/extract) segment here is a routing bug, and its
+		// zero-value Index would silently extend element 0 of the wrong container. Unreachable
+		// via the built-in routing (a property segment against an array parent errors in the
+		// walker's navigation; multi-bracket paths route to the recursive engine), but a
+		// CustomPathParser supplies segments directly.
+		if arrayContainerSegment.Type != internal.ArrayIndexSegment {
+			return fmt.Errorf("invalid segment type %s for array parent in extend operation (use explicit element indexes for array parents)",
+				arrayContainerSegment.Type.String())
+		}
 		// Normalize negative parent indices via the shared helper.
 		parentIndex := arrayContainerSegment.Index
 		normalized, nerr := resolveParentArrayIndex(parentIndex, len(v))
@@ -835,11 +887,7 @@ func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSeg
 			// (extendArrayAndSetSliceValue / extendArrayAndSetValue), bounded
 			// by maxArrayExtension rather than internal's MaxArrayIndex.
 			if end > maxArrayExtension {
-				return nil, &JsonsError{
-					Op:      "array_extension",
-					Message: fmt.Sprintf("slice end %d exceeds maximum %d", end, maxArrayExtension),
-					Err:     ErrSizeLimit,
-				}
+				return nil, errExtensionExceeded("array_extension", "slice end", end, "")
 			}
 			return make([]any, end), nil
 		}
@@ -1037,11 +1085,7 @@ func (p *Processor) createPathSegmentForJSONPointerWithExtension(current any, se
 			if index >= len(v) {
 				// SECURITY: bound memory amplification from a user-supplied index.
 				if index > maxArrayExtension {
-					return nil, &JsonsError{
-						Op:      "array_extension",
-						Message: fmt.Sprintf("array index %d exceeds maximum %d", index, maxArrayExtension),
-						Err:     ErrSizeLimit,
-					}
+					return nil, errExtensionExceeded("array_extension", "array index", index, "")
 				}
 				// Out-of-bounds intermediate array extension via JSON Pointer is unsupported:
 				// this function navigates into the array but has no reference to its parent,
@@ -1090,12 +1134,7 @@ func (p *Processor) setJSONPointerFinalValue(current any, segment string, value 
 			}
 			// SECURITY: bound memory amplification from a user-supplied index.
 			if index > maxArrayExtension {
-				return &JsonsError{
-					Op:      "array_extension",
-					Path:    segment,
-					Message: fmt.Sprintf("array index %d exceeds maximum %d", index, maxArrayExtension),
-					Err:     ErrSizeLimit,
-				}
+				return errExtensionExceeded("array_extension", "array index", index, segment)
 			}
 			// Out-of-bounds extension via JSON Pointer is unsupported. This function receives
 			// the target container, not its parent, so it cannot propagate a newly allocated

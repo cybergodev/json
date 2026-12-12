@@ -3,7 +3,6 @@ package internal
 import (
 	"fmt"
 	"runtime"
-	"strings"
 	"time"
 )
 
@@ -192,52 +191,4 @@ type CheckResult struct {
 	Healthy bool `json:"healthy"`
 	// Message is a human-readable description of the check outcome.
 	Message string `json:"message"`
-}
-
-// getSummary returns a formatted summary of the health status
-//
-// Currently test-only: the root package converts internal.HealthStatus to its own type.
-func (hs *HealthStatus) getSummary() string {
-	status := "HEALTHY"
-	if !hs.Healthy {
-		status = "UNHEALTHY"
-	}
-
-	// Pre-calculate size for better performance
-	estimatedSize := 100 + len(hs.Checks)*80
-	var b strings.Builder
-	b.Grow(estimatedSize)
-
-	b.WriteString("Health Status: ")
-	b.WriteString(status)
-	b.WriteString(" (checked at ")
-	b.WriteString(hs.Timestamp.Format(time.RFC3339))
-	b.WriteString(")\n")
-
-	for checkName, result := range hs.Checks {
-		if result.Healthy {
-			b.WriteString("  ✓ ")
-		} else {
-			b.WriteString("  ✗ ")
-		}
-		b.WriteString(checkName)
-		b.WriteString(": ")
-		b.WriteString(result.Message)
-		b.WriteByte('\n')
-	}
-
-	return b.String()
-}
-
-// getFailedChecks returns a list of failed health check names
-//
-// Currently test-only.
-func (hs *HealthStatus) getFailedChecks() []string {
-	var failed []string
-	for name, result := range hs.Checks {
-		if !result.Healthy {
-			failed = append(failed, name)
-		}
-	}
-	return failed
 }

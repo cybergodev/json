@@ -157,6 +157,11 @@ type FastEncoder struct {
 	// cover. Callers wanting fully escaped output must run the whole-output post-pass
 	// when this is true (HTMLFixupNeeded).
 	rawHTMLEscapeFixup bool
+	// slowPathUsed is set when the session fell back to stdlib marshal (encodeSlow) for any
+	// typed value. stdlib ALWAYS HTML-escapes, so a session with htmlEscape off and this flag
+	// on has produced a mixed document: raw native segments next to escaped typed segments.
+	// Callers honoring SetEscapeHTML(false) must re-encode on the full path (SlowPathUsed).
+	slowPathUsed bool
 }
 
 // SetHTMLEscape toggles fused HTML escaping for this encoder session.
@@ -174,6 +179,15 @@ func (e *FastEncoder) SetHTMLEscape(on bool) {
 // (Rare: only RawMessage-carrying sessions with HTML-escape mode on can set it.)
 func (e *FastEncoder) HTMLFixupNeeded() bool {
 	return e.rawHTMLEscapeFixup
+}
+
+// SlowPathUsed reports whether the session fell back to stdlib marshal (encodeSlow) for any
+// typed value. With SetHTMLEscape off, such output mixes raw native segments with stdlib's
+// always-escaped typed segments — callers honoring SetEscapeHTML(false) must re-encode on
+// the full path instead of writing these bytes. (Rare: only non-native roots bypass the
+// caller gate outright; this flag catches typed LEAVES inside a native root.)
+func (e *FastEncoder) SlowPathUsed() bool {
+	return e.slowPathUsed
 }
 
 // rawNumberTypes registers string-kind number-literal holder types for direct verbatim emission
@@ -360,6 +374,7 @@ func (e *FastEncoder) resetState() {
 	e.maxDepthCap = 0
 	e.htmlEscape = false
 	e.rawHTMLEscapeFixup = false
+	e.slowPathUsed = false
 }
 
 // Reset clears the encoder buffer ONLY —
@@ -566,6 +581,11 @@ func (e *FastEncoder) encodeSlow(v any) error {
 	if err != nil {
 		return err
 	}
+	// stdlib output is always HTML-escaped; flag the session so callers honoring
+	// SetEscapeHTML(false) can detect the mixed raw/escaped output and re-encode
+	// on the full path (SlowPathUsed). htmlEscape-on sessions ignore the flag —
+	// stdlib's escaping matches the fused mode there.
+	e.slowPathUsed = true
 	e.buf = append(e.buf, data...)
 	return nil
 }
@@ -704,7 +724,7 @@ func (e *FastEncoder) escapeString(s string) {
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
 				}
-				e.buf = append(e.buf, "\\ufffd"...)
+				e.buf = append(e.buf, EscReplacement...)
 				i++
 				start = i
 				continue
@@ -721,9 +741,9 @@ func (e *FastEncoder) escapeString(s string) {
 					e.buf = append(e.buf, s[start:i]...)
 				}
 				if r == 0x2028 {
-					e.buf = append(e.buf, "\\u2028"...)
+					e.buf = append(e.buf, EscLineSep...)
 				} else {
-					e.buf = append(e.buf, "\\u2029"...)
+					e.buf = append(e.buf, EscParaSep...)
 				}
 				i += size
 				start = i
@@ -762,11 +782,11 @@ func (e *FastEncoder) escapeString(s string) {
 			// mode (FastMarshal contract).
 			switch c {
 			case '<':
-				e.buf = append(e.buf, '\\', 'u', '0', '0', '3', 'c')
+				e.buf = append(e.buf, EscLT...)
 			case '>':
-				e.buf = append(e.buf, '\\', 'u', '0', '0', '3', 'e')
+				e.buf = append(e.buf, EscGT...)
 			default: // '&'
-				e.buf = append(e.buf, '\\', 'u', '0', '0', '2', '6')
+				e.buf = append(e.buf, EscAMP...)
 			}
 		default:
 			// Control characters
@@ -1411,7 +1431,7 @@ func (e *FastEncoder) EncodeUint64Slice(arr []uint64) {
 // FastParseInt parses an integer from a byte slice.
 // PERFORMANCE: Avoids string allocation by parsing directly from bytes
 //
-// Currently test-only: production path parsing uses ParseIntFast.
+// Benchmark-and-test-only (BenchmarkFastParseInt_*); production path parsing uses ParseIntFast.
 func FastParseInt(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return 0, strconv.ErrSyntax

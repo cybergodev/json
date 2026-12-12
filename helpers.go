@@ -90,11 +90,11 @@ func convertToFloatCore(value any) (float64, bool) {
 //
 // Example:
 //
-//	i, ok := json.convertToInt("42")    // i=42, ok=true
-//	i, ok := json.convertToInt(3.0)     // i=3, ok=true
-//	i, ok := json.convertToInt(3.14)    // i=0, ok=false (has fractional part)
-//	i, ok := json.convertToInt(true)    // i=1, ok=true
-//	i, ok := json.convertToInt("abc")   // i=0, ok=false
+//	i, ok := convertToInt("42")    // i=42, ok=true
+//	i, ok := convertToInt(3.0)     // i=3, ok=true
+//	i, ok := convertToInt(3.14)    // i=0, ok=false (has fractional part)
+//	i, ok := convertToInt(true)    // i=1, ok=true
+//	i, ok := convertToInt("abc")   // i=0, ok=false
 func convertToInt(value any) (int, bool) {
 	// Fast path: use core integer conversion
 	if result := convertToInt64Core(value); result.ok {
@@ -875,11 +875,15 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 }
 
 // deepCopyMapWithDepth creates a deep copy of a map with depth tracking
-// SECURITY: Pass depth to recursive calls for stack overflow protection
+// SECURITY: Pass depth to recursive calls for stack overflow protection.
+// Elements route through deepCopySubtreeWithDepth — the JSON-specialized copier (inlined
+// immutable leaves, specialized containers) that is a semantic superset of the previous
+// hand copy; the two tracks previously drifted (see isImmutablePrimitive's drift note),
+// so both now share one implementation.
 func deepCopyMapWithDepth(m map[string]any, depth int) (map[string]any, error) {
 	result := make(map[string]any, len(m))
 	for key, val := range m {
-		copied, err := deepCopyValueWithDepth(val, depth+1)
+		copied, err := deepCopySubtreeWithDepth(val, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("error copying key '%s': %w", key, err)
 		}
@@ -899,11 +903,12 @@ func sortedMapKeys(m map[string]any) []string {
 }
 
 // deepCopySliceWithDepth creates a deep copy of a slice with depth tracking
-// SECURITY: Pass depth to recursive calls for stack overflow protection
+// SECURITY: Pass depth to recursive calls for stack overflow protection.
+// Elements route through deepCopySubtreeWithDepth — see deepCopyMapWithDepth's note.
 func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
 	result := make([]any, len(s))
 	for i, val := range s {
-		copied, err := deepCopyValueWithDepth(val, depth+1)
+		copied, err := deepCopySubtreeWithDepth(val, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("error copying index %d: %w", i, err)
 		}
@@ -1638,6 +1643,17 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 // matching convertLibraryNumbers' keep-original rule. Pure: builds new
 // containers, never mutates the merge inputs.
 func normalizeMergedNumbers(v any) any {
+	return normalizeMergedNumbersAtDepth(v, 0)
+}
+
+// normalizeMergedNumbersAtDepth is normalizeMergedNumbers with an explicit recursion
+// bound: merge inputs are validated for nesting, but the cap no longer RELIES on that
+// precondition — a pathological >deepCopyMaxDepth tree returns unchanged instead of
+// risking unbounded recursion.
+func normalizeMergedNumbersAtDepth(v any, depth int) any {
+	if depth > deepCopyMaxDepth {
+		return v
+	}
 	switch t := v.(type) {
 	case Number:
 		return numberLikeRoundTrip(t)
@@ -1648,13 +1664,13 @@ func normalizeMergedNumbers(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			out[k] = normalizeMergedNumbers(e)
+			out[k] = normalizeMergedNumbersAtDepth(e, depth+1)
 		}
 		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = normalizeMergedNumbers(e)
+			out[i] = normalizeMergedNumbersAtDepth(e, depth+1)
 		}
 		return out
 	default:

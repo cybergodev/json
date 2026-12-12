@@ -3,7 +3,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://golang.org)
 [![GoDoc](https://pkg.go.dev/badge/github.com/cybergodev/json.svg)](https://pkg.go.dev/github.com/cybergodev/json)
 [![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)]
+![Thread Safe](https://img.shields.io/badge/Thread_Safe-Yes-brightgreen.svg)
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
 > A thread-safe Go JSON library with `encoding/json`-compatible signatures, path-based
@@ -69,6 +69,8 @@
 ```bash
 go get github.com/cybergodev/json
 ```
+
+**Requires**: Go 1.26 or later (see `go.mod`).
 
 **Import**:
 
@@ -220,7 +222,7 @@ result, err = json.Set(data, "user.profile.level", "gold")
 
 // To require existing paths, disable creation for that call:
 _, err = json.Set(data, "user.profile.level", "gold", json.Config{CreatePaths: false})
-// -> error: property 'profile' not found
+// -> error contains: property 'profile' not found
 
 // SetCreate forces path creation on, regardless of config:
 result, err = json.SetCreate(data, "user.profile.level", "gold")
@@ -333,7 +335,9 @@ fmt.Println(jsonStr, err)
 ### JSON Utilities
 
 ```go
-// Compare two JSON strings
+// Compare two JSON strings.
+// The package-level no-config form skips security validation (documented fast
+// path); pass a cfg - or use the Processor method - for untrusted input.
 equal, _ := json.CompareJSON(json1, json2)
 
 // Union merge (default) - combines all keys

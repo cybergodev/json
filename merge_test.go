@@ -267,147 +267,49 @@ func TestMergeJSON_PublicSemantics(t *testing.T) {
 // MergeJSON with Mode TESTS
 // ============================================================================
 
-func TestMergeJSON_IntersectionMode(t *testing.T) {
+// TestMergeJSON_ModeKeys folds the former TestMergeJSON_IntersectionMode and
+// TestMergeJSON_DifferenceMode (identical schemas, one mode column; FIX-001).
+// The nested-intersection pin lives in TestMergeJSON_Modes ("intersection keeps
+// only recursively common keys") — the former TestMergeJSON_NestedIntersectionMode
+// was its strict duplicate and is deleted.
+func TestMergeJSON_ModeKeys(t *testing.T) {
 	tests := []struct {
 		name         string
+		mode         MergeMode
 		base         string
 		override     string
 		expectedKeys []string
 		checkValues  map[string]float64
 	}{
-		{
-			name:         "no common keys",
-			base:         `{"a": 1}`,
-			override:     `{"b": 2}`,
-			expectedKeys: []string{},
-			checkValues:  map[string]float64{},
-		},
-		{
-			name:         "some common keys",
-			base:         `{"a": 1, "b": 2, "c": 3}`,
-			override:     `{"b": 20, "c": 30, "d": 40}`,
-			expectedKeys: []string{"b", "c"},
-			checkValues:  map[string]float64{"b": 20, "c": 30},
-		},
-		{
-			name:         "all common keys",
-			base:         `{"a": 1, "b": 2}`,
-			override:     `{"a": 10, "b": 20}`,
-			expectedKeys: []string{"a", "b"},
-			checkValues:  map[string]float64{"a": 10, "b": 20},
-		},
+		// Intersection: only keys present in BOTH documents survive.
+		{"intersection/no common keys", MergeIntersection, `{"a": 1}`, `{"b": 2}`, []string{}, map[string]float64{}},
+		{"intersection/some common keys", MergeIntersection, `{"a": 1, "b": 2, "c": 3}`, `{"b": 20, "c": 30, "d": 40}`, []string{"b", "c"}, map[string]float64{"b": 20, "c": 30}},
+		{"intersection/all common keys", MergeIntersection, `{"a": 1, "b": 2}`, `{"a": 10, "b": 20}`, []string{"a", "b"}, map[string]float64{"a": 10, "b": 20}},
+		// Difference: keys unique to the BASE survive.
+		{"difference/no overlap", MergeDifference, `{"a": 1, "b": 2}`, `{"c": 3, "d": 4}`, []string{"a", "b"}, map[string]float64{"a": 1, "b": 2}},
+		{"difference/some overlap", MergeDifference, `{"a": 1, "b": 2, "c": 3}`, `{"b": 2, "d": 4}`, []string{"a", "c"}, map[string]float64{"a": 1, "c": 3}},
+		{"difference/full overlap", MergeDifference, `{"a": 1, "b": 2}`, `{"a": 1, "b": 2}`, []string{}, map[string]float64{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := MergeJSON(tt.base, tt.override, mergeModeConfig(MergeIntersection))
+			result, err := MergeJSON(tt.base, tt.override, mergeModeConfig(tt.mode))
 			if err != nil {
 				t.Fatalf("MergeJSON() error: %v", err)
 			}
 
 			resultMap := parseResult(t, result)
 
-			// Compare lengths first
-			if len(resultMap) != len(tt.expectedKeys) {
-				t.Errorf("expected %d keys, got %d", len(tt.expectedKeys), len(resultMap))
-				return
-			}
-
-			// Compare values
-			for k, v := range tt.checkValues {
-				if !numericEqual(resultMap[k], v) {
-					t.Errorf("key %s: expected %v, got %v", k, v, resultMap[k])
-				}
-			}
-		})
-	}
-}
-
-func TestMergeJSON_DifferenceMode(t *testing.T) {
-	tests := []struct {
-		name         string
-		base         string
-		override     string
-		expectedKeys []string
-		checkValues  map[string]float64
-	}{
-		{
-			name:         "no overlap",
-			base:         `{"a": 1, "b": 2}`,
-			override:     `{"c": 3, "d": 4}`,
-			expectedKeys: []string{"a", "b"},
-			checkValues:  map[string]float64{"a": 1, "b": 2},
-		},
-		{
-			name:         "some overlap",
-			base:         `{"a": 1, "b": 2, "c": 3}`,
-			override:     `{"b": 2, "d": 4}`,
-			expectedKeys: []string{"a", "c"},
-			checkValues:  map[string]float64{"a": 1, "c": 3},
-		},
-		{
-			name:         "full overlap",
-			base:         `{"a": 1, "b": 2}`,
-			override:     `{"a": 1, "b": 2}`,
-			expectedKeys: []string{},
-			checkValues:  map[string]float64{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := MergeJSON(tt.base, tt.override, mergeModeConfig(MergeDifference))
-			if err != nil {
-				t.Fatalf("MergeJSON() error: %v", err)
-			}
-
-			resultMap := parseResult(t, result)
-
-			// Compare lengths
 			if len(resultMap) != len(tt.expectedKeys) {
 				t.Errorf("expected %d keys, got %d: %v", len(tt.expectedKeys), len(resultMap), resultMap)
 				return
 			}
-
-			// Compare values
 			for k, v := range tt.checkValues {
 				if !numericEqual(resultMap[k], v) {
 					t.Errorf("key %s: expected %v, got %v", k, v, resultMap[k])
 				}
 			}
 		})
-	}
-}
-
-func TestMergeJSON_NestedIntersectionMode(t *testing.T) {
-	base := `{
-		"common": {"a": 1, "b": 2},
-		"onlyA": 1
-	}`
-	override := `{
-		"common": {"a": 10, "c": 3},
-		"onlyB": 2
-	}`
-
-	result, err := MergeJSON(base, override, mergeModeConfig(MergeIntersection))
-	if err != nil {
-		t.Fatalf("MergeJSON() error: %v", err)
-	}
-
-	resultMap := parseResult(t, result)
-
-	// Only "common" should exist (it's the only common key at top level)
-	if len(resultMap) != 1 {
-		t.Errorf("expected 1 key, got %d: %v", len(resultMap), resultMap)
-	}
-
-	common := resultMap["common"].(map[string]any)
-	// In nested object, only "a" is common
-	if len(common) != 1 {
-		t.Errorf("expected 1 key in common, got %d: %v", len(common), common)
-	}
-	if !numericEqual(common["a"], 10) {
-		t.Errorf("expected common.a=10, got %v", common["a"])
 	}
 }
 
@@ -429,7 +331,7 @@ func TestMergeMany_UnionAndOverride(t *testing.T) {
 			name:       "disjoint keys union",
 			jsons:      []string{`{"a": 1}`, `{"b": 2}`, `{"c": 3}`},
 			wantKeys:   3,
-			wantValues: nil,
+			wantValues: map[string]float64{"a": 1, "b": 2, "c": 3},
 		},
 		{
 			name:       "overlapping keys last-wins",
@@ -485,11 +387,11 @@ func TestMergeJSONWithArrays(t *testing.T) {
 		base     string
 		override string
 		mode     MergeMode
-		checkLen int
+		wantJSON string // exact surviving array (was length-only; exact pins added in FIX-001)
 	}{
-		{"union arrays", `{"arr": [1, 2]}`, `{"arr": [2, 3]}`, MergeUnion, 3},
-		{"intersection arrays", `{"arr": [1, 2, 3]}`, `{"arr": [2, 3, 4]}`, MergeIntersection, 2},
-		{"difference arrays", `{"arr": [1, 2, 3]}`, `{"arr": [2, 3, 4]}`, MergeDifference, 1},
+		{"union arrays", `{"arr": [1, 2]}`, `{"arr": [2, 3]}`, MergeUnion, `[1,2,3]`},
+		{"intersection arrays", `{"arr": [1, 2, 3]}`, `{"arr": [2, 3, 4]}`, MergeIntersection, `[2,3]`},
+		{"difference arrays", `{"arr": [1, 2, 3]}`, `{"arr": [2, 3, 4]}`, MergeDifference, `[1]`},
 	}
 
 	for _, tt := range tests {
@@ -501,10 +403,11 @@ func TestMergeJSONWithArrays(t *testing.T) {
 
 			resultMap := parseResult(t, result)
 
-			arr := resultMap["arr"].([]any)
-			if len(arr) != tt.checkLen {
-				t.Errorf("expected array length %d, got %d: %v", tt.checkLen, len(arr), arr)
+			arr, ok := resultMap["arr"].([]any)
+			if !ok {
+				t.Fatalf("arr = %v (%T), want an array", resultMap["arr"], resultMap["arr"])
 			}
+			assertJSONEqual(t, tt.wantJSON, mustMarshalForTest(t, arr))
 		})
 	}
 }

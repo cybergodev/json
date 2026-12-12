@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -1123,3 +1124,31 @@ func TestSafeArithmetic(t *testing.T) {
 		t.Errorf("safeAdd over max = (%d,%v), want (100,false)", got, ok)
 	}
 }
+
+// AD-002 P2: registered raw-number holders (the root package's Number) dedupe NUMERICALLY
+// like float64 in ArrayItemKey — a union over [1, 1.0] collapses equal values regardless of
+// literal spelling instead of splitting them into distinct "other:" text keys.
+func TestArrayItemKey_NumberDedupAlignment(t *testing.T) {
+	// Register a string-kind literal holder exactly the way the root package registers
+	// Number (internal cannot import it — registration is the contract).
+	RegisterRawNumberType(reflect.TypeOf(NumberLike("")), func(v any) string {
+		return string(v.(NumberLike))
+	})
+
+	// Equal values dedupe to the same key regardless of literal spelling.
+	if got := ArrayItemKey(NumberLike("1")); got != ArrayItemKey(float64(1)) {
+		t.Fatalf("NumberLike(1) key %q != float64(1) key %q", got, ArrayItemKey(float64(1)))
+	}
+	// Distinct values stay distinct.
+	if ArrayItemKey(NumberLike("2")) == ArrayItemKey(NumberLike("1")) {
+		t.Fatal("distinct number literals must not collapse")
+	}
+	// Unregistered exotic types keep the pointer-value fallback.
+	if got := ArrayItemKey(struct{ X int }{1}); !strings.HasPrefix(got, "other:") {
+		t.Fatalf("unregistered type must keep the other: fallback, got %q", got)
+	}
+}
+
+// NumberLike mirrors the root package's Number (string-kind literal holder) for testing
+// the ArrayItemKey registry path.
+type NumberLike string

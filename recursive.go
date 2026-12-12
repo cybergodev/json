@@ -187,7 +187,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 			// For distributed ops, apply the index to each element in the container
 			// PERFORMANCE: Pre-allocate slices with capacity hints
 			results := make([]any, 0, len(container))
-			errs := make([]error, 0, 4)
+			var errs []error
 
 			for _, item := range container {
 				// Find the actual target array for distributed op
@@ -288,7 +288,7 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		// Apply array index to each map value recursively
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		// Deterministic order: map iteration order is randomized per iteration,
 		// so collect values in sorted key order (see sortedMapKeys).
@@ -371,11 +371,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 					}
 					// SECURITY: bound memory amplification from a user-supplied index.
 					if requiredSize > maxArrayExtension {
-						return nil, &JsonsError{
-							Op:      "create_path",
-							Message: fmt.Sprintf("array index %d exceeds maximum %d", nextSegment.Index, maxArrayExtension),
-							Err:     ErrSizeLimit,
-						}
+						return nil, errExtensionExceeded("create_path", "array index", nextSegment.Index, "")
 					}
 					// SECURITY: charge the operation-wide budget — the per-call cap above bounds
 					// ONE allocation; distributed paths repeat it per element.
@@ -397,11 +393,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 				}
 				// SECURITY: bound memory amplification from a user-supplied slice end.
 				if requiredSize > maxArrayExtension {
-					return nil, &JsonsError{
-						Op:      "create_path",
-						Message: fmt.Sprintf("array slice end %d exceeds maximum %d", requiredSize, maxArrayExtension),
-						Err:     ErrSizeLimit,
-					}
+					return nil, errExtensionExceeded("create_path", "array slice end", requiredSize, "")
 				}
 				// SECURITY: charge the operation-wide budget.
 				if err := reserveCreateBudget(budget, int64(requiredSize)); err != nil {
@@ -439,7 +431,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 		// Apply property access to each array element recursively
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		for _, item := range container {
 			result, err := urp.handlePropertySegmentUnified(item, segment, segments, segmentIndex, isLastSegment, op, value, createPaths, budget)
@@ -557,7 +549,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 			// Distributed slice op - apply slice to each array element
 			// PERFORMANCE: Pre-allocate slices with capacity hints
 			results := make([]any, 0, len(container))
-			errs := make([]error, 0, 4)
+			var errs []error
 
 			for _, item := range container {
 				targetArray := urp.findTargetArrayForDistributedOp(item, 0)
@@ -709,7 +701,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		// Process remaining segments on each sliced element
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(slicedContainer))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		for _, item := range slicedContainer {
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths, budget)
@@ -737,7 +729,7 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		// Apply array slice to each map value recursively
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		for _, key := range sortedMapKeys(container) {
@@ -791,7 +783,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 		// Extract from each array element
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		for _, item := range container {
 			if itemMap, ok := item.(map[string]any); ok {
@@ -1372,7 +1364,7 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 		// Recursively process all array elements
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		for _, item := range container {
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, value, createPaths, budget)
@@ -1426,7 +1418,7 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 		// Recursively process all map values
 		// PERFORMANCE: Pre-allocate slices with capacity hints
 		results := make([]any, 0, len(container))
-		errs := make([]error, 0, 4)
+		var errs []error
 
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		for _, key := range sortedMapKeys(container) {

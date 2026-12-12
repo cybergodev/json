@@ -150,6 +150,21 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	if err := p.checkMutationOutputSize(result, maxSize, "foreach_return", ""); err != nil {
 		return jsonStr, err
 	}
+	// GEN-001 critical-pattern gate, same as Set: input validation already rejected the
+	// document, so only this call's callback can introduce a pattern into the re-encoded
+	// output — without the gate ForeachReturn could emit a document the library itself
+	// refuses to read back. SkipValidation mirrors Set's per-call resolution: a supplied
+	// cfg REPLACES the processor's baked flag, no cfg uses the baked flag.
+	// DisableDefaultPatterns keeps critical patterns enforced (input-funnel parity).
+	skipValidation := p.config.SkipValidation
+	if len(cfg) > 0 {
+		skipValidation = cfg[0].SkipValidation
+	}
+	if !skipValidation {
+		if guardErr := guardMutationResultCritical("foreach_return", "", result); guardErr != nil {
+			return jsonStr, guardErr
+		}
+	}
 	return result, nil
 }
 

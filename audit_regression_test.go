@@ -247,6 +247,352 @@ func TestAD002_P0_CR4_NegativeIndexWriteBack(t *testing.T) {
 	}
 }
 
+// --------------------------------------------------------------------------- AD-002 P0 round 2
+// IterableValue semantic parity (escape handling, array-root typed accessors), the
+// ForeachReturn critical-pattern gate, Encoder SetEscapeHTML(false) mixed-tree uniformity,
+// and the file-path %20 verdict alignment. Each test pins the fixed defect plus the control
+// behavior that must stay intact.
+
+// C-1: IterableValue dot paths split on UNESCAPED dots and unescape property parts —
+// an escaped-dot key is addressable exactly like Processor.Get (TestPathEscapeIntegration).
+func TestAD002_P0_IterableValueEscapeParity(t *testing.T) {
+	const doc = `{"row":{"a.b":1}}`
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	p.Foreach(doc, func(key any, item *IterableValue) {
+		if k, _ := key.(string); k != "row" {
+			return
+		}
+		if v := item.Get(`a\.b`); v != float64(1) {
+			t.Fatalf(`item.Get("a\.b") = %v, want 1`, v)
+		}
+		if s := item.GetString(`a\.b`); s != "1" {
+			t.Fatalf(`item.GetString("a\.b") = %q, want "1"`, s)
+		}
+		if !item.Exists(`a\.b`) {
+			t.Fatal(`item.Exists("a\.b") = false, want true`)
+		}
+		// Control: the UNESCAPED dotted form stays a two-segment path (a under b) — a miss.
+		if item.Exists("a.b") {
+			t.Fatal(`unescaped "a.b" must remain a two-segment path, not the literal key`)
+		}
+	})
+
+	// Cross-layer control: the Processor layer resolves the same path on the same data.
+	if s := GetString(`{"a.b":1}`, `a\.b`, "miss"); s != "1" {
+		t.Fatalf("layer parity broken: GetString = %q", s)
+	}
+
+	// Escaped backslash then dot: `a\\.b` addresses key "a\" nested under root, then "b".
+	iv := getIterableValue(map[string]any{"a\\": map[string]any{"b": "hit"}})
+	defer putIterableValue(iv)
+	if v := iv.Get(`a\\.b`); v != "hit" {
+		t.Fatalf(`iv.Get("a\\.b") = %v, want "hit" (escaped backslash is data, dot separates)`, v)
+	}
+}
+
+// C-2: the typed-accessor family resolves canonical array-index parts on an array root —
+// one resolution order for Get, GetInt, Exists and IsNull.
+func TestAD002_P0_IterableValueArrayRootTypedAccessors(t *testing.T) {
+	const doc = `[[10,20],[30,40]]`
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	seen := false
+	p.Foreach(doc, func(key any, item *IterableValue) {
+		if k, _ := key.(int); k != 0 {
+			return
+		}
+		seen = true
+		if v := item.GetInt("0"); v != 10 {
+			t.Fatalf("item.GetInt(%q) = %d, want 10", "0", v)
+		}
+		if v := item.Get("0"); v != float64(10) {
+			t.Fatalf("item.Get(%q) = %v, want 10", "0", v)
+		}
+		if !item.Exists("0") {
+			t.Fatal(`item.Exists("0") = false on an array root, want true`)
+		}
+		if item.IsNull("0") {
+			t.Fatal(`item.IsNull("0") = true for an existing element, want false`)
+		}
+		// Out-of-range stays a miss.
+		if item.Exists("9") {
+			t.Fatal(`item.Exists("9") = true, want false`)
+		}
+	})
+	if !seen {
+		t.Fatal("callback for element 0 never ran")
+	}
+
+	// Controls: numeric MAP keys keep key semantics; non-canonical "01" never indexes.
+	ivMap := getIterableValue(map[string]any{"0": "x"})
+	defer putIterableValue(ivMap)
+	if v := ivMap.GetString("0"); v != "x" {
+		t.Fatalf("numeric map key semantics changed: GetString=%q", v)
+	}
+	ivArr := getIterableValue([]any{"a", "b"})
+	defer putIterableValue(ivArr)
+	if ivArr.Exists("01") {
+		t.Fatal(`non-canonical "01" must not index an array element`)
+	}
+}
+
+// M-1: ForeachReturn re-gates its re-encoded output on the critical prototype-pollution
+// patterns — a callback cannot emit a document the library refuses to read back.
+func TestAD002_P0_ForeachReturnCriticalGate(t *testing.T) {
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	res, err := p.ForeachReturn(`{"nested":{"x":1}}`, func(key any, item *IterableValue) {
+		if m, ok := item.GetData().(map[string]any); ok {
+			m["__proto__"] = map[string]any{"injected": true}
+		}
+	})
+	if err == nil {
+		t.Fatalf("ForeachReturn must reject a __proto__-carrying result, got %s", res)
+	}
+	if !errors.Is(err, ErrSecurityViolation) {
+		t.Fatalf("guard error must wrap ErrSecurityViolation, got %v", err)
+	}
+	if res != `{"nested":{"x":1}}` {
+		t.Fatalf("failure must return the original input, got %s", res)
+	}
+	// The emitted document would have been unreadable — pin the read-back asymmetry that
+	// motivated the gate (control on the read path, which already rejected it before).
+	if _, err := Get(`{"nested":{"__proto__":1}}`, "nested.x"); !errors.Is(err, ErrSecurityViolation) {
+		t.Fatalf("read-path control must reject __proto__ input, got %v", err)
+	}
+
+	// Control: benign callbacks pass untouched.
+	res, err = p.ForeachReturn(`{"a":1}`, func(key any, item *IterableValue) {})
+	if err != nil || res != `{"a":1}` {
+		t.Fatalf("benign ForeachReturn = (%s, %v)", res, err)
+	}
+
+	// SkipValidation opts out of the guard, mirroring Set's per-call resolution — the
+	// mutated document is returned as-is (the opt-out is stdlib-exact by contract).
+	cfg := DefaultConfig()
+	cfg.SkipValidation = true
+	res, err = p.ForeachReturn(`{"nested":{"x":1}}`, func(key any, item *IterableValue) {
+		if m, ok := item.GetData().(map[string]any); ok {
+			m["__proto__"] = 1
+		}
+	}, cfg)
+	if err != nil {
+		t.Fatalf("SkipValidation must skip the result gate, got %v", err)
+	}
+	if !strings.Contains(res, `"__proto__"`) {
+		t.Fatalf("SkipValidation opt-out must return the mutated document, got %s", res)
+	}
+}
+
+// M-2: Encoder.SetEscapeHTML(false) produces uniformly RAW output for a JSON-native root
+// carrying a typed leaf — the fast path's stdlib fallback no longer escapes just the leaf.
+func TestAD002_P0_EncoderSetEscapeHTMLFalseMixedTree(t *testing.T) {
+	type leaf struct{ S string }
+
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]any{"s": "<b>", "n": leaf{S: "<deep>"}}); err != nil {
+		t.Fatalf("Encode = %v", err)
+	}
+	got := buf.String()
+	// esc builds the backslash-u prefix byte-wise: the escaped HTML forms are
+	// backslash-u-003c / backslash-u-003e / backslash-u-0026, and the test must
+	// assert their ABSENCE here (raw mode) and PRESENCE in the escape-on control.
+	esc := string([]byte{0x5c, 'u'})
+	if strings.Contains(got, esc+"003c") || strings.Contains(got, esc+"003e") || strings.Contains(got, esc+"0026") {
+		t.Fatalf("mixed tree must be uniformly raw under SetEscapeHTML(false), got %s", got)
+	}
+	if !strings.Contains(got, "<b>") || !strings.Contains(got, "<deep>") {
+		t.Fatalf("raw content lost: %s", got)
+	}
+
+	// Controls: pure native root stays raw (fast path retained); escapeHTML=true (default)
+	// still escapes both segments.
+	buf.Reset()
+	enc2 := NewEncoder(&buf)
+	enc2.SetEscapeHTML(false)
+	if err := enc2.Encode(map[string]any{"s": "<b>", "arr": []any{"<a>"}}); err != nil {
+		t.Fatalf("native Encode = %v", err)
+	}
+	if out := buf.String(); !strings.Contains(out, "<b>") || !strings.Contains(out, "<a>") {
+		t.Fatalf("pure-native fast path regressed: %s", out)
+	}
+
+	buf.Reset()
+	enc3 := NewEncoder(&buf) // default escapeHTML=true
+	if err := enc3.Encode(map[string]any{"s": "<b>", "n": leaf{S: "<deep>"}}); err != nil {
+		t.Fatalf("escape-on Encode = %v", err)
+	}
+	if out := buf.String(); !strings.Contains(out, esc+"003cb"+esc+"003e") || !strings.Contains(out, esc+"003cdeep"+esc+"003e") {
+		t.Fatalf("escape-on output must be uniformly escaped: %s", out)
+	}
+}
+
+// M-3: a literal %20 in a file path is no longer rejected as traversal — aligned with
+// security.go's percent-encoding verdict; the dot-dot combination form stays rejected.
+func TestAD002_P0_FilePathPercent20Accepted(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "t%20est.json")
+	if err := os.WriteFile(fp, []byte(`{"ok":1}`), 0o600); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	s, err := LoadFromFile(fp)
+	if err != nil {
+		t.Fatalf("LoadFromFile with literal %%20 must succeed, got %v", err)
+	}
+	if s != `{"ok":1}` {
+		t.Fatalf("content mismatch: %s", s)
+	}
+
+	// Control: dot-dot + %20 combination still rejected.
+	hostile := filepath.Join(dir, "..%2f..%2fescape.json")
+	if _, err := LoadFromFile(hostile); err == nil {
+		t.Fatal("dot-dot encoded combination must stay rejected")
+	}
+}
+
+// --------------------------------------------------------------------------- AD-002 P1 round 2
+// Extend-helper segment-type guard, duplicate-key scan memory cap (verdict-preserving),
+// escape-aware slice/index routing, same-pointer SetGlobalProcessor, nil-receiver guards.
+
+// M-6: a non-index segment addressing an []any parent is a routing bug — the extend helpers
+// must reject it instead of reading the zero-value Index as "extend element 0".
+func TestAD002_P1R2_ExtendHelperSegmentTypeGuard(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	propSeg := internal.PathSegment{Type: internal.PropertySegment, Key: "a"}
+	idxSeg := func(i int) internal.PathSegment {
+		return internal.PathSegment{Type: internal.ArrayIndexSegment, Index: i}
+	}
+	sliceSeg := gapSliceSeg(3, 5, 1, true, true, false)
+
+	err = p.extendArrayAndSetValue([]any{[]any{1, 2}},
+		[]internal.PathSegment{propSeg, idxSeg(9)}, 9, "x")
+	if err == nil || !strings.Contains(err.Error(), "invalid segment type property") {
+		t.Fatalf("extendArrayAndSetValue must reject a property segment on an array parent, got %v", err)
+	}
+
+	err = p.extendArrayAndSetSliceValue([]any{[]any{1, 2}},
+		[]internal.PathSegment{propSeg, sliceSeg}, 3, 5, 1, "x")
+	if err == nil || !strings.Contains(err.Error(), "invalid segment type property") {
+		t.Fatalf("extendArrayAndSetSliceValue must reject a property segment on an array parent, got %v", err)
+	}
+
+	// Control: an explicit index segment still extends the right element.
+	root := []any{[]any{1, 2}}
+	if err := p.extendArrayAndSetValue(root,
+		[]internal.PathSegment{idxSeg(0), idxSeg(4)}, 4, "x"); err != nil {
+		t.Fatalf("index-segment control: %v", err)
+	}
+	inner := root[0].([]any)
+	if len(inner) != 5 || inner[4] != "x" {
+		t.Fatalf("control extend = %#v", inner)
+	}
+}
+
+// M-4: the DetectDuplicateKeys scan caps keySet inserts at the per-container cap without
+// changing any verdict or message — the differential pin is TestP003StructureLimits; this
+// test pins the mixed breach+duplicate corners.
+func TestAD002_P1R2_DuplicateKeyMemoryCapVerdicts(t *testing.T) {
+	sv := newSecurityValidator(100*1024*1024, 1024, 200, false, false, true, nil, 5, 100000)
+
+	// Breach alone: close-time message carries the FINAL count (message contract).
+	err := sv.validateStructureLimits(`{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6}`)
+	if err == nil || !strings.Contains(err.Error(), "object has 7 keys, exceeds maximum 5") {
+		t.Fatalf("breach message must carry the final count, got %v", err)
+	}
+
+	// Duplicate of a PRE-breach key: still detected as a duplicate (lookup runs even after
+	// inserts are capped; pre-breach keys are in the set).
+	err = sv.validateStructureLimits(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"a":7}`)
+	if !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("pre-breach duplicate must stay ErrDuplicateKey, got %v", err)
+	}
+
+	// Duplicate of a POST-breach key: the second spelling was never inserted (cap), so the
+	// close-time count error wins — still a rejection, fail-closed (documented degradation).
+	err = sv.validateStructureLimits(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"f":7}`)
+	if !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("post-breach duplicate must degrade to the count error, got %v", err)
+	}
+
+	// Control: at-cap clean object passes.
+	if err := sv.validateStructureLimits(`{"a":1,"b":2,"c":3,"d":4}`); err != nil {
+		t.Fatalf("clean at-cap object must pass, got %v", err)
+	}
+}
+
+// M-7: an escaped bracket in a KEY is data, not syntax — raw bracket counting misrouted
+// slice/index paths on such keys away from the walker's extension support.
+func TestAD002_P1R2_EscapedBracketSliceRouting(t *testing.T) {
+	// Slice extension on an escaped-bracket key: previously "slice extension is only
+	// supported on simple paths" from the recursive-engine misroute.
+	out, err := SetCreate(`{"a[b":[1,2]}`, `a\[b[1:4]`, "x")
+	if err != nil {
+		t.Fatalf(`SetCreate a\[b[1:4] failed: %v`, err)
+	}
+	if !strings.Contains(out, `"a[b":[1,"x","x","x"]`) {
+		t.Fatalf("slice extension landed wrong: %s", out)
+	}
+
+	// Index extension on the same key class.
+	out, err = SetCreate(`{"a[b":[1,2]}`, `a\[b[9]`, "x")
+	if err != nil {
+		t.Fatalf(`SetCreate a\[b[9] failed: %v`, err)
+	}
+	if !strings.Contains(out, `[1,2,null,null,null,null,null,null,null,"x"]`) {
+		t.Fatalf("index extension landed wrong: %s", out)
+	}
+
+	// Control: unescaped real index syntax on a plain key keeps working.
+	out, err = SetCreate(`{"list":[1,2]}`, "list[9]", "x")
+	if err != nil || !strings.Contains(out, `[1,2,null,null,null,null,null,null,null,"x"]`) {
+		t.Fatalf("plain-key control = (%s, %v)", out, err)
+	}
+}
+
+// Same-pointer SetGlobalProcessor must not close the processor it just (re)installed.
+func TestAD002_P1R2_SetGlobalProcessorSamePointer(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	SetGlobalProcessor(p)
+	SetGlobalProcessor(p) // same pointer: pre-fix this closed the just-installed global
+
+	if _, err := Get(`{"a":1}`, "a"); err != nil {
+		t.Fatalf("package-level Get after same-pointer reinstall: %v", err)
+	}
+	ShutdownGlobalProcessor() // reset for other tests; next use recreates the default
+}
+
+// Nil receivers stored in error/interfaces must stay printable and error-returning,
+// not panic (ValidationError.Error nil guard; NDJSONProcessor.ProcessReader nil guard).
+func TestAD002_P1R2_NilReceiverGuards(t *testing.T) {
+	var ve *ValidationError
+	var err error = ve
+	if got := err.Error(); got != "validation error: nil" {
+		t.Fatalf("nil ValidationError.Error() = %q", got)
+	}
+
+	var np *NDJSONProcessor
+	err = np.ProcessReader(strings.NewReader("{}"), func(int, map[string]any) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "nil NDJSONProcessor") {
+		t.Fatalf("nil ProcessReader must return an error, got %v", err)
+	}
+}
+
 // --- AD-002 P1 ---
 
 // ---------------------------------------------------------------------------
@@ -290,16 +636,19 @@ func TestAD002_P1_S2_DuplicateKeyEscapeEncodingDetected(t *testing.T) {
 	if ok, _ := ValidWithConfig(`{"a":1,"a":2}`, cfg); ok {
 		t.Fatal(`{"a":1,"a":2} must be rejected: a normalizes to "a"`)
 	}
-	if ok, _ := ValidWithConfig(`{"abc":1,"abc":2}`, cfg); ok {
-		t.Fatal("normalized collision across spellings not detected")
+
+	// The escape-encoded collision the test is named for: "abc" normalizes to "abc",
+	// so the two spellings must be detected as a duplicate. Built as bytes — escape
+	// sequences are never spelled literally in source (repo convention, see the
+	// path-escape tests in regression_test.go).
+	escapeEncodedDup := "{\"a\\" + "u0062c\":1,\"abc\":2}"
+	if ok, _ := ValidWithConfig(escapeEncodedDup, cfg); ok {
+		t.Fatalf("%q must be rejected: the escape-encoded spelling normalizes to the same key", escapeEncodedDup)
 	}
 
-	// Controls: distinct keys and escape-free duplicates behave as before.
+	// Control: distinct keys accepted.
 	if ok, err := ValidWithConfig(`{"a":1,"b":2}`, cfg); !ok || err != nil {
 		t.Fatalf("distinct keys rejected: ok=%v err=%v", ok, err)
-	}
-	if ok, _ := ValidWithConfig(`{"a":1,"a":2}`, cfg); ok {
-		t.Fatal("plain duplicate key not detected")
 	}
 }
 
@@ -384,13 +733,17 @@ func TestAD002_P1_F2_ReadPathResolvesWithinAllowlist(t *testing.T) {
 		t.Fatalf("messy-path read = (%q, %v)", data, err)
 	}
 
-	// Control: outside the allowlist still rejected after resolution.
-	outside := filepath.Join(filepath.Dir(dir), "outside.json")
-	if err := os.WriteFile(outside, []byte(`{}`), 0o600); err == nil {
-		defer func() { _ = os.Remove(outside) }()
-		if _, err := p.LoadFromFile(outside); err == nil {
-			t.Fatal("file outside allowlist accepted")
-		}
+	// Control: outside the allowlist still rejected after resolution. The outside file
+	// lives in a sibling temp dir (real FS, but a t.TempDir of our own — the former
+	// version wrote next to `dir` and silently skipped the assertion if the setup
+	// write failed).
+	other := t.TempDir()
+	outside := filepath.Join(other, "outside.json")
+	if err := os.WriteFile(outside, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("setup: write outside file: %v", err)
+	}
+	if _, err := p.LoadFromFile(outside); err == nil {
+		t.Fatal("file outside allowlist accepted")
 	}
 }
 
@@ -2246,8 +2599,8 @@ func TestSEC003_PanicThroughEncodeEntries(t *testing.T) {
 	if _, err := p.EncodeWithConfig(val, cfg); err == nil {
 		t.Fatal("Processor.EncodeWithConfig: expected error from panicking marshaler")
 	}
-	_, err = Marshal(val, cfg)
-	assertMarshalerError(t, "Marshal", err, "marshaljson exploded")
+	// The former package-Marshal arm was deleted in the FIX-001 dedupe: it is the
+	// panicJSONValue value-receiver row of TestSEC003_PanicMarshalerReceiverMatrix above.
 }
 
 func TestSEC003_PanicFormatMapKey(t *testing.T) {
@@ -2309,7 +2662,11 @@ func TestSEC003_PanicUnmarshalJSON(t *testing.T) {
 	// Typed-conversion fallback (convertToTypedCore via GetTyped).
 	doc := `{"k": {"V":"y"}}`
 	got := GetTyped[panicUnmarshalTarget](doc, "k")
-	_ = got // zero value on error; the assertion is that no panic escaped
+	// Zero value on error — pinned explicitly (the former `_ = got` discarded it, so the
+	// only assertion was the absence of a panic).
+	if got != (panicUnmarshalTarget{}) {
+		t.Fatalf("GetTyped on panicking UnmarshalJSON = %+v, want the zero value", got)
+	}
 
 	// Processor Parse into a typed target (decodeStdSafe path).
 	p, err := New()

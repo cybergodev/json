@@ -200,8 +200,9 @@ type Config struct {
 	// returning an error wrapping ErrDuplicateKey. The default (false) preserves encoding/json
 	// semantics: duplicates are silently resolved last-wins. Applies wherever input validation
 	// runs — including per-call Configs — but note it also fires under SkipValidation, since it
-	// is an explicitly requested semantic check. LIMITATION: keys are compared as raw bytes,
-	// so spellings that differ only by escape encoding (e.g. "a" vs "a") are treated as distinct.
+	// is an explicitly requested semantic check. Keys are compared after \uXXXX escape
+	// normalization, so a key and the same key written with a unicode escape spelling
+	// compare equal — stricter than raw-byte comparison.
 	DetectDuplicateKeys bool `json:"detect_duplicate_keys"`
 
 	// Pretty enables indented output for the Encode-family functions.
@@ -970,8 +971,13 @@ type ValidationError struct {
 }
 
 // Error returns a human-readable description of the validation failure,
-// including the JSON path when known.
+// including the JSON path when known. A nil receiver renders as a placeholder
+// instead of panicking — matching JsonsError.Error's nil guard (a nil
+// *ValidationError stored in an error interface must stay printable).
 func (ve *ValidationError) Error() string {
+	if ve == nil {
+		return "validation error: nil"
+	}
 	if ve.Path != "" {
 		return fmt.Sprintf("validation error at path '%s': %s", ve.Path, ve.Message)
 	}

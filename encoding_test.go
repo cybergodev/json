@@ -4468,3 +4468,68 @@ func TestAssignResult(t *testing.T) {
 		})
 	}
 }
+
+// ============================================================================
+// MAP-KEY ERROR SURFACE (merged from encoding_mapkey_error_test.go)
+// ============================================================================
+
+// TestMapKeyExoticKindsUnsupportedType pins the custom-encoder map-key error surface: key
+// kinds encoding/json rejects (floats, complex) surface as UnsupportedTypeError instead of
+// marshaling into a "<T Value>" placeholder property name that silently enters downstream
+// data. The custom encoder runs whenever a non-default encoding option forces it
+// (SortKeys here).
+func TestMapKeyExoticKindsUnsupportedType(t *testing.T) {
+	cfg := Config{SortKeys: true}
+
+	_, err := Marshal(map[float64]string{1.5: "x"}, cfg)
+	var ute *UnsupportedTypeError
+	if !errors.As(err, &ute) {
+		t.Fatalf("Marshal(map[float64]string) err = %v, want UnsupportedTypeError in chain", err)
+	}
+
+	// Plain string-keyed maps keep working under the same config.
+	b, err := Marshal(map[string]int{"a": 1}, cfg)
+	if err != nil || string(b) != `{"a":1}` {
+		t.Fatalf("Marshal(map[string]int) = %s, %v; want {\"a\":1}, nil", b, err)
+	}
+
+	// Integer keys stay supported (decimal rendering).
+	b, err = Marshal(map[int]string{2: "two"}, cfg)
+	if err != nil || string(b) != `{"2":"two"}` {
+		t.Fatalf("Marshal(map[int]string) = %s, %v; want {\"2\":\"two\"}, nil", b, err)
+	}
+}
+
+// TestDecoder_DecodeNilTarget moved from core_test.go TestEncoderDecoder (FIX-001):
+// the sole unique row of that test — decoding into a nil target must error.
+func TestDecoder_DecodeNilTarget(t *testing.T) {
+	r := strings.NewReader(`{"key": "value"}`)
+	dec := NewDecoder(r)
+	if err := dec.Decode(nil); err == nil {
+		t.Error("Decode(nil) should return error")
+	}
+}
+
+// TestDecoder_DisallowUnknownFields re-pins the DisallowUnknownFields decoder route (its
+// former home was core_test.go TestEncoderDecoder; the FIX-001 coverage diff showed that
+// test was the sole exerciser of dec.disallowUnknownFields's processor-Unmarshal branch,
+// so the row is restored here): an unknown field must error, known fields still decode.
+func TestDecoder_DisallowUnknownFields(t *testing.T) {
+	dec := NewDecoder(strings.NewReader(`{"unknown": "field"}`))
+	dec.DisallowUnknownFields()
+	var result struct {
+		Known string `json:"known"`
+	}
+	if err := dec.Decode(&result); err == nil {
+		t.Error("Decode with DisallowUnknownFields should reject unknown fields")
+	}
+
+	dec2 := NewDecoder(strings.NewReader(`{"known":"ok"}`))
+	dec2.DisallowUnknownFields()
+	var ok struct {
+		Known string `json:"known"`
+	}
+	if err := dec2.Decode(&ok); err != nil || ok.Known != "ok" {
+		t.Errorf("Decode with flag on known fields = %v (%+v)", err, ok)
+	}
+}

@@ -84,6 +84,10 @@ func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 // by callback cost, not dispatch latency. Worker count stays exactly the configured maximum (the
 // semaphore's capacity), and every semantic above is preserved item-for-item.
 func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) (retErr error) {
+	// NIL SAFETY (house convention, see Processor): a nil iterator has no elements.
+	if it == nil {
+		return nil
+	}
 	// A nil ctx panics at every ctx.Done() evaluation below (worker select, feed select,
 	// post-join selection). Normalize once at entry so a public ForEachWithContext(nil, …) call
 	// degrades to untracked ForEach behavior instead of crashing the caller and stranding
@@ -229,6 +233,11 @@ feed:
 // The function receives the index and value of each element.
 // Returns the first error encountered, or ctx.Err() if context is cancelled.
 func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int, any) error) error {
+	// NIL SAFETY: the argument expression below derefs it.data, ahead of
+	// forEachParallel's own guard — check here first.
+	if it == nil {
+		return nil
+	}
 	return forEachParallel(ctx, it, it.data, fn, "parallel iterator worker")
 }
 
@@ -255,6 +264,11 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 //   - ctx.Err() if the context is cancelled before completion
 //   - nil if all batches succeed, or if the iterator has been closed
 func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSize int, fn func(int, []any) error) error {
+	// NIL SAFETY: the batch building below derefs it.data, ahead of
+	// forEachParallel's own guard — check here first.
+	if it == nil {
+		return nil
+	}
 	if batchSize <= 0 {
 		batchSize = 100
 	}
@@ -282,6 +296,10 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 //     itself and refuses to return a partially-filled slice as success
 //   - nil if all elements transform successfully
 func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, error) {
+	// NIL SAFETY: a nil iterator transforms nothing — (nil, nil) mirrors the empty-input result.
+	if it == nil {
+		return nil, nil
+	}
 	result := make([]any, len(it.data))
 	var transformed atomic.Int64
 
@@ -322,6 +340,10 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 // and a warning is logged;
 // use ForEachWithContext when completeness must be observable as an error.
 func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
+	// NIL SAFETY: a nil iterator keeps nothing — mirrors the empty-input result.
+	if it == nil {
+		return nil
+	}
 	slots := make([]any, len(it.data))
 	kept := make([]bool, len(it.data))
 	var evaluated atomic.Int64
@@ -361,6 +383,9 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 // and a callback already running simply finishes.
 // Safe to call from multiple goroutines — uses CAS to prevent double-close panic.
 func (it *ParallelIterator) Close() {
+	if it == nil {
+		return
+	}
 	if it.closed.CompareAndSwap(false, true) {
 		close(it.done)
 	}
