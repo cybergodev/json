@@ -29,13 +29,14 @@ var (
 var errorSentinelsOnce sync.Once
 
 // SetErrorSentinels sets the error sentinel values used by compiled path operations.
-// The root package calls this during initialization to ensure errors.Is() works
-// correctly across package boundaries. Without this, users cannot match internal
-// errors against the public json.ErrPathNotFound, json.ErrTypeMismatch, etc.
+// The root package calls this during initialization,
+// to ensure errors.Is() works correctly across package boundaries. Without this,
+// users cannot match internal errors against the public json.ErrPathNotFound,
+// json.ErrTypeMismatch, etc.
 //
-// Concurrent calls are serialized (only the first takes effect, via sync.Once), but a concurrent
-// READ of the sentinel vars racing the FIRST write is still a data race — call it
-// before concurrent use begins, as the root package does from its init().
+// Concurrent calls are serialized (only the first takes effect, via sync.Once),
+// but a concurrent READ of the sentinel vars racing the FIRST write is still a data race —
+// call it before concurrent use begins, as the root package does from its init().
 func SetErrorSentinels(pathNotFound, typeMismatch, invalidPath error) {
 	errorSentinelsOnce.Do(func() {
 		if pathNotFound != nil {
@@ -93,11 +94,12 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 	return newCompiledPathFromSegments(path, segments), nil
 }
 
-// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled CompiledPath
-// WITHOUT consulting or populating the global cache. Custom-path-parser processors compile
-// locally — the cache is keyed by path string and parses with the built-in parser, so a cache hit
-// would silently hand them standard-syntax segments. Release() still returns the object
-// to the shared pool (checkout resets every field).
+// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled CompiledPath —
+// WITHOUT consulting or populating the global cache.
+// Custom-path-parser processors compile locally —
+// the cache is keyed by path string and parses with the built-in parser,
+// so a cache hit would silently hand them standard-syntax segments.
+// Release() still returns the object to the shared pool (checkout resets every field).
 func NewCompiledPathFromSegments(path string, segments []PathSegment) (*CompiledPath, error) {
 	return newCompiledPathFromSegments(path, segments), nil
 }
@@ -123,8 +125,8 @@ func newCompiledPathFromSegments(path string, segments []PathSegment) *CompiledP
 // never both on the same ownership. The released guard makes an immediate repeat call a no-op,
 // but Release is NOT idempotent: after the Put, a subsequent pool checkout can reset the guard,
 // and a STALE reference releasing then double-Puts — the same value ends up handed to two owners.
-// This is the standard sync.Pool rule ("after a call to Put, the caller must not touch the value
-// again") and cannot be fixed from inside the pooled type.
+// This is the standard sync.Pool rule ("after a call to Put,
+// the caller must not touch the value again") and cannot be fixed from inside the pooled type.
 func (cp *CompiledPath) Release() {
 	if cp.released {
 		return
@@ -171,12 +173,14 @@ func (cp *CompiledPath) IsEmpty() bool {
 
 // Get retrieves a value from parsed JSON data using the compiled path.
 //
-// SCOPE: navigateSegments does NOT perform the recursive engine's distributed reads, and
-// the two distributed shapes diverge differently. A property path over an array of objects
-// fails loudly: [{"id":1},{"id":2}] path "id" → [1,2] via json.Get, ErrTypeMismatch here.
-// An index over nested arrays-of-objects diverges SILENTLY: {"m":[[{"id":1}],[{"id":2}]]}
-// path "m[0]" → [{id:1},{id:2}] via json.Get, but the FIRST inner array alone here — no
-// error, a quiet wrong result. Callers that need Get's distribution semantics must use Get.
+// SCOPE: navigateSegments does NOT perform the recursive engine's distributed reads,
+// and the two distributed shapes diverge differently.
+// A property path over an array of objects fails loudly:
+// [{"id":1},{"id":2}] path "id" → [1,2] via json.Get, ErrTypeMismatch here.
+// An index over nested arrays-of-objects diverges SILENTLY:
+// {"m":[[{"id":1}],[{"id":2}]]} path "m[0]" → [{id:1},{id:2}] via json.Get,
+// but the FIRST inner array alone here — no error, a quiet wrong result.
+// Callers that need Get's distribution semantics must use Get.
 func (cp *CompiledPath) Get(data any) (result any, err error) {
 	// SAFETY: public navigation entry (users hold *CompiledPath directly,
 	// not only via Processor.GetCompiled) — a panic in the recursive segment
@@ -382,9 +386,14 @@ func NewPathError(path, message string, err error) error {
 
 // CompiledPathError represents an error during compiled path operations
 type CompiledPathError struct {
-	Path    string
+	// Path is the path element the error occurred at; empty when the error is not tied
+	// to a specific path element.
+	Path string
+	// Message describes the failure (e.g. "key not found", "cannot slice non-array").
 	Message string
-	Err     error
+	// Err is the underlying sentinel error (ErrPathNotFound, ErrTypeMismatch,
+	// ErrInvalidPath) that errors.Is and errors.As match against.
+	Err error
 }
 
 // Error implements the error interface
@@ -428,8 +437,13 @@ type CompiledPathCache struct {
 // globalCompiledPathCache is the global cache for compiled paths
 var globalCompiledPathCache = NewCompiledPathCache(1000)
 
-// NewCompiledPathCache creates a new compiled path cache
+// NewCompiledPathCache creates a new compiled path cache. A negative maxSize is clamped
+// to 0: make's map hint tolerates negatives, but the orderTail ring's modulo and the
+// insert-time capacity check would misbehave on a negative max.
 func NewCompiledPathCache(maxSize int) *CompiledPathCache {
+	if maxSize < 0 {
+		maxSize = 0
+	}
 	return &CompiledPathCache{
 		paths: make(map[string]*CompiledPath, maxSize),
 		order: make([]string, max(maxSize, 0)),
@@ -443,9 +457,9 @@ func (c *CompiledPathCache) orderTail() int {
 	return (c.head + c.count) % c.max
 }
 
-// Get retrieves a compiled path from the cache, compiling it if not found. The returned
-// *CompiledPath is an independent copy that cache eviction does not affect; callers must call
-// Release() when done to return it to the pool.
+// Get retrieves a compiled path from the cache, compiling it if not found.
+// The returned *CompiledPath is an independent copy that cache eviction does not affect;
+// callers must call Release() when done to return it to the pool.
 func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 	// PERFORMANCE: Use RLock for initial read-only cache lookup
 	c.mu.RLock()

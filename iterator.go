@@ -5,22 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"sort"
 	"strconv"
-	"strings"
 	"sync"
-
-	"github.com/cybergodev/json/internal"
-)
-
-// pathType represents the complexity level of a path
-type pathType int
-
-const (
-	// pathTypeSimple indicates a single key with no dots or brackets
-	pathTypeSimple pathType = iota
-	// pathTypeComplex indicates a path containing dots or brackets
-	pathTypeComplex
 )
 
 // IteratorControl represents control flags for iteration operations.
@@ -30,138 +16,18 @@ type IteratorControl int
 const (
 	// IteratorNormal continues iteration normally (the default control value).
 	IteratorNormal IteratorControl = iota
-	// IteratorContinue is a DISTINCT constant (not value-equal to IteratorNormal) treated
-	// identically by every dispatch point, which only compare against IteratorBreak. Kept for API
-	// symmetry — skipping an item is implicit: iteration continues regardless. Do not persist
-	// or exhaustively match control values: IteratorContinue != IteratorNormal.
+	// IteratorContinue is a DISTINCT constant (not value-equal to IteratorNormal),
+	// treated identically by every dispatch point, which only compare against IteratorBreak.
+	// Kept for API symmetry — skipping an item is implicit: iteration continues regardless.
+	// Do not persist or exhaustively match control values: IteratorContinue != IteratorNormal.
 	IteratorContinue
 	// IteratorBreak stops iteration entirely
 	IteratorBreak
 )
 
-// pathTypeCacheShard represents a single shard of the path type cache
-// PERFORMANCE: Sharding reduces lock contention for concurrent access
-// SECURITY: a size limit with deterministic hash-based eviction prevents
-// unbounded growth (the eviction is NOT least-recently-used; see getPathType below).
-type pathTypeCacheShard struct {
-	mu      sync.RWMutex
-	entries map[string]pathType
-	size    int
-}
-
-// pathTypeCacheShards is a sharded cache for path type results
-// Using 16 shards for good distribution with minimal overhead
-var pathTypeCacheShards [16]pathTypeCacheShard
-
-// maxEntriesPerShard limits the number of entries per shard to prevent memory exhaustion
-const maxEntriesPerShard = 256
-
-// init initializes the path type cache shards
-func init() {
-	for i := range pathTypeCacheShards {
-		pathTypeCacheShards[i].entries = make(map[string]pathType, 64)
-		pathTypeCacheShards[i].size = 0
-	}
-}
-
-// clearPathTypeCache clears the global path type cache.
-// Called during processor shutdown to prevent memory accumulation from cached path types.
-func clearPathTypeCache() {
-	for i := range pathTypeCacheShards {
-		shard := &pathTypeCacheShards[i]
-		shard.mu.Lock()
-		shard.entries = make(map[string]pathType, 64)
-		shard.size = 0
-		shard.mu.Unlock()
-	}
-}
-
-// getPathTypeShard returns the shard for a path using FNV-1a hash
-func getPathTypeShard(path string) *pathTypeCacheShard {
-	h := internal.HashStringFNV1a(path)
-	return &pathTypeCacheShards[h&15]
-}
-
-// getPathType determines if a path is simple or complex Simple paths are single keys with no dots
-// or brackets SECURITY: a size limit with eviction prevents unbounded memory growth Double-check
-// after upgrading to the write lock prevents a race between RLock and Lock Eviction
-// is deterministic (hash-based) to avoid unpredictable map iteration This classifier feeds
-// IterableValue.resolveValue. A path classified complex here is served by IterableValue.Get,
-// whose own classifier (isComplexPathIterator) recognizes only '[' / ']' — so {…} and wildcard
-// paths degrade to literal-key lookups on IterableValue even though Processor.Get treats them
-// as path syntax. See isComplexPathIterator.
-func getPathType(path string) pathType {
-	// Check cache first (only for short paths to avoid memory bloat)
-	if len(path) <= 64 {
-		shard := getPathTypeShard(path)
-
-		// Fast path: read lock only
-		shard.mu.RLock()
-		if pt, ok := shard.entries[path]; ok {
-			shard.mu.RUnlock()
-			return pt
-		}
-		shard.mu.RUnlock()
-
-		// Calculate path type (no lock needed)
-		var pt pathType
-		if strings.ContainsAny(path, ".[]") {
-			pt = pathTypeComplex
-		} else {
-			pt = pathTypeSimple
-		}
-
-		// Slow path: write lock with double-check to prevent duplicate entries
-		shard.mu.Lock()
-
-		// Double-check: another goroutine may have filled the entry
-		if existing, ok := shard.entries[path]; ok {
-			shard.mu.Unlock()
-			return existing
-		}
-
-		// Evict entries if shard is full using deterministic hash-based eviction
-		if shard.size >= maxEntriesPerShard {
-			evictCount := maxEntriesPerShard / 2
-
-			// Collect keys for deterministic eviction
-			keys := make([]string, 0, len(shard.entries))
-			for k := range shard.entries {
-				keys = append(keys, k)
-			}
-
-			// Sort by hash value for deterministic eviction order
-			sort.Slice(keys, func(i, j int) bool {
-				return internal.HashStringFNV1a(keys[i]) < internal.HashStringFNV1a(keys[j])
-			})
-
-			// Evict entries with lowest hash values
-			for i := 0; i < evictCount && i < len(keys); i++ {
-				delete(shard.entries, keys[i])
-			}
-			shard.size -= min(evictCount, len(keys))
-		}
-
-		shard.entries[path] = pt
-		shard.size++
-		shard.mu.Unlock()
-
-		return pt
-	}
-
-	var pt pathType
-	if strings.ContainsAny(path, ".[]") {
-		pt = pathTypeComplex
-	} else {
-		pt = pathTypeSimple
-	}
-
-	return pt
-}
-
-// Iterator represents an iterator over JSON data for sequential access, supporting both arrays
-// and objects. It is safe for use by a single goroutine; create separate iterators
-// for concurrent access.
+// Iterator represents an iterator over JSON data for sequential access,
+// supporting both arrays and objects. It is safe for use by a single goroutine;
+// create separate iterators for concurrent access.
 //
 // Example:
 //
@@ -181,9 +47,9 @@ type Iterator struct {
 // NewIterator creates a new Iterator over the provided data.
 // Creates an iterator for traversing arrays and objects.
 //
-// The optional cfg parameter is reserved for future configuration options
-// and maintains API consistency with other constructors. Currently no
-// configuration options affect Iterator behavior.
+// The optional cfg parameter is reserved for future configuration options,
+// and maintains API consistency with other constructors.
+// Currently no configuration options affect Iterator behavior.
 //
 // Example:
 //
@@ -230,7 +96,11 @@ func (it *Iterator) initKeysOnce() {
 // Returns true if the iterator has not reached the end of the data.
 // For arrays, checks if position < array length.
 // For objects, checks if position < number of keys.
+// NIL SAFETY (house convention, see Processor): a nil iterator reports no elements.
 func (it *Iterator) HasNext() bool {
+	if it == nil {
+		return false
+	}
 	if arr, ok := it.data.([]any); ok {
 		return it.position < len(arr)
 	}
@@ -246,6 +116,7 @@ func (it *Iterator) HasNext() bool {
 // Returns (value, true) if an element is available, or (nil, false) at the end.
 // For arrays, returns the array element at the current position.
 // For objects, returns the value at the current key position.
+// NIL SAFETY: a nil iterator reports no elements.
 func (it *Iterator) Next() (any, bool) {
 	if !it.HasNext() {
 		return nil, false
@@ -275,8 +146,9 @@ func (it *Iterator) Next() (any, bool) {
 // After calling Reset, the iterator can be reused with new data via ResetWith.
 // This is useful for reducing allocations when iterating over multiple JSON structures.
 //
-// NOTE: Not concurrency-safe. Do not call while another goroutine is iterating
-// via HasNext()/Next(), or while ResetWith is called concurrently.
+// NOTE: Not concurrency-safe.
+// Do not call while another goroutine is iterating via HasNext()/Next(),
+// or while ResetWith is called concurrently.
 //
 // Example:
 //
@@ -287,6 +159,9 @@ func (it *Iterator) Next() (any, bool) {
 //	iter.Reset() // Clear cached keys
 //	iter.ResetWith(data2) // Reuse iterator with new data
 func (it *Iterator) Reset() {
+	if it == nil {
+		return
+	}
 	it.data = nil
 	it.position = 0
 	// Clear cached keys to release memory
@@ -298,8 +173,9 @@ func (it *Iterator) Reset() {
 // ResetWith clears the iterator state and initializes it with new data.
 // This allows reusing the iterator to avoid allocations.
 //
-// NOTE: Not concurrency-safe. Do not call while another goroutine is iterating
-// via HasNext()/Next(), or while Reset is called concurrently.
+// NOTE: Not concurrency-safe.
+// Do not call while another goroutine is iterating via HasNext()/Next(),
+// or while Reset is called concurrently.
 //
 // Example:
 //
@@ -308,6 +184,9 @@ func (it *Iterator) Reset() {
 //	iter.ResetWith(data2) // Reuse iterator with new data
 //	// ... iterate over data2 ...
 func (it *Iterator) ResetWith(data any) {
+	if it == nil {
+		return
+	}
 	it.data = data
 	it.position = 0
 	// Clear cached keys to release memory
@@ -332,21 +211,22 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 	})
 }
 
-// Foreach iterates over JSON arrays or objects with simplified signature (for test
-// compatibility). Accepts optional Config for consistency with Processor.Foreach.
+// Foreach iterates over JSON arrays or objects with simplified signature (for test compatibility).
+// Accepts optional Config for consistency with Processor.Foreach.
 //
-// Deprecated: Foreach drops errors — an invalid document or a closed processor silently skips
-// the callback entirely. Use ForeachWithError, which returns the error (its callback must return
-// nil to continue):
+// Deprecated: Foreach drops errors —
+// an invalid document or a closed processor silently skips the callback entirely.
+// Use ForeachWithError, which returns the error (its callback must return nil to continue):
 //
 //	err := json.ForeachWithError(jsonStr, ".", func(key any, item *json.IterableValue) error {
 //	    // ...
 //	    return nil
 //	})
 //
-// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback
-// panicked"); iteration stops and Foreach returns normally with NO error — indistinguishable
-// from a completed run. The WithError twins surface a panicking callback as an error instead.
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback panicked");
+// iteration stops and Foreach returns normally with NO error —
+// indistinguishable from a completed run.
+// The WithError twins surface a panicking callback as an error instead.
 //
 // Foreach will not be removed within v1.
 func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
@@ -363,6 +243,36 @@ func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Confi
 
 // foreachWithIterableValue iterates over a value and applies a function with IterableValue
 // PERFORMANCE: Uses pooled IterableValue to reduce allocations
+// walkIterableElements resolves data's array elements (by index) or map entries (sorted-key
+// order, see sortedMapKeys) and calls visit per element with a pooled IterableValue, releasing
+// it after visit returns (putIterableValue clears the data field — callers never pre-clear).
+// Returning IteratorBreak from visit stops the walk. The walker owns no recover and no
+// non-iterable branch: panic policy and non-iterable semantics stay with the calling kernel
+// (the void kernel stays silent on a non-container, the error kernel surfaces it upstream).
+func walkIterableElements(data any, visit func(key any, item *IterableValue) IteratorControl) {
+	switch v := data.(type) {
+	case []any:
+		for i, item := range v {
+			iv := getIterableValue(item)
+			ctrl := visit(i, iv)
+			putIterableValue(iv)
+			if ctrl == IteratorBreak {
+				return
+			}
+		}
+	case map[string]any:
+		// Deterministic callback order: sorted keys, not randomized map order.
+		for _, key := range sortedMapKeys(v) {
+			iv := getIterableValue(v[key])
+			ctrl := visit(key, iv)
+			putIterableValue(iv)
+			if ctrl == IteratorBreak {
+				return
+			}
+		}
+	}
+}
+
 func foreachWithIterableValue(data any, fn func(key any, item *IterableValue)) {
 	// SAFETY: a panicking user callback must not crash the program. The void signature has no
 	// error return, so recover, log, and stop iteration. A pooled IterableValue held
@@ -373,32 +283,17 @@ func foreachWithIterableValue(data any, fn func(key any, item *IterableValue)) {
 			slog.Error("foreach callback panicked", slog.Any("panic", r))
 		}
 	}()
-	switch v := data.(type) {
-	case []any:
-		for i, item := range v {
-			iv := getIterableValue(item)
-			fn(i, iv)
-			iv.data = nil
-			putIterableValue(iv)
-		}
-	case map[string]any:
-		// Deterministic callback order: iterate keys in sorted order rather
-		// than randomized map order (see sortedMapKeys).
-		for _, key := range sortedMapKeys(v) {
-			iv := getIterableValue(v[key])
-			fn(key, iv)
-			iv.data = nil
-			putIterableValue(iv)
-		}
-	}
+	walkIterableElements(data, func(key any, item *IterableValue) IteratorControl {
+		fn(key, item)
+		return IteratorNormal
+	})
 }
 
-// ForeachWithPath iterates over JSON arrays or objects with simplified signature (for test
-// compatibility). Accepts optional Config for consistency with Processor.ForeachWithPath.
+// ForeachWithPath iterates over JSON arrays or objects with simplified signature,
+// for test compatibility. Accepts optional Config for consistency with Processor.ForeachWithPath.
 //
-// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback
-// panicked"); iteration stops and ForeachWithPath returns nil — indistinguishable from
-// a completed run.
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged ("foreach callback panicked");
+// iteration stops and ForeachWithPath returns nil — indistinguishable from a completed run.
 //
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
@@ -436,7 +331,8 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 			path := string(buf)
 			iv := getIterableValue(item)
 			ctrl := fn(i, iv, path)
-			iv.data = nil
+			// No pre-clear: putIterableValue clears data (single clearing point —
+			// walkIterableElements' contract applies here too).
 			putIterableValue(iv)
 			if ctrl == IteratorBreak {
 				return nil
@@ -454,7 +350,7 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 			path := string(buf)
 			iv := getIterableValue(val)
 			ctrl := fn(key, iv, path)
-			iv.data = nil
+			// No pre-clear: putIterableValue clears data (single clearing point).
 			putIterableValue(iv)
 			if ctrl == IteratorBreak {
 				return nil
@@ -519,13 +415,18 @@ func foreachOnValue(data any, fn func(key any, value any) IteratorControl) (err 
 // ForeachNested iterates over nested JSON structures.
 // Accepts optional Config for consistency with Processor.ForeachNested.
 //
-// Deprecated: ForeachNested drops errors the same way Foreach does — a failed
-// parse or closed processor silently skips the callback. Use
-// ForeachNestedWithError, which returns the error (its callback must return
-// nil to continue). ForeachNested will not be removed within v1.
+// DEPTH LIMIT: subtrees deeper than foreachNestedMaxDepth (200) are silently skipped —
+// the void variant reports no error; ForeachNestedWithError surfaces the limit
+// as an error instead.
 //
-// PANIC BEHAVIOR: a panicking fn callback is recovered and logged; iteration stops and
-// ForeachNested returns normally with NO error (ForeachNestedWithError surfaces it).
+// Deprecated: ForeachNested drops errors the same way Foreach does —
+// a failed parse or closed processor silently skips the callback.
+// Use ForeachNestedWithError, which returns the error (its callback must return nil to continue).
+// ForeachNested will not be removed within v1.
+//
+// PANIC BEHAVIOR: a panicking fn callback is recovered and logged;
+// iteration stops and ForeachNested returns normally with NO error;
+// ForeachNestedWithError surfaces it.
 func ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of the resolved value,
 	// preventing mutation callbacks from corrupting cached parse data (mirror principle:
@@ -555,31 +456,55 @@ func foreachNestedOnValue(data any, fn func(key any, item *IterableValue)) {
 	foreachNestedOnValueDepth(data, fn, 0)
 }
 
-// foreachNestedOnValueDepth is the depth-tracked implementation of foreachNestedOnValue.
-func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), depth int) {
+// walkNestedIterableElements visits every direct element of data (arrays by index, maps in
+// sorted-key order), then RECURSES into each element before moving on — the nested-iteration
+// traversal shared by the void and error ForeachNested kernels, which previously hand-copied
+// the same 40-line body. visit returns (stop, err): stop=true halts the whole walk cleanly
+// (Break — clean stop, no error); a non-nil err propagates upstream. A pooled IterableValue
+// is taken per element and recycled after visit AND the recursion complete (putIterableValue
+// clears data — callers never pre-clear). Depth past foreachNestedMaxDepth returns
+// errNestedDepthLimit; the void kernel discards it (silent skip), the error kernel propagates.
+func walkNestedIterableElements(data any, depth int, visit func(key any, item *IterableValue) (stop bool, err error)) error {
 	if depth > foreachNestedMaxDepth {
-		return
+		return fmt.Errorf("foreach nested depth limit exceeded: maximum depth is %d", foreachNestedMaxDepth)
 	}
 	switch v := data.(type) {
 	case []any:
 		for i, item := range v {
 			iv := getIterableValue(item)
-			fn(i, iv)
-			foreachNestedOnValueDepth(item, fn, depth+1)
-			iv.data = nil
+			stop, err := visit(i, iv)
+			if !stop {
+				err = walkNestedIterableElements(item, depth+1, visit)
+			}
 			putIterableValue(iv)
+			if stop || err != nil {
+				return err
+			}
 		}
 	case map[string]any:
 		// Deterministic callback order: sorted keys, not randomized map order.
 		for _, key := range sortedMapKeys(v) {
 			val := v[key]
 			iv := getIterableValue(val)
-			fn(key, iv)
-			foreachNestedOnValueDepth(val, fn, depth+1)
-			iv.data = nil
+			stop, err := visit(key, iv)
+			if !stop {
+				err = walkNestedIterableElements(val, depth+1, visit)
+			}
 			putIterableValue(iv)
+			if stop || err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
+
+// foreachNestedOnValueDepth is the depth-tracked implementation of foreachNestedOnValue.
+func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), depth int) {
+	_ = walkNestedIterableElements(data, depth, func(key any, item *IterableValue) (bool, error) {
+		fn(key, item)
+		return false, nil // void signature: no break, no error — visit everything
+	})
 }
 
 // foreachWithIterableValueError iterates with error-returning callback
@@ -591,36 +516,17 @@ func foreachWithIterableValueError(data any, fn func(key any, item *IterableValu
 			err = fmt.Errorf("foreach callback panicked: %v", r)
 		}
 	}()
-	switch v := data.(type) {
-	case []any:
-		for i, item := range v {
-			iv := getIterableValue(item)
-			err := fn(i, iv)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				if errors.Is(err, errBreak) {
-					return nil // Break is not an error
-				}
-				return err
+	walkIterableElements(data, func(key any, item *IterableValue) IteratorControl {
+		if ferr := fn(key, item); ferr != nil {
+			if errors.Is(ferr, errBreak) {
+				return IteratorBreak // Break is not an error — clean stop
 			}
+			err = ferr
+			return IteratorBreak
 		}
-	case map[string]any:
-		// Deterministic callback order: sorted keys, not randomized map order.
-		for _, key := range sortedMapKeys(v) {
-			iv := getIterableValue(v[key])
-			err := fn(key, iv)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				if errors.Is(err, errBreak) {
-					return nil // Break is not an error
-				}
-				return err
-			}
-		}
-	}
-	return nil
+		return IteratorNormal
+	})
+	return err
 }
 
 // foreachNestedOnValueError recursively iterates with error-returning callback.
@@ -640,52 +546,16 @@ func foreachNestedOnValueError(data any, fn func(key any, item *IterableValue) e
 // foreachNestedOnValueErrorDepth is the depth-tracked
 // implementation of foreachNestedOnValueError.
 func foreachNestedOnValueErrorDepth(data any, fn func(key any, item *IterableValue) error, depth int) error {
-	if depth > foreachNestedMaxDepth {
-		return fmt.Errorf("foreach nested depth limit exceeded: maximum depth is %d", foreachNestedMaxDepth)
-	}
-	switch v := data.(type) {
-	case []any:
-		for i, item := range v {
-			iv := getIterableValue(item)
-			err := fn(i, iv)
-			if err != nil {
-				iv.data = nil
-				putIterableValue(iv)
-				if errors.Is(err, errBreak) {
-					return nil
-				}
-				return err
-			}
-			err = foreachNestedOnValueErrorDepth(item, fn, depth+1)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				return err
-			}
+	return walkNestedIterableElements(data, depth, func(key any, item *IterableValue) (bool, error) {
+		err := fn(key, item)
+		if err == nil {
+			return false, nil
 		}
-	case map[string]any:
-		// Deterministic callback order: sorted keys, not randomized map order.
-		for _, key := range sortedMapKeys(v) {
-			val := v[key]
-			iv := getIterableValue(val)
-			err := fn(key, iv)
-			if err != nil {
-				iv.data = nil
-				putIterableValue(iv)
-				if errors.Is(err, errBreak) {
-					return nil
-				}
-				return err
-			}
-			err = foreachNestedOnValueErrorDepth(val, fn, depth+1)
-			iv.data = nil
-			putIterableValue(iv)
-			if err != nil {
-				return err
-			}
+		if errors.Is(err, errBreak) {
+			return true, nil // Break is not an error — clean stop
 		}
-	}
-	return nil
+		return true, err
+	})
 }
 
 // ============================================================================
@@ -733,9 +603,12 @@ func NewBatchIterator(data []any, cfg ...Config) *BatchIterator {
 	}
 }
 
-// NextBatch returns the next batch of elements
-// Returns nil when no more batches are available
+// NextBatch returns the next batch of elements. Returns nil when no more batches are available.
+// NIL SAFETY (house convention, see Processor): a nil iterator has no batches.
 func (it *BatchIterator) NextBatch() []any {
+	if it == nil {
+		return nil
+	}
 	if it.current >= len(it.data) {
 		return nil
 	}
@@ -752,17 +625,27 @@ func (it *BatchIterator) NextBatch() []any {
 
 // HasNext returns true if there are more batches to process
 func (it *BatchIterator) HasNext() bool {
+	if it == nil {
+		return false
+	}
 	return it.current < len(it.data)
 }
 
 // Reset resets the iterator to the beginning
 func (it *BatchIterator) Reset() {
+	if it == nil {
+		return
+	}
 	it.current = 0
 }
 
 // TotalBatches returns the total number of batches.
-// Returns 0 if batch size is not positive.
+// Returns 0 if batch size is not positive: same-package constructors may build the
+// struct directly with a zero/negative batchSize (NewBatchIterator clamps only its own path).
 func (it *BatchIterator) TotalBatches() int {
+	if it == nil {
+		return 0
+	}
 	if it.batchSize <= 0 {
 		return 0
 	}
@@ -771,11 +654,17 @@ func (it *BatchIterator) TotalBatches() int {
 
 // CurrentIndex returns the current position in the array
 func (it *BatchIterator) CurrentIndex() int {
+	if it == nil {
+		return 0
+	}
 	return it.current
 }
 
 // Remaining returns the number of remaining elements
 func (it *BatchIterator) Remaining() int {
+	if it == nil {
+		return 0
+	}
 	if it.current >= len(it.data) {
 		return 0
 	}
@@ -792,9 +681,10 @@ func (it *BatchIterator) Remaining() int {
 //   - item.Break(): stop iteration without error
 //   - other error: stop iteration and return the error
 //
-// Accepts an optional trailing Config (cfg) which is forwarded to the underlying Get for per-call
-// validation/security limits, consistent with the rest of the iterate family and the mirror
-// principle (json.ForeachWithError(..., cfg) ↔ p.ForeachWithError(..., cfg)).
+// Accepts an optional trailing Config (cfg),
+// which is forwarded to the underlying Get for per-call validation/security limits,
+// consistent with the rest of the iterate family,
+// and the mirror principle (json.ForeachWithError(..., cfg) ↔ p.ForeachWithError(..., cfg)).
 //
 // Example:
 //
@@ -810,12 +700,12 @@ func ForeachWithError(jsonStr, path string, fn func(key any, item *IterableValue
 	})
 }
 
-// ForeachNestedWithError recursively iterates over all nested JSON structures
+// ForeachNestedWithError recursively iterates over all nested JSON structures,
 // with error-returning callback.
 //
-// Accepts an optional trailing Config (cfg) forwarded to the underlying Get for per-call
-// validation/security limits (json.ForeachNestedWithError(..., cfg)
-// ↔ p.ForeachNestedWithError(..., cfg)).
+// Accepts an optional trailing Config (cfg),
+// forwarded to the underlying Get for per-call validation/security limits:
+// (json.ForeachNestedWithError(..., cfg) ↔ p.ForeachNestedWithError(..., cfg)).
 //
 // Example:
 //
@@ -836,9 +726,9 @@ func ForeachNestedWithError(jsonStr string, fn func(key any, item *IterableValue
 // ForeachWithPathAndIterator iterates over JSON at a path with path information in the callback.
 // The callback receives the current path and returns IteratorControl to control iteration flow.
 //
-// Accepts an optional trailing Config (cfg) forwarded to the underlying Get for per-call
-// validation/security limits (json.ForeachWithPathAndIterator(..., cfg)
-// ↔ p.ForeachWithPathAndIterator(..., cfg)).
+// Accepts an optional trailing Config (cfg),
+// forwarded to the underlying Get for per-call validation/security limits:
+// (json.ForeachWithPathAndIterator(..., cfg) ↔ p.ForeachWithPathAndIterator(..., cfg)).
 //
 // Example:
 //

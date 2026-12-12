@@ -254,17 +254,6 @@ func TestUnify_PerCallConfig_Effect(t *testing.T) {
 // the library defaults SortKeys=false, so map key order is not byte-stable.
 // ============================================================================
 
-// unifyToMap parses a JSON object string into map[string]any via the stdlib
-// (numbers as float64), giving an order-independent representation for DeepEqual.
-func unifyToMap(t *testing.T, s string) map[string]any {
-	t.Helper()
-	var m map[string]any
-	if err := stdjson.Unmarshal([]byte(s), &m); err != nil {
-		t.Fatalf("unmarshal %q: %v", s, err)
-	}
-	return m
-}
-
 // TestUnify_PackageMirrorsProcessor guards json.Foo(args, cfg) ≡ p.Foo(args,
 // cfg) one row per API pair. Map-valued outputs are compared by parsed value,
 // never by bytes (see file header); row setups are self-contained.
@@ -376,8 +365,8 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 					"b":      2.0,
 					"nested": map[string]any{"x": 1.0, "y": 2.0},
 				}
-				if !reflect.DeepEqual(unifyToMap(t, got), want) {
-					t.Errorf("proc.MergeJSON value mismatch:\n got =%v\n want=%v", unifyToMap(t, got), want)
+				if !reflect.DeepEqual(mustParseMap(t, got), want) {
+					t.Errorf("proc.MergeJSON value mismatch:\n got =%v\n want=%v", mustParseMap(t, got), want)
 				}
 
 				// Mirror parity: method output equals the package-level output (by value).
@@ -385,7 +374,7 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 				if err != nil {
 					t.Fatalf("package MergeJSON: %v", err)
 				}
-				if !reflect.DeepEqual(unifyToMap(t, got), unifyToMap(t, pkgGot)) {
+				if !reflect.DeepEqual(mustParseMap(t, got), mustParseMap(t, pkgGot)) {
 					t.Errorf("MergeJSON mirror parity broken:\n method=%s\n pkg   =%s", got, pkgGot)
 				}
 			},
@@ -406,8 +395,8 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 
 				// Correctness: all keys folded in.
 				want := map[string]any{"a": 1.0, "b": 2.0, "c": 3.0}
-				if !reflect.DeepEqual(unifyToMap(t, got), want) {
-					t.Errorf("proc.MergeMany value mismatch:\n got =%v\n want=%v", unifyToMap(t, got), want)
+				if !reflect.DeepEqual(mustParseMap(t, got), want) {
+					t.Errorf("proc.MergeMany value mismatch:\n got =%v\n want=%v", mustParseMap(t, got), want)
 				}
 
 				// Mirror parity with the package-level function.
@@ -415,7 +404,7 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 				if err != nil {
 					t.Fatalf("package MergeMany: %v", err)
 				}
-				if !reflect.DeepEqual(unifyToMap(t, got), unifyToMap(t, pkgGot)) {
+				if !reflect.DeepEqual(mustParseMap(t, got), mustParseMap(t, pkgGot)) {
 					t.Errorf("MergeMany mirror parity broken:\n method=%s\n pkg   =%s", got, pkgGot)
 				}
 
@@ -1048,8 +1037,13 @@ func TestUnify_Foreach_Family(t *testing.T) {
 				if err := ForeachWithPathAndIterator(data, ".", func(key any, item *IterableValue, currentPath string) IteratorControl { return IteratorNormal }, DefaultConfig()); err != nil {
 					t.Errorf("ForeachWithPathAndIterator with cfg: %v", err)
 				}
-				// Formerly cfg-accepting wrapper still works.
-				Foreach(data, func(key any, item *IterableValue) {}, DefaultConfig())
+				// Formerly cfg-accepting wrapper still works (visits observed — the former
+				// empty callback made this a compile-only smoke).
+				voidCalled := 0
+				Foreach(data, func(key any, item *IterableValue) { voidCalled++ }, DefaultConfig())
+				if voidCalled != 2 {
+					t.Errorf("deprecated Foreach visited %d items, want 2", voidCalled)
+				}
 
 				if called != 2 {
 					t.Errorf("ForeachWithError callback count = %d, want 2", called)
@@ -1549,13 +1543,13 @@ func TestUnify_D006_BakedConfigWins(t *testing.T) {
 				if err != nil {
 					t.Fatalf("package MergeJSON(cfg): %v", err)
 				}
-				if !reflect.DeepEqual(unifyToMap(t, method), unifyToMap(t, pkg)) {
+				if !reflect.DeepEqual(mustParseMap(t, method), mustParseMap(t, pkg)) {
 					t.Errorf("baked MergeMode ignored by the method:\n method=%s\n pkg   =%s", method, pkg)
 				}
 				// Intersection keeps only the shared key.
 				want := map[string]any{"x": 2.0}
-				if !reflect.DeepEqual(unifyToMap(t, method), want) {
-					t.Errorf("intersection result wrong:\n got =%v\n want=%v", unifyToMap(t, method), want)
+				if !reflect.DeepEqual(mustParseMap(t, method), want) {
+					t.Errorf("intersection result wrong:\n got =%v\n want=%v", mustParseMap(t, method), want)
 				}
 
 				// MergeMany folds through MergeJSON, so the fix propagates.
@@ -1567,7 +1561,7 @@ func TestUnify_D006_BakedConfigWins(t *testing.T) {
 				if err != nil {
 					t.Fatalf("package MergeMany(cfg): %v", err)
 				}
-				if !reflect.DeepEqual(unifyToMap(t, mMethod), unifyToMap(t, mPkg)) {
+				if !reflect.DeepEqual(mustParseMap(t, mMethod), mustParseMap(t, mPkg)) {
 					t.Errorf("baked MergeMode ignored by MergeMany:\n method=%s\n pkg   =%s", mMethod, mPkg)
 				}
 			},
@@ -1711,8 +1705,8 @@ func TestUnify_D007_CfgOverridesBaked(t *testing.T) {
 					t.Fatalf("p.MergeJSON(cfg): %v", err)
 				}
 				want := map[string]any{"a": 1.0, "b": 2.0, "x": 2.0}
-				if !reflect.DeepEqual(unifyToMap(t, got), want) {
-					t.Errorf("per-call cfg did not replace baked MergeMode:\n got =%v\n want=%v", unifyToMap(t, got), want)
+				if !reflect.DeepEqual(mustParseMap(t, got), want) {
+					t.Errorf("per-call cfg did not replace baked MergeMode:\n got =%v\n want=%v", mustParseMap(t, got), want)
 				}
 			},
 		},
@@ -2067,6 +2061,90 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 // stability, configFieldList reflection guards, recursive-engine basics.
 // ============================================================================
 
+// TestGetCompiled_WildcardDistribution pins the compiled-path engine's non-terminal
+// wildcard distribution contract (the recursive engine's "positional correspondence"
+// rules, mirrored in internal navigateSegments): (1) container elements distribute the
+// tail and CONTAINER elements whose tail navigation fails are SKIPPED; (2) non-container
+// elements (nulls, scalars) keep a NIL SLOT when the tail starts with a property, slice,
+// or wildcard segment; (3) a successful nil (explicit JSON null) is KEPT, not skipped.
+func TestGetCompiled_WildcardDistribution(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		path string
+		want string // marshaled result; "" = expect error
+	}{
+		{
+			name: "container elements distribute the tail",
+			doc:  `{"items":[{"name":"a"},{"name":"b"}]}`,
+			path: "items[*].name",
+			want: `["a","b"]`,
+		},
+		{
+			name: "scalar elements keep nil slots (positional correspondence)",
+			doc:  `{"items":[1,"two",null]}`,
+			path: "items[*].name",
+			want: `[null,null,null]`,
+		},
+		{
+			name: "mixed containers and scalars",
+			doc:  `{"items":[{"name":"a"},5,null,{"name":"b"}]}`,
+			path: "items[*].name",
+			want: `["a",null,null,"b"]`,
+		},
+		{
+			name: "container with missing key is skipped",
+			doc:  `{"items":[{"name":"a"},{"other":1},null]}`,
+			path: "items[*].name",
+			want: `["a",null]`,
+		},
+		{
+			name: "terminal wildcard returns all values",
+			doc:  `{"items":[1,"two",null]}`,
+			path: "items[*]",
+			want: `[1,"two",null]`,
+		},
+		{
+			name: "object wildcard iterates sorted keys",
+			doc:  `{"obj":{"b":2,"a":1,"c":3}}`,
+			path: "obj[*]",
+			want: `[1,2,3]`,
+		},
+		{
+			name: "wildcard over scalar errors",
+			doc:  `{"x":5}`,
+			path: "x[*]",
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cp, err := CompilePath(tt.path)
+			if err != nil {
+				t.Fatalf("CompilePath(%q): %v", tt.path, err)
+			}
+			got, err := GetCompiled(tt.doc, cp)
+			if tt.want == "" {
+				if err == nil {
+					t.Fatalf("GetCompiled(%q) over %s: expected error, got %v", tt.path, tt.doc, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetCompiled(%q) over %s: %v", tt.path, tt.doc, err)
+			}
+			out, merr := Marshal(got)
+			if merr != nil {
+				t.Fatalf("marshal result: %v", merr)
+			}
+			if string(out) != tt.want {
+				t.Errorf("result = %s, want %s", out, tt.want)
+			}
+		})
+	}
+}
+
 // ============================================================================
 // HASH CUSTOM ESCAPES TESTS
 // ============================================================================
@@ -2123,68 +2201,9 @@ func TestHashCustomEscapes(t *testing.T) {
 // TestConfigFieldSync's per-field loop below is its superset — it asserts
 // configFieldsEqual on every modified field plus hash-sync and identity.)
 
-// TestIsDefaultConfig tests the isDefaultConfig function
-func TestIsDefaultConfig(t *testing.T) {
-	tests := []struct {
-		name     string
-		config   Config
-		expected bool
-	}{
-		{"default config", DefaultConfig(), true},
-		{"modified MaxJSONSize", func() Config { c := DefaultConfig(); c.MaxJSONSize = 999; return c }(), false},
-		{"modified EnableCache", func() Config { c := DefaultConfig(); c.EnableCache = !c.EnableCache; return c }(), false},
-		{"with CustomEscapes", func() Config { c := DefaultConfig(); c.CustomEscapes = map[rune]string{'<': "\\u003c"}; return c }(), false},
-		{"zero config", Config{}, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isDefaultConfig(tt.config)
-			if result != tt.expected {
-				t.Errorf("isDefaultConfig() = %v, want %v", result, tt.expected)
-			}
-		})
-	}
-}
-
-// ============================================================================
-// HASH CONFIG TESTS
-// ============================================================================
-
-// TestHashConfig tests the hashConfig function
-func TestHashConfig(t *testing.T) {
-	t.Run("deterministic", func(t *testing.T) {
-		c := DefaultConfig()
-		h1 := hashConfig(c)
-		h2 := hashConfig(c)
-		if h1 != h2 {
-			t.Errorf("hashConfig is not deterministic: %d != %d", h1, h2)
-		}
-	})
-
-	t.Run("different configs different hashes", func(t *testing.T) {
-		c1 := DefaultConfig()
-		c2 := DefaultConfig()
-		c2.MaxJSONSize = 999
-
-		h1 := hashConfig(c1)
-		h2 := hashConfig(c2)
-
-		if h1 == h2 {
-			t.Errorf("Different configs should have different hashes")
-		}
-	})
-
-	t.Run("with custom escapes", func(t *testing.T) {
-		c := DefaultConfig()
-		c.CustomEscapes = map[rune]string{'<': "\\u003c"}
-
-		h := hashConfig(c)
-		if h == 0 {
-			t.Error("hashConfig with CustomEscapes should not be 0")
-		}
-	})
-}
+// TestIsDefaultConfig and TestHashConfig were folded into TestConfigFieldSync (FIX-001):
+// their modified-field rows are strict subsets of the per-field loop; the unique survivors
+// (default/zero-config identity and hash determinism) live in its closing subtests.
 
 // ============================================================================
 // PROCESS RECURSIVELY WITH OPTIONS TESTS
@@ -2394,6 +2413,23 @@ func TestConfigFieldSync(t *testing.T) {
 			}
 		})
 	}
+
+	// Survivors of the folded TestIsDefaultConfig / TestHashConfig (FIX-001):
+	// the identity rows the per-field loop cannot express, plus hash determinism.
+	t.Run("isDefaultConfig identity rows", func(t *testing.T) {
+		if !isDefaultConfig(DefaultConfig()) {
+			t.Error("isDefaultConfig(DefaultConfig()) = false, want true")
+		}
+		if isDefaultConfig(Config{}) {
+			t.Error("isDefaultConfig(zero Config) = true, want false")
+		}
+	})
+	t.Run("hashConfig deterministic", func(t *testing.T) {
+		c := DefaultConfig()
+		if h1, h2 := hashConfig(c), hashConfig(c); h1 != h2 {
+			t.Errorf("hashConfig is not deterministic: %d != %d", h1, h2)
+		}
+	})
 }
 
 // ============================================================================

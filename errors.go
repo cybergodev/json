@@ -12,9 +12,8 @@ var (
 	// malformed structures, or invalid UTF-8 encoding.
 	ErrInvalidJSON = errors.New("invalid JSON format")
 
-	// ErrPathNotFound indicates that the specified path does not exist
-	// in the JSON structure. This can occur when accessing nested keys
-	// that don't exist or using array indices out of bounds.
+	// ErrPathNotFound indicates that the specified path does not exist in the JSON structure.
+	// This can occur when accessing nested keys that don't exist or using array indices out of bounds.
 	ErrPathNotFound = errors.New("path not found")
 
 	// ErrTypeMismatch indicates that the value at the path is not of the expected type.
@@ -30,7 +29,7 @@ var (
 	// Paths should use format: "key.subkey" or "array[0]".
 	ErrInvalidPath = errors.New("invalid path format")
 
-	// ErrProcessorClosed indicates that the processor has been closed
+	// ErrProcessorClosed indicates that the processor has been closed,
 	// and cannot accept new operations. Create a new processor with New().
 	ErrProcessorClosed = errors.New("processor is closed")
 
@@ -64,13 +63,19 @@ var (
 	// Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached.
 	ErrConcurrencyLimit = errors.New("concurrency limit exceeded")
 
+	// ErrRateLimit indicates that operations arrive faster than MaxOperationsPerSecond
+	// allows. Returned by Get/Set/Delete and the Multiple variants when the configured
+	// window is exceeded. Leave MaxOperationsPerSecond at 0 (the default) to disable
+	// rate limiting.
+	ErrRateLimit = errors.New("rate limit exceeded")
+
 	// ErrSecurityViolation indicates that potentially dangerous content was detected.
 	// This includes prototype pollution patterns and other security risks.
 	ErrSecurityViolation = errors.New("security violation detected")
 
 	// ErrDuplicateKey indicates that an input object contains a repeated key.
-	// Only returned when Config.DetectDuplicateKeys is enabled; the default
-	// behavior matches encoding/json (last occurrence wins).
+	// Only returned when Config.DetectDuplicateKeys is enabled;
+	// the default behavior matches encoding/json (last occurrence wins).
 	ErrDuplicateKey = errors.New("duplicate object key")
 
 	// ErrUnsupportedPath indicates that the path operation is not supported.
@@ -116,10 +121,10 @@ type JsonsError struct {
 	Err error `json:"err"`
 }
 
-// Error returns a human-readable description of the JSON processing failure, including
-// the operation, path, message, and underlying cause when present. Caller-supplied data
-// in the output (Path, Message) is display-truncated to errDisplayMaxLen; the struct fields keep
-// the full values.
+// Error returns a human-readable description of the JSON processing failure,
+// including the operation, path, message, and underlying cause when present.
+// Caller-supplied data in the output (Path, Message) is display-truncated to errDisplayMaxLen;
+// the struct fields keep the full values.
 func (e *JsonsError) Error() string {
 	if e == nil {
 		return "json: nil error"
@@ -147,10 +152,11 @@ func (e *JsonsError) Unwrap() error {
 	return e.Err
 }
 
-// Is implements error matching for Go 1.13+ error handling
-// Compares the Op and Path fields, and the Err fields via errors.Is (a
-// plain == on interface values panics when both hold the same uncomparable
-// dynamic type; chain matching subsumes equality for comparable values).
+// Is implements error matching for Go 1.13+ error handling.
+// Compares the Op and Path fields,
+// and the Err fields via errors.Is (a plain == on interface values panics,
+// when both hold the same uncomparable dynamic type;
+// chain matching subsumes equality for comparable values).
 // Note: Message is intentionally excluded as it's derived from other fields.
 func (e *JsonsError) Is(target error) bool {
 	if e == nil {
@@ -171,8 +177,8 @@ func (e *JsonsError) Is(target error) bool {
 
 // SafeError returns a client-safe error message that omits internal details.
 // Use this when returning errors to external clients (HTTP responses, APIs).
-// The full Error() output may include path names and internal structure
-// that should not be exposed to clients (CWE-209).
+// The full Error() output may include path names and internal structure,
+// which should not be exposed to clients (CWE-209).
 //
 // Example:
 //
@@ -227,8 +233,8 @@ func newSecurityError(operation, message string) error {
 // RedactedPath returns a redacted version of a path for safe inclusion in error messages.
 // SECURITY: Prevents path content from leaking into logs or error responses.
 //
-// Every non-empty path is fully masked to "***" so no segment — including the boundary characters
-// of long paths — can leak.
+// Every non-empty path is fully masked to "***" so no segment —
+// including the boundary characters of long paths — can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

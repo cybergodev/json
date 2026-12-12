@@ -3,6 +3,8 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -355,9 +357,9 @@ func TestPathSegment_String(t *testing.T) {
 		segment  PathSegment
 		expected string
 	}{
-		{"property", NewPropertySegment("name"), "name"},
-		{"array index", NewArrayIndexSegment(5), "[5]"},
-		{"negative index", NewArrayIndexSegment(-1), "[-1]"},
+		{"property", newPropertySegment("name"), "name"},
+		{"array index", newArrayIndexSegment(5), "[5]"},
+		{"negative index", newArrayIndexSegment(-1), "[-1]"},
 		{"array slice", NewArraySliceSegment(1, 5, 2, true, true, true), "[1:5:2]"},
 		{"wildcard", PathSegment{Type: WildcardSegment, Flags: FlagIsWildcard}, "[*]"},
 		{"extract", NewExtractSegment("email"), "{email}"},
@@ -384,8 +386,8 @@ func TestPathSegment_IsArrayAccess(t *testing.T) {
 		segment  PathSegment
 		expected bool
 	}{
-		{"property", NewPropertySegment("name"), false},
-		{"array index", NewArrayIndexSegment(0), true},
+		{"property", newPropertySegment("name"), false},
+		{"array index", newArrayIndexSegment(0), true},
 		{"array slice", NewArraySliceSegment(0, 1, 1, true, true, false), true},
 		{"wildcard", PathSegment{Type: WildcardSegment, Flags: FlagIsWildcard}, true},
 		{"extract", NewExtractSegment("field"), false},
@@ -393,7 +395,7 @@ func TestPathSegment_IsArrayAccess(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := tt.segment.IsArrayAccess()
+			result := tt.segment.isArrayAccess()
 			if result != tt.expected {
 				t.Errorf("IsArrayAccess() = %v, want %v", result, tt.expected)
 			}
@@ -413,7 +415,6 @@ func TestPathSegment_IsArrayAccess(t *testing.T) {
 //	normalize NormalizeIndex                 int+length→wrapped; OOB returned as-is
 //	validate  validateNumericIndex           string+max→syntax/range error
 //	pav       ParseAndValidateArrayIndex     string+length→(idx, ok)
-//	segment   PathSegment.GetArrayIndex      segment+length→(idx, err)
 func TestArrayIndexLayers(t *testing.T) {
 	const length = 5
 	type row struct {
@@ -508,19 +509,8 @@ func TestArrayIndexLayers(t *testing.T) {
 				if ok != tt.wantOK || (ok && idx != tt.want) {
 					t.Errorf("ParseAndValidateArrayIndex(%q, %d) = (%d, %v), want (%d, %v)", tt.str, tt.maxIdx, idx, ok, tt.want, tt.wantOK)
 				}
-			case "segment":
-				seg := NewArrayIndexSegment(tt.num)
-				idx, err := seg.GetArrayIndex(tt.maxIdx)
-				if (err == nil) != tt.wantOK || (err == nil && idx != tt.want) {
-					t.Errorf("GetArrayIndex(%d, %d) = (%d, %v), want (%d, err=%v)", tt.num, tt.maxIdx, idx, err, tt.want, !tt.wantOK)
-				}
 			}
 		})
-	}
-
-	// segment-layer guard: GetArrayIndex rejects non-index segments.
-	if _, err := NewPropertySegment("name").GetArrayIndex(length); err == nil {
-		t.Error("GetArrayIndex on property segment: expected error")
 	}
 }
 
@@ -528,7 +518,7 @@ func TestArrayIndexLayers(t *testing.T) {
 // Additional path coverage tests
 // ============================================================================
 
-// TestParseComplexSegment tests ParseComplexSegment: the first parsed segment
+// TestParseComplexSegment tests parseComplexSegment: the first parsed segment
 // must carry the expected type for each bracket/brace shape.
 func TestParseComplexSegment(t *testing.T) {
 	tests := []struct {
@@ -546,13 +536,13 @@ func TestParseComplexSegment(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			segs, err := ParseComplexSegment(tt.input)
+			segs, err := parseComplexSegment(tt.input)
 			if err != nil {
-				t.Fatalf("ParseComplexSegment(%q) error: %v", tt.input, err)
+				t.Fatalf("parseComplexSegment(%q) error: %v", tt.input, err)
 			}
 			if len(segs) == 0 || segs[0].Type != tt.wantType {
 				if len(segs) == 0 {
-					t.Fatalf("ParseComplexSegment(%q) returned no segments", tt.input)
+					t.Fatalf("parseComplexSegment(%q) returned no segments", tt.input)
 				}
 				t.Errorf("first segment type = %v, want %v", segs[0].Type, tt.wantType)
 			}
@@ -590,9 +580,9 @@ func TestHasEscapeSequence(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hasEscape := HasEscapeSequence(tt.path)
+			hasEscape := hasEscapeSequence(tt.path)
 			if hasEscape != tt.want {
-				t.Errorf("HasEscapeSequence(%q) = %v, want %t", tt.path, hasEscape, tt.want)
+				t.Errorf("hasEscapeSequence(%q) = %v, want %t", tt.path, hasEscape, tt.want)
 			}
 		})
 	}
@@ -973,4 +963,204 @@ func countShardItems() int {
 		pathCacheShards[i].mu.Unlock()
 	}
 	return total
+}
+
+// ============================================================================
+// Compiled-path engine, segment pools, and validator/parser agreement — merged
+// from compiled_path_test.go, pools_test.go, and path_differential_test.go
+// (FIX-001 file consolidation: one test file per path-family production file).
+// ============================================================================
+
+// AD-002 P0: Release previously skipped released-marking and field clearing in the large-cap (>32
+// segments) branch, so a contract violation after Release handed back a fully populated object
+// while the pooled branch handed back an empty one. Both branches now clear symmetrically;
+// idempotence is unchanged.
+func TestCompiledPathReleaseClearsLargeSegments(t *testing.T) {
+	var b strings.Builder
+	for i := range 40 {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		fmt.Fprintf(&b, "k%d", i)
+	}
+
+	cp, err := GetGlobalCompiledPathCache().Get(b.String())
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	if len(cp.segments) == 0 {
+		t.Fatal("expected parsed segments")
+	}
+	if cap(cp.segments) <= 32 {
+		t.Fatalf("test setup: expected large-cap segments, cap=%d", cap(cp.segments))
+	}
+
+	cp.Release()
+	if cp.path != "" {
+		t.Errorf("large-cap Release left path %q set", cp.path)
+	}
+	if len(cp.segments) != 0 {
+		t.Errorf("large-cap Release left %d segments", len(cp.segments))
+	}
+	if !cp.released {
+		t.Error("large-cap Release did not set released")
+	}
+	cp.Release() // idempotent — no panic, no double-put
+
+	// Control: the pooled (cap<=32) branch keeps its existing behavior.
+	small, err := GetGlobalCompiledPathCache().Get("a.b")
+	if err != nil {
+		t.Fatalf("small compile failed: %v", err)
+	}
+	small.Release()
+	if small.path != "" || len(small.segments) != 0 || !small.released {
+		t.Errorf("pooled branch behavior changed: path=%q segs=%d released=%v",
+			small.path, len(small.segments), small.released)
+	}
+}
+
+// TestSetErrorSentinels_Wiring covers the exported sentinel setter and its sync.Once semantics.
+// The root package normally calls this from init(); in the internal test binary this test
+// is the first (and only effective) call, so both the assignment and nil-argument-keeps-value
+// branches are exercised.
+func TestSetErrorSentinels_Wiring(t *testing.T) {
+	if ErrPathNotFound.Error() != "path not found" {
+		t.Fatalf("precondition: default ErrPathNotFound = %q", ErrPathNotFound.Error())
+	}
+
+	custom := errors.New("custom-pnf")
+	SetErrorSentinels(custom, nil, nil) // nil args must keep current values
+
+	if ErrPathNotFound != custom {
+		t.Errorf("ErrPathNotFound not replaced: got %v", ErrPathNotFound)
+	}
+	if ErrTypeMismatch.Error() != "type mismatch" {
+		t.Errorf("nil typeMismatch must keep default, got %q", ErrTypeMismatch.Error())
+	}
+	if ErrInvalidPath.Error() != "invalid path format" {
+		t.Errorf("nil invalidPath must keep default, got %q", ErrInvalidPath.Error())
+	}
+
+	// Once semantics: a second call must be a complete no-op.
+	second := errors.New("second-call")
+	SetErrorSentinels(second, second, second)
+	if ErrPathNotFound != custom || ErrTypeMismatch.Error() != "type mismatch" {
+		t.Errorf("SetErrorSentinels applied twice; sync.Once violated: %v / %v", ErrPathNotFound, ErrTypeMismatch)
+	}
+}
+
+func TestPathSegmentSlicePool(t *testing.T) {
+	tests := []struct {
+		name string
+		hint int
+	}{
+		{"small", 2},
+		{"medium", 6},
+		{"large", 12},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := GetPathSegmentSlice(tt.hint)
+			if s == nil {
+				t.Fatal("GetPathSegmentSlice returned nil")
+			}
+			if len(*s) != 0 {
+				t.Error("slice should be empty")
+			}
+			*s = append(*s, PathSegment{Type: PropertySegment, Key: "test"})
+			PutPathSegmentSlice(s)
+		})
+	}
+
+	t.Run("nil input", func(t *testing.T) {
+		PutPathSegmentSlice(nil)
+	})
+}
+
+func TestPoolsConcurrent(t *testing.T) {
+	const goroutines = 50
+	var wg sync.WaitGroup
+
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			seg := GetPathSegmentSlice(4)
+			PutPathSegmentSlice(seg)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestPathValidateParseAgreement machine-checks the tokenizer-convergence invariant (AD-002 P2,
+// invariant form): the escape model and grammar acceptance of the path layer previously lived in
+// FOUR independent implementations that drifted apart — the CR2/P0 and MJ-P1/P2/P3 defect classes
+// all came from validator-accepts-parser-rejects windows. The invariant:
+//
+//	ValidatePath(path) == nil  MUST imply  ParsePath(path) succeeds.
+//
+// Any future grammar change that reopens the window fails here first. The reverse direction
+// (parser accepts, validator rejects — M13's stricter stray-']' policy) is deliberately allowed.
+func TestPathValidateParseAgreement(t *testing.T) {
+	singles := []string{
+		// plain / dotted / spaced keys
+		"a", "k.x", "a b", "9x", "_x", "A.B", "", " ",
+		// numeric-looking and special single segments
+		"0", "-1", "*", "+", "-0",
+		// escapes (documented table + undefined-escape behavior)
+		`a\.b`, `a\\b`, `a\.b\.c`, `\[`, `\]`, `\{`, `\}`,
+		`a\[0]`, `a\{b\}`, `a\{b`, `x\[y`, `a\[0][1]`, `a\{b\}[0]`,
+		// stray-bracket garbage (validator may be stricter — allowed direction)
+		"a]b", "a[b", "a]", "a[0]]", "a[0]b", "a[0] ",
+		// bracket grammar
+		"a[0]", "a[-1]", "a[+]", "a[*]", "a[1:2]", "a[::2]", "a[::]",
+		"a[999999999999]", "a[", "a[0].b", "a[0][1]",
+		// slice-grammar violations (both layers must reject)
+		"a[1:3:0]", "a[1:2:3:4]",
+		// braces
+		"obj{}", "obj{", "obj{x}", "obj{x,y}", "obj{k.x,y}", "obj{ a }",
+		"{a", "{a}", "{a,b}", "items{id,name}", "obj{x}[0:2]", "obj{x}.y",
+		"obj{x,}", "{flat:x}", "{a{b}}",
+		// pointers
+		"/", "/a/b", "//", "/a/0", "/a/+5", "/a/-1",
+		// empty segments
+		"a..b", "a.", ".a", "..",
+	}
+
+	sub := []string{"a", "obj{x}", "a[0]", "-1", "{a}", `a\.b`, "a]b"}
+	var corpus []string
+	corpus = append(corpus, singles...)
+	for _, x := range sub {
+		for _, y := range sub {
+			corpus = append(corpus, x+"."+y)
+		}
+	}
+
+	for _, path := range corpus {
+		vErr := ValidatePath(path)
+		_, pErr := ParsePath(path)
+		if vErr == nil && pErr != nil {
+			t.Errorf("validator accepted but parser rejected %q: %v", path, pErr)
+		}
+	}
+}
+
+// NewCompiledPathCache clamps a negative maxSize to the zero-capacity form: the map hint
+// tolerates negatives but the ring math (orderTail's modulo) does not, and the insert-time
+// guard treats max<=0 as "compile, return, never insert".
+func TestCompiledPathCache_NegativeMaxSizeClamped(t *testing.T) {
+	c := NewCompiledPathCache(-5)
+	cp, err := c.Get("user.profile.name")
+	if err != nil {
+		t.Fatalf("Get on negative-cap cache: %v", err)
+	}
+	if len(cp.Segments()) == 0 {
+		t.Fatal("compiled path has no segments")
+	}
+	cp.Release()
+	// Repeat: a zero-capacity cache must not poison itself across calls.
+	if _, err := c.Get("user.profile.name"); err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
 }

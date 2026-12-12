@@ -68,8 +68,8 @@ func BenchmarkUnifiedTypeConversion(b *testing.B) {
 	}
 }
 
-// TestAdvancedPathoperations tests advanced path features
-func TestAdvancedPathoperations(t *testing.T) {
+// TestAdvancedPathOperations tests advanced path features
+func TestAdvancedPathOperations(t *testing.T) {
 	helper := newTestHelper(t)
 
 	t.Run("WildcardAccess", func(t *testing.T) {
@@ -239,6 +239,20 @@ func TestConvertToBool(t *testing.T) {
 		{
 			name:          "from float64 zero",
 			input:         0.0,
+			expected:      false,
+			shouldSucceed: true,
+		},
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToBoolArms (FIX-001):
+		// the float32 arms (zero/non-zero) are their own conversion switch cases.
+		{
+			name:          "from float32 non-zero",
+			input:         float32(0.5),
+			expected:      true,
+			shouldSucceed: true,
+		},
+		{
+			name:          "from float32 zero",
+			input:         float32(0),
 			expected:      false,
 			shouldSucceed: true,
 		},
@@ -446,6 +460,35 @@ func TestConvertToFloat64(t *testing.T) {
 			input:         math.NaN(),
 			shouldSucceed: true,
 			wantNaN:       true,
+		},
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToFloat64Arms (FIX-001):
+		// string NaN/Inf are parse failures (unlike the math.Inf/NaN pass-through rows above),
+		// and the library Number type converts like json.Number.
+		{
+			name:          "from string NaN",
+			input:         "NaN",
+			expected:      0.0,
+			shouldSucceed: false,
+		},
+		{
+			name:          "from string Inf",
+			input:         "Inf",
+			expected:      0.0,
+			shouldSucceed: false,
+		},
+		{
+			name:          "from library Number",
+			input:         Number("4.5"),
+			expected:      4.5,
+			shouldSucceed: true,
+		},
+		// Folded from TestHelpers_Conversions/convertToFloat64Arms (FIX-001): the bare
+		// `uint` case is its own conversion switch arm, distinct from the uint64 row above.
+		{
+			name:          "from uint",
+			input:         uint(8),
+			expected:      8.0,
+			shouldSucceed: true,
 		},
 	}
 
@@ -726,6 +769,45 @@ func TestConvertToUint64(t *testing.T) {
 		{
 			name:          "from float64 negative",
 			input:         float64(-42.0),
+			expected:      0,
+			shouldSucceed: false,
+		},
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToUint64Arms (FIX-001):
+		// the float32 arms, the 1e30 overflow rejection, the MaxUint64 Number literal, and the
+		// negative-Number rejection.
+		{
+			name:          "from float32 exact",
+			input:         float32(7),
+			expected:      7,
+			shouldSucceed: true,
+		},
+		{
+			name:          "from float32 fraction",
+			input:         float32(7.5),
+			expected:      0,
+			shouldSucceed: false,
+		},
+		{
+			name:          "from float64 overflow",
+			input:         1e30,
+			expected:      0,
+			shouldSucceed: false,
+		},
+		{
+			name:          "from json.Number small",
+			input:         json.Number("42"),
+			expected:      42,
+			shouldSucceed: true,
+		},
+		{
+			name:          "from json.Number max uint64",
+			input:         json.Number("18446744073709551615"),
+			expected:      ^uint64(0),
+			shouldSucceed: true,
+		},
+		{
+			name:          "from json.Number negative",
+			input:         json.Number("-1"),
 			expected:      0,
 			shouldSucceed: false,
 		},
@@ -1812,20 +1894,6 @@ func TestResourceManager(t *testing.T) {
 	})
 }
 
-// TestRootDataTypeConversionError tests the rootDataTypeConversionError type
-func TestRootDataTypeConversionError(t *testing.T) {
-	err := &rootDataTypeConversionError{
-		requiredType: "object",
-		requiredSize: 100,
-		currentType:  "string",
-	}
-
-	expectedMsg := "root data type conversion required: from string to object (size: 100)"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-}
-
 // TestSchemaComprehensive pins DefaultSchema's zero-constraint contract.
 // The former "constraint fields" / "mutable constraint updates" /
 // "exclusive with numeric constraints" subtests asserted Go struct-literal
@@ -2479,8 +2547,12 @@ func TestIsEmptyOrZero_Boundary(t *testing.T) {
 		{"bool_false", false, true},
 		{"bool_true", true, false},
 		{"number_zero", Number("0"), true},
+		// Rows folded from boundary_test.go isEmptyOrZeroArms (FIX-001): the fractional-zero
+		// literal and the malformed-Number negative.
+		{"number_fractional_zero", Number("0.0"), true},
 		{"number_nonzero", Number("5"), false},
 		{"stdjson_number_zero", json.Number("0"), true},
+		{"stdjson_number_junk", json.Number("junk"), false},
 		{"empty_any_slice", []any{}, true},
 		{"nonempty_any_slice", []any{1}, false},
 		{"empty_string_map", map[string]any{}, true},

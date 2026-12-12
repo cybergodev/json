@@ -98,15 +98,9 @@ func BenchmarkStdLib_SimpleArray(b *testing.B) {
 
 // ----------------------------------------------------------------------------
 // LARGE JSON BENCHMARKS
+// (the former generateLargeJSONArray/generateLargeJSONObject one-line aliases of the
+// test_helpers_test.go generators were inlined in the FIX-001 dedupe)
 // ----------------------------------------------------------------------------
-
-func generateLargeJSONArray(size int) string {
-	return genJSONArrayRaw(size)
-}
-
-func generateLargeJSONObject(size int) string {
-	return genJSONObject(size)
-}
 
 // BenchmarkLargeJSON_Get consolidates the four same-body large-JSON Get
 // benchmarks (2 generators x {default, CacheSharedResults}) into sub-benches:
@@ -125,10 +119,10 @@ func BenchmarkLargeJSON_Get(b *testing.B) {
 		body   func(size int) string
 		shared bool
 	}{
-		{"array1000_default", generateLargeJSONArray, false},
-		{"array1000_cache", generateLargeJSONArray, true},
-		{"object1000_default", generateLargeJSONObject, false},
-		{"object1000_cache", generateLargeJSONObject, true},
+		{"array1000_default", genJSONArrayRaw, false},
+		{"array1000_cache", genJSONArrayRaw, true},
+		{"object1000_default", genJSONObject, false},
+		{"object1000_cache", genJSONObject, true},
 	}
 
 	for _, bc := range cases {
@@ -153,7 +147,7 @@ func BenchmarkLargeJSON_Get(b *testing.B) {
 }
 
 func BenchmarkLargeJSONArray_Parse_10000(b *testing.B) {
-	jsonStr := generateLargeJSONArray(10000)
+	jsonStr := genJSONArrayRaw(10000)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -168,7 +162,7 @@ func BenchmarkLargeJSONArray_Parse_10000(b *testing.B) {
 // ----------------------------------------------------------------------------
 
 func BenchmarkStreamIterator_1000(b *testing.B) {
-	jsonData := generateLargeJSONArray(1000)
+	jsonData := genJSONArrayRaw(1000)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -181,7 +175,7 @@ func BenchmarkStreamIterator_1000(b *testing.B) {
 }
 
 func BenchmarkStreamIterator_10000(b *testing.B) {
-	jsonData := generateLargeJSONArray(10000)
+	jsonData := genJSONArrayRaw(10000)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -347,12 +341,8 @@ func BenchmarkConcurrent_Marshal(b *testing.B) {
 // DEEP NESTING BENCHMARKS
 // ----------------------------------------------------------------------------
 
-func generateDeepNestedJSON(depth int) string {
-	return genNestedJSONDynamicKeys(depth)
-}
-
 func BenchmarkDeepNesting_Parse_10(b *testing.B) {
-	jsonStr := generateDeepNestedJSON(10)
+	jsonStr := genNestedJSONDynamicKeys(10)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -363,7 +353,7 @@ func BenchmarkDeepNesting_Parse_10(b *testing.B) {
 }
 
 func BenchmarkDeepNesting_Parse_50(b *testing.B) {
-	jsonStr := generateDeepNestedJSON(50)
+	jsonStr := genNestedJSONDynamicKeys(50)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -374,7 +364,7 @@ func BenchmarkDeepNesting_Parse_50(b *testing.B) {
 }
 
 func BenchmarkDeepNesting_Navigate_10(b *testing.B) {
-	jsonStr := generateDeepNestedJSON(10)
+	jsonStr := genNestedJSONDynamicKeys(10)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -578,35 +568,9 @@ func BenchmarkDelete_Simple(b *testing.B) {
 	}
 }
 
-// BenchmarkRegularSliceIteration for comparison with pooled iterator
-func BenchmarkRegularSliceIteration(b *testing.B) {
-	data := make([]any, 1000)
-	for i := range data {
-		data[i] = i
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		for _, v := range data {
-			_ = v
-		}
-	}
-}
-
-// BenchmarkRegularMapIteration for comparison with pooled iterator
-func BenchmarkRegularMapIteration(b *testing.B) {
-	data := make(map[string]any, 100)
-	for i := 0; i < 100; i++ {
-		data[string(rune('a'+i%26))+string(rune('a'+i/26))] = i
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		for k, v := range data {
-			_, _ = k, v
-		}
-	}
-}
+// BenchmarkRegularSliceIteration and BenchmarkRegularMapIteration (plain Go range loops
+// "for comparison with pooled iterator") were deleted in the FIX-001 cleanup: no pooled-iterator
+// benchmark exists to compare against, so they measured only the Go runtime.
 
 // BenchmarkIsSimplePropertyAccess benchmarks simple property detection
 func BenchmarkIsSimplePropertyAccess(b *testing.B) {
@@ -638,7 +602,7 @@ func BenchmarkIsSimplePropertyAccess(b *testing.B) {
 // (distributed) branch: Get("name") over a root array of objects collects one
 // result per element and allocates a local []error buffer per call.
 func BenchmarkGet_PropertyOverArray_100(b *testing.B) {
-	jsonStr := generateLargeJSONArray(100)
+	jsonStr := genJSONArrayRaw(100)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -651,7 +615,7 @@ func BenchmarkGet_PropertyOverArray_100(b *testing.B) {
 // BenchmarkGet_ExtractArray exercises handleExtractSegmentUnified's []any branch
 // via the {field} extraction syntax over a root array of objects.
 func BenchmarkGet_ExtractArray_100(b *testing.B) {
-	jsonStr := generateLargeJSONArray(100)
+	jsonStr := genJSONArrayRaw(100)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -664,7 +628,7 @@ func BenchmarkGet_ExtractArray_100(b *testing.B) {
 // BenchmarkGet_ArraySlice exercises handleArraySliceSegmentUnified's non-distributed
 // []any branch, which slices the array and then iterates the remaining (none) segments.
 func BenchmarkGet_ArraySlice_100(b *testing.B) {
-	jsonStr := generateLargeJSONArray(100)
+	jsonStr := genJSONArrayRaw(100)
 	processor, _ := New()
 	defer processor.Close()
 
@@ -724,7 +688,7 @@ func BenchmarkValidateInput_Distinct(b *testing.B) {
 // BenchmarkValidateInput_LargeDoc_NoCache isolates the security scan pipeline on a ~100KB
 // document with the validation cache disabled (the transient validator shape
 // validateInputForOptions uses for per-call configs) — the only regime
-// in which the rolling-window scan and the fragment second pass (security.go, >2×window
+// in which the rolling-window scan and the armed-gate masking net (security.go, >2×window
 // documents) actually run. The existing ValidateInput_Distinct uses ~80-byte documents,
 // which return at the small-document early-out and never reach the large-document machinery
 // this benchmark guards (SP-001r2 E1 gate workload).
@@ -768,7 +732,7 @@ func BenchmarkSetMultiple_MultiKey(b *testing.B) {
 
 // BenchmarkEncodeWithConfig_SimpleMap covers the encodeWithConfigToBytes fast
 // path (governance + config handling + FastEncoder single-pass bytes output).
-func BenchmarkEncodeWithConfig_SimpleMap(b *testing.B) {
+func BenchmarkEncode_SimpleMap(b *testing.B) {
 	processor, _ := New()
 	defer processor.Close()
 
@@ -949,8 +913,6 @@ func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 	for i := range data {
 		data[i] = i
 	}
-	pi := NewParallelIterator(data)
-	defer pi.Close()
 
 	cfg := DefaultConfig()
 	cfg.MaxConcurrency = 8
@@ -1104,20 +1066,21 @@ func BenchmarkGet_FlatExtract_ThenSlice(b *testing.B) {
 //
 // Each benchmark guards a path the round targets:
 //
-//   BenchmarkValidateInput_ArmedGate     — armed fragment-gate validation
-//                                          workload (Group A: fragment table)
+//   BenchmarkValidateInput_ArmedGate     — armed-gate validation workload
+//                                          (Group A: window over-scan regime)
 //   BenchmarkJSONLWriter_Write           — JSONL writer copy chain (Group D)
 //   BenchmarkJSONLWriter_Write_HTMLDirty — writer HTML-escape branch (Group D)
 //   BenchmarkToJSONLString_100           — ToJSONLString final copy (Group D2)
 //   BenchmarkSafeGet                     — SafeGet %T type name (Group E)
 // ============================================================================
 
-// genRealisticTriggerDoc builds a ~170KB flat object whose string values contain benign English
-// words the round-2 fragment table treats as threat fragments ("description"→script,
-// "protocol"→proto, "evaluate"→eval, "functionality"→function, "documented"→document,
-// "window"/"token" as plain words, "monkey"→onkey). The size exceeds the armed window's
-// small-document early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)), forcing
-// the rolling-window path where the fragment gate lives.
+// genRealisticTriggerDoc builds a ~170KB flat object of benign English prose. Its size exceeds
+// the armed window's small-document early-out (2*(maxCustomPatternLen+8+securityScanWindowSize)),
+// forcing the rolling-window path. With the gate armed (newArmedGateValidator's 33KB registered
+// pattern), windows grow to ~2x the default and stride 32KB, so every byte lands in ~2.27
+// windows — the over-scan volume this benchmark guards. The prose's threat-shaped words
+// ("description", "evaluate", "monkey", ...) exercise the probe/recording fast paths: none
+// contains a full enforced pattern, so no occurrence walks engage.
 func genRealisticTriggerDoc() string {
 	triggers := []string{
 		"a detailed description of the event flow",
@@ -1145,13 +1108,14 @@ func genRealisticTriggerDoc() string {
 }
 
 // armedGatePattern returns a custom pattern long enough to force the D-002 window-growth branch
-// (overlapSize >= securityScanWindowSize arms the fragment gate on every rolling validation).
+// (overlapSize >= securityScanWindowSize arms the gate's masking net on every rolling validation).
 func armedGatePattern() string {
 	return strings.Repeat("A", securityScanWindowSize+232) // 33000 bytes
 }
 
 // newArmedGateValidator mirrors the BenchmarkValidateInput_LargeDoc_NoCache
-// validator shape plus one oversized registered pattern that arms the gate.
+// validator shape plus one oversized registered pattern (33KB) that forces window growth and
+// arms the gate (overlapSize >= securityScanWindowSize) in scanWithRollingWindow.
 func newArmedGateValidator(cfg Config) *securityValidator {
 	sv := newSecurityValidator(
 		cfg.MaxJSONSize, maxPathLength, cfg.MaxNestingDepthSecurity,
@@ -1163,10 +1127,11 @@ func newArmedGateValidator(cfg Config) *securityValidator {
 	return sv
 }
 
-// BenchmarkValidateInput_ArmedGate measures large-document validation with the fragment gate
-// armed: every rolling validation runs hasPatternFragments over the full document,
-// and with the round-2 table the benign trigger words above force a second full-document pattern
-// scan. Group A tightens the fragment table so this workload stops paying the second scan.
+// BenchmarkValidateInput_ArmedGate measures large-document validation with the gate armed:
+// the dominant cost is window over-scan (~2.27x doc bytes — the price of straddle coverage for
+// the 33KB registered pattern; overlap math is not reducible without changing coverage), plus
+// the armed full-document probe. Since the probe was fused into the rolling pass's first-hit
+// flags, the probe pass is free and the benchmark guards the remaining over-scan.
 func BenchmarkValidateInput_ArmedGate(b *testing.B) {
 	doc := genRealisticTriggerDoc()
 	sv := newArmedGateValidator(DefaultConfig())
@@ -1522,5 +1487,31 @@ func BenchmarkSet_NoPreserve_NumberHeavy(b *testing.B) {
 		if _, err := processor.Set(doc, "k0001", 42); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// --- Benchmarks moved from core_test.go (FIX-001: benchmarks live in benchmark_test.go) ---
+
+func BenchmarkHandlePropertyAccess(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	data := map[string]any{
+		"name":  "Alice",
+		"age":   30,
+		"email": "alice@example.com",
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = processor.handlePropertyAccess(data, "name")
+	}
+}
+
+func BenchmarkJSONPointerEscape(b *testing.B) {
+	input := "user~/name/with~special/chars"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = internal.EscapeJSONPointer(input)
 	}
 }

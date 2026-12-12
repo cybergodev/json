@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -422,55 +421,7 @@ func TestP002_ValidateCacheCloseChurn(t *testing.T) {
 	wg.Wait()
 }
 
-// TestP002_PathTypeCacheEvictChurn fills the sharded path-type cache past its per-shard limit (16
-// shards × 256 entries) from multiple goroutines while a concurrent clearer mirrors
-// ShutdownGlobalProcessor's clearPathTypeCache, then pins the classification contract.
-func TestP002_PathTypeCacheEvictChurn(t *testing.T) {
-	var wg sync.WaitGroup
-	for g := range 8 {
-		wg.Add(1)
-		go func(g int) {
-			defer wg.Done()
-			for i := range 900 {
-				simple := fmt.Sprintf("g%d_i%d_field", g, i)
-				if getPathType(simple) != pathTypeSimple {
-					t.Errorf("getPathType(%q) != simple", simple)
-					return
-				}
-				if getPathType(simple+".nested[0]") != pathTypeComplex {
-					t.Errorf("getPathType(%q.nested[0]) != complex", simple)
-					return
-				}
-			}
-		}(g)
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for range 5 {
-			clearPathTypeCache()
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
-	wg.Wait()
-
-	if getPathType("plain") != pathTypeSimple || getPathType("a.b") != pathTypeComplex {
-		t.Fatal("path type classification broken after churn")
-	}
-}
-
-// TestP002_PreParseSharedTreeContract documents and guards the P-002 resolution
-// for PreParse/ParsedJSON.Data(): the tree behind Data() is the parse-cache entry itself
-// (zero-copy — copying it was measured at ~47x the hit-path cost, BenchmarkPreParse_Large 1.3ms
-// vs 28µs, an unacceptable regression for this API's stated purpose), so its contract is DO NOT
-// MUTATE. What MUST hold — and what this test enforces — is that every supported value-extraction
-// path hands out safe copies, so callers never need to touch the shared tree to get work done:
-//  1. GetFromParsed results are independent copies (default config): caller
-//     mutation of an extracted value cannot poison the cache.
-//  2. Concurrent read-only use (PreParse + GetFromParsed + Data() reads)
-//     stays race-clean under -race.
+// stays race-clean under -race.
 func TestP002_PreParseSharedTreeContract(t *testing.T) {
 	const src = `{"user":{"name":"Alice","roles":["a","b"]},"n":1}`
 
@@ -707,12 +658,7 @@ func TestGEN001Review_SkipValidationZeroCacheKeyInert(t *testing.T) {
 // memory) are properly cleaned up and not leaked.
 // ============================================================================
 
-// countGoroutines returns the current number of goroutines
-func countGoroutines() int {
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond) // Allow goroutines to settle
-	return runtime.NumGoroutine()
-}
+// countGoroutines moved to test_helpers_test.go (FIX-001 shared hub; also used by audit_regression_test.go).
 
 // ============================================================================
 // PROCESSOR CLOSE TESTS
@@ -1022,13 +968,18 @@ func TestParallelIteratorContextContract(t *testing.T) {
 		},
 		{
 			// Semaphore acquire must not block past the context deadline
-			// (regression test for fix C-3): the elapsed bound is the assertion,
-			// the deadline always expires mid-run here (20×50ms / 2 workers ≫ 100ms).
+			// (regression test for fix C-3): the deadline always expires mid-run here
+			// (20×50ms / 2 workers ≫ 100ms), and forEachParallel adjudicates cancellation
+			// after the join (post-join priority: ctx > Close > recorded error), so the
+			// exact error is deterministic.
 			name: "ForEachWithContext/deadline", dataLen: 20, workers: 2,
 			workPerItem: 50 * time.Millisecond, timeout: 100 * time.Millisecond,
-			check: func(t *testing.T, err error, _ int32, elapsed time.Duration, ctxErr error) {
-				if ctxErr != nil && err == nil {
-					t.Error("expected error when context expired during semaphore acquire")
+			check: func(t *testing.T, err error, processed int32, elapsed time.Duration, ctxErr error) {
+				if err != context.DeadlineExceeded {
+					t.Errorf("ForEachWithContext err = %v, want context.DeadlineExceeded", err)
+				}
+				if processed >= 20 {
+					t.Errorf("Expected timeout to limit processing, but %d items were processed", processed)
 				}
 				if elapsed > 2*time.Second {
 					t.Errorf("ForEachWithContext took %v — semaphore acquire may not respect context", elapsed)
@@ -1104,49 +1055,6 @@ func TestParallelIteratorContextContract(t *testing.T) {
 }
 
 // ============================================================================
-// CONTEXT TIMEOUT TESTS
-// ============================================================================
-
-// TestParallelIteratorWithTimeout verifies that ForEachWithContext respects context timeout
-func TestParallelIteratorWithTimeout(t *testing.T) {
-	data := make([]any, 100)
-	for i := range data {
-		data[i] = i
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxConcurrency = 4
-	iterator := NewParallelIterator(data, cfg)
-
-	// Create context with short timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	var processedCount int32
-
-	err := iterator.ForEachWithContext(ctx, func(idx int, val any) error {
-		atomic.AddInt32(&processedCount, 1)
-		time.Sleep(20 * time.Millisecond) // Slow processing
-		return nil
-	})
-
-	// The deadline always expires mid-run here (100 items × 20ms / 4 workers =
-	// 500ms ≫ the 50ms timeout) and forEachParallel adjudicates cancellation
-	// after the join, so the exact error is guaranteed — this check CAN fail
-	// (FIX-001 item 11: was a cannot-fail t.Logf).
-	if err != context.DeadlineExceeded {
-		t.Errorf("ForEachWithContext err = %v, want context.DeadlineExceeded", err)
-	}
-
-	processed := atomic.LoadInt32(&processedCount)
-	t.Logf("Processed %d items before timeout", processed)
-
-	if processed >= 100 {
-		t.Error("Expected timeout to limit processing")
-	}
-}
-
-// ============================================================================
 // PARALLEL ITERATOR CLOSE TESTS
 // ============================================================================
 
@@ -1186,6 +1094,96 @@ func TestParallelIteratorClose(t *testing.T) {
 	}
 }
 
+// TestParallelIteratorMidFlightCloseJoinsWorkers_SSP003 pins the mid-flight Close
+// contract (SSP-003 resource-leak audit): a Close landing while ForEach is running
+// ends the run with nil (Close wins over recorded errors — forEachParallel's join
+// defer), never deadlocks, and strands no worker goroutines (goroutine-delta assertion;
+// the in-flight ForEach joins its own workers via wg.Wait before returning).
+func TestParallelIteratorMidFlightCloseJoinsWorkers_SSP003(t *testing.T) {
+	data := make([]any, 20000)
+	for i := range data {
+		data[i] = i
+	}
+
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = 4
+	it := NewParallelIterator(data, cfg)
+
+	before := countGoroutines()
+
+	var processed atomic.Int64
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- it.ForEach(func(_ int, _ any) error {
+			processed.Add(1)
+			time.Sleep(50 * time.Microsecond) // widen the observable mid-flight window
+			return nil
+		})
+	}()
+
+	// Wait until workers are demonstrably mid-flight, then Close.
+	deadline := time.Now().Add(5 * time.Second)
+	for processed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Microsecond)
+	}
+	if processed.Load() == 0 {
+		t.Fatal("ForEach never started processing; cannot exercise a mid-flight Close")
+	}
+	it.Close()
+
+	// Close wins: no error, no deadlock (errCh receive doubles as the join wait).
+	if err := <-errCh; err != nil {
+		t.Fatalf("ForEach interrupted by mid-flight Close = %v; want nil (Close wins)", err)
+	}
+	if got := processed.Load(); got >= int64(len(data)) {
+		t.Fatalf("processed %d items; want < %d (Close must have stopped the run early)", got, len(data))
+	}
+
+	// Workers joined, not stranded: the goroutine count returns to the baseline
+	// (small tolerance for runtime background noise).
+	deadline = time.Now().Add(5 * time.Second)
+	for got := countGoroutines(); got > before+2; got = countGoroutines() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("goroutines after mid-flight Close = %d; want <= %d+2 (workers must be joined)",
+				got, before)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestCacheCleanupGoroutinesJoinedOnClose_SSP003 pins the CacheManager lifecycle
+// protocol (SSP-003 audit): each shard's first TTL write spawns a cleanup goroutine
+// (maxConcurrentCleanups semaphore path), and Close must join every spawn via the
+// lifecycleMu/closed/WaitGroup handshake — no cleanup goroutine survives Close.
+func TestCacheCleanupGoroutinesJoinedOnClose_SSP003(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 200 distinct documents route across every result-cache shard, so each shard's
+	// first TTL write takes the cleanup-spawn branch (shard.lastCleanup starts at 0,
+	// so now-0 > the 30s interval CAS-succeeds on first write).
+	for i := range 200 {
+		if _, err := p.Get(fmt.Sprintf(`{"k":%d}`, i), "k"); err != nil {
+			t.Fatalf("Get(doc %d): %v", i, err)
+		}
+	}
+
+	before := countGoroutines()
+
+	p.Close() // must join every spawned cleanup goroutine before returning
+
+	deadline := time.Now().Add(5 * time.Second)
+	for got := countGoroutines(); got > before+2; got = countGoroutines() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("goroutines after Close = %d; want <= %d+2 (cleanup goroutines must be joined)",
+				got, before)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // ============================================================================ FIX VERIFICATION
 // TESTS (2026-04-11 resource leak audit)
 // ============================================================================ The former
@@ -1195,40 +1193,6 @@ func TestParallelIteratorClose(t *testing.T) {
 
 // The former root TestClearStructEncoderCache was removed in the FIX-001 consolidation:
 // internal/fast_encoder_test.go owns the same-name test for the global struct-encoder cache (with
-// the post-clear repopulation check).
-
-// TestClearPathTypeCacheOnProcessorClose verifies that the path type cache
-// is cleared when a processor is closed (Fix #3).
-func TestClearPathTypeCacheOnProcessorClose(t *testing.T) {
-	processor, err := New(DefaultConfig())
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-
-	// Populate path type cache by querying various paths
-	paths := []string{"simple", "nested.key", "array[0]", "deep.nested.path", "complex[1].field"}
-	for _, path := range paths {
-		_, _ = processor.Get(`{"simple":1,"nested":{"key":2},"array":[3],"deep":{"nested":{"path":4}},"complex":[{"field":5}]}`, path)
-	}
-
-	// Close processor — should clear path type cache
-	err = processor.Close()
-	if err != nil {
-		t.Fatalf("Close returned error: %v", err)
-	}
-
-	// Shard maps are not directly inspectable, but the observable contract of "Close clears
-	// the cache" is that classification still works afterwards: a cleared cache must recompute
-	// the same pathType for every path class.
-	if got := getPathType("simple"); got != pathTypeSimple {
-		t.Errorf("post-Close getPathType(simple) = %d, want pathTypeSimple", got)
-	}
-	for _, path := range []string{"nested.key", "array[0]", "deep.nested.path"} {
-		if got := getPathType(path); got != pathTypeComplex {
-			t.Errorf("post-Close getPathType(%q) = %d, want pathTypeComplex", path, got)
-		}
-	}
-}
 
 // testClosureHook is a test hook that captures a reference to external data. (Its consumer,
 // the Close-releases-closures assertion, lives inside TestSnapshotHooksLifecycle —
@@ -1288,8 +1252,15 @@ func TestStreamJSONLParallelWithContextCancellation(t *testing.T) {
 		t.Errorf("StreamJSONLParallelWithContext took %v — context not respected", elapsed)
 	}
 
-	if err != nil && ctx.Err() != nil {
-		t.Logf("Returned context error as expected: %v", err)
+	// The deadline always expires mid-run (100 lines × 20ms feed ≫ the 150ms timeout) and
+	// the engine's post-join adjudication returns ctx.Err() verbatim when no worker or
+	// scanner error preempts it — this check CAN fail (FIX-001 item 11: was a
+	// cannot-fail `err != nil && ctx.Err() != nil` t.Logf).
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("StreamJSONLParallelWithContext err = %v, want context.DeadlineExceeded", err)
+	}
+	if got := atomic.LoadInt32(&processed); got >= 100 {
+		t.Errorf("Expected cancellation to limit processing, but %d lines were delivered", got)
 	}
 }
 
@@ -1352,28 +1323,6 @@ func TestConcurrentCacheSafety(t *testing.T) {
 		iterations  int
 		workload    func(workerID, iteration int) error
 	}{
-		{
-			name:        "PathTypeCache",
-			concurrency: 20,
-			iterations:  100,
-			workload: func(_, _ int) error {
-				for _, path := range []string{"simple", "nested.path", "array[0]", "complex.nested[1].key", "very.deep.nested.path.with.many.segments"} {
-					_ = getPathType(path)
-				}
-				return nil
-			},
-		},
-		{
-			name:        "KeyInternMap",
-			concurrency: 20,
-			iterations:  100,
-			workload: func(_, _ int) error {
-				for _, key := range []string{"id", "name", "value", "timestamp", "metadata"} {
-					internal.GlobalKeyIntern.Intern(key)
-				}
-				return nil
-			},
-		},
 		{
 			name:        "DefaultProcessor",
 			concurrency: 20,
@@ -1606,5 +1555,49 @@ func TestGovernance_StreamJSONLFamily(t *testing.T) {
 				t.Fatalf("%s visited %d items, want %d", tt.name, got, tt.lines)
 			}
 		})
+	}
+}
+
+// TestProcessorCloseDrainTimeout pins the CloseTimedOut protocol (processor_lifecycle.go):
+// an operation still in flight past closeOperationTimeout makes Close leave resources
+// untouched, flip the state to CloseTimedOut (rejecting every new operation), and return
+// without error. Slow by design (one closeOperationTimeout drain) — skipped in -short.
+func TestProcessorCloseDrainTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("5s closeOperationTimeout drain — skipped in -short")
+	}
+
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Simulate an in-flight governed op: hold the activeOps counter above zero
+	// (synchronously, so Close cannot race an unstarted goroutine) for longer
+	// than closeOperationTimeout, then release it after Close gave up.
+	atomic.AddInt64(&p.activeOps, 1)
+	time.AfterFunc(closeOperationTimeout+500*time.Millisecond, func() {
+		atomic.AddInt64(&p.activeOps, -1)
+	})
+
+	start := time.Now()
+	if err := p.Close(); err != nil {
+		t.Errorf("Close() on drain timeout must return nil (deferred teardown), got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < closeOperationTimeout {
+		t.Fatalf("Close returned after %v — the drain did not wait for the in-flight op", elapsed)
+	}
+	if !p.IsClosed() {
+		t.Error("processor must report closed after a timed-out drain")
+	}
+	if got := atomic.LoadInt32(&p.state); got != processorStateCloseTimedOut {
+		t.Errorf("state = %d, want processorStateCloseTimedOut (in-flight ops must not be torn down mid-flight)", got)
+	}
+
+	// After the op drains, the deferred teardown releases the resources — run it
+	// here so the test does not leak the processor's cleanup goroutines.
+	p.finishDeferredTeardown()
+	if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+		t.Errorf("state after deferred teardown = %d, want processorStateClosed", got)
 	}
 }

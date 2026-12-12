@@ -78,13 +78,13 @@ func TestMarshalJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := MarshalJSON(tt.value, tt.pretty, tt.prefix, tt.indent)
+			result, err := marshalJSON(tt.value, tt.pretty, tt.prefix, tt.indent)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("MarshalJSON() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("marshalJSON() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if tt.contains != "" && !bytes.Contains([]byte(result), []byte(tt.contains)) {
-				t.Errorf("MarshalJSON() = %v, want to contain %v", result, tt.contains)
+				t.Errorf("marshalJSON() = %v, want to contain %v", result, tt.contains)
 			}
 		})
 	}
@@ -250,7 +250,7 @@ func BenchmarkMarshalJSON_Compact(b *testing.B) {
 	data := map[string]any{"name": "test", "value": 42}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = MarshalJSON(data, false, "", "")
+		_, _ = marshalJSON(data, false, "", "")
 	}
 }
 
@@ -258,7 +258,7 @@ func BenchmarkMarshalJSON_Pretty(b *testing.B) {
 	data := map[string]any{"name": "test", "value": 42}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = MarshalJSON(data, true, "", "  ")
+		_, _ = marshalJSON(data, true, "", "  ")
 	}
 }
 

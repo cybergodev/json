@@ -163,8 +163,8 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	return dst
 }
 
-// Prettify formats a JSON string with indentation, defaulting to 2 spaces and configurable
-// via Config.Indent and Config.Prefix.
+// Prettify formats a JSON string with indentation,
+// defaulting to 2 spaces and configurable via Config.Indent and Config.Prefix.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -239,8 +239,10 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 	if indent == "" {
 		indent = "  "
 	}
+	// PERFORMANCE: BytesToString zero-copy — buf is freshly built here and never
+	// written again, so the full-size string clone (and its memmove) is unnecessary.
 	buf := make([]byte, 0, len(jsonStr)+len(jsonStr)/4)
-	result = string(appendIndentJSON(buf, internal.StringToBytes(jsonStr), options.Prefix, indent))
+	result = internal.BytesToString(appendIndentJSON(buf, internal.StringToBytes(jsonStr), options.Prefix, indent))
 
 	// Cache result if enabled
 	p.setCachedResult(cacheKey, result, options)
@@ -248,8 +250,9 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 	return result, nil
 }
 
-// Compact removes insignificant whitespace from a JSON string, returning a single-line result
-// for minimal transmission or storage size. This is the string-in/string-out form
+// Compact removes insignificant whitespace from a JSON string,
+// returning a single-line result for minimal transmission or storage size.
+// This is the string-in/string-out form
 // (json.CompactString ↔ Compact); see CompactBuffer for the encoding/json-compatible buffer form.
 //
 // Errors:
@@ -318,7 +321,9 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 	// Elide insignificant whitespace with a byte-preserving pass: key order, number literals
 	// ("1e3", "1.10", >2^53 integers), and existing escapes are kept exactly,
 	// matching encoding/json.Compact.
-	result = string(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
+	// PERFORMANCE: zero-copy BytesToString; compact output never exceeds the input
+	// (whitespace is only dropped), so cap=len makes buffer regrowth impossible.
+	result = internal.BytesToString(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
 
 	// Cache result if enabled
 	p.setCachedResult(cacheKey, result, options)
@@ -349,8 +354,9 @@ func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) 
 	return err
 }
 
-// CompactString removes insignificant whitespace from a JSON string and returns the compacted
-// result. It is the same-named Processor mirror of the package-level json.CompactString
+// CompactString removes insignificant whitespace from a JSON string,
+// and returns the compacted result.
+// It is the same-named Processor mirror of the package-level json.CompactString
 // (json.CompactString(s, cfg) ↔ p.CompactString(s, cfg)).
 //
 // Errors: see Compact.
@@ -398,7 +404,7 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		// gating the stdlib drop-in on the semaphore would
 		// newly reject calls that always succeeded).
 		if p.config.SkipValidation {
-			if err := p.validateInputEssential(string(src)); err != nil {
+			if err := p.validateInputEssentialFor(string(src), nil); err != nil {
 				return err
 			}
 		} else if err := p.validateInput(string(src)); err != nil {
@@ -418,7 +424,7 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 		defer releaseConfig(options)
 		if options.SkipValidation {
-			if err := p.validateInputEssential(string(src)); err != nil {
+			if err := p.validateInputEssentialFor(string(src), options); err != nil {
 				return err
 			}
 		} else if err := p.validateInputForOptions(string(src), options); err != nil {
@@ -454,5 +460,6 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 //	processor.HTMLEscape(&buf, []byte(`{"url":"<script>alert(1)</script>"}`))
 func (p *Processor) HTMLEscape(dst *bytes.Buffer, src []byte, cfg ...Config) {
 	_ = cfg // Config not used; character-level escaping requires no re-encoding
-	internal.HTMLEscapeTo(dst, string(src))
+	// Byte path directly — HTMLEscapeTo(string(src)) would copy the whole input first.
+	internal.HTMLEscapeBytesTo(dst, src)
 }

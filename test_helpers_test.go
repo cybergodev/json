@@ -4,8 +4,10 @@ import (
 	stdjson "encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testHelper provides utilities for testing JSON operations
@@ -407,4 +409,86 @@ func containsConsecutiveDots(path string, minCount int) bool {
 		}
 	}
 	return false
+}
+
+// ============================================================================
+// Shared comparators, goroutine probes, and stream helpers — the single hub
+// for symbols used across multiple test files (FIX-001 consolidation).
+// ============================================================================
+
+// equalValues is the consolidated comparator for decoded-JSON test values across this package's
+// tests (it replaces the former per-file compareValues / compareResults / numericEqual trio):
+// numeric leaves compare by value across all Go numeric types (int, float32/64, json.Number,
+// Number — so a parsed Number("1") equals 1.0), composites compare with reflect.DeepEqual (which
+// never panics on nested composites, unlike the old map branch's == on interface values),
+// and every other scalar requires identical type and value.
+func equalValues(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if af, ok := numericValue(a); ok {
+		bf, ok2 := numericValue(b)
+		return ok2 && af == bf
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// numericValue widens any Go numeric leaf (including the library's Number and json.Number)
+// to float64; non-numeric values report false.
+func numericValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	case stdjson.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
+// countGoroutines returns the current number of goroutines after letting in-flight
+// goroutines settle (used by the lifecycle leak-hygiene and audit tests).
+func countGoroutines() int {
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond) // Allow goroutines to settle
+	return runtime.NumGoroutine()
+}
+
+// smallStreamCfg builds a stream-test Config with the given MaxJSONSize.
+func smallStreamCfg(max int64) Config {
+	cfg := DefaultConfig()
+	cfg.MaxJSONSize = max
+	return cfg
+}
+
+// collectStream drains a StreamIterator, returning the error it terminated with.
+func collectStream(si *StreamIterator) error {
+	for si.Next() {
+	}
+	return si.Err()
 }

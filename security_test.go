@@ -2,8 +2,10 @@ package json
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -65,25 +67,9 @@ func TestSecurityValidation(t *testing.T) {
 			}
 
 			// Test 1: Quick size limit validation with small data
-			t.Run("QuickSizeLimit", func(t *testing.T) {
-				smallLimitConfig := SecurityConfig()
-				smallLimitConfig.MaxJSONSize = 100 * 1024 // 100KB limit for quick testing
-				processor, _ := New(smallLimitConfig)
-				defer processor.Close()
-
-				largeJSON := generateLargeJSON(150 * 1024) // 150KB (exceeds 100KB limit)
-
-				_, err := processor.Get(largeJSON, "data")
-				helper.AssertError(err)
-				if err != nil {
-					var jsonErr *JsonsError
-					if errors.As(err, &jsonErr) {
-						helper.AssertTrue(
-							jsonErr.Err == ErrSizeLimit || jsonErr.Err == errOperationFailed,
-							"Expected size limit error, got: %v", jsonErr.Err)
-					}
-				}
-			})
+			// The former QuickSizeLimit subtest was deleted in the FIX-001 dedupe:
+			// TestMaxJSONSizeExactBoundary pins the same MaxJSONSize comparison with the
+			// exact ErrSizeLimit sentinel and an at-limit accept control.
 
 			// Test 2: Real large data test (optimized with strings.Builder)
 			// SecurityConfig has conservative limits for untrusted input
@@ -94,7 +80,7 @@ func TestSecurityValidation(t *testing.T) {
 
 				// Generate 2MB of JSON (large enough to test, small enough to be fast)
 				// With optimized generateLargeJSON, this only takes ~0.5-1 second
-				largeJSON := generateLargeJSON(2 * 1024 * 1024) // 2MB (within 10MB limit)
+				largeJSON := genLargeJSONBytes(2 * 1024 * 1024) // 2MB (within 10MB limit)
 
 				// Should succeed since 2MB < 10MB limit
 				result, err := processor.Get(largeJSON, "data")
@@ -102,26 +88,15 @@ func TestSecurityValidation(t *testing.T) {
 				helper.AssertNotNil(result)
 
 				// Also test slightly above limit (12MB exceeds 10MB limit)
-				overLimitJSON := generateLargeJSON(12 * 1024 * 1024) // 12MB (exceeds 10MB limit)
+				overLimitJSON := genLargeJSONBytes(12 * 1024 * 1024) // 12MB (exceeds 10MB limit)
 				_, err = processor.Get(overLimitJSON, "data")
 				helper.AssertError(err)
 			})
 		})
 
-		t.Run("DeepNesting", func(t *testing.T) {
-			processor, _ := New(SecurityConfig())
-			defer processor.Close()
-
-			// Generate deeply nested JSON
-			deepJSON := genNestedJSON(50, "deep") // 50 levels
-
-			// SecurityConfig caps nesting at 30, so 50 levels must be rejected.
-			_, err := processor.Get(deepJSON, "a")
-			helper.AssertError(err)
-			if !errors.Is(err, ErrDepthLimit) {
-				t.Errorf("50-deep JSON under SecurityConfig: expected ErrDepthLimit, got %v", err)
-			}
-		})
+		// The former DeepNesting subtest was deleted in the FIX-001 dedupe:
+		// TestSecurityConfigNestingBoundary pins the exact 30/31 nesting boundary with the
+		// same ErrDepthLimit sentinel — if 31-deep is rejected, 50-deep is necessarily.
 	})
 
 	t.Run("SecurityConfigValidation", func(t *testing.T) {
@@ -428,10 +403,8 @@ func TestSecurityConfigNestingBoundary(t *testing.T) {
 }
 
 // Helper functions for test data generation
-
-func generateLargeJSON(size int) string {
-	return genLargeJSONBytes(size)
-}
+// (the former generateLargeJSON one-line alias of test_helpers genLargeJSONBytes was
+// inlined in the FIX-001 dedupe)
 
 // TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the path-traversal checks
 // (file.go). Moved here from coverage_test.go in the FIX-001 consolidation.
@@ -516,7 +489,7 @@ func TestSamplingBypassFixed(t *testing.T) {
 
 	t.Run("LegitimateLargeJSON", func(t *testing.T) {
 		// Ensure legitimate large JSON still passes
-		legitimateJSON := generateLargeJSON(100 * 1024) // 100KB
+		legitimateJSON := genLargeJSONBytes(100 * 1024) // 100KB
 
 		var result any
 		err := processor.Parse(legitimateJSON, &result)
@@ -1447,7 +1420,7 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 
 	for _, w := range corpus {
 		want := legacyErr(w)
-		got := sv.scanWindowForPatterns(w, nil) // nil = empty global snapshot
+		_, got := sv.scanWindowForPatterns(w, nil) // nil = empty global snapshot
 
 		switch {
 		case want == nil && got == nil:
@@ -2173,11 +2146,27 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 			expectError: true,
 		},
 		{
-			group:       "path-length",
-			windows:     false,
-			name:        "exactly max length",
-			filePath:    strings.Repeat("b", maxPathLength),
+			group:   "path-length",
+			windows: false,
+			name:    "exactly max length (absolute)",
+			// The cap applies to the RESOLVED (absolute) form, so at-cap acceptance is
+			// pinned with a platform-absolute path — Abs is the identity on it.
+			filePath: func() string {
+				if runtime.GOOS == "windows" {
+					return `C:\` + strings.Repeat("b", maxPathLength-8) + ".json" // 3 + fill + 5 = 5000
+				}
+				return "/" + strings.Repeat("b", maxPathLength-6) + ".json" // 1 + fill + 5 = 5000
+			}(),
 			expectError: false,
+		},
+		{
+			group:   "path-length",
+			windows: false,
+			name:    "relative at cap resolves over cap",
+			// A RELATIVE path at the cap grows by the working-directory prefix during Abs
+			// and is rejected against the resolved form (the length check moved after Abs).
+			filePath:    strings.Repeat("b", maxPathLength),
+			expectError: true,
 		},
 		{
 			group:       "path-length",
@@ -2426,10 +2415,9 @@ func TestPatternRegistryLenAndRestore(t *testing.T) {
 func TestConfigAddDangerousPattern_Method(t *testing.T) {
 	doc := `{"payload":"secret_marker_value"}`
 
-	t.Run("nilReceiverNoPanic", func(t *testing.T) {
-		var c *Config
-		c.AddDangerousPattern(DangerousPattern{Pattern: "x", Name: "n", Level: PatternLevelCritical})
-	})
+	// The former nilReceiverNoPanic subtest was deleted in the FIX-001 dedupe:
+	// boundary_test.go TestNilReceiverHelpers_Boundary pins the same nil-Config AddDangerousPattern
+	// guard alongside the nil AddHook/AddValidator arms.
 
 	t.Run("rejectsGet", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -3452,6 +3440,1058 @@ func TestHasEnforcedPatternOccurrence(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := sv.hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
 				t.Errorf("hasEnforcedPatternOccurrence(%q) = %v, want %v", tt.doc, got, tt.want)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// P1-2(b): indexInDangerousContext fast-jump equivalence
+// ============================================================================
+
+// indexInDangerousContextRef is the pre-fast-jump byte-walk implementation of
+// indexInDangerousContext, kept verbatim as the equivalence reference for
+// TestIndexInDangerousContext_FastJumpEquivalence.
+func (sv *securityValidator) indexInDangerousContextRef(s, pattern string, from int) int {
+	n := len(pattern)
+	for i := from; i+n <= len(s); i++ {
+		if internal.IsMatchPatternIgnoreCase(s[i:i+n], pattern) &&
+			sv.isDangerousContextIgnoreCase(s, i, n) {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestIndexInDangerousContext_FastJumpEquivalence pins that the fastIndexIgnoreCase-jump
+// rewrite returns exactly what the byte-walk reference returns: same comparator, so the
+// occurrence set is identical; the context check is unchanged.
+func TestIndexInDangerousContext_FastJumpEquivalence(t *testing.T) {
+	sv := newSecurityValidator(1<<30, maxPathLength, 200, false, false, false, nil, 100000, 100000)
+
+	// Deterministic pseudo-random docs over an alphabet mixing pattern fragments,
+	// word characters, and context delimiters, so matches land in benign, dangerous,
+	// and straddling positions alike.
+	alphabets := []string{
+		"onerror(myevalx <script>jAVAsCrIpT:abc",
+		"EvAl( onError <IFrame> document. proto_():;",
+		"vbscript:x onload= constructor[ __proto__.function(",
+	}
+	rng := rand.New(rand.NewSource(42))
+	for ai, alphabet := range alphabets {
+		for round := 0; round < 30; round++ {
+			size := 1 + rng.Intn(300)
+			buf := make([]byte, size)
+			for i := range buf {
+				buf[i] = alphabet[rng.Intn(len(alphabet))]
+			}
+			doc := string(buf)
+			for _, dp := range dangerousPatterns {
+				for from := 0; from <= len(doc); from++ {
+					got := sv.indexInDangerousContext(doc, dp.pattern, from)
+					want := sv.indexInDangerousContextRef(doc, dp.pattern, from)
+					if got != want {
+						t.Fatalf("alphabet %d round %d doc %q pattern %q from %d: got %d, want %d",
+							ai, round, doc, dp.pattern, from, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	// Crafted boundary cases: benign word-internal first hit, delimiter-anchored hits,
+	// document-edge occurrences, and empty/short search suffixes.
+	crafted := []struct {
+		doc     string
+		pattern string
+	}{
+		{"myonerrorx", "onerror"},
+		{"x eval(y", "eval("},
+		{"<script>alert(1)</script>", "<script"},
+		{"javascript:", "javascript:"},
+		{"ajavascript:", "javascript:"},
+		{"javascript", "javascript:"},
+		{"xx", "onerror"},
+		{"", "onerror"},
+	}
+	for _, c := range crafted {
+		for from := 0; from <= len(c.doc); from++ {
+			got := sv.indexInDangerousContext(c.doc, c.pattern, from)
+			want := sv.indexInDangerousContextRef(c.doc, c.pattern, from)
+			if got != want {
+				t.Fatalf("crafted %q pattern %q from %d: got %d, want %d", c.doc, c.pattern, from, got, want)
+			}
+		}
+	}
+}
+
+// ============================================================================
+// P1-2(a): armed-gate probe fusion
+// ============================================================================
+
+// newP004ArmedValidator mirrors newArmedGateValidator locally: production shape plus one
+// oversized registered pattern that arms scanWithRollingWindow's gate
+// (overlapSize >= securityScanWindowSize), with the validation cache disabled.
+func newP004ArmedValidator(extraPattern string, disableDefaults bool) *securityValidator {
+	sv := newSecurityValidator(
+		1<<30, maxPathLength, 200, false, disableDefaults, false,
+		toInternalPatterns([]DangerousPattern{{Pattern: extraPattern, Name: "p004-armed"}}),
+		100000, 100000,
+	)
+	sv.disableValidationCache()
+	return sv
+}
+
+// p004Pad places payload at pos inside a total-size benign filler.
+func p004Pad(payload string, pos, total int) string {
+	// Space filler: a non-word char before the payload keeps context checks decisive
+	// (a letter would exempt word-internal payloads from the dangerous-context rule).
+	b := make([]byte, total)
+	for i := range b {
+		b[i] = ' '
+	}
+	if pos+len(payload) <= total {
+		copy(b[pos:], payload)
+	}
+	return string(b)
+}
+
+// TestP004_ArmedGateProbeFusion pins the fused armed-gate probe: the OR of per-window
+// first-hit flags equals the standalone full-document probe, and gate verdicts are
+// unchanged for benign-context-only, dangerous, straddle-region, and
+// disableDefaultPatterns documents.
+func TestP004_ArmedGateProbeFusion(t *testing.T) {
+	armed := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), false)
+	total := securityScanWindowSize * 5 // ~160KB: well past 2x the grown window
+
+	t.Run("fusedFlagEqualsProbe", func(t *testing.T) {
+		// Reproduce the engine's window slicing and OR the flags the fusion consumes;
+		// the result must equal the standalone probe on the same document.
+		docs := []string{
+			p004Pad("myonerrorx", 33000, total),
+			p004Pad("myonerrorx", 70000, total),
+			p004Pad("clean as it gets", 40000, total),
+			p004Pad("myonerrorx", 33000, total) + strings.Repeat("z", 100) + "eval(function(){})",
+		}
+		overlap := (securityScanWindowSize + 232) + 8
+		windowSize := overlap + securityScanWindowSize
+		for _, doc := range docs {
+			globalPats := liveGlobalPatterns()
+			orFlag := false
+			for offset := 0; offset < len(doc); offset += windowSize - overlap {
+				found, err := armed.scanWindowForPatterns(doc[offset:min(offset+windowSize, len(doc))], globalPats)
+				if err != nil {
+					t.Fatalf("window scan errored: %v", err)
+				}
+				orFlag = orFlag || found
+			}
+			probe := armed.hasEnforcedPatternOccurrence(doc)
+			if orFlag != probe {
+				t.Fatalf("fused OR flag %v != probe %v for doc len %d", orFlag, probe, len(doc))
+			}
+		}
+	})
+
+	t.Run("benignContextClean", func(t *testing.T) {
+		// "myonerrorx" holds a word-internal onerror (probe true, context benign) spread
+		// across multiple windows: gate fires, round-2 re-declines, verdict stays clean.
+		doc := p004Pad("myonerrorx", 33000, total)
+		doc = doc[:70000] + "myonerrorx" + doc[70010:]
+		if err := armed.validateJSONSecurityOptimized(doc); err != nil {
+			t.Fatalf("benign-context occurrences must stay clean: %v", err)
+		}
+	})
+
+	t.Run("dangerousContextErrors", func(t *testing.T) {
+		doc := p004Pad("eval(function(){})", 70000, total)
+		if err := armed.validateJSONSecurityOptimized(doc); err == nil {
+			t.Fatal("context-dangerous eval( occurrence must be rejected")
+		}
+	})
+
+	t.Run("straddleRegionCaught", func(t *testing.T) {
+		// Payload past the first window's end (only later windows cover it) must be caught:
+		// pins the stride continuation the gate's coverage argument relies on.
+		doc := p004Pad("eval(function(){})", 70000, total)
+		doc = doc[:65900] + "eval(function(){})" + doc[65918:]
+		if err := armed.validateJSONSecurityOptimized(doc); err == nil {
+			t.Fatal("payload beyond the first window must be caught")
+		}
+	})
+
+	t.Run("disableDefaultPatternsFallback", func(t *testing.T) {
+		// Defaults disabled: no first-hits are recorded, so the gate falls back to the
+		// standalone probe; a benign onerror occurrence still arms and round-2 (critical-only)
+		// must keep the verdict clean, while a critical pattern anywhere is rejected.
+		disabled := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), true)
+		benign := p004Pad("myonerrorx", 33000, total)
+		if err := disabled.validateJSONSecurityOptimized(benign); err != nil {
+			t.Fatalf("disabled-defaults benign doc must stay clean: %v", err)
+		}
+		hostile := p004Pad("__proto__.pollution", 70000, total)
+		if err := disabled.validateJSONSecurityOptimized(hostile); err == nil {
+			t.Fatal("disabled-defaults critical-pattern doc must be rejected")
+		}
+	})
+}
+
+// ============================================================================
+// P1-3: securityFieldsMatch — cached-validator routing for equal per-call cfgs
+// ============================================================================
+
+// TestSecurityFieldsMatch pins the equivalence gate of the per-call-cfg cached-validator
+// routing: only an exact match of the eight validator-shaping fields (patterns by value,
+// order-sensitive; nil≡empty; Level included — deliberately over-strict because
+// toInternalPatterns drops it) may share the baked validator.
+func TestSecurityFieldsMatch(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	base := DefaultConfig()
+	if !p.securityFieldsMatch(&base) {
+		t.Fatal("identical DefaultConfig must match")
+	}
+
+	// Each validator-shaping field, singly perturbed, must break the match.
+	perturbs := []struct {
+		name string
+		mut  func(c *Config)
+	}{
+		{"MaxJSONSize", func(c *Config) { c.MaxJSONSize = 1 << 20 }},
+		{"MaxNestingDepthSecurity", func(c *Config) { c.MaxNestingDepthSecurity = 10 }},
+		{"FullSecurityScan", func(c *Config) { c.FullSecurityScan = true }},
+		{"DisableDefaultPatterns", func(c *Config) { c.DisableDefaultPatterns = true }},
+		{"DetectDuplicateKeys", func(c *Config) { c.DetectDuplicateKeys = true }},
+		{"MaxObjectKeys", func(c *Config) { c.MaxObjectKeys = 5 }},
+		{"MaxArrayElements", func(c *Config) { c.MaxArrayElements = 5 }},
+		{"AdditionalDangerousPatterns", func(c *Config) {
+			c.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "mu-777", Name: "extra"}}
+		}},
+	}
+	for _, pt := range perturbs {
+		c := DefaultConfig()
+		pt.mut(&c)
+		if p.securityFieldsMatch(&c) {
+			t.Errorf("%s perturbation must break securityFieldsMatch", pt.name)
+		}
+	}
+
+	// nil vs empty patterns are equal.
+	empty := DefaultConfig()
+	empty.AdditionalDangerousPatterns = []DangerousPattern{}
+	if !p.securityFieldsMatch(&empty) {
+		t.Error("nil vs empty AdditionalDangerousPatterns must match")
+	}
+
+	// Order-sensitive patterns.
+	ordered := DefaultConfig()
+	ordered.AdditionalDangerousPatterns = []DangerousPattern{
+		{Pattern: "aa-1", Name: "one"}, {Pattern: "bb-2", Name: "two"},
+	}
+	swapped := DefaultConfig()
+	swapped.AdditionalDangerousPatterns = []DangerousPattern{
+		{Pattern: "bb-2", Name: "two"}, {Pattern: "aa-1", Name: "one"},
+	}
+	if p.securityFieldsMatch(&ordered) || p.securityFieldsMatch(&swapped) {
+		t.Fatal("non-nil patterns must NOT match the nil-pattern baseline")
+	}
+	// Against a processor BAKED with the ordered slice, the swapped order must NOT match.
+	p2, err := New(func() Config {
+		c := DefaultConfig()
+		c.AdditionalDangerousPatterns = []DangerousPattern{
+			{Pattern: "aa-1", Name: "one"}, {Pattern: "bb-2", Name: "two"},
+		}
+		return c
+	}())
+	if err != nil {
+		t.Fatalf("New(ordered): %v", err)
+	}
+	defer p2.Close()
+	if !p2.securityFieldsMatch(&ordered) {
+		t.Error("same baked patterns must match")
+	}
+	if p2.securityFieldsMatch(&swapped) {
+		t.Error("order-swapped patterns must NOT match")
+	}
+
+	// Level-only difference stays transient (== includes Level; toInternalPatterns drops it).
+	leveled := DefaultConfig()
+	leveled.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "aa-1", Name: "one", Level: 1}}
+	leveled2 := DefaultConfig()
+	leveled2.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "aa-1", Name: "one", Level: 2}}
+	if leveled.AdditionalDangerousPatterns[0] == leveled2.AdditionalDangerousPatterns[0] {
+		t.Fatal("Level-only difference must compare unequal (over-strict is safe)")
+	}
+}
+
+// TestSecurityFieldsMatch_BehaviorParity pins that an equal per-call cfg validates identically
+// to the no-cfg path — accept/reject decisions must not move for either clean or violating
+// documents now that equal cfgs share the baked validator's cache.
+func TestSecurityFieldsMatch_BehaviorParity(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	equal := DefaultConfig()
+	clean := `{"user":{"name":"Alice","roles":["a","b"]},"n":1}`
+	hostile := `{"k":"` + strings.Repeat("x", 64) + `"} eval(function(){})`
+
+	for _, doc := range []string{clean, hostile} {
+		want, wantErr := ValidWithConfig(doc)
+		got, gotErr := ValidWithConfig(doc, equal)
+		if (wantErr == nil) != (gotErr == nil) || want != got {
+			t.Errorf("verdict drift for %q: no-cfg (%v,%v) vs equal-cfg (%v,%v)", doc, want, wantErr, got, gotErr)
+		}
+		// Repeat the equal-cfg call: exercises the shared baked cache path.
+		got2, gotErr2 := ValidWithConfig(doc, equal)
+		if got2 != got || (gotErr == nil) != (gotErr2 == nil) {
+			t.Errorf("repeat equal-cfg call drifted for %q", doc)
+		}
+		// A DIFFERENT cfg (tighter depth) must keep its strict transient behavior.
+		strict := DefaultConfig()
+		strict.MaxNestingDepthSecurity = 2
+		strictOK, _ := ValidWithConfig(doc, strict)
+		baseOK, _ := ValidWithConfig(doc)
+		if doc == clean && strictOK == baseOK {
+			// clean is depth-3, so the strict depth-2 cfg must reject what the base accepts.
+			t.Errorf("strict cfg must differ from base on clean doc: strict=%v base=%v", strictOK, baseOK)
+		}
+	}
+}
+
+// TestP13_UnequalPatternsEnforced is the end-to-end security pin for P1-3: a per-call cfg with an EXTRA pattern must keep its transient
+// (non-shared) validator — the doc violating ONLY that pattern must be rejected
+// under the cfg and accepted without it.
+func TestP13_UnequalPatternsEnforced(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+	cfg := DefaultConfig()
+	cfg.AdditionalDangerousPatterns = []DangerousPattern{{Pattern: "mu-777", Name: "audit-probe"}}
+	doc := `{"k":"value with mu-777 inside"}`
+
+	without, errWithout := ValidWithConfig(doc)
+	with, errWith := ValidWithConfig(doc, cfg)
+	if !without || errWithout != nil {
+		t.Fatalf("no-cfg must accept: %v %v", without, errWithout)
+	}
+	if with || errWith == nil {
+		t.Fatalf("cfg with extra pattern must REJECT (transient path enforced): %v %v", with, errWith)
+	}
+	// Repeat: verdicts must be stable across calls.
+	for range 5 {
+		if w, _ := ValidWithConfig(doc); !w {
+			t.Fatal("no-cfg verdict drifted")
+		}
+		if w, _ := ValidWithConfig(doc, cfg); w {
+			t.Fatal("cfg verdict drifted")
+		}
+	}
+}
+
+// ============================================================================
+// SEC-003 PANIC-SAFETY PINS — merged from panic_safety_test.go.
+// Every public entry point that runs library internals carries a recover guard
+// converting an unexpected internal panic into an error (or the documented
+// default for typed getters). These tests exercise the net with a zero-value
+// Processor: its nil internals (securityValidator, metrics, cache) make the
+// operation funnels panic on entry — exactly the internal-fault class the
+// guards exist for. The package-level channel helpers (withProcessor*) are
+// pinned separately by injecting a panicking closure, without touching global
+// processor state. assertPanicNetError stays distinct from
+// sec003AssertPanicked: the panic net asserts the errInternalPanic sentinel,
+// the callback family asserts only the 'panicked' text contract.
+// ============================================================================
+
+const panicNetMarker = "json: internal panic in"
+
+// assertPanicNetError asserts err is non-nil and came from the internal
+// panic net (not a graceful validation error): the errInternalPanic sentinel
+// must be errors.Is-matchable and the message must name the entry point.
+func assertPanicNetError(t *testing.T, op string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected an internal-panic error, got nil", op)
+	}
+	if !errors.Is(err, errInternalPanic) {
+		t.Fatalf("%s: expected errors.Is(err, errInternalPanic), got %q", op, err.Error())
+	}
+	if !strings.Contains(err.Error(), panicNetMarker) {
+		t.Fatalf("%s: expected %q in error, got %q", op, panicNetMarker, err.Error())
+	}
+}
+
+func TestSEC003_ReadPathPanicNet(t *testing.T) {
+	p := &Processor{}
+
+	t.Run("Get", func(t *testing.T) {
+		v, err := p.Get(`{"a":1}`, "a")
+		if v != nil {
+			t.Fatalf("Get: expected nil result on panic, got %v", v)
+		}
+		assertPanicNetError(t, "Get", err)
+	})
+
+	t.Run("GetWithContext", func(t *testing.T) {
+		_, err := p.GetWithContext(context.Background(), `{"a":1}`, "a")
+		assertPanicNetError(t, "GetWithContext", err)
+	})
+
+	t.Run("GetMultiple", func(t *testing.T) {
+		results, err := p.GetMultiple(`{"a":1}`, []string{"a"})
+		if results != nil {
+			t.Fatalf("GetMultiple: expected nil results on panic, got %v", results)
+		}
+		assertPanicNetError(t, "GetMultiple", err)
+	})
+
+	t.Run("GetCompiled", func(t *testing.T) {
+		_, err := p.GetCompiled(`{"a":1}`, nil)
+		// nil cp is rejected before navigation, but the zero-processor input
+		// validation panics first — either way the net must convert it.
+		if err == nil {
+			t.Fatal("GetCompiled: expected an error on zero processor, got nil")
+		}
+	})
+
+	t.Run("CompilePath", func(t *testing.T) {
+		// CompilePath does not touch processor internals (parsePathGuarded +
+		// the shared compile cache), so it succeeds on a zero processor. Pin
+		// crash-freedom and a sane outcome only.
+		cp, err := p.CompilePath("a")
+		if err != nil && cp != nil {
+			t.Fatalf("CompilePath: inconsistent result %v / %v", cp, err)
+		}
+		if cp != nil {
+			cp.Release()
+		}
+	})
+
+	t.Run("SafeGet", func(t *testing.T) {
+		res := p.SafeGet(`{"a":1}`, "a")
+		if res.Exists {
+			t.Fatal("SafeGet: expected Exists=false when the underlying Get panics")
+		}
+	})
+
+	t.Run("TypedGettersReturnDefaults", func(t *testing.T) {
+		if got := p.GetString(`{"a":"x"}`, "a", "fallback"); got != "fallback" {
+			t.Fatalf("GetString: expected fallback, got %q", got)
+		}
+		if got := p.GetInt(`{"a":1}`, "a", 42); got != 42 {
+			t.Fatalf("GetInt: expected 42, got %d", got)
+		}
+		if got := p.GetFloat(`{"a":1}`, "a", 1.5); got != 1.5 {
+			t.Fatalf("GetFloat: expected 1.5, got %v", got)
+		}
+		if got := p.GetBool(`{"a":true}`, "a", true); !got {
+			t.Fatal("GetBool: expected default true, got false")
+		}
+		if got := p.GetArray(`{"a":[1]}`, "a"); got != nil {
+			t.Fatalf("GetArray: expected nil default, got %v", got)
+		}
+		if got := p.GetObject(`{"a":{}}`, "a"); got != nil {
+			t.Fatalf("GetObject: expected nil default, got %v", got)
+		}
+	})
+
+	t.Run("GetTypedWithProcessor", func(t *testing.T) {
+		got := GetTypedWithProcessor(p, `{"a":1}`, "a", "dflt")
+		if got != "dflt" {
+			t.Fatalf("GetTypedWithProcessor: expected default, got %q", got)
+		}
+	})
+}
+
+func TestSEC003_MutationPathPanicNet(t *testing.T) {
+	p := &Processor{}
+	const in = `{"a":1}`
+
+	t.Run("Set", func(t *testing.T) {
+		out, err := p.Set(in, "a", 2)
+		if out != in {
+			t.Fatalf("Set: expected original input on panic, got %q", out)
+		}
+		assertPanicNetError(t, "Set", err)
+	})
+
+	t.Run("SetMultiple", func(t *testing.T) {
+		out, err := p.SetMultiple(in, map[string]any{"a": 2})
+		if out != in {
+			t.Fatalf("SetMultiple: expected original input on panic, got %q", out)
+		}
+		assertPanicNetError(t, "SetMultiple", err)
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		out, err := p.Delete(in, "a")
+		if out != in {
+			t.Fatalf("Delete: expected original input on panic, got %q", out)
+		}
+		assertPanicNetError(t, "Delete", err)
+	})
+
+	t.Run("SetCreate", func(t *testing.T) {
+		out, err := p.SetCreate(in, "a.b", 2)
+		if out != in {
+			t.Fatalf("SetCreate: expected original input on panic, got %q", out)
+		}
+		assertPanicNetError(t, "SetCreate", err)
+	})
+
+	t.Run("DeleteClean", func(t *testing.T) {
+		out, err := p.DeleteClean(in, "a")
+		if out != in {
+			t.Fatalf("DeleteClean: expected original input on panic, got %q", out)
+		}
+		assertPanicNetError(t, "DeleteClean", err)
+	})
+}
+
+func TestSEC003_ParsePathPanicNet(t *testing.T) {
+	p := &Processor{}
+
+	t.Run("Parse", func(t *testing.T) {
+		var target any
+		err := p.Parse(`{"a":1}`, &target)
+		assertPanicNetError(t, "Parse", err)
+	})
+
+	t.Run("ParseAny", func(t *testing.T) {
+		_, err := p.ParseAny(`{"a":1}`)
+		assertPanicNetError(t, "ParseAny", err)
+	})
+
+	t.Run("Valid", func(t *testing.T) {
+		valid, err := p.Valid(`{"a":1}`)
+		if valid {
+			t.Fatal("Valid: expected false on panic")
+		}
+		assertPanicNetError(t, "Valid", err)
+	})
+
+	t.Run("ValidBytes", func(t *testing.T) {
+		// ValidBytes has no error return: the net under Valid must yield
+		// false rather than crash.
+		if p.ValidBytes([]byte(`{"a":1}`)) {
+			t.Fatal("ValidBytes: expected false on zero processor")
+		}
+	})
+
+	t.Run("PreParse", func(t *testing.T) {
+		parsed, err := p.PreParse(`{"a":1}`)
+		if parsed != nil {
+			t.Fatal("PreParse: expected nil result on panic")
+		}
+		assertPanicNetError(t, "PreParse", err)
+	})
+
+	t.Run("GetFromParsed", func(t *testing.T) {
+		_, err := p.GetFromParsed(&ParsedJSON{data: map[string]any{"a": 1}}, "a")
+		assertPanicNetError(t, "GetFromParsed", err)
+	})
+
+	t.Run("SetFromParsed", func(t *testing.T) {
+		_, err := p.SetFromParsed(&ParsedJSON{data: map[string]any{"a": 1}}, "a", 2)
+		assertPanicNetError(t, "SetFromParsed", err)
+	})
+}
+
+func TestSEC003_EncodePathPanicNet(t *testing.T) {
+	p := &Processor{}
+
+	t.Run("Marshal", func(t *testing.T) {
+		data, err := p.Marshal(map[string]any{"a": 1})
+		if err == nil {
+			t.Fatal("Marshal: expected an error on zero processor, got nil")
+		}
+		if data != nil && !strings.Contains(err.Error(), panicNetMarker) {
+			t.Fatalf("Marshal: expected nil data or panic-net error, got %q / %v", data, err)
+		}
+	})
+
+	t.Run("Unmarshal", func(t *testing.T) {
+		var target map[string]any
+		err := p.Unmarshal([]byte(`{"a":1}`), &target)
+		assertPanicNetError(t, "Unmarshal", err)
+	})
+
+	t.Run("ParseJSONL", func(t *testing.T) {
+		results, err := p.ParseJSONL([]byte("{\"a\":1}\n{\"a\":2}\n"))
+		if results != nil {
+			t.Fatal("ParseJSONL: expected nil results on panic")
+		}
+		// The JSONL engine's per-line callback guard converts the internal
+		// panic first ("jsonl callback panicked"); either net satisfies
+		// SEC-003: the panic becomes an error, never a crash.
+		if err == nil {
+			t.Fatal("ParseJSONL: expected an error on zero processor, got nil")
+		}
+	})
+
+	t.Run("ToJSONLString", func(t *testing.T) {
+		_, err := p.ToJSONLString([]any{map[string]any{"a": 1}})
+		// Delegates to ToJSONL -> encode funnel; on a zero processor either
+		// the panic net or a normal encode error must surface — never a crash.
+		if err == nil {
+			t.Fatal("ToJSONLString: expected an error on zero processor, got nil")
+		}
+	})
+}
+
+func TestSEC003_BatchAndHelpersPanicNet(t *testing.T) {
+	p := &Processor{}
+
+	t.Run("ProcessBatch", func(t *testing.T) {
+		results, err := p.ProcessBatch([]BatchOperation{{ID: "x", Type: opNameGet, JSONStr: `{"a":1}`, Path: "a"}})
+		if results != nil {
+			t.Fatal("ProcessBatch: expected nil results on panic")
+		}
+		assertPanicNetError(t, "ProcessBatch", err)
+	})
+
+	t.Run("ValidateSchema", func(t *testing.T) {
+		_, err := p.ValidateSchema(`{"a":1}`, &Schema{})
+		assertPanicNetError(t, "ValidateSchema", err)
+	})
+
+	t.Run("CompareJSON", func(t *testing.T) {
+		_, err := p.CompareJSON(`{"a":1}`, `{"a":1}`)
+		assertPanicNetError(t, "CompareJSON", err)
+	})
+
+	t.Run("MergeJSON", func(t *testing.T) {
+		// Zero processor: MaxJSONSize=0 rejects the re-encode cleanly before any internal fault.
+		// Pin only the SEC-003 contract: error, no crash.
+		if _, err := p.MergeJSON(`{"a":1}`, `{"b":2}`); err == nil {
+			t.Fatal("MergeJSON: expected an error on zero processor, got nil")
+		}
+	})
+
+	t.Run("MergeMany", func(t *testing.T) {
+		if _, err := p.MergeMany([]string{`{"a":1}`, `{"b":2}`}); err == nil {
+			t.Fatal("MergeMany: expected an error on zero processor, got nil")
+		}
+	})
+}
+
+func TestSEC003_IterationPanicNet(t *testing.T) {
+	p := &Processor{}
+	called := 0
+
+	t.Run("ForeachVoidSwallowsViaNet", func(t *testing.T) {
+		// Foreach has no error return: the iterRoot net must degrade to the documented
+		// silent-skip behavior (zero callback invocations).
+		p.Foreach(`{"a":1}`, func(key any, item *IterableValue) { called++ })
+		if called != 0 {
+			t.Fatalf("Foreach: expected zero callback invocations, got %d", called)
+		}
+	})
+
+	t.Run("ForeachWithError", func(t *testing.T) {
+		err := p.ForeachWithError(`{"a":1}`, ".", func(key any, item *IterableValue) error {
+			called++
+			return nil
+		})
+		assertPanicNetError(t, "ForeachWithError", err)
+		if called != 0 {
+			t.Fatalf("ForeachWithError: expected zero callback invocations, got %d", called)
+		}
+	})
+
+	t.Run("ForeachReturn", func(t *testing.T) {
+		_, err := p.ForeachReturn(`{"a":1}`, func(key any, item *IterableValue) {})
+		assertPanicNetError(t, "ForeachReturn", err)
+	})
+}
+
+// panicOnReadReader is an io.Reader whose Read always panics — the reader double for
+// the stream/LoadFromReader panic nets.
+type panicOnReadReader struct{}
+
+func (panicOnReadReader) Read(p []byte) (int, error) { panic("boom from reader") }
+
+// panicOnWriteWriter is an io.Writer whose Write always panics — the writer double
+// for the SaveToWriter panic net.
+type panicOnWriteWriter struct{}
+
+func (panicOnWriteWriter) Write(p []byte) (int, error) { panic("boom from writer") }
+
+// TestSEC003_StreamIteratorReaderPanicNet pins the recover nets in StreamIterator.Next
+// and StreamObjectIterator.Next: a panic escaping the caller's io.Reader must surface
+// via Err() as an errInternalPanic error and latch done — never crash the caller.
+// The happy-path subtest proves the net is per-iterator state, not a poisoned global.
+func TestSEC003_StreamIteratorReaderPanicNet(t *testing.T) {
+	t.Run("StreamIterator", func(t *testing.T) {
+		it := NewStreamIterator(panicOnReadReader{})
+		if it.Next() {
+			t.Fatal("a panicking reader must not yield an element")
+		}
+		assertPanicNetError(t, "StreamIterator.Next", it.Err())
+		// done latched: repeated Next stays false with the same error.
+		if it.Next() {
+			t.Fatal("done must latch after a recovered panic")
+		}
+		assertPanicNetError(t, "StreamIterator.Next", it.Err())
+	})
+
+	t.Run("StreamObjectIterator", func(t *testing.T) {
+		it := NewStreamObjectIterator(panicOnReadReader{})
+		if it.Next() {
+			t.Fatal("a panicking reader must not yield a pair")
+		}
+		assertPanicNetError(t, "StreamObjectIterator.Next", it.Err())
+		if it.Next() {
+			t.Fatal("done must latch after a recovered panic")
+		}
+	})
+
+	t.Run("HappyPathAfterNet", func(t *testing.T) {
+		// A clean iterator constructed after a net firing is unaffected: the recover
+		// state lives on the fired iterator, so element delivery and the clean
+		// empty-array contract stay intact.
+		it := NewStreamIterator(strings.NewReader(`[1,2]`))
+		var got []any
+		for it.Next() {
+			got = append(got, it.Value())
+		}
+		if it.Err() != nil || len(got) != 2 {
+			t.Fatalf("vals = %v, Err = %v; want [1 2] with nil Err", got, it.Err())
+		}
+		empty := NewStreamIterator(strings.NewReader(``))
+		if empty.Next() || empty.Err() != nil {
+			t.Fatalf("empty = yielded/%v; want no yield with nil Err (clean end)", empty.Err())
+		}
+	})
+}
+
+// TestSEC003_NilReceiverMatrix pins the nil-receiver guards across all five iterator
+// types (house convention, see Processor): a nil receiver degrades to the type's
+// zero-value answer instead of panicking. Constructors never return nil, so these
+// guards serve callers that store iterators in nullable fields or pass results of
+// nil-typed pointer variables directly.
+func TestSEC003_NilReceiverMatrix(t *testing.T) {
+	t.Run("Iterator", func(t *testing.T) {
+		var it *Iterator
+		if it.HasNext() {
+			t.Fatal("nil Iterator.HasNext = true; want false")
+		}
+		if v, ok := it.Next(); v != nil || ok {
+			t.Fatalf("nil Iterator.Next = %v/%v; want nil/false", v, ok)
+		}
+		it.Reset()        // must not panic
+		it.ResetWith(nil) // must not panic
+	})
+
+	t.Run("BatchIterator", func(t *testing.T) {
+		var it *BatchIterator
+		if b := it.NextBatch(); b != nil {
+			t.Fatalf("nil BatchIterator.NextBatch = %v; want nil", b)
+		}
+		if it.HasNext() {
+			t.Fatal("nil BatchIterator.HasNext = true; want false")
+		}
+		it.Reset() // must not panic
+		if got := it.TotalBatches(); got != 0 {
+			t.Fatalf("nil BatchIterator.TotalBatches = %d; want 0", got)
+		}
+		if got := it.CurrentIndex(); got != 0 {
+			t.Fatalf("nil BatchIterator.CurrentIndex = %d; want 0", got)
+		}
+		if got := it.Remaining(); got != 0 {
+			t.Fatalf("nil BatchIterator.Remaining = %d; want 0", got)
+		}
+	})
+
+	t.Run("StreamIterator", func(t *testing.T) {
+		var it *StreamIterator
+		if it.Next() {
+			t.Fatal("nil StreamIterator.Next = true; want false")
+		}
+		if v := it.Value(); v != nil {
+			t.Fatalf("nil StreamIterator.Value = %v; want nil", v)
+		}
+		if got := it.Index(); got != -1 {
+			t.Fatalf("nil StreamIterator.Index = %d; want -1 (no element ever yielded)", got)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("nil StreamIterator.Err = %v; want nil", err)
+		}
+	})
+
+	t.Run("StreamObjectIterator", func(t *testing.T) {
+		var it *StreamObjectIterator
+		if it.Next() {
+			t.Fatal("nil StreamObjectIterator.Next = true; want false")
+		}
+		if k := it.Key(); k != "" {
+			t.Fatalf("nil StreamObjectIterator.Key = %q; want empty", k)
+		}
+		if v := it.Value(); v != nil {
+			t.Fatalf("nil StreamObjectIterator.Value = %v; want nil", v)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("nil StreamObjectIterator.Err = %v; want nil", err)
+		}
+	})
+
+	t.Run("ParallelIterator", func(t *testing.T) {
+		var it *ParallelIterator
+		if err := it.ForEach(func(int, any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEach = %v; want nil", err)
+		}
+		if err := it.ForEachWithContext(context.Background(), func(int, any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEachWithContext = %v; want nil", err)
+		}
+		if err := it.ForEachBatchWithContext(context.Background(), 2, func(int, []any) error { return nil }); err != nil {
+			t.Fatalf("nil ParallelIterator.ForEachBatchWithContext = %v; want nil", err)
+		}
+		if m, err := it.Map(func(int, any) (any, error) { return nil, nil }); m != nil || err != nil {
+			t.Fatalf("nil ParallelIterator.Map = %v/%v; want nil/nil", m, err)
+		}
+		if f := it.Filter(func(int, any) bool { return true }); f != nil {
+			t.Fatalf("nil ParallelIterator.Filter = %v; want nil", f)
+		}
+		it.Close() // must not panic
+	})
+}
+
+// TestSEC003_PackageChannelGuards pins the recover guards on the shared
+// package-level helpers by injecting panicking closures. No global processor
+// state is touched.
+func TestSEC003_PackageChannelGuards(t *testing.T) {
+	t.Run("withProcessor", func(t *testing.T) {
+		_, err := withProcessor(func(p *Processor) (any, error) { panic("boom") })
+		assertPanicNetError(t, "withProcessor", err)
+	})
+
+	t.Run("withProcessorStringResult", func(t *testing.T) {
+		res, err := withProcessorStringResult(func(p *Processor) (string, error) { panic("boom") }, "original")
+		if res != "original" {
+			t.Fatalf("withProcessorStringResult: expected original input preserved, got %q", res)
+		}
+		assertPanicNetError(t, "withProcessorStringResult", err)
+	})
+
+	t.Run("withProcessorError", func(t *testing.T) {
+		err := withProcessorError(func(p *Processor) error { panic("boom") })
+		assertPanicNetError(t, "withProcessorError", err)
+	})
+
+	t.Run("withTypedGetter", func(t *testing.T) {
+		got := withTypedGetter(func(p *Processor, _, _ string, def ...string) string {
+			panic("boom")
+		}, "{}", "a", "fallback")
+		if got != "fallback" {
+			t.Fatalf("withTypedGetter: expected fallback on panic, got %q", got)
+		}
+	})
+}
+
+func TestSEC003_FormatPathPanicNet(t *testing.T) {
+	p := &Processor{}
+
+	t.Run("Prettify", func(t *testing.T) {
+		out, err := p.Prettify(`{"a":1}`)
+		if out != "" {
+			t.Fatalf("Prettify: expected empty result on panic, got %q", out)
+		}
+		assertPanicNetError(t, "Prettify", err)
+	})
+
+	t.Run("Compact", func(t *testing.T) {
+		out, err := p.Compact("{\n  \"a\": 1\n}")
+		if out != "" {
+			t.Fatalf("Compact: expected empty result on panic, got %q", out)
+		}
+		assertPanicNetError(t, "Compact", err)
+	})
+
+	t.Run("CompactString", func(t *testing.T) {
+		if _, err := p.CompactString("{\n  \"a\": 1\n}"); !errors.Is(err, errInternalPanic) {
+			t.Fatalf("CompactString: expected panic-net error via Compact, got %v", err)
+		}
+	})
+
+	t.Run("CompactBuffer", func(t *testing.T) {
+		buf := bytes.NewBuffer(nil)
+		if err := p.CompactBuffer(buf, []byte("{\n  \"a\": 1\n}")); !errors.Is(err, errInternalPanic) {
+			t.Fatalf("CompactBuffer: expected panic-net error via Compact, got %v", err)
+		}
+	})
+
+	t.Run("Indent", func(t *testing.T) {
+		buf := bytes.NewBuffer(nil)
+		// No-cfg path is a stdlib scan + byte pass (deliberately ungoverned):
+		// on a zero processor it may succeed. Pin only crash-freedom.
+		_ = p.Indent(buf, []byte(`{"a":1}`), "", "  ")
+	})
+
+	// The former ForeachReturn subtest was deleted in the FIX-001 dedupe — the identical
+	// call/assert lives in TestSEC003_IterationPanicNet (ForeachReturn is an iteration API,
+	// not a format-path one).
+}
+
+// TestSEC003_CompiledPathAndToken pins the internal-layer nets reachable
+// without a zero-processor fault.
+func TestSEC003_CompiledPathAndToken(t *testing.T) {
+	t.Run("CompiledPathGetExists", func(t *testing.T) {
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		cp, err := p.CompilePath("a")
+		if err != nil {
+			t.Fatalf("CompilePath: %v", err)
+		}
+		defer cp.Release()
+
+		data := map[string]any{"a": []any{float64(1), float64(2)}}
+		v, err := cp.Get(data)
+		if err != nil || v == nil {
+			t.Fatalf("CompiledPath.Get: got %v / %v", v, err)
+		}
+		if !cp.Exists(data) {
+			t.Fatal("CompiledPath.Exists: expected true")
+		}
+		if cp.Exists(map[string]any{}) {
+			t.Fatal("CompiledPath.Exists: expected false on missing path")
+		}
+	})
+
+	t.Run("DecoderTokenNoCrash", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`{"a":1} [2,3] "x"`))
+		// Drain every token until the stream errors out (io.EOF).
+		tokens := 0
+		for {
+			_, err := dec.Token()
+			if err != nil {
+				break
+			}
+			tokens++
+			if tokens > 32 {
+				t.Fatal("Decoder.Token: stream never terminated")
+			}
+		}
+		if tokens == 0 {
+			t.Fatal("Decoder.Token: expected tokens before EOF, got none")
+		}
+		// Extra calls past stream end must keep returning an error — never crash.
+		for range 3 {
+			if _, err := dec.Token(); err == nil {
+				t.Fatal("Decoder.Token: expected error past stream end, got nil")
+			}
+		}
+	})
+}
+
+// TestSEC003_HappyPathsUnaffected guards the premise that the net changes
+// nothing on well-formed calls.
+func TestSEC003_HappyPathsUnaffected(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	v, err := p.Get(`{"a":{"b":1}}`, "a.b")
+	if err != nil {
+		t.Fatalf("Get: unexpected error %v", err)
+	}
+	if f, _ := v.(float64); f != 1 {
+		t.Fatalf("Get: expected 1, got %v", v)
+	}
+
+	out, err := p.Set(`{"a":1}`, "a", 2)
+	if err != nil || out != `{"a":2}` {
+		t.Fatalf("Set: got %q / %v", out, err)
+	}
+
+	valid, err := p.Valid(`{"a":1}`)
+	if err != nil || !valid {
+		t.Fatalf("Valid: got %v / %v", valid, err)
+	}
+
+	data, err := p.Marshal(map[string]any{"a": 1})
+	if err != nil || string(data) != `{"a":1}` {
+		t.Fatalf("Marshal: got %s / %v", data, err)
+	}
+}
+
+// ============================================================================
+// OPTIMIZED-PATH DENSITY ESCALATION — boundary pins for the suspicious-character
+// density gate and its validateJSONSecurityAfterCritical escalation (the branch
+// that previously had no test coverage): a large document (>= securitySmallJSONThreshold)
+// whose critical-pattern gate passes but whose <>()&= density exceeds the local/overall
+// thresholds must go straight to the window scan — clean content passes, dangerous
+// content is still caught there.
+// ============================================================================
+
+// buildHighDensityDoc returns a JSON object array of n records stuffed with the
+// six density-table characters (<>()&=) in benign context — well past the density
+// thresholds, past the 4KB optimized-path threshold, and free of any registered pattern.
+func buildHighDensityDoc(n int) string {
+	var b strings.Builder
+	b.Grow(n*24 + 2)
+	b.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"cmp":"(a&b)<(c>=d)"}`)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func TestValidateJSONSecurity_DensityEscalation(t *testing.T) {
+	tests := []struct {
+		name    string
+		doc     string
+		wantErr bool
+	}{
+		{
+			name: "high density clean content passes the escalation scan",
+			// ~2.3KB of records; duplicate to clear the 4KB optimized threshold
+			// with wide margin so every sample window sees the density.
+			doc:     strings.Repeat(buildHighDensityDoc(100), 2),
+			wantErr: false,
+		},
+		{
+			name: "density escalation still catches dangerous content",
+			// Same over-threshold shape as the clean row, with a registered
+			// pattern planted inside — the escalation window scan must reject it.
+			doc:     strings.Repeat(buildHighDensityDoc(100), 2) + `,"payload":"javascript:alert(1)"`,
+			wantErr: true,
+		},
+	}
+
+	// Sanity: the clean fixture really is over the optimized-path threshold and
+	// really carries the density-table characters.
+	big := strings.Repeat(buildHighDensityDoc(100), 2)
+	if len(big) < 4096 {
+		t.Fatalf("test setup: clean fixture is %d bytes, want >= 4096", len(big))
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sv := newSecurityValidator(
+				100*1024*1024, 1024, DefaultConfig().MaxNestingDepthSecurity,
+				false, false, false, nil,
+				DefaultConfig().MaxObjectKeys, DefaultConfig().MaxArrayElements,
+			)
+			err := sv.validateJSONSecurity(tt.doc)
+			if tt.wantErr && err == nil {
+				t.Errorf("validateJSONSecurity accepted dangerous high-density content")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("validateJSONSecurity rejected clean high-density content: %v", err)
 			}
 		})
 	}

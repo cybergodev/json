@@ -1,27 +1,27 @@
 package json
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cybergodev/json/internal"
 )
 
 // Set sets a value in JSON at the specified path.
-// A root path ("", ".", or the JSON Pointer root "/") replaces the entire
-// document with value; Delete has no root equivalent.
+// A root path ("", ".", or the JSON Pointer root "/") replaces the entire document with value;
+// Delete has no root equivalent.
 //
-// JSON Pointer negative array indices ("/arr/-1") resolve from the end of the
-// array — the same token Get and Delete resolve ("/arr/-1" is the last element
-// on every operation), including intermediate segments. An out-of-range
-// negative index still errors.
+// JSON Pointer negative array indices ("/arr/-1") resolve from the end of the array —
+// the same token Get and Delete resolve ("/arr/-1" is the last element on every operation),
+// including intermediate segments. An out-of-range negative index still errors.
 //
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
-// a supplied cfg's value replaces the setting, otherwise the processor's baked value
-// applies (default true), matching the encode funnel — <, >, & are emitted as <-style
-// escapes and pre-existing escapes in the input are preserved. Set EscapeHTML=false for
-// raw output. See docs/SECURITY.md.
+// a supplied cfg's value replaces the setting,
+// otherwise the processor's baked value applies (default true), matching the encode funnel —
+// <, >, & are emitted as <-style escapes and pre-existing escapes in the input are preserved.
+// Set EscapeHTML=false for raw output.
+// See docs/SECURITY.md.
 //
 // Returns:
 //   - On success: modified JSON string and nil error
@@ -51,56 +51,32 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	defer p.endGovernedOp()
 	defer releaseConfig(options)
 
-	// Per-call custom parser: delegate (see delegateForPerCallParser).
-	if q, derr := p.delegateForPerCallParser(options); derr != nil || q != nil {
-		if derr != nil {
-			p.incrementErrorCount()
-			return jsonStr, derr
-		}
-		defer func() { _ = q.Close() }() // best-effort cleanup of the temporary per-call parser
-		return q.Set(jsonStr, path, value)
+	// Shared governed-op prologue (delegation → rate limit → count → metrics → hooks) —
+	// the same funnel Get/GetMultiple/SetMultiple run, replacing the former hand-rolled copy
+	// so the steps cannot drift. Before-abort accounting is unchanged: the funnel records the
+	// failed metrics sample itself, matching this method's former metrics-defer unwind, and
+	// increments the error counter.
+	tail, tailErr := p.beginSharedOpTail(opNameSet, jsonStr, path, value, options)
+	if tailErr != nil {
+		return jsonStr, tailErr
 	}
-
-	// Rate limiting, matching Get, so writes are rate-limited like reads.
-	// No-op unless operationWindow > 0
-	// (disabled by default).
-	if p.metrics.operationWindow > 0 {
-		if err := p.checkRateLimit(); err != nil {
-			return jsonStr, err
-		}
+	if tail.delegate != nil {
+		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
+		return tail.delegate.Set(jsonStr, path, value)
 	}
-
-	// Count the operation for stats, so writes are reported in GetStats like reads. Failure paths
-	// below increment the error counter, as Get does.
-	p.incrementOperationCount()
-
 	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics. Writes on large
 	// documents are the paths most likely to exceed the threshold, so they get the same
 	// Debug/Warn signal reads already emit.
-	if m := p.beginOpMetrics(); m != nil {
-		defer func() { m.endOpMetrics(p, "set", path, err != nil) }()
+	if tail.metrics != nil {
+		defer func() { tail.metrics.endOpMetrics(p, opNameSet, path, err != nil) }()
 	}
-
 	// Run registered hooks around the operation. A Before hook may abort; an After hook may
 	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged
-	// with the processor's hooks (hooksForOptions).
-	hc := p.hooksForOptions(options)
-	if len(hc) > 0 {
-		hookCtx := HookContext{
-			Operation: opNameSet,
-			JSONStr:   jsonStr,
-			Path:      path,
-			Value:     value,
-			Config:    options,
-			StartTime: time.Now(),
-		}
-		if hookErr := hc.executeBefore(hookCtx); hookErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, hookErr
-		}
+	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
+	// (hooksForOptions — done inside the funnel).
+	if len(tail.hooks) > 0 {
 		defer func() {
-			result, err = hc.executeAfterString(hookCtx, result, err)
+			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
 		}()
 	}
 
@@ -112,9 +88,14 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	createPaths := resolveBoolOption(len(cfg) > 0, options.CreatePaths, p.config.CreatePaths)
 
 	// Root paths ("", ".", and the JSON Pointer root "/") replace the whole document with value;
-	// the parsed tree is discarded, so the O(len) parse is skipped — validation above already ran
-	// the full syntax gate in normal mode. SkipValidation mode keeps the parse:
-	// validateInputEssential does no syntax check there, so this parse is the only ErrInvalidJSON
+	// the parsed tree is discarded, so the O(len) tree-building parse is skipped. The SYNTAX
+	// contract is not skipped: the security-validation funnel's structure check is only a
+	// first/last-character heuristic (validateJSONStructure), so without the json.Valid gate
+	// below a malformed document like "{invalid}" or "{"a" 1}" would be silently replaced on
+	// the root path while every other entry point rejects it with ErrInvalidJSON. json.Valid is
+	// the stdlib syntax check with zero allocations — no parse tree is built, preserving the
+	// optimization's intent for large documents. SkipValidation mode keeps the parse instead:
+	// validateInputEssential does no syntax check there, so that parse is the only ErrInvalidJSON
 	// source and dropping it would turn "invalid JSON + root replace" from an error into a silent
 	// success. Root delete remains unsupported (a document replaced by "nothing" has no JSON
 	// representation); set a fresh value instead.
@@ -133,6 +114,16 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// If the operation fails, the original jsonStr string is returned unchanged.
 
 	if isRootPath {
+		if !p.effectiveSkipValidation(options) && !json.Valid(internal.StringToBytes(jsonStr)) {
+			p.incrementErrorCount()
+			// Rare rejection path: run the tree-building parse once to carry the exact
+			// stdlib error text (position + reason) every other entry point reports.
+			if _, parseErr := p.parseJSON(jsonStr, "set", path, options); parseErr != nil {
+				return jsonStr, parseErr
+			}
+			// Defensive: json.Valid and Unmarshal disagree — fail closed rather than replace.
+			return jsonStr, newOperationPathError("set", path, "invalid JSON syntax", ErrInvalidJSON)
+		}
 		data = value
 	} else {
 		err = p.setValueAtPathWithOptions(data, path, value, createPaths)
@@ -141,9 +132,6 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		p.incrementErrorCount()
 		// Return original data and detailed error information
 		msg := "set operation failed"
-		if _, ok := err.(*rootDataTypeConversionError); ok && createPaths {
-			msg = "root data type conversion failed"
-		}
 		setError := &JsonsError{
 			Op:      "set",
 			Path:    path,
@@ -179,12 +167,25 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		return jsonStr, err
 	}
 
+	// GEN-001: re-gate the mutation RESULT on the critical prototype-pollution patterns
+	// (guardMutationResultCritical). Input validation already rejected the document, so only
+	// this call's path, value, or root-replace can introduce a pattern into the output; without
+	// the gate Set could emit a document the library itself refuses to read back. The
+	// SkipValidation opt-out skips the guard exactly like the input-side critical scan;
+	// DisableDefaultPatterns keeps it enabled (critical-pattern parity).
+	if !p.effectiveSkipValidation(options) {
+		if guardErr := guardMutationResultCritical("set", path, result); guardErr != nil {
+			p.incrementErrorCount()
+			return jsonStr, guardErr
+		}
+	}
+
 	return result, nil
 }
 
 // SetMultiple sets multiple values in JSON using a map of path-value pairs.
-// Unlike Set, a root path ("", ".", "/") is not supported here and still
-// errors — replacing the document is a single-value operation; use Set.
+// Unlike Set, a root path ("", ".", "/") is not supported here and still errors —
+// replacing the document is a single-value operation; use Set.
 // Returns:
 //   - On success: modified JSON string and nil error
 //   - On failure: original unmodified JSON string and error information
@@ -231,19 +232,32 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}
 	}
 
-	// Rate limiting, matching Get/Set/Delete. No-op unless
-	// MaxOperationsPerSecond > 0 (disabled by default).
-	if p.metrics.operationWindow > 0 {
-		if err := p.checkRateLimit(); err != nil {
-			return jsonStr, err
-		}
+	// Hash the document once when the result cache is enabled (mirrors
+	// prepareOperation for Set/Delete) — shared with the validation prehash
+	// below and reused for cache invalidation at the end of the mutation.
+	jsonHash := uint64(0)
+	if p.config.EnableCache {
+		jsonHash = hashStringToUint64(jsonStr)
 	}
 
-	// Shared tail: per-call-parser delegation check → operation count → metrics → hooks
-	// (see beginSharedOpTail). Error returns below increment the error counter, as Get does.
+	// Validate JSON input BEFORE the shared tail — Set/Delete's funnel order: invalid input
+	// is counted as an error but no longer fires hooks, counts an operation, or records a
+	// metrics sample. Honor SkipValidation (essential DoS checks only) to stay consistent
+	// with Set/Delete, which route through validateOperationInput. effectiveSkipValidation
+	// also honors the processor's baked SkipValidation for no-cfg calls. The call goes
+	// through validateOperationInputHashed, whose path checks treat path "" as root access
+	// and pass it.
+	if err := p.validateOperationInputHashed(jsonStr, "", options, jsonHash, p.config.EnableCache); err != nil {
+		p.incrementErrorCount()
+		return jsonStr, err
+	}
+
+	// Shared tail: per-call-parser delegation check → rate limit → operation count →
+	// metrics → hooks (see beginSharedOpTail). updates lands in HookContext.Value so
+	// set_multiple hooks can see the batch contents like single Set hooks do.
 	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
 	// signature simplicity on this batch entry, where per-update work dominates.
-	tail, err := p.beginSharedOpTail("set_multiple", jsonStr, fmt.Sprintf("(%d updates)", len(updates)), options)
+	tail, err := p.beginSharedOpTail("set_multiple", jsonStr, fmt.Sprintf("(%d updates)", len(updates)), updates, options)
 	if err != nil {
 		return jsonStr, err
 	}
@@ -263,24 +277,6 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}()
 	}
 
-	// Hash the document once when the result cache is enabled (mirrors
-	// prepareOperation for Set/Delete) — shared with the validation prehash
-	// below and reused for cache invalidation at the end of the mutation.
-	jsonHash := uint64(0)
-	if p.config.EnableCache {
-		jsonHash = hashStringToUint64(jsonStr)
-	}
-
-	// Validate JSON input. Honor SkipValidation (essential DoS checks only) to stay consistent
-	// with Set/Delete, which route through validateOperationInput. effectiveSkipValidation also
-	// honors the processor's baked SkipValidation for no-cfg calls. The call goes
-	// through validateOperationInputHashed, whose path checks treat path "" as root access
-	// and pass it.
-	if err := p.validateOperationInputHashed(jsonStr, "", options, jsonHash, p.config.EnableCache); err != nil {
-		p.incrementErrorCount()
-		return jsonStr, err
-	}
-
 	// Empty updates are a validated no-op — checked AFTER cfg and input validation so one
 	// code path cannot accept invalid JSON or an invalid cfg just because it carries no
 	// updates (GetMultiple validates the same way before its empty-paths return). The
@@ -298,14 +294,8 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// is computed once and reused by the application loop below.
 	sortedPaths := sortedMapKeys(updates)
 	for _, path := range sortedPaths {
-		var pathErr error
-		// Resolve SkipValidation like Set's validateOperationInputHashed.
-		if p.effectiveSkipValidation(options) {
-			pathErr = internal.ValidatePath(path)
-		} else {
-			pathErr = p.validatePath(path)
-		}
-		if pathErr != nil {
+		// Resolve SkipValidation like Set's validateOperationInputHashed (validatePathForOptions).
+		if pathErr := p.validatePathForOptions(path, options); pathErr != nil {
 			p.incrementErrorCount()
 			// Message display-caps the path; the Path field keeps
 			// the full value for errors.Is matching.
@@ -371,12 +361,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		value := normalizeJSONNullContainers(updates[path])
 		err := p.setValueAtPathWithOptions(data, path, value, createPaths)
 		if err != nil {
-			// Handle root data type conversion errors — the type check only
-			// selects the message; failure bookkeeping is shared.
 			msg := fmt.Sprintf("failed to set path '%s'", path)
-			if _, ok := err.(*rootDataTypeConversionError); ok && createPaths {
-				msg = fmt.Sprintf("root data type conversion failed for path '%s'", path)
-			}
 			lastError = &JsonsError{
 				Op:      "set_multiple",
 				Path:    path,
@@ -428,6 +413,17 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		return jsonStr, err
 	}
 
+	// GEN-001: same critical-pattern result guard as Set (guardMutationResultCritical). Placed
+	// BEFORE the partial-failure return so a ContinueOnError batch whose landed updates
+	// introduced a pattern returns the ORIGINAL document plus the guard error — emitting the
+	// modified result would ship the poisoned document and drop the security signal.
+	if !p.effectiveSkipValidation(options) {
+		if guardErr := guardMutationResultCritical("set_multiple", "", result); guardErr != nil {
+			p.incrementErrorCount()
+			return jsonStr, guardErr
+		}
+	}
+
 	// Partial failure under ContinueOnError: successes were applied, so the modified document
 	// is returned — but the caller must be able to detect that some updates failed (see failures
 	// above). errors.Join carries every failed path as a *JsonsError.
@@ -439,9 +435,10 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	return result, nil
 }
 
-// SetCreate sets a value at the specified path, creating intermediate paths as needed. It
-// is a convenience wrapper: SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg') where cfg'
-// is cfg with CreatePaths forced to true.
+// SetCreate sets a value at the specified path, creating intermediate paths as needed.
+// It is a convenience wrapper:
+// SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'),
+// where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //
@@ -454,8 +451,8 @@ func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (s
 }
 
 // SetMultipleCreate sets multiple values, creating intermediate paths as needed.
-// It is a convenience wrapper: SetMultipleCreate(s, u, cfg) is exactly
-// SetMultiple(s, u, cfg') where cfg' is cfg with CreatePaths forced to true.
+// It is a convenience wrapper: SetMultipleCreate(s, u, cfg) is exactly SetMultiple(s, u, cfg'),
+// where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //

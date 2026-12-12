@@ -4,6 +4,56 @@ All notable changes to the cybergodev/json library will be documented in this fi
 
 ---
 
+## v1.6.2 - Security Output Gates, RFC 6901 Token Unification, Config Aliasing Fix & JSONL Performance (2026-12-13)
+
+### Breaking Changes
+
+- None — no exported symbol removed or signature changed; behavioral corrections below align with documented contracts (v1.5.x disclosure policy)
+- Mutation results (`Set`/`SetMultiple`/`ForeachReturn`) re-gate on critical prototype-pollution patterns — writing `__proto__`/`constructor[`/`prototype.` now returns `ErrSecurityViolation`; `SkipValidation` opts out
+- Non-canonical index tokens (`"01"`) resolve as object keys per RFC 6901 on `Set`/`Delete` and are rejected in bracket syntax — one token previously silently wrote/deleted the wrong element
+- Root-path `Set` on malformed documents returns `ErrInvalidJSON` with stdlib error text — previously silent replacement
+- Exotic map keys (floats, complex) fail encoding with `UnsupportedTypeError`; panicking `MarshalText` surfaces as `MarshalerError` — previously a placeholder key
+- nil `[]byte` encodes as `null` on the custom-encoder route, matching the fast route and encoding/json (previously `""`)
+- `SafeGet` with an empty path performs root access (previously `Exists: false`)
+
+### Added
+
+- `ErrRateLimit` exported sentinel — `errors.Is` classification for rate-limited operations (message text and counting unchanged)
+- Nil-receiver safety across the IterableValue family and all five iterator types (zero-value semantics, no panic)
+- Stream iterators net a panicking wrapped reader into `Err()`; `LoadFromReader`/`SaveToWriter` method forms net caller I/O panics
+- doc.go "Byte-Level Compatibility Notes" section centralizing documented encoder divergences
+
+### Fixed
+
+- `New(cfg)` deep-copies the caller's Config — post-New caller-side mutation no longer races concurrent processor reads or is rewritten by Validate clamping
+- IterableValue escape parity — keys containing `\.`, `\\`, `\[` resolve on every typed accessor; array-root numeric keys and negative dot indexes follow the canonical index grammar
+- `Encoder.SetEscapeHTML(false)` emits uniformly unescaped output for mixed typed/JSON-native trees (previously partially escaped)
+- File paths: bare `%20` accepted (parity with the input validator); the path-length cap applies to the absolute form the OS sees
+- `SetGlobalProcessor` same-pointer reinstall is a no-op (previously closed the processor it had just installed)
+- Deep typed roots no longer bypass `MaxDepth` on the compact fast path; per-call cfg limits are honored by SkipValidation essential checks; `CompilePath` runs the standard security funnel
+- `CustomPathParser` segments on array parents reject non-index types with an explicit error (previously silently addressed element 0); escaped-bracket keys route slice/index `Set` to the array-extension walker
+- `ForeachFileChunked` caps chunk pre-allocation at the array length (previously up to 8GB before iterating); a complex-path IterableValue query no longer leaks one CompiledPath
+- `DetectDuplicateKeys` bounds scan-time memory per container (verdicts and messages unchanged)
+
+### Changed
+
+- Invalid input no longer fires hooks, counts operations, or records metrics on `Get`/`GetMultiple`/`SetMultiple` (funnel order unified with `Set`/`Delete`)
+- Delegated per-call-parser operations no longer consume the processor's rate-limit window
+- Merge union under PreserveNumbers dedupes `[1, 1.0]` numerically (previously distinct text keys)
+- Setting the deprecated, never-consulted `CustomEncoder`/`CustomTypeEncoders` fields no longer disables the encoder fast path (output unchanged)
+- `WarmupCache` validation failures increment `ErrorCount`; `MetricsCollector.Reset` clears cached memory stats
+- Test suite consolidated — 804 → 769 test functions across 35 files, race-clean, coverage 92.8%/92.4%
+
+### Performance
+
+- JSONL streaming: reflection-free FastLineParser — 100k-line stream 443ms→80ms (−82%), allocations −54%; parallel variants −48% time / −50% allocations
+- Governed operations skip the per-op tail allocation when metrics/hooks are unused — B/op 146→2 on repeated-Get benchmarks
+- `Prettify`/`Compact` zero-copy result construction — Prettify B/op −34%, Compact 8→5 B/op
+- Per-call configs whose validator-shaping fields match reuse the processor's cached validator (no transient validator per call)
+- Large-document security scan: occurrence-jump search and armed-gate probe fusion eliminate multi-millisecond second-pass sweeps
+
+---
+
 ## v1.6.1 - JSONL Segmented Streaming, Line Security Scanning, Audit Hardening & Encoder Performance (2026-12-06)
 
 ### Breaking Changes

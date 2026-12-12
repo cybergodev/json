@@ -33,6 +33,27 @@ The `cybergodev/json` library is designed with security as a core principle. It 
 
 ---
 
+## Stdlib Toolchain Advisory
+
+**Minimum patched toolchain for untrusted input: Go 1.27.5 or later.**
+
+`go.mod` declares the *feature* floor (Go 1.26.0), but the Go standard library itself carries
+security fixes independent of this repository. One advisory is currently reachable from this
+library's code paths:
+
+- **GO-2026-7038** — excessive memory consumption from unused JSON errors in `encoding/json`
+  decoding. Fixed in `encoding/json@go1.27.5`. Reachable where this library delegates decoding
+  to the standard library, e.g. `StreamObjectIterator.Next` (`iterator_stream.go`) and
+  `Processor.Indent` (`encoding_format.go`). The library's own default input caps
+  (`MaxJSONSize`, depth/container limits) bound the damage for bounded inputs, but the
+  streaming readers accept unbounded input by design — build with a patched toolchain.
+  <https://pkg.go.dev/vuln/GO-2026-7038>
+
+CI verifies against this minimum (`GO_VERSION` in `.github/workflows/ci.yml`); run
+`govulncheck ./...` locally to confirm your toolchain before shipping an untrusted-input service.
+
+---
+
 ## Security Features
 
 ### 1. Input Validation
@@ -328,7 +349,7 @@ For large JSON (>4KB), the library uses an optimized security scanning approach:
 // - Rolling window scan (32KB windows) over the entire JSON content
 // - Suspicious character density sampling (4KB beginning, middle, and end regions)
 // - High suspicious density triggers automatic full scan
-// - Pattern fragment detection for targeted scanning
+- Armed-gate masking net: when a registered pattern is at least one default window long, the fused window first-hit flags arm one whole-document rescan as belt-and-braces.
 
 // Full scan mode (FullSecurityScan: true) - Maximum security:
 // - All JSON is fully scanned regardless of size
@@ -1611,25 +1632,6 @@ evictionStrategy: frequency-aware LRU // Evicts the lowest-frequency (hits) entr
 // The validation cache additionally caps cached INPUTS: validationCacheMaxInputSize (2MB)
 // per entry within a 32MB bytes budget; larger inputs simply revalidate every use.
 ```
-
-#### String Interning Limits
-
-```go
-// General string interning:
-maxSize: 10MB                  // Maximum total memory
-evictionAt: 80%                // Proactive eviction
-maxStringLength: 256           // Don't intern very long strings
-
-// Key interning:
-maxStringLength: 128           // Stricter for keys
-shards: 64                     // Concurrency optimization
-hotKeyCache: sync.Map          // Lock-free hot keys
-```
-
-> **Status note:** the string-interning module is currently dormant — no
-> parser or encoder path calls it in production. The limits above describe
-> the module's internal safety bounds (verified by its tests), not a live
-> processing layer.
 
 ### Integer Overflow Protection
 

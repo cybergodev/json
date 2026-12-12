@@ -10,11 +10,12 @@ import (
 // This method is idempotent and thread-safe.
 // After Close is called, all operations on the processor will return ErrProcessorClosed.
 //
-// RETURN VALUE: Close returns nil both on a fully reclaimed shutdown
-// and on the closeOperationTimeout path — when in-flight operations exceed the timeout
-// the processor enters CloseTimedOut and the last draining operation finishes the deferred
-// teardown, but the caller cannot distinguish the two by the return value alone (IsClosed()
-// is true either way).
+// RETURN VALUE: Close returns nil both on a fully reclaimed shutdown,
+// and on the closeOperationTimeout path — when in-flight operations exceed the timeout,
+// the processor enters CloseTimedOut,
+// and the last draining operation finishes the deferred teardown,
+// but the caller cannot distinguish the two by the return value alone
+// (IsClosed() is true either way).
 //
 // IMPORTANT: Always call Close() to release resources:
 //
@@ -109,8 +110,8 @@ func (p *Processor) releaseProcessorResources() {
 	p.hasHooks.Store(false)
 	p.hooksMu.Unlock()
 
-	// NOTE: Global caches (pathTypeCache, structEncoderCache) are NOT cleared
-	// here because they are shared across ALL processor instances. Clearing them
+	// NOTE: Global caches (the config-processor cache, the compiled-path cache) are NOT
+	// cleared here because they are shared across ALL processor instances. Clearing them
 	// in individual Close() would invalidate caches for other active processors.
 	// Use ShutdownGlobalProcessor() for complete cleanup at application shutdown.
 
@@ -144,9 +145,10 @@ func (p *Processor) waitForActiveOps(timeout time.Duration) bool {
 // IsClosed returns true if the processor has been closed or close timed out.
 // In both states the processor should not accept new operations.
 //
-// The closing (drain) state also reports true: checkClosed rejects new operations
-// during that window, so reporting false here would let the config-processor registry hand out
-// a processor whose every call fails.
+// The closing (drain) state also reports true:
+// checkClosed rejects new operations during that window,
+// so reporting false here would let the config-processor registry hand out a processor,
+// one whose every call fails.
 func (p *Processor) IsClosed() bool {
 	if p == nil {
 		return true
@@ -219,11 +221,18 @@ func (p *Processor) snapshotHooks() hookChain {
 // from that cfg honors it with the same semantics the package-level API already guarantees
 // via its cache bypass. Returns (nil, nil) when no delegation is needed. Callers own the returned
 // processor's Close (safe and immediate: it never has in-flight ops of its own).
+//
+// COST: the delegation path is deliberately cold — each delegated call pays a full processor
+// construction (New: 40+ field Config clone, CacheManager shard allocation, securityValidator,
+// recursiveProcessor, ID formatting) plus a Close. Per-call-cfg CustomPathParser users should
+// prefer a processor built once with the parser baked in (New(cfg)) for hot paths.
 func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error) {
 	if options == nil || options.CustomPathParser == nil || p.config.CustomPathParser != nil {
 		return nil, nil
 	}
-	q, err := New(*options.Clone())
+	// New deep-copies options itself (SSP-002), so no Clone here — a manual one would
+	// duplicate the cold-path copy.
+	q, err := New(*options)
 	if err != nil {
 		return nil, err
 	}

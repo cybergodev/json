@@ -10,9 +10,10 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// Parse parses a JSON string into the target variable, supporting both standard
-// and number-preserving modes (Config.PreserveNumbers). target must be a non-nil pointer
-// to the destination; the optional trailing Config supplies parsing options.
+// Parse parses a JSON string into the target variable,
+// supporting both standard and number-preserving modes (Config.PreserveNumbers).
+// target must be a non-nil pointer to the destination;
+// the optional trailing Config supplies parsing options.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -60,7 +61,7 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 			// SECURITY: Full input validation is required (size, depth, security
 			// patterns). Honor the processor's baked SkipValidation.
 			if p.config.SkipValidation {
-				if err := p.validateInputEssential(jsonStr); err != nil {
+				if err := p.validateInputEssentialFor(jsonStr, nil); err != nil {
 					return err
 				}
 			} else if err := p.validateInput(jsonStr); err != nil {
@@ -95,7 +96,7 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 	// "SkipValidation: true for stdlib-exact behavior" escape hatch (COMPATIBILITY.md) applies
 	// to Unmarshal/Parse with a per-call cfg as well.
 	if options.SkipValidation {
-		if err := p.validateInputEssential(jsonStr); err != nil {
+		if err := p.validateInputEssentialFor(jsonStr, options); err != nil {
 			return err
 		}
 	} else if err := p.validateInputForOptions(jsonStr, options); err != nil {
@@ -208,9 +209,9 @@ func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) e
 	return nil
 }
 
-// ParseAny parses a JSON string and returns the result as any. This method provides the same
-// behavior as the package-level Parse function. Use Parse when you need to unmarshal
-// into a specific target type.
+// ParseAny parses a JSON string and returns the result as any.
+// This method provides the same behavior as the package-level Parse function.
+// Use Parse when you need to unmarshal into a specific target type.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -236,10 +237,11 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 	return data, nil
 }
 
-// Valid fully parses and materializes the document tree via the number-preserving decoder, so it
-// is far heavier than encoding/json.Valid's pure syntax scan; the cost buys this package's
-// security-limit and error-detail behavior. Returns (true, nil) if valid, (false, error)
-// if invalid, with the error describing what makes the JSON invalid.
+// Valid fully parses and materializes the document tree via the number-preserving decoder,
+// so it is far heavier than encoding/json.Valid's pure syntax scan;
+// the cost buys this package's security-limit and error-detail behavior.
+// Returns (true, nil) if valid, (false, error) if invalid,
+// with the error describing what makes the JSON invalid.
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
@@ -314,11 +316,11 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 	return true, nil
 }
 
-// ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature)
+// ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature).
 // This method provides compatibility with the standard library's json.Valid function.
 // The conversion is zero-copy (unsafe string view — Valid only reads). SEMANTICS:
-// unlike encoding/json.Valid, this runs the processor's full validation funnel (security limits +
-// governance), so it is considerably heavier than a pure syntax scan.
+// unlike encoding/json.Valid, this runs the processor's full validation funnel
+// (security limits + governance), so it is considerably heavier than a pure syntax scan.
 func (p *Processor) ValidBytes(data []byte) bool {
 	valid, err := p.Valid(internal.BytesToString(data))
 	return err == nil && valid
@@ -458,7 +460,10 @@ func (p *Processor) handlePropertyAccess(data any, property string) propertyAcce
 		return propertyAccessResult{exists: false}
 
 	case []any:
-		if index := p.parseArrayIndex(property); index >= 0 && index < len(v) {
+		// Canonical-token rule (IsCanonicalIndexToken): a non-canonical digit token
+		// ("01") is the object key "01", not element 1 — the same rule every other
+		// numeric re-parse site applies (parseJSONPointer, the Set/Delete walkers).
+		if index := p.parseArrayIndex(property); index >= 0 && index < len(v) && internal.IsCanonicalIndexToken(property) {
 			return propertyAccessResult{value: v[index], exists: true}
 		}
 		return propertyAccessResult{exists: false}

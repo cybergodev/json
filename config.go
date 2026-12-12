@@ -16,8 +16,9 @@ const (
 	// Cache Sizes - Balanced for performance and memory (internal)
 	defaultCacheSize = 128
 
-	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB). JSON documents larger
-	// than this will be rejected with ErrSizeLimit. Config.MaxJSONSize can TIGHTEN this limit;
+	// DefaultMaxJSONSize is the maximum allowed JSON input size (100MB).
+	// JSON documents larger than this will be rejected with ErrSizeLimit.
+	// Config.MaxJSONSize can TIGHTEN this limit;
 	// values above it are down-clamped back to this default during Validate — it is a ceiling,
 	// not an adjustable knob.
 	DefaultMaxJSONSize = 100 * 1024 * 1024
@@ -30,8 +31,8 @@ const (
 
 	// DefaultMaxPathDepth is the seed value for Config.MaxPathDepth (50).
 	//
-	// Deprecated: the config field it seeds is dead — path
-	// length/depth are enforced by fixed internal limits (MaxPathLength,
+	// Deprecated: the config field it seeds is dead —
+	// path length/depth are enforced by fixed internal limits (MaxPathLength,
 	// MaxPathParseDepth), so adjusting Config.MaxPathDepth has no effect.
 	DefaultMaxPathDepth = 50
 
@@ -54,8 +55,8 @@ const (
 
 	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize (10MB).
 	//
-	// Deprecated: the config field it seeds is dead — the rolling
-	// window scan covers 100% of documents at any size.
+	// Deprecated: the config field it seeds is dead —
+	// the rolling window scan covers 100% of documents at any size.
 	DefaultMaxSecuritySize = 10 * 1024 * 1024
 
 	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000).
@@ -204,10 +205,10 @@ func getConfigOrDefault(cfg ...Config) Config {
 // Performs a deep copy of reference types (maps, slices).
 // Returns a pointer to avoid unnecessary copying of the large Config struct.
 //
-// NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied as they typically
-// contain stateless or singleton implementations. CustomTypeEncoders, CustomValidators,
-// AdditionalDangerousPatterns, AllowedFileDirs, and Hooks are deep-copied as they may
-// be modified independently.
+// NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied,
+// as they typically contain stateless or singleton implementations.
+// CustomTypeEncoders, CustomValidators, AdditionalDangerousPatterns, AllowedFileDirs,
+// and Hooks are deep-copied as they may be modified independently.
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil
@@ -255,8 +256,9 @@ func (c *Config) Clone() *Config {
 }
 
 // Validate validates the configuration and applies corrections.
-// IMPORTANT: This method MUTATES the config in place. Invalid values are silently
-// clamped to valid ranges. Use ValidateWithWarnings to see what changed.
+// IMPORTANT: This method MUTATES the config in place.
+// Invalid values are silently clamped to valid ranges.
+// Use ValidateWithWarnings to see what changed.
 // Returns nil after corrections are applied — use ValidateWithWarnings for visibility.
 func (c *Config) Validate() error {
 	if c == nil {
@@ -279,13 +281,12 @@ type ConfigWarning struct {
 	Reason string
 }
 
-// ValidateWithWarnings validates the configuration and returns warnings for any modifications
-// made. This is useful for debugging configuration issues or informing users
-// about automatic adjustments.
+// ValidateWithWarnings validates the configuration and returns warnings for any modifications made.
+// This is useful for debugging configuration issues or informing users about automatic adjustments.
 //
 // The acceptance-limit fields (MaxJSONSize, MaxObjectKeys, MaxArrayElements, MaxBatchSize,
-// MaxNestingDepthSecurity) treat 0 as "unset → default"; other size/buffer knobs keep
-// the clamp-to-minimum semantics. See docs/MIGRATION.md §5.
+// MaxNestingDepthSecurity) treat 0 as "unset → default";
+// other size/buffer knobs keep the clamp-to-minimum semantics. See docs/MIGRATION.md §5.
 //
 // Example:
 //
@@ -612,7 +613,7 @@ func validEscapeText(s string) bool {
 // API Unification - Config presets for common scenarios
 // =============================================================================
 
-// SecurityConfig returns a configuration with enhanced security settings
+// SecurityConfig returns a configuration with enhanced security settings,
 // for processing untrusted input from external sources.
 //
 // This is the recommended configuration for these scenarios:

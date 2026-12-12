@@ -22,9 +22,16 @@ type sizeLimitedReader struct {
 // io.ErrNoProgress instead of spinning the probe forever.
 const maxConsecutiveEmptyProbes = 100
 
-// Read reads from the underlying reader, enforcing the configured size cap
-// with ErrSizeLimit once it is exceeded.
+// Read reads from the underlying reader,
+// enforcing the configured size cap with ErrSizeLimit once it is exceeded.
 func (l *sizeLimitedReader) Read(p []byte) (int, error) {
+	// Reject a nil source up front — NewStreamIterator/NewStreamObjectIterator wrap any reader
+	// they are given, and a nil io.Reader interface would otherwise panic here on the first
+	// Next() instead of surfacing as the family's normal error (compare StreamJSONL's
+	// nil-reader rejection, which documents the same rationale).
+	if l.r == nil {
+		return 0, &JsonsError{Op: "stream_read", Message: "reader cannot be nil", Err: errOperationFailed}
+	}
 	if l.remain <= 0 {
 		// Exactly-at-limit input is legal: probe the underlying reader to distinguish a genuinely
 		// exhausted source (clean io.EOF) from an oversized one. An oversized stream surfaces
@@ -72,50 +79,11 @@ func streamMaxSize(cfg ...Config) int64 {
 	return maxSize
 }
 
-// ============================================================================
-// STREAM ITERATOR - Memory-efficient iteration over large JSON data
-// ============================================================================
-
-// StreamIterator provides memory-efficient iteration over large JSON arrays.
-// It processes elements one at a time without loading the entire array into memory.
-//
-// CONCURRENCY: safe for single-goroutine
-// use only — decoder/index/current state are unguarded, and the type has no
-// Close or background goroutine to coordinate.
-type StreamIterator struct {
-	decoder *json.Decoder
-	index   int
-	err     error
-	done    bool
-	current any
-}
-
-// NewStreamIterator creates a stream iterator from a reader with default settings; the optional
-// cfg customizes the unified Config pattern (e.g. BufferSize, MaxJSONSize).
-//
-// SECURITY DIVERGENCE: streaming iterators bypass the dangerous content-pattern scan
-// and the strict UTF-8 rejection applied by the non-streaming entry points — the wrapped stdlib
-// decoder silently replaces invalid UTF-8 with U+FFFD — and the essential depth-200
-// and per-container caps are not applied; stdlib's decoder caps nesting at 10k,
-// and cfg.MaxJSONSize (enforced on the total stream via sizeLimitedReader) bounds the memory
-// any nesting/width shape can reach. Treat streams from untrusted sources accordingly, or decode
-// through the non-streaming APIs when full policy enforcement is required.
-//
-// TRAILING BYTES: content after the closing bracket is NOT detected — a stream like
-// `[1,2] GARBAGE` yields its elements with Err() == nil. Detection would require reading
-// to EOF after the array, which would block network readers that stay open. For strict
-// whole-input checks on buffered data, run json.Valid (or Parse) on the complete payload.
-//
-// Example:
-//
-//	// Default settings
-//	iter := json.NewStreamIterator(reader)
-//
-//	// With custom configuration
-//	cfg := json.DefaultConfig()
-//	cfg.BufferSize = 64 * 1024
-//	iter = json.NewStreamIterator(reader, cfg)
-func NewStreamIterator(reader io.Reader, cfg ...Config) *StreamIterator {
+// newStreamDecoder builds the shared streaming-decoder chain: per-call Config defaults
+// (32KB buffer floor), a sizeLimitedReader enforcing cfg.MaxJSONSize on the total stream,
+// and a buffered stdlib decoder on top. Both stream iterators construct their source
+// through this one function so sizing and limiting cannot drift apart.
+func newStreamDecoder(reader io.Reader, cfg ...Config) *json.Decoder {
 	var config Config
 	if len(cfg) > 0 {
 		config = cfg[0]
@@ -129,26 +97,94 @@ func NewStreamIterator(reader io.Reader, cfg ...Config) *StreamIterator {
 		bufSize = 32 * 1024
 	}
 
-	// Create buffered reader for improved I/O performance. Wrap the source with a size-limited
-	// reader so cfg.MaxJSONSize is enforced on the total stream (otherwise an oversized array
-	// is read without bound).
 	maxSize := streamMaxSize(cfg...)
 	limited := &sizeLimitedReader{r: reader, remain: maxSize, maxSize: maxSize}
 	buffered := bufio.NewReaderSize(limited, bufSize)
-	decoder := json.NewDecoder(buffered)
+	return json.NewDecoder(buffered)
+}
 
+// consumeContainerCloser reads the container's closing token after More() went false,
+// propagating any decode error onto errOut — the shared epilogue of both stream iterators.
+func consumeContainerCloser(dec *json.Decoder, errOut *error) {
+	if _, err := dec.Token(); err != nil {
+		*errOut = err
+	}
+}
+
+// ============================================================================
+// STREAM ITERATOR - Memory-efficient iteration over large JSON data
+// ============================================================================
+
+// StreamIterator provides memory-efficient iteration over large JSON arrays.
+// It processes elements one at a time without loading the entire array into memory.
+//
+// CONCURRENCY: safe for single-goroutine use only — decoder/index/current state are unguarded,
+// and the type has no Close or background goroutine to coordinate.
+type StreamIterator struct {
+	decoder *json.Decoder
+	index   int
+	err     error
+	done    bool
+	current any
+}
+
+// NewStreamIterator creates a stream iterator from a reader with default settings;
+// the optional cfg customizes the unified Config pattern (e.g. BufferSize, MaxJSONSize).
+//
+// SECURITY DIVERGENCE: streaming iterators bypass the dangerous content-pattern scan,
+// and the strict UTF-8 rejection applied by the non-streaming entry points —
+// the wrapped stdlib decoder silently replaces invalid UTF-8 with U+FFFD —
+// and the essential depth-200 and per-container caps are not applied;
+// stdlib's decoder caps nesting at 10k,
+// and cfg.MaxJSONSize, enforced on the total stream via sizeLimitedReader,
+// bounds the memory any nesting/width shape can reach.
+// Treat streams from untrusted sources accordingly,
+// or decode through the non-streaming APIs when full policy enforcement is required.
+//
+// TRAILING BYTES: content after the closing bracket is NOT detected —
+// a stream like `[1,2] GARBAGE` yields its elements with Err() == nil.
+// Detection would require reading to EOF after the array,
+// which would block network readers that stay open.
+// For strict whole-input checks on buffered data,
+// run json.Valid (or Parse) on the complete payload.
+//
+// Example:
+//
+//	// Default settings
+//	iter := json.NewStreamIterator(reader)
+//
+//	// With custom configuration
+//	cfg := json.DefaultConfig()
+//	cfg.BufferSize = 64 * 1024
+//	iter = json.NewStreamIterator(reader, cfg)
+func NewStreamIterator(reader io.Reader, cfg ...Config) *StreamIterator {
 	return &StreamIterator{
-		decoder: decoder,
+		decoder: newStreamDecoder(reader, cfg...),
 		index:   -1,
 	}
 }
 
-// Next advances to the next element
-// Returns true if there is a next element, false otherwise
-func (si *StreamIterator) Next() bool {
+// Next advances to the next element. Returns true if there is a next element, false otherwise.
+//
+// PANIC BEHAVIOR: a panic escaping the wrapped reader surfaces via Err() as an
+// errInternalPanic-wrapped error; the iterator reports done from then on.
+func (si *StreamIterator) Next() (hasNext bool) {
+	// NIL SAFETY (house convention, see Processor): a nil iterator has no elements.
+	if si == nil {
+		return false
+	}
 	if si.done || si.err != nil {
 		return false
 	}
+	// SAFETY: the caller's io.Reader runs inside the decoder chain below; a panic escaping it
+	// must surface via Err(), never crash the caller (see Processor.LoadFromReader's net).
+	defer func() {
+		if r := recover(); r != nil {
+			si.err = recoverInternalPanic("StreamIterator.Next", r)
+			si.done = true
+			hasNext = false
+		}
+	}()
 
 	// First call - check for array start
 	if si.index < 0 {
@@ -185,9 +221,7 @@ func (si *StreamIterator) Next() bool {
 	// Check if there are more elements
 	if !si.decoder.More() {
 		// Consume closing bracket, propagate any decode error
-		if _, err := si.decoder.Token(); err != nil {
-			si.err = err
-		}
+		consumeContainerCloser(si.decoder, &si.err)
 		si.done = true
 		return false
 	}
@@ -207,24 +241,34 @@ func (si *StreamIterator) Next() bool {
 
 // Value returns the current element
 func (si *StreamIterator) Value() any {
+	if si == nil {
+		return nil
+	}
 	return si.current
 }
 
-// Index returns the current index. The index
-// starts at -1 and only advances when an element is yielded, so a drained
-// EMPTY array reports -1 ("no element ever yielded"), while any non-empty
-// array ends at its last element's index. Callers computing offsets should
-// treat -1 as "no current element", not as an offset.
+// Index returns the current index.
+// The index starts at -1 and only advances when an element is yielded,
+// so a drained EMPTY array reports -1 ("no element ever yielded"),
+// while any non-empty array ends at its last element's index.
+// Callers computing offsets should treat -1 as "no current element", not as an offset.
 func (si *StreamIterator) Index() int {
+	if si == nil {
+		return -1
+	}
 	return si.index
 }
 
-// Err returns any error encountered during iteration. An EMPTY stream ends cleanly — Err() is nil
-// after exhausting an empty array. The sister StreamObjectIterator reports io.EOF for the same
-// condition (both behaviors are pinned by tests); check per-type, not cross-engine. A UTF-8 BOM
-// at the stream start is NOT specially detected here (unlike the JSONL engines) — it surfaces
-// as a bare encoding/json decode error.
+// Err returns any error encountered during iteration.
+// An EMPTY stream ends cleanly — Err() is nil after exhausting an empty array.
+// The sister StreamObjectIterator reports io.EOF for the same condition —
+// both behaviors are pinned by tests; check per-type, not cross-engine.
+// A UTF-8 BOM at the stream start is NOT specially detected here (unlike the JSONL engines) —
+// it surfaces as a bare encoding/json decode error.
 func (si *StreamIterator) Err() error {
+	if si == nil {
+		return nil
+	}
 	return si.err
 }
 
@@ -234,9 +278,8 @@ func (si *StreamIterator) Err() error {
 
 // StreamObjectIterator provides memory-efficient iteration over JSON objects.
 //
-// CONCURRENCY: safe for single-goroutine
-// use only — decoder/key/value state are unguarded, and the type has no
-// Close or background goroutine to coordinate.
+// CONCURRENCY: safe for single-goroutine use only — decoder/key/value state are unguarded,
+// and the type has no Close or background goroutine to coordinate.
 type StreamObjectIterator struct {
 	decoder *json.Decoder
 	key     string
@@ -260,39 +303,41 @@ type StreamObjectIterator struct {
 //	cfg.BufferSize = 128 * 1024
 //	iter = json.NewStreamObjectIterator(reader, cfg)
 //
-// SECURITY DIVERGENCE: see NewStreamIterator — streaming
-// iterators bypass content-pattern scanning and strict UTF-8 rejection;
+// SECURITY DIVERGENCE: see NewStreamIterator —
+// streaming iterators bypass content-pattern scanning and strict UTF-8 rejection;
 // cfg.MaxJSONSize is enforced on the total stream.
+//
+// TRAILING BYTES: as with NewStreamIterator, content after the closing object
+// brace is NOT detected — a stream like `{"a":1} GARBAGE` yields its pairs
+// with Err() == nil. For strict whole-input checks on buffered data,
+// run json.Valid (or Parse) on the complete payload.
 func NewStreamObjectIterator(reader io.Reader, cfg ...Config) *StreamObjectIterator {
-	var config Config
-	if len(cfg) > 0 {
-		config = cfg[0]
-	} else {
-		config = DefaultConfig()
-	}
-
-	bufSize := config.BufferSize
-	if bufSize <= 0 {
-		bufSize = 32 * 1024 // Default buffer size
-	}
-
-	// Create buffered reader for improved I/O performance. Wrap the source with a size-limited
-	// reader so cfg.MaxJSONSize is enforced on the total stream.
-	maxSize := streamMaxSize(cfg...)
-	limited := &sizeLimitedReader{r: reader, remain: maxSize, maxSize: maxSize}
-	buffered := bufio.NewReaderSize(limited, bufSize)
-	decoder := json.NewDecoder(buffered)
-
 	return &StreamObjectIterator{
-		decoder: decoder,
+		decoder: newStreamDecoder(reader, cfg...),
 	}
 }
 
 // Next advances to the next key-value pair
-func (soi *StreamObjectIterator) Next() bool {
+//
+// PANIC BEHAVIOR: a panic escaping the wrapped reader surfaces via Err() as an
+// errInternalPanic-wrapped error; the iterator reports done from then on.
+func (soi *StreamObjectIterator) Next() (hasNext bool) {
+	// NIL SAFETY (house convention, see Processor): a nil iterator has no pairs.
+	if soi == nil {
+		return false
+	}
 	if soi.done || soi.err != nil {
 		return false
 	}
+	// SAFETY: the caller's io.Reader runs inside the decoder chain below; a panic escaping it
+	// must surface via Err(), never crash the caller (see Processor.LoadFromReader's net).
+	defer func() {
+		if r := recover(); r != nil {
+			soi.err = recoverInternalPanic("StreamObjectIterator.Next", r)
+			soi.done = true
+			hasNext = false
+		}
+	}()
 
 	// First call - check for object start
 	if !soi.started {
@@ -317,9 +362,7 @@ func (soi *StreamObjectIterator) Next() bool {
 	// Check if there are more elements
 	if !soi.decoder.More() {
 		// Consume closing brace, propagate any decode error
-		if _, err := soi.decoder.Token(); err != nil {
-			soi.err = err
-		}
+		consumeContainerCloser(soi.decoder, &soi.err)
 		soi.done = true
 		return false
 	}
@@ -356,16 +399,26 @@ func (soi *StreamObjectIterator) Next() bool {
 
 // Key returns the current key
 func (soi *StreamObjectIterator) Key() string {
+	if soi == nil {
+		return ""
+	}
 	return soi.key
 }
 
 // Value returns the current value
 func (soi *StreamObjectIterator) Value() any {
+	if soi == nil {
+		return nil
+	}
 	return soi.value
 }
 
-// Err returns any error encountered. An EMPTY stream reports io.EOF — the sister StreamIterator
-// ends cleanly with nil (both behaviors are pinned by tests); check per-type, not cross-engine.
+// Err returns any error encountered. An EMPTY stream reports io.EOF —
+// the sister StreamIterator ends cleanly with nil (both behaviors are pinned by tests);
+// check per-type, not cross-engine.
 func (soi *StreamObjectIterator) Err() error {
+	if soi == nil {
+		return nil
+	}
 	return soi.err
 }

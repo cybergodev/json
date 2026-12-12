@@ -49,8 +49,8 @@ var sortedKeysPool = sync.Pool{
 }
 
 // GetSortedKeysSlice retrieves a pooled []string buffer for key collection.
-// hint is the expected number of keys; hints above maxPooledKeysCap allocate
-// directly instead of from the pool.
+// hint is the expected number of keys;
+// hints above maxPooledKeysCap allocate directly instead of from the pool.
 func GetSortedKeysSlice(hint int) *[]string {
 	if hint > maxPooledKeysCap {
 		s := make([]string, 0, hint)
@@ -69,8 +69,8 @@ func GetSortedKeysSlice(hint int) *[]string {
 	return s
 }
 
-// PutSortedKeysSlice returns a key buffer to the pool. Buffers that grew past
-// maxPooledKeysCap are discarded.
+// PutSortedKeysSlice returns a key buffer to the pool.
+// Buffers that grew past maxPooledKeysCap are discarded.
 func PutSortedKeysSlice(s *[]string) {
 	if s == nil {
 		return

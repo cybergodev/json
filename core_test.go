@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -41,6 +40,47 @@ func slicesEqual(a, b []any) bool {
 // SafeGet API Tests (migrated from api_access_test.go)
 // ============================================================================
 
+// TestTypeName_Labels pins the full AccessResult.Type label table: byte-identical
+// to fmt.Sprintf("%T") for every JSON value shape, with nil mapped to "null" and
+// the library's Number / stdlib json.Number both reporting "json.Number".
+func TestTypeName_Labels(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want string
+	}{
+		{"nil", nil, "null"},
+		{"bool", true, "bool"},
+		{"float64", 3.14, "float64"},
+		{"string", "x", "string"},
+		{"Number", Number("42"), "json.Number"},
+		{"stdjson.Number", json.Number("42"), "json.Number"},
+		{"object", map[string]any{"a": 1}, "map[string]interface {}"},
+		{"array", []any{1}, "[]interface {}"},
+		{"int64", int64(7), "int64"},
+		{"int", 7, "int"},
+		{"exotic type falls back to %T", struct{ A int }{1}, "struct { A int }"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeName(tc.v); got != tc.want {
+				t.Errorf("typeName(%v) = %q, want %q", tc.v, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end: SafeGet over a PreserveNumbers doc reports the Number label.
+	p, err := New(Config{PreserveNumbers: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	res := p.SafeGet(`{"n":42}`, "n")
+	if !res.Exists || res.Type != "json.Number" {
+		t.Errorf("SafeGet PreserveNumbers type = %q (exists=%v), want json.Number", res.Type, res.Exists)
+	}
+}
+
 func TestSafeGetAPI(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -57,7 +97,7 @@ func TestSafeGetAPI(t *testing.T) {
 		{"array index", `{"a":[1,2]}`, "a[0]", true, "float64"},
 		{"missing path", `{"a":1}`, "missing", false, ""},
 		{"empty json", "", "path", false, ""},
-		{"empty path", `{"a":1}`, "", false, ""},
+		{"empty path is root access", `{"a":1}`, "", true, "map[string]interface {}"},
 		{"invalid json", "invalid", "x", false, ""},
 	}
 
@@ -76,35 +116,10 @@ func TestSafeGetAPI(t *testing.T) {
 
 // ============================================================================
 // Benchmark Tests
+// (BenchmarkHandlePropertyAccess and BenchmarkJSONPointerEscape moved to
+// benchmark_test.go in the FIX-001 consolidation; BenchmarkMarshal/BenchmarkSet are
+// covered by comprehensive versions there.)
 // ============================================================================
-
-func BenchmarkHandlePropertyAccess(b *testing.B) {
-	processor, _ := New()
-	defer processor.Close()
-
-	data := map[string]any{
-		"name":  "Alice",
-		"age":   30,
-		"email": "alice@example.com",
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = processor.handlePropertyAccess(data, "name")
-	}
-}
-
-func BenchmarkJSONPointerEscape(b *testing.B) {
-	input := "user~/name/with~special/chars"
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = internal.EscapeJSONPointer(input)
-	}
-}
-
-// BenchmarkMarshal is covered by comprehensive versions in benchmark_test.go
-
-// BenchmarkSet is covered by comprehensive versions in benchmark_test.go
 
 // TestArrayExtensionSignal was removed with the arrayExtensionSignal type
 // (D-002: the signal path was unreachable from Set).
@@ -164,33 +179,9 @@ func TestArraySliceEdgeCases(t *testing.T) {
 	}
 }
 
-// TestArraySliceOperations pins the Set-slice mutation contract (the Get
-// half lives in the TestArraySliceEdgeCases table above).
-func TestArraySliceSetOperations(t *testing.T) {
-	processor, _ := New()
-	defer processor.Close()
-
-	t.Run("set array slice", func(t *testing.T) {
-		jsonStr := `{"items": [1, 2, 3, 4, 5]}`
-		result, err := processor.Set(jsonStr, "items[0:2]", []any{10, 20})
-		if err != nil {
-			t.Fatalf("Set slice error: %v", err)
-		}
-		// Verify the slice was updated
-		var parsed map[string]any
-		if err := json.Unmarshal([]byte(result), &parsed); err != nil {
-			t.Fatalf("Failed to parse result: %v", err)
-		}
-		items, ok := parsed["items"].([]any)
-		if !ok {
-			t.Fatal("items should be an array")
-		}
-		// Check first two items were replaced
-		if len(items) != 5 {
-			t.Errorf("Expected 5 items, got %d", len(items))
-		}
-	})
-}
+// TestArraySliceSetOperations was folded into operation_test.go TestArraySliceSet as an
+// exact-value row (FIX-001): the array-value slice-Set shape with the former len-only
+// assertion tightened.
 
 // TestBoundaryConditions tests edge cases and boundary conditions
 func TestBoundaryConditions(t *testing.T) {
@@ -310,9 +301,11 @@ func TestBoundaryConditions(t *testing.T) {
 			result, err := Get(testData, "long")
 			helper.AssertNoError(err)
 
-			if str, ok := result.(string); ok {
-				helper.AssertEqual(100000, len(str))
+			str, ok := result.(string)
+			if !ok {
+				t.Fatalf("expected string, got %T (%v...)", result, result)
 			}
+			helper.AssertEqual(100000, len(str))
 		})
 
 		t.Run("SpecialCharacters", func(t *testing.T) {
@@ -336,9 +329,11 @@ func TestBoundaryConditions(t *testing.T) {
 			result, err := Get(testData, "unicode")
 			helper.AssertNoError(err)
 
-			if str, ok := result.(string); ok {
-				helper.AssertEqual("Hello", str)
+			str, ok := result.(string)
+			if !ok {
+				t.Fatalf("expected string, got %T (%v)", result, result)
 			}
+			helper.AssertEqual("Hello", str)
 		})
 
 		t.Run("Emoji", func(t *testing.T) {
@@ -427,38 +422,8 @@ func TestBoundaryConditions(t *testing.T) {
 			helper.AssertEqual("value", result)
 		})
 
-		t.Run("MixedTypes", func(t *testing.T) {
-			testData := `{
-				"string": "text",
-				"number": 42,
-				"float": 3.14,
-				"bool": true,
-				"null": null,
-				"array": [1, 2, 3],
-				"object": {"nested": "value"}
-			}`
-
-			_, err := Get(testData, "string")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "number")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "float")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "bool")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "null")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "array")
-			helper.AssertNoError(err)
-
-			_, err = Get(testData, "object")
-			helper.AssertNoError(err)
-		})
+		// The former MixedTypes subtest (seven unobserved AssertNoError Gets) was deleted in
+		// the FIX-001 cleanup — per-type reads are pinned with exact values in TestSafeGetAPI.
 	})
 
 	t.Run("WhitespaceHandling", func(t *testing.T) {
@@ -1021,134 +986,11 @@ func TestEncodeStream(t *testing.T) {
 	}
 }
 
-func TestEncoderDecoder(t *testing.T) {
-	t.Run("NewEncoder", func(t *testing.T) {
-		var buf bytes.Buffer
-		enc := NewEncoder(&buf)
-		if enc == nil {
-			t.Error("NewEncoder returned nil")
-		}
-	})
-
-	t.Run("Encoder.Encode", func(t *testing.T) {
-		var buf bytes.Buffer
-		enc := NewEncoder(&buf)
-		err := enc.Encode(map[string]any{"key": "value"})
-		if err != nil {
-			t.Errorf("Encode error: %v", err)
-		}
-		if !strings.Contains(buf.String(), "key") {
-			t.Error("Encoded output should contain 'key'")
-		}
-	})
-
-	t.Run("Encoder.SetEscapeHTML", func(t *testing.T) {
-		var buf bytes.Buffer
-		enc := NewEncoder(&buf)
-		enc.SetEscapeHTML(true)
-		err := enc.Encode(map[string]any{"html": "<script>"})
-		if err != nil {
-			t.Errorf("Encode error: %v", err)
-		}
-		if !strings.Contains(buf.String(), "\\u003c") {
-			t.Error("HTML should be escaped")
-		}
-	})
-
-	t.Run("Encoder.SetIndent", func(t *testing.T) {
-		var buf bytes.Buffer
-		enc := NewEncoder(&buf)
-		enc.SetIndent("", "  ")
-		err := enc.Encode(map[string]any{"key": "value"})
-		if err != nil {
-			t.Errorf("Encode error: %v", err)
-		}
-		if !strings.Contains(buf.String(), "  ") {
-			t.Error("Output should be indented")
-		}
-	})
-
-	t.Run("NewDecoder", func(t *testing.T) {
-		r := strings.NewReader(`{"key": "value"}`)
-		dec := NewDecoder(r)
-		if dec == nil {
-			t.Error("NewDecoder returned nil")
-		}
-	})
-
-	// The former "Decoder.Decode" subtest (object into map) was removed in the FIX-001
-	// consolidation: identical input and assertions are covered
-	// by TestDecodeEdgeCases/DecodeIntoInterface in coverage_test.go.
-
-	t.Run("Decoder.DisallowUnknownFields", func(t *testing.T) {
-		r := strings.NewReader(`{"unknown": "field"}`)
-		dec := NewDecoder(r)
-		dec.DisallowUnknownFields()
-		var result struct {
-			Known string `json:"known"`
-		}
-		if err := dec.Decode(&result); err == nil {
-			t.Error("Decode with DisallowUnknownFields should reject unknown fields")
-		}
-	})
-
-	t.Run("Decoder.Buffered", func(t *testing.T) {
-		r := strings.NewReader(`{"key": "value"}`)
-		dec := NewDecoder(r)
-		var result map[string]any
-		dec.Decode(&result)
-		buffered := dec.Buffered()
-		if buffered == nil {
-			t.Error("Buffered should not return nil")
-		}
-	})
-
-	t.Run("Decoder.InputOffset", func(t *testing.T) {
-		r := strings.NewReader(`{"key": "value"}`)
-		dec := NewDecoder(r)
-		var result map[string]any
-		if err := dec.Decode(&result); err != nil {
-			t.Fatalf("Decode error: %v", err)
-		}
-		if got := dec.InputOffset(); got == 0 {
-			t.Error("InputOffset should advance after decoding a full document")
-		}
-	})
-
-	t.Run("Decoder.More", func(t *testing.T) {
-		r := strings.NewReader(`{"a":1}{"b":2}`)
-		dec := NewDecoder(r)
-
-		var result map[string]any
-		dec.Decode(&result)
-		if !dec.More() {
-			t.Error("More should return true for second JSON")
-		}
-		dec.Decode(&result)
-		if dec.More() {
-			t.Error("More should return false after all JSON consumed")
-		}
-	})
-
-	t.Run("Decoder.Decode nil", func(t *testing.T) {
-		r := strings.NewReader(`{"key": "value"}`)
-		dec := NewDecoder(r)
-		err := dec.Decode(nil)
-		if err == nil {
-			t.Error("Decode(nil) should return error")
-		}
-	})
-
-	t.Run("Decoder.Decode non-pointer", func(t *testing.T) {
-		r := strings.NewReader(`{"key": "value"}`)
-		dec := NewDecoder(r)
-		var result map[string]any
-		err := dec.Decode(result) // Not a pointer
-		if err == nil {
-			t.Error("Decode(non-pointer) should return error")
-		}
-	})
-}
+// TestEncoderDecoder was dissolved in the FIX-001 dedupe: its Encoder/Decoder constructor,
+// SetEscapeHTML/SetIndent, Buffered/InputOffset/More, DisallowUnknownFields and non-pointer
+// rows are weaker duplicates of encoding_test.go's TestEncoding_NewEncoder and
+// TestDecoderMoreBufferedOffset; its unique "Decoder.Decode nil" row moved to
+// encoding_test.go (TestDecoder_DecodeNilTarget).
 
 // TestEncodingConfiguration tests encoding configuration
 func TestEncodingConfiguration(t *testing.T) {
@@ -1219,32 +1061,9 @@ func TestExtractSyntaxComplex(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "flat extraction",
-			path: "users{flat:address.city}",
-			validate: func(t *testing.T, result any, err error) {
-				if err != nil {
-					t.Fatalf("Unexpected error: %v", err)
-				}
-				// Flat extraction should flatten nested arrays
-				if result == nil {
-					t.Error("Expected result, got nil")
-				}
-			},
-		},
-		{
-			name: "extraction with array access",
-			path: "users{name}[0]",
-			validate: func(t *testing.T, result any, err error) {
-				if err != nil {
-					t.Fatalf("Unexpected error: %v", err)
-				}
-				// Should return first name
-				if result == nil {
-					t.Error("Expected result, got nil")
-				}
-			},
-		},
+		// The former "flat extraction" and "extraction with array access" rows were deleted in
+		// the FIX-001 dedupe: cannot-fail `result == nil` checks whose exact contracts are
+		// pinned by operation_test.go TestFlatExtractionGet / TestExtractGet.
 	}
 
 	for _, tt := range tests {
@@ -1317,43 +1136,9 @@ func TestMultiFieldExtraction(t *testing.T) {
 		}
 	})
 
-	t.Run("extract multiple fields from array of objects", func(t *testing.T) {
-		jsonStr := `{"users": [
-			{"id": 1, "name": "Alice", "email": "a@example.com"},
-			{"id": 2, "name": "Bob", "email": "b@example.com"}
-		]}`
-		result, err := processor.Get(jsonStr, "users{id,name}")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("Expected []any, got %T", result)
-		}
-
-		if len(arr) != 2 {
-			t.Fatalf("Expected 2 items, got %d", len(arr))
-		}
-
-		// Verify first item
-		obj1, ok := arr[0].(map[string]any)
-		if !ok {
-			t.Fatalf("Expected map, got %T", arr[0])
-		}
-		if len(obj1) != 2 {
-			t.Errorf("Expected 2 fields in first item, got %d", len(obj1))
-		}
-
-		// Verify second item
-		obj2, ok := arr[1].(map[string]any)
-		if !ok {
-			t.Fatalf("Expected map, got %T", arr[1])
-		}
-		if len(obj2) != 2 {
-			t.Errorf("Expected 2 fields in second item, got %d", len(obj2))
-		}
-	})
+	// The former "extract multiple fields from array of objects" row was deleted in the
+	// FIX-001 dedupe: len-only checks duplicated by recursive_test.go
+	// TestRecursiveProcessor_MultiFieldExtract, which pins exact values + field exclusion.
 
 	t.Run("extract with non-existent field", func(t *testing.T) {
 		jsonStr := `{"data": {"a": 1, "b": 2}}`
@@ -2036,8 +1821,11 @@ func TestHTMLEscape(t *testing.T) {
 	})
 }
 
-// TestHandlePropertyAccess tests property access handling
-func TestHandleStructAccess(t *testing.T) {
+// TestStructFieldJSONRoundTrip (renamed from the misleading TestHandleStructAccess in
+// FIX-001: the body marshals a struct and reads fields back with Get — it never calls
+// handleStructAccess; that handler is pinned by boundary_test.go TestArrayExtractHandlers)
+// tests property access over marshaled struct documents.
+func TestStructFieldJSONRoundTrip(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
 
@@ -2642,93 +2430,21 @@ func TestProcessor_ForeachNested(t *testing.T) {
 	}
 }
 
-// TestProcessor_ForeachReturn tests the ForeachReturn method
-func TestProcessor_ForeachReturn(t *testing.T) {
-	jsonStr := `{"items": [1, 2, 3]}`
-
-	processor, _ := New(DefaultConfig())
-	defer processor.Close()
-
-	count := 0
-	result, err := processor.ForeachReturn(jsonStr, func(key any, item *IterableValue) {
-		count++
-	})
-
-	if err != nil {
-		t.Errorf("ForeachReturn error: %v", err)
-	}
-
-	if count != 1 {
-		t.Errorf("ForeachReturn count = %d, want 1 (just 'items' key)", count)
-	}
-
-	if result == "" {
-		t.Error("ForeachReturn should return a non-empty JSON string")
-	}
-
-	// Result should be valid JSON representing the same data
-	var parsedResult, parsedOriginal any
-	if err := json.Unmarshal([]byte(result), &parsedResult); err != nil {
-		t.Errorf("ForeachReturn result is not valid JSON: %v", err)
-	}
-	if err := json.Unmarshal([]byte(jsonStr), &parsedOriginal); err != nil {
-		t.Fatalf("Test input is not valid JSON: %v", err)
-	}
-}
-
-// TestProcessor_ForeachVsPackageLevel tests that Processor methods work independently
-func TestProcessor_ForeachVsPackageLevel(t *testing.T) {
-	jsonStr := `{"items": [1, 2, 3]}`
-
-	t.Run("ProcessorMethod", func(t *testing.T) {
-		processor, _ := New(DefaultConfig())
-		defer processor.Close()
-
-		count := 0
-		err := processor.ForeachWithPath(jsonStr, "items", func(key any, item *IterableValue) {
-			count++
-		})
-
-		if err != nil {
-			t.Errorf("Processor.ForeachWithPath error: %v", err)
-		}
-
-		if count != 3 {
-			t.Errorf("Processor.ForeachWithPath count = %d, want 3", count)
-		}
-	})
-
-	t.Run("PackageLevelFunction", func(t *testing.T) {
-		count := 0
-		err := ForeachWithPath(jsonStr, "items", func(key any, item *IterableValue) {
-			count++
-		})
-
-		if err != nil {
-			t.Errorf("ForeachWithPath error: %v", err)
-		}
-
-		if count != 3 {
-			t.Errorf("ForeachWithPath count = %d, want 3", count)
-		}
-	})
-}
-
+// TestProcessor_ForeachReturn deleted (FIX-001): its assertions are a strict subset of
+// iterator_test.go TestForeachReturn, whose "processor method mirrors package function"
+// subtest now carries the Processor-method coverage (the old body also parsed both documents
+// without ever comparing them — dead assertions).
+//
+// TestProcessor_ForeachVsPackageLevel was deleted in the FIX-001 dedupe: its Processor-method
+// subtest duplicated the same-file TestProcessor_ForeachMethods/ForeachWithPath (which also
+// checks names), and its package half is pinned by iterator_test.go TestForeachWrappers and
+// api_test.go TestUnify_Foreach_Family.
+//
+// The former "Parse" subtest of TestProcessor_ParseAndValidate was deleted in the FIX-001
+// dedupe: identical input and assertions live in the same-file TestProcessorParse/ParseToMap.
 func TestProcessor_ParseAndValidate(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
-
-	t.Run("Parse", func(t *testing.T) {
-		jsonStr := `{"key": "value"}`
-		var result map[string]any
-		err := processor.Parse(jsonStr, &result)
-		if err != nil {
-			t.Errorf("Parse error: %v", err)
-		}
-		if result["key"] != "value" {
-			t.Errorf("result[key] = %v, want 'value'", result["key"])
-		}
-	})
 
 	t.Run("Valid", func(t *testing.T) {
 		jsonStr := `{"key": "value"}`
@@ -3038,39 +2754,10 @@ func TestShutdownGlobalProcessor(t *testing.T) {
 }
 
 // TestStandardLibraryCompatibility tests encoding/json compatibility
-func TestStandardLibraryCompatibility(t *testing.T) {
-	// Test Marshal
-	data := map[string]any{"name": "Alice", "age": 30}
-	jsonBytes, err := Marshal(data)
-	if err != nil {
-		t.Fatalf("Marshal failed: %v", err)
-	}
-	if len(jsonBytes) == 0 {
-		t.Error("Expected non-empty JSON output")
-	}
-
-	// Test Unmarshal
-	var result map[string]any
-	err = Unmarshal(jsonBytes, &result)
-	if err != nil {
-		t.Fatalf("Unmarshal failed: %v", err)
-	}
-	if result["name"] != "Alice" {
-		t.Errorf("Expected name 'Alice', got '%v'", result["name"])
-	}
-
-	// Test MarshalIndent
-	indented, err := MarshalIndent(data, "", "  ")
-	if err != nil {
-		t.Fatalf("MarshalIndent failed: %v", err)
-	}
-	if !strings.Contains(string(indented), "\n") {
-		t.Error("Expected indented output to contain newlines")
-	}
-
-	// The Valid rows were removed in the FIX-001 consolidation: TestIsValidJSON
-	// and TestProcessor_ParseAndValidate/Valid cover that surface.
-}
+// TestStandardLibraryCompatibility was deleted in the FIX-001 dedupe: its non-empty/contains
+// checks are strictly weaker than api_test.go TestUnify_NoConfig_StdlibParity, which asserts
+// byte-exact Marshal/MarshalIndent/Unmarshal parity against encoding/json. The Valid rows had
+// already been removed (covered by TestIsValidJSON and TestProcessor_ParseAndValidate/Valid).
 
 // TestWarmupCache tests cache warmup functionality
 func TestWarmupCache(t *testing.T) {
@@ -3096,8 +2783,12 @@ func TestWarmupCache(t *testing.T) {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 
+	// The warmup report is deterministic for a fixed path set: every path must succeed.
 	if result == nil {
-		t.Error("Expected warmup result, got nil")
+		t.Fatal("Expected warmup result, got nil")
+	}
+	if result.TotalPaths != 3 || result.Successful != 3 {
+		t.Errorf("warmup result = TotalPaths %d / Successful %d, want 3/3", result.TotalPaths, result.Successful)
 	}
 }
 
@@ -3764,8 +3455,40 @@ func TestWarmupCache_BoundaryPaths(t *testing.T) {
 	})
 
 	t.Run("invalidJSONRejected", func(t *testing.T) {
-		if _, err := p.WarmupCache(`{invalid}`, []string{"a"}); err == nil {
+		// "notjson" fails the early validation funnel (first/last-char structure heuristic)
+		// and surfaces the wrapped "invalid JSON input for cache warmup" error;
+		// `{invalid}` passes that heuristic (brace-shaped) and fails later at Get time.
+		// Both routes must error.
+		if _, err := p.WarmupCache("notjson", []string{"a"}); err == nil {
 			t.Error("WarmupCache with invalid JSON must error")
+		} else if !strings.Contains(err.Error(), "invalid JSON input for cache warmup") {
+			t.Errorf("err = %v, want the early-validation wrap", err)
+		}
+		if _, err := p.WarmupCache(`{invalid}`, []string{"a"}); err == nil {
+			t.Error("WarmupCache with brace-shaped invalid JSON must error")
+		}
+	})
+
+	// Arms folded from boundary_test.go warmupCacheArms (FIX-001): the closed-processor
+	// rejection and the cfg-forwarded mixed-result warmup (its duplicate invalid-JSON arm dropped).
+	t.Run("closedProcessorRejected", func(t *testing.T) {
+		pc, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = pc.Close()
+		if _, err := pc.WarmupCache(`{}`, []string{"a"}); err == nil {
+			t.Fatal("expected closed-processor error")
+		}
+	})
+
+	t.Run("cfgForwardingMixedResult", func(t *testing.T) {
+		res, err := p.WarmupCache(`{"a":1}`, []string{"a", strings.Repeat("b", 5000)}, Config{})
+		if err != nil {
+			t.Fatalf("WarmupCache: %v", err)
+		}
+		if res.Failed != 1 || res.Successful != 1 {
+			t.Fatalf("warmup result = %#v", res)
 		}
 	})
 
@@ -4126,18 +3849,9 @@ func TestSetMultiple_BranchPins(t *testing.T) {
 		}
 	})
 
-	t.Run("rateLimit", func(t *testing.T) {
-		cfg := DefaultConfig()
-		cfg.MaxOperationsPerSecond = 1
-		p, _ := New(cfg)
-		defer p.Close()
-		if _, err := p.SetMultiple(`{}`, map[string]any{"a": 1}); err != nil {
-			t.Fatalf("first SetMultiple: %v", err)
-		}
-		if _, err := p.SetMultiple(`{}`, map[string]any{"a": 2}); err == nil {
-			t.Error("second immediate SetMultiple must be rate-limited")
-		}
-	})
+	// The former rateLimit subtest was deleted in the FIX-001 dedupe:
+	// regression_test.go TestD002Round10_SetMultipleRateLimit pins the same
+	// MaxOperationsPerSecond contract (the documented regression home).
 
 	t.Run("hookAbort", func(t *testing.T) {
 		p, _ := New()
@@ -4414,72 +4128,10 @@ func TestParseEdgeCases(t *testing.T) {
 // TestHasPrefixIgnoreCase was moved to security_test.go in the FIX-001 consolidation
 // (hasPrefixIgnoreCase backs the path-traversal checks).
 
-// TestAPI_UnmarshalFromFile tests the top-level UnmarshalFromFile function
-// Note: LoadFromFile, SaveToFile, MarshalToFile are tested in file_test.go
-func TestAPI_UnmarshalFromFile(t *testing.T) {
-	tests := []struct {
-		name        string
-		setupFile   bool
-		fileContent string
-		target      any
-		wantErr     bool
-		checkResult func(t *testing.T, result any)
-	}{
-		{
-			name:        "UnmarshalFromFileValid",
-			setupFile:   true,
-			fileContent: `{"name":"test","value":123}`,
-			target: &struct {
-				Name  string
-				Value int
-			}{},
-			wantErr: false,
-			checkResult: func(t *testing.T, result any) {
-				r := result.(*struct {
-					Name  string
-					Value int
-				})
-				if r.Name != "test" || r.Value != 123 {
-					t.Errorf("Result = %+v, want {Name:test, Value:123}", r)
-				}
-			},
-		},
-		{
-			name:      "UnmarshalFromFileNonExistent",
-			setupFile: false,
-			target:    &map[string]any{},
-			wantErr:   true,
-		},
-		{
-			name:        "UnmarshalFromFileNilTarget",
-			setupFile:   true,
-			fileContent: `{}`,
-			target:      nil,
-			wantErr:     true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var filePath string
-			if tt.setupFile {
-				tempDir := t.TempDir()
-				filePath = filepath.Join(tempDir, "test.json")
-				os.WriteFile(filePath, []byte(tt.fileContent), 0644)
-			} else {
-				filePath = "/non/existent/file.json"
-			}
-
-			err := UnmarshalFromFile(filePath, tt.target)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("UnmarshalFromFile() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if !tt.wantErr && tt.checkResult != nil {
-				tt.checkResult(t, tt.target)
-			}
-		})
-	}
-}
+// TestAPI_UnmarshalFromFile was dissolved in the FIX-001 dedupe: its valid-file and
+// missing-file rows duplicate file_test.go's TestLoadFromFile and the processor-level
+// read-failure pin; the unique nil-target row moved to file_test.go
+// (TestUnmarshalFromFileNilTarget).
 
 // ============================================================================
 // CONFIG TESTS - Coverage for Clone, Validate edge cases
@@ -4693,66 +4345,11 @@ func TestTypedGetters_DefaultContract(t *testing.T) {
 	})
 }
 
-func TestRecursiveArrayIndexDelete(t *testing.T) {
-	tests := []struct {
-		name    string
-		json    string
-		path    string
-		want    string
-		wantErr bool
-	}{
-		{name: "delete middle element", json: `{"arr":[1,2,3]}`, path: "arr[1]", want: `{"arr":[1,3]}`},
-		{name: "delete first element", json: `{"arr":[10,20,30]}`, path: "arr[0]", want: `{"arr":[20,30]}`},
-		{name: "delete last by negative index", json: `{"arr":[1,2,3]}`, path: "arr[-1]", want: `{"arr":[1,2]}`},
-		{name: "delete nested array element", json: `{"a":{"b":[1,2,3]}}`, path: "a.b[1]", want: `{"a":{"b":[1,3]}}`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := Delete(tt.json, tt.path)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			assertJSONEqual(t, tt.want, result)
-		})
-	}
-}
-
-// --- Recursive processor: array slice with delete ---
-
-func TestRecursiveArraySliceDelete(t *testing.T) {
-	tests := []struct {
-		name    string
-		json    string
-		path    string
-		want    string
-		wantErr bool
-	}{
-		{name: "delete slice range", json: `{"arr":[1,2,3,4,5]}`, path: "arr[1:3]", want: `{"arr":[1,4,5]}`},
-		{name: "delete slice with step", json: `{"arr":[1,2,3,4,5]}`, path: "arr[0:5:2]", want: `{"arr":[2,4]}`},
-		{name: "delete all elements via slice", json: `{"arr":[1,2,3]}`, path: "arr[0:3]", want: `{"arr":[]}`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := Delete(tt.json, tt.path)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			assertJSONEqual(t, tt.want, result)
-		})
-	}
-}
+// TestRecursiveArrayIndexDelete and TestRecursiveArraySliceDelete were folded into
+// operation_test.go in the FIX-001 dedupe: the index rows were 1:1 duplicates of
+// TestDeleteArrayElement, and the slice rows joined TestArraySliceDelete (the step and
+// delete-all shapes were unique; "delete slice range" was a duplicate). Despite the names,
+// both drove the public Delete API, not the recursive processor directly.
 
 // --- Wildcard/extract/slice: tested in recursive_test.go and operation_test.go ---
 

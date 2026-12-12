@@ -81,9 +81,9 @@ func TestPathSegment_Constructors(t *testing.T) {
 		wantFlags   PathSegmentFlags // exact flag set
 		wantTypeStr string
 	}{
-		{"property", NewPropertySegment("name"), PropertySegment, "name", 0, 0, "property"},
-		{"array index", NewArrayIndexSegment(5), ArrayIndexSegment, "", 5, 0, "array"},
-		{"negative array index", NewArrayIndexSegment(-1), ArrayIndexSegment, "", -1, FlagIsNegative, "array"},
+		{"property", newPropertySegment("name"), PropertySegment, "name", 0, 0, "property"},
+		{"array index", newArrayIndexSegment(5), ArrayIndexSegment, "", 5, 0, "array"},
+		{"negative array index", newArrayIndexSegment(-1), ArrayIndexSegment, "", -1, FlagIsNegative, "array"},
 		{"slice all set", NewArraySliceSegment(1, 10, 2, true, true, true), ArraySliceSegment, "", 1, FlagHasStart | FlagHasEnd | FlagHasStep, "slice"},
 		{"slice no start", NewArraySliceSegment(0, 5, 1, false, true, false), ArraySliceSegment, "", 0, FlagHasEnd, "slice"},
 		{"slice no end", NewArraySliceSegment(1, 0, 1, true, false, false), ArraySliceSegment, "", 1, FlagHasStart, "slice"},
@@ -115,13 +115,13 @@ func TestPathSegment_Constructors(t *testing.T) {
 
 			// The Get* accessors must mirror (value, Has*) exactly — this preserves
 			// the former TestPathSegment_GetMethods coverage.
-			if start, ok := tt.seg.GetStart(); ok != tt.seg.HasStart() || (ok && start != tt.seg.Index) {
+			if start, ok := tt.seg.getStart(); ok != tt.seg.HasStart() || (ok && start != tt.seg.Index) {
 				t.Errorf("GetStart() = (%d, %v) disagrees with Index/HasStart", start, ok)
 			}
-			if end, ok := tt.seg.GetEnd(); ok != tt.seg.HasEnd() || (ok && end != tt.seg.End) {
+			if end, ok := tt.seg.getEnd(); ok != tt.seg.HasEnd() || (ok && end != tt.seg.End) {
 				t.Errorf("GetEnd() = (%d, %v) disagrees with End/HasEnd", end, ok)
 			}
-			if step, ok := tt.seg.GetStep(); ok != tt.seg.HasStep() || (ok && step != tt.seg.Step) {
+			if step, ok := tt.seg.getStep(); ok != tt.seg.HasStep() || (ok && step != tt.seg.Step) {
 				t.Errorf("GetStep() = (%d, %v) disagrees with Step/HasStep", step, ok)
 			}
 			if got := tt.seg.IsFlatExtract(); got != (tt.seg.Flags&FlagIsFlat != 0) {
@@ -290,11 +290,11 @@ func TestParsePathBareNumericAndWildcard(t *testing.T) {
 				if s.Index != tt.wantIdx {
 					t.Errorf("index = %d, want %d", s.Index, tt.wantIdx)
 				}
-				if s.IsNegativeIndex() != tt.wantNeg {
-					t.Errorf("negative flag = %v, want %v", s.IsNegativeIndex(), tt.wantNeg)
+				if s.isNegativeIndex() != tt.wantNeg {
+					t.Errorf("negative flag = %v, want %v", s.isNegativeIndex(), tt.wantNeg)
 				}
 			case WildcardSegment:
-				if !s.IsWildcardSegment() {
+				if !s.isWildcardSegment() {
 					t.Errorf("expected wildcard flag set")
 				}
 			case PropertySegment:

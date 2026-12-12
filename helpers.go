@@ -90,11 +90,11 @@ func convertToFloatCore(value any) (float64, bool) {
 //
 // Example:
 //
-//	i, ok := json.convertToInt("42")    // i=42, ok=true
-//	i, ok := json.convertToInt(3.0)     // i=3, ok=true
-//	i, ok := json.convertToInt(3.14)    // i=0, ok=false (has fractional part)
-//	i, ok := json.convertToInt(true)    // i=1, ok=true
-//	i, ok := json.convertToInt("abc")   // i=0, ok=false
+//	i, ok := convertToInt("42")    // i=42, ok=true
+//	i, ok := convertToInt(3.0)     // i=3, ok=true
+//	i, ok := convertToInt(3.14)    // i=0, ok=false (has fractional part)
+//	i, ok := convertToInt(true)    // i=1, ok=true
+//	i, ok := convertToInt("abc")   // i=0, ok=false
 func convertToInt(value any) (int, bool) {
 	// Fast path: use core integer conversion
 	if result := convertToInt64Core(value); result.ok {
@@ -875,11 +875,15 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 }
 
 // deepCopyMapWithDepth creates a deep copy of a map with depth tracking
-// SECURITY: Pass depth to recursive calls for stack overflow protection
+// SECURITY: Pass depth to recursive calls for stack overflow protection.
+// Elements route through deepCopySubtreeWithDepth — the JSON-specialized copier (inlined
+// immutable leaves, specialized containers) that is a semantic superset of the previous
+// hand copy; the two tracks previously drifted (see isImmutablePrimitive's drift note),
+// so both now share one implementation.
 func deepCopyMapWithDepth(m map[string]any, depth int) (map[string]any, error) {
 	result := make(map[string]any, len(m))
 	for key, val := range m {
-		copied, err := deepCopyValueWithDepth(val, depth+1)
+		copied, err := deepCopySubtreeWithDepth(val, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("error copying key '%s': %w", key, err)
 		}
@@ -899,11 +903,12 @@ func sortedMapKeys(m map[string]any) []string {
 }
 
 // deepCopySliceWithDepth creates a deep copy of a slice with depth tracking
-// SECURITY: Pass depth to recursive calls for stack overflow protection
+// SECURITY: Pass depth to recursive calls for stack overflow protection.
+// Elements route through deepCopySubtreeWithDepth — see deepCopyMapWithDepth's note.
 func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
 	result := make([]any, len(s))
 	for i, val := range s {
-		copied, err := deepCopyValueWithDepth(val, depth+1)
+		copied, err := deepCopySubtreeWithDepth(val, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("error copying index %d: %w", i, err)
 		}
@@ -921,11 +926,23 @@ func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
 //   - Tier 2: map[string]any / []any → specialized inline copy without error wrapping
 //   - Tier 3: Fallback for non-JSON types
 //
+// isImmutablePrimitive reports whether v is an immutable JSON leaf that never needs a
+// defensive copy. Single source of truth for Get's copy paths and safeCopyResult — the
+// sets previously drifted (safeCopyResult carried Go integers, Get's switches did not),
+// staying equivalent only while parse trees produce no Go ints; carrying the widest set
+// everywhere removes that silent precondition.
+func isImmutablePrimitive(v any) bool {
+	switch v.(type) {
+	case nil, bool, float64, string, int, int64, uint, uint64, json.Number, Number:
+		return true
+	}
+	return false
+}
+
 // safeCopyResult returns a safe copy of result for JSON primitives or a deep copy for containers.
 // Prevents callers from corrupting cached data.
 func safeCopyResult(result any) any {
-	switch result.(type) {
-	case nil, bool, float64, string, int, int64, uint, uint64, json.Number, Number:
+	if isImmutablePrimitive(result) {
 		return result
 	}
 	copied, err := deepCopySubtree(result)
@@ -1060,12 +1077,13 @@ func deepCopyJSONSliceWithDepth(s []any, depth int) ([]any, error) {
 	return result, nil
 }
 
-// CompareJSON compares two JSON strings for equality by parsing and normalizing them, handling
-// numeric precision differences and key ordering.
+// CompareJSON compares two JSON strings for equality by parsing and normalizing them,
+// handling numeric precision differences and key ordering.
 //
-// With no cfg, no security validation is applied and both sides are marshaled with the stdlib
-// encoder. An optional cfg applies security validation (size/depth/dangerous-pattern limits)
-// to both inputs and controls the encoding used for the symmetric comparison (e.g. EscapeHTML).
+// With no cfg, no security validation is applied,
+// and both sides are marshaled with the stdlib encoder.
+// An optional cfg applies security validation (size/depth/dangerous-pattern limits) to both inputs.
+// It controls the encoding used for the symmetric comparison (e.g. EscapeHTML).
 //
 // Example:
 //
@@ -1099,8 +1117,9 @@ func CompareJSON(json1, json2 string, cfg ...Config) (bool, error) {
 // CompareJSON is the Processor method equivalent of the package-level CompareJSON.
 // Unlike the package function's no-config path, the method always runs security validation —
 // against the supplied cfg when given, otherwise against the processor's own configuration —
-// and marshals both sides with the same library encoder, so the comparison is symmetric
-// regardless of key order (map keys are sorted on both sides; Marshal always HTML-escapes).
+// and marshals both sides with the same library encoder,
+// so the comparison is symmetric regardless of key order (map keys are sorted on both sides;
+// Marshal always HTML-escapes).
 //
 // Example:
 //
@@ -1132,10 +1151,10 @@ func (p *Processor) CompareJSON(json1, json2 string, cfg ...Config) (equal bool,
 
 	// Honor SkipValidation like the other input funnels.
 	if p.effectiveSkipValidation(options) {
-		if err := p.validateInputEssential(json1); err != nil {
+		if err := p.validateInputEssentialFor(json1, options); err != nil {
 			return false, fmt.Errorf("invalid JSON in first argument: %w", err)
 		}
-		if err := p.validateInputEssential(json2); err != nil {
+		if err := p.validateInputEssentialFor(json2, options); err != nil {
 			return false, fmt.Errorf("invalid JSON in second argument: %w", err)
 		}
 	} else {
@@ -1203,9 +1222,9 @@ func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bo
 	return bytes.Equal(bytes1, bytes2), nil
 }
 
-// MergeJSON merges two JSON objects using deep merge strategy: nested objects are recursively
-// merged according to Config.MergeMode; for primitive values and arrays, the value
-// from json2 takes precedence.
+// MergeJSON merges two JSON objects using deep merge strategy:
+// nested objects are recursively merged according to Config.MergeMode;
+// for primitive values and arrays, the value from json2 takes precedence.
 //
 // Merge modes (Config.MergeMode, defaults to MergeUnion):
 //   - MergeUnion: combines all keys from both objects (default)
@@ -1237,13 +1256,14 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
 	})
 }
 
-// MergeJSON is the Processor method equivalent of the package-level MergeJSON; see that function
-// for merge semantics, merge modes, and error conditions.
+// MergeJSON is the Processor method equivalent of the package-level MergeJSON;
+// see that function for merge semantics, merge modes, and error conditions.
 //
-// It resolves options from cfg (or the processor's own configuration when cfg is omitted)
-// and re-encodes the result with this processor. Essential DoS-floor limits (MaxJSONSize, nesting
-// depth, per-container caps) apply to every input before decoding; the dangerous-pattern scan
-// is not applied, since merge remains a structural utility.
+// It resolves options from cfg (or the processor's own configuration when cfg is omitted),
+// and re-encodes the result with this processor.
+// Essential DoS-floor limits (MaxJSONSize, nesting depth,
+// per-container caps) apply to every input before decoding;
+// the dangerous-pattern scan is not applied, since merge remains a structural utility.
 //
 // Example:
 //
@@ -1500,9 +1520,9 @@ func MergeMany(jsons []string, cfg ...Config) (string, error) {
 	})
 }
 
-// MergeMany is the Processor method equivalent of the package-level MergeMany. It folds the slice
-// left-to-right IN MEMORY (pairwise DeepMergeWithMode under Config.MergeMode, with per-step
-// Number→float64 normalization) and encodes the result once.
+// MergeMany is the Processor method equivalent of the package-level MergeMany.
+// It folds the slice left-to-right IN MEMORY (pairwise DeepMergeWithMode under Config.MergeMode,
+// with per-step Number→float64 normalization) and encodes the result once.
 //
 // Example:
 //
@@ -1623,6 +1643,17 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 // matching convertLibraryNumbers' keep-original rule. Pure: builds new
 // containers, never mutates the merge inputs.
 func normalizeMergedNumbers(v any) any {
+	return normalizeMergedNumbersAtDepth(v, 0)
+}
+
+// normalizeMergedNumbersAtDepth is normalizeMergedNumbers with an explicit recursion
+// bound: merge inputs are validated for nesting, but the cap no longer RELIES on that
+// precondition — a pathological >deepCopyMaxDepth tree returns unchanged instead of
+// risking unbounded recursion.
+func normalizeMergedNumbersAtDepth(v any, depth int) any {
+	if depth > deepCopyMaxDepth {
+		return v
+	}
 	switch t := v.(type) {
 	case Number:
 		return numberLikeRoundTrip(t)
@@ -1633,13 +1664,13 @@ func normalizeMergedNumbers(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			out[k] = normalizeMergedNumbers(e)
+			out[k] = normalizeMergedNumbersAtDepth(e, depth+1)
 		}
 		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = normalizeMergedNumbers(e)
+			out[i] = normalizeMergedNumbersAtDepth(e, depth+1)
 		}
 		return out
 	default:

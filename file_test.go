@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ============================================================================
@@ -196,6 +197,32 @@ func TestSaveToWriter(t *testing.T) {
 		if !strings.Contains(buf.String(), "\n") {
 			t.Error("Expected pretty-printed JSON")
 		}
+	})
+}
+
+// TestSEC003_LoadFromReaderSaveToWriterPanicNet pins the method-form recover nets on
+// LoadFromReader / SaveToWriter (file.go): a panic escaping the caller's io.Reader /
+// io.Writer surfaces as an errInternalPanic error — never crashes the caller. The
+// package-level wrappers and NDJSONProcessor.ProcessReader are netted separately
+// (TestSEC003_ReadPathPanicNet family); this covers the method forms.
+func TestSEC003_LoadFromReaderSaveToWriterPanicNet(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer processor.Close()
+
+	t.Run("LoadFromReader", func(t *testing.T) {
+		loaded, err := processor.LoadFromReader(panicOnReadReader{})
+		if loaded != "" {
+			t.Fatalf("LoadFromReader: expected empty result on panic, got %q", loaded)
+		}
+		assertPanicNetError(t, "LoadFromReader", err)
+	})
+
+	t.Run("SaveToWriter", func(t *testing.T) {
+		err := processor.SaveToWriter(panicOnWriteWriter{}, map[string]any{"a": 1})
+		assertPanicNetError(t, "SaveToWriter", err)
 	})
 }
 
@@ -548,6 +575,36 @@ func TestForeachFileChunked(t *testing.T) {
 		// 10 items with chunk size 3 = 4 batches (3, 3, 3, 1)
 		if batches != 4 {
 			t.Errorf("Expected 4 batches, got %d", batches)
+		}
+		if totalItems != 10 {
+			t.Errorf("Expected 10 total items, got %d", totalItems)
+		}
+	})
+
+	// The chunk pre-allocation is capped at the array length: chunkSize is a raw caller
+	// argument with no Validate clamp, so an unbounded make would allocate O(chunkSize)
+	// memory up front (1<<30 pointers → 8GB) before iterating a 10-element file.
+	t.Run("HugeChunkSizeCappedAtArrayLength", func(t *testing.T) {
+		tempDir := t.TempDir()
+		filePath := filepath.Join(tempDir, "test.json")
+
+		err := os.WriteFile(filePath, []byte(`[1,2,3,4,5,6,7,8,9,10]`), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write test file: %v", err)
+		}
+
+		batches := 0
+		totalItems := 0
+		err = processor.ForeachFileChunked(filePath, 1<<30, func(chunk []*IterableValue) error {
+			batches++
+			totalItems += len(chunk)
+			return nil
+		})
+		if err != nil {
+			t.Errorf("ForeachFileChunked failed: %v", err)
+		}
+		if batches != 1 {
+			t.Errorf("Expected 1 batch (chunk larger than the array), got %d", batches)
 		}
 		if totalItems != 10 {
 			t.Errorf("Expected 10 total items, got %d", totalItems)
@@ -1249,30 +1306,9 @@ func TestFileOps(t *testing.T) {
 		}
 	})
 
-	t.Run("validatePathFileSizeArms", func(t *testing.T) {
-		// file.go validatePathFileSize: stat failure and the size bound.
-		p, err := New()
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer p.Close()
-		// A nil FileInfo skips both arms; a symlinked path whose target is unreachable also
-		// returns nil (documented tolerance).
-		if err := p.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, 100); err != nil {
-			t.Fatalf("nil info must skip the size check, got %v", err)
-		}
-		small := filepath.Join(t.TempDir(), "small.json")
-		if err := os.WriteFile(small, []byte(`{"a":1}`), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		info, err := os.Stat(small)
-		if err != nil {
-			t.Fatalf("Stat: %v", err)
-		}
-		if err := p.validatePathFileSize(small, info, 3); err == nil {
-			t.Fatal("expected size-limit error")
-		}
-	})
+	// The former validatePathFileSizeArms subtest was folded into
+	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck (FIX-001):
+	// its nil-FileInfo arm moved there; the size-bound case duplicated oversizedRegularFileErrors.
 
 	t.Run("pathWithinDirArms", func(t *testing.T) {
 		// file.go pathWithinDir: prefix mismatch and sibling-directory
@@ -1315,5 +1351,94 @@ func TestNDJSONProcessor_LineSecurityScan(t *testing.T) {
 		func(_ int, _ map[string]any) error { return nil })
 	if !errors.Is(err, ErrSecurityViolation) {
 		t.Fatalf("err = %v, want ErrSecurityViolation", err)
+	}
+}
+
+// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box):
+// a symlink FileInfo whose target cannot be statted skips the size check (no error),
+// one whose target IS statted adopts the target's size, and an over-max real file errors.
+func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
+	const max = 8
+
+	proc, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Close() }()
+
+	t.Run("unreachableSymlinkTargetSkipsCheck", func(t *testing.T) {
+		// ModeSymlink FileInfo for a path that does not exist: os.Stat fails and the
+		// size check is skipped rather than failing the validation.
+		info := fakeFileInfo{name: "link", size: 999, mode: os.ModeSymlink}
+		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing"), info, max); err != nil {
+			t.Fatalf("unreachable symlink target must skip the size check, got %v", err)
+		}
+		// Folded from TestFileOps/validatePathFileSizeArms (FIX-001): a nil FileInfo also
+		// skips both arms — the only unique arm of the former subtest (its size-bound case
+		// is dominated by oversizedRegularFileErrors below).
+		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, max); err != nil {
+			t.Fatalf("nil info must skip the size check, got %v", err)
+		}
+	})
+
+	t.Run("reachableSymlinkTargetAdoptsTargetSize", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.json")
+		if err := os.WriteFile(target, []byte("0123456789"), 0o600); err != nil { // 10 bytes > max
+			t.Fatal(err)
+		}
+		// On Windows the file itself statts back as a regular file, which is exactly
+		// the statted-info branch we want without needing symlink privileges.
+		info := fakeFileInfo{name: "link", size: 1, mode: os.ModeSymlink}
+		err := proc.validatePathFileSize(target, info, max)
+		if err == nil {
+			t.Fatal("symlink resolving to an over-max target must error")
+		}
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("oversizedRegularFileErrors", func(t *testing.T) {
+		info := fakeFileInfo{name: "big.json", size: 999, mode: 0}
+		err := proc.validatePathFileSize("irrelevant", info, max)
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		}
+	})
+
+	t.Run("withinLimitPasses", func(t *testing.T) {
+		info := fakeFileInfo{name: "ok.json", size: 4, mode: 0}
+		if err := proc.validatePathFileSize("irrelevant", info, max); err != nil {
+			t.Fatalf("within-limit file must pass, got %v", err)
+		}
+	})
+}
+
+// fakeFileInfo is a minimal os.FileInfo for white-box size-validation probes.
+type fakeFileInfo struct {
+	name string
+	size int64
+	mode os.FileMode
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile (FIX-001):
+// the sole unique row of that test — a nil target into the package-level UnmarshalFromFile
+// must error, not panic. The valid-file and missing-file rows remain pinned by TestLoadFromFile
+// and the processor-level read-failure pin above.
+func TestUnmarshalFromFileNilTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := UnmarshalFromFile(path, nil); err == nil {
+		t.Error("UnmarshalFromFile with nil target should return error")
 	}
 }

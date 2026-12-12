@@ -16,32 +16,34 @@ import (
 	"sync/atomic"
 )
 
-// StreamJSONLFileSegmented streams a JSONL file that may exceed JSONLMaxMemory by processing it
-// in line-aligned segments. A regular file no larger than the effective memory limit is processed
-// by a single StreamJSONL pass, identical to StreamJSONLFile; larger regular files are split
-// into segments sized to stay within the memory budget, and the budget applies PER SEGMENT, not
-// to the whole file. Non-regular files (pipes, devices) have no meaningful size and always take
-// the single-pass path.
+// StreamJSONLFileSegmented streams a JSONL file that may exceed JSONLMaxMemory.
+// It processes the input in line-aligned segments.
+// A regular file no larger than the effective memory limit is processed by one StreamJSONL pass,
+// identical to StreamJSONLFile;
+// larger regular files are split into segments sized to stay within the memory budget,
+// and the budget applies PER SEGMENT, not to the whole file.
+// Non-regular files (pipes, devices) have no meaningful size and always take the single-pass path.
 //
-// Callback line numbers are continuous physical file line numbers, counting blank and comment
-// lines the callbacks never see, matching StreamJSONLFile. item.Break() stops the whole stream
-// with a nil error; any other callback error aborts it.
+// Callback line numbers are continuous physical file line numbers,
+// counting blank and comment lines that the callbacks never see,
+// matching StreamJSONLFile.
+// item.Break() stops the whole stream with a nil error; any other callback error aborts it.
 //
-// GetStats().OperationCount increments ONCE for the whole call (the governance slot is likewise
-// held once, not per segment). All JSONL knobs — including JSONLLineSecurityScan — apply per cfg
-// as on the other engines.
+// GetStats().OperationCount increments ONCE for the whole call
+// (the governance slot is likewise held once, not per segment).
+// All JSONL knobs — including JSONLLineSecurityScan — apply per cfg as on the other engines.
 //
-// Unlike the document file APIs, the whole-file MaxJSONSize gate does NOT apply here — the input
-// bound is the per-segment JSONLMaxMemory budget (plus the per-line cap), so files larger
-// than MaxJSONSize are processable without raising it. The file size is snapshotted at open;
-// appended bytes are not read, except that an append completing a line the snapshot cut
-// mid-line is absorbed.
+// Unlike the document file APIs, the whole-file MaxJSONSize gate does NOT apply here —
+// the input bound is the per-segment JSONLMaxMemory budget (plus the per-line cap),
+// so files larger than MaxJSONSize are processable without raising it.
+// The file size is snapshotted at open; appended bytes are not read,
+// except that an append completing a line the snapshot cut mid-line is absorbed.
 //
-// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError
-// — errors.As(*JsonsError) and Op-based matching do not work on them. Path VALIDATION
-// failures are *JsonsError (Op "validate_file_path" / "validate_file_dir_allowlist",
-// ErrSecurityViolation) and pass through untouched, so errors.As works on them (see
-// StreamJSONLFile).
+// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError —
+// errors.As(*JsonsError) and Op-based matching do not work on them.
+// Path VALIDATION failures are *JsonsError
+// (Op "validate_file_path"/"validate_file_dir_allowlist", ErrSecurityViolation),
+// and pass through untouched, so errors.As works on them (see StreamJSONLFile).
 //
 // Example:
 //
@@ -86,14 +88,9 @@ func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum in
 		return p.StreamJSONL(file, fn, cfg...)
 	}
 
-	// Segmented path — guards ONCE for the whole call, then N core passes.
-	// SAFETY: registered BEFORE beginGovernedOp so the governance release
-	// still runs on panic (defers unwind LIFO — mirrors StreamJSONL).
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("jsonl callback panicked: %v", r)
-		}
-	}()
+	// Segmented path — guards ONCE for the whole call, then N core passes. The entry-level
+	// recover registered above already wraps this window with the same message; no second
+	// recover is needed (endGovernedOp still unwinds before it — defers run LIFO).
 	if err := p.beginGovernedOp(); err != nil {
 		return err
 	}
@@ -267,14 +264,17 @@ func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *Iterab
 
 // StreamJSONLParallelFileSegmented is the parallel-decode variant of StreamJSONLFileSegmented:
 // a JSONL file of any size, processed in line-aligned memory-bounded segments,
-// with each segment's per-line DECODE and the callback running on `workers` goroutines (see
-// StreamJSONLParallelWithContext). All StreamJSONLFileSegmented semantics carry over — small
-// files delegate to a single parallel pass, per-segment JSONLMaxMemory budget, continuous
-// physical line numbers, item.Break() stops the whole stream with nil, path validation
-// without the whole-file MaxJSONSize gate, one OperationCount increment for the whole call.
+// with each segment's per-line DECODE and the callback running on `workers` goroutines
+// (see StreamJSONLParallelWithContext).
+// All StreamJSONLFileSegmented semantics carry over —
+// small files delegate to a single parallel pass, per-segment JSONLMaxMemory budget,
+// continuous physical line numbers, item.Break() stops the whole stream with nil,
+// path validation without the whole-file MaxJSONSize gate,
+// one OperationCount increment for the whole call.
 //
-// ctx is honored within every segment and between segments (cancellation surfaces as ctx.Err()
-// when no earlier error exists). Workers are re-spawned per segment (~JSONLMaxMemory-sized,
+// ctx is honored within every segment and between segments
+// (cancellation surfaces as ctx.Err() when no earlier error exists).
+// Workers are re-spawned per segment (~JSONLMaxMemory-sized,
 // so the spawn cost is amortized). fn MUST be safe for concurrent use — it runs on the workers;
 // callback order across lines is unspecified, line numbers stay correct.
 //
@@ -311,13 +311,8 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 		return p.StreamJSONLParallelWithContext(ctx, file, workers, fn, cfg...)
 	}
 
-	// Segmented path — guards ONCE for the whole call, then N core passes
-	// (see StreamJSONLFileSegmented for the LIFO rationale).
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("jsonl callback panicked: %v", r)
-		}
-	}()
+	// Segmented path — guards ONCE for the whole call, then N core passes. The entry-level
+	// recover registered above already wraps this window (see StreamJSONLFileSegmented).
 	if err := p.beginGovernedOp(); err != nil {
 		return err
 	}
@@ -350,9 +345,9 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 	})
 }
 
-// StreamJSONLParallelFileSegmented streams a JSONL file of any size in memory-bounded segments
-// with parallel per-line decoding. See Processor.StreamJSONLParallelFileSegmented
-// for semantics and errors.
+// StreamJSONLParallelFileSegmented streams a JSONL file of any size in memory-bounded segments,
+// with parallel per-line decoding.
+// See Processor.StreamJSONLParallelFileSegmented for semantics and errors.
 //
 // Example:
 //

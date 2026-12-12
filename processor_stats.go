@@ -160,6 +160,9 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		// passes trivially).
 		jsonErr = p.validateOperationInputHashed(jsonStr, "", options, 0, false)
 		if jsonErr != nil {
+			// Counted like every other operation's validation failure (see the
+			// invalid-path accounting below and GetMultiple's identical call).
+			p.incrementErrorCount()
 			return
 		}
 
@@ -168,13 +171,9 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		// internal.ValidatePath under SkipValidation). Invalid paths are accounted exactly
 		// as before (failedPaths + lastError) and never reach the Get loop.
 		for _, path := range paths {
-			var pathErr error
-			if p.effectiveSkipValidation(options) {
-				pathErr = internal.ValidatePath(path)
-			} else {
-				pathErr = p.validatePath(path)
-			}
-			if pathErr != nil {
+			// Resolve SkipValidation like GetMultiple/SetMultiple's path loops
+			// (validatePathForOptions).
+			if pathErr := p.validatePathForOptions(path, options); pathErr != nil {
 				errorCount++
 				// Surface in GetStats().ErrorCount like every
 				// other operation's failures.
@@ -264,10 +263,9 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 //
 // Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
 // Set, SetMultiple, Delete, the StreamJSONL family) — the parsed-document shortcuts
-// (PreParse/GetFromParsed/SetFromParsed/GetCompiled, which are governed like the path
-// operations) and the Foreach variants are deliberately excluded from these counters.
-// Do not use OperationCount for billing on workloads that lean
-// on those shortcuts.
+// (PreParse/GetFromParsed/SetFromParsed/GetCompiled, governed like the path operations),
+// and the Foreach variants are deliberately excluded from these counters.
+// Do not use OperationCount for billing on workloads that lean on those shortcuts.
 func (p *Processor) GetStats() Stats {
 	if p == nil {
 		return Stats{}
@@ -382,7 +380,7 @@ func (p *Processor) checkRateLimit() error {
 			return &JsonsError{
 				Op:      "rate_limit",
 				Message: "operation rate limit exceeded",
-				Err:     errOperationFailed,
+				Err:     ErrRateLimit,
 			}
 		}
 		if atomic.CompareAndSwapInt64(&p.metrics.lastOperationTime, lastOp, now) {

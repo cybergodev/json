@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,7 +178,8 @@ func TestProcessor_StreamJSONLParallel(t *testing.T) {
 	}
 	defer processor.Close()
 
-	// Create input with 100 lines
+	// Create input with 100 lines: id cycles 0..9, so each payload must appear
+	// exactly 10 times (payload-integrity check against cross-line aliasing).
 	var lines []string
 	for i := 0; i < 100; i++ {
 		lines = append(lines, `{"id":`+string(rune('0'+i%10))+`}`)
@@ -184,8 +187,15 @@ func TestProcessor_StreamJSONLParallel(t *testing.T) {
 	input := strings.Join(lines, "\n")
 
 	var count int32
+	seen := make([]int32, 10)
 	err = processor.StreamJSONLParallel(strings.NewReader(input), 4, func(lineNum int, item *IterableValue) error {
 		atomic.AddInt32(&count, 1)
+		id := item.GetInt("id")
+		if id < 0 || id > 9 {
+			t.Errorf("line %d: payload id %d out of range", lineNum, id)
+			return nil
+		}
+		atomic.AddInt32(&seen[id], 1)
 		return nil
 	})
 
@@ -194,6 +204,11 @@ func TestProcessor_StreamJSONLParallel(t *testing.T) {
 	}
 	if count != 100 {
 		t.Errorf("Expected 100 lines, got %d", count)
+	}
+	for id, n := range seen {
+		if n != 10 {
+			t.Errorf("payload id %d delivered %d times, want 10", id, n)
+		}
 	}
 }
 
@@ -482,10 +497,10 @@ func TestJSONLWriter_WriteAll(t *testing.T) {
 		t.Errorf("WriteAll error: %v", err)
 	}
 
-	output := buf.String()
-	lines := strings.Count(output, "\n")
-	if lines != 3 {
-		t.Errorf("Expected 3 lines, got %d", lines)
+	// Byte-pin the wire form: one compact encoding per element, newline-terminated
+	// (same contract TestJSONLWriter_Write pins for single writes).
+	if want := "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n"; buf.String() != want {
+		t.Errorf("WriteAll output = %q, want %q", buf.String(), want)
 	}
 }
 
@@ -1183,18 +1198,7 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
-func smallStreamCfg(max int64) Config {
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = max
-	return cfg
-}
-
-// collectStream drains a StreamIterator, returning the error it terminated with.
-func collectStream(si *StreamIterator) error {
-	for si.Next() {
-	}
-	return si.Err()
-}
+// smallStreamCfg / collectStream moved to test_helpers_test.go (FIX-001 shared hub; also used by iterator_test.go).
 
 func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
 	const doc = `[1,2,3,4,5]` // 15 bytes
@@ -1239,18 +1243,6 @@ func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
 			t.Errorf("streamMaxSize(cfg{42}) = %d, want 42", got)
 		}
 	})
-}
-
-// TestStreamObjectIteratorEmptyInput covers the first-Token error path: an empty document
-// surfaces io.EOF through Err() instead of a silent clean end.
-func TestStreamObjectIteratorEmptyInput(t *testing.T) {
-	soi := NewStreamObjectIterator(strings.NewReader(""))
-	if soi.Next() {
-		t.Fatal("Next on empty input returned true")
-	}
-	if soi.Err() == nil {
-		t.Error("empty input must surface an error (D-002), got nil")
-	}
 }
 
 // TestStreamObjectIterator_NextBranches covers StreamObjectIterator.Next's
@@ -2106,9 +2098,11 @@ func TestProcessor_StreamJSONLParallel_DecodeErrorPropagates(t *testing.T) {
 	defer p.Close()
 
 	input := `{"a":1}` + "\n" + `notjson` + "\n" + `{"c":3}` + "\n"
-	var delivered int
+	// Atomic: the callback runs on parallel worker goroutines (the engine requires a
+	// concurrent-safe fn); a plain increment is a data race the race detector flags.
+	var delivered atomic.Int64
 	err := p.StreamJSONLParallel(strings.NewReader(input), 2, func(_ int, _ *IterableValue) error {
-		delivered++
+		delivered.Add(1)
 		return nil
 	})
 	if err == nil {
@@ -2121,8 +2115,8 @@ func TestProcessor_StreamJSONLParallel_DecodeErrorPropagates(t *testing.T) {
 	if !errors.As(err, &syn) {
 		t.Errorf("err = %v (%T), want wrapped *json.SyntaxError", err, err)
 	}
-	if delivered > 3 {
-		t.Errorf("delivered = %d, want <= 3", delivered)
+	if delivered.Load() > 3 {
+		t.Errorf("delivered = %d, want <= 3", delivered.Load())
 	}
 }
 
@@ -2228,4 +2222,783 @@ func TestProcessor_StreamJSONLParallel_BreakCleanStop(t *testing.T) {
 	if c := atomic.LoadInt64(&count); c >= n {
 		t.Errorf("delivered %d lines, want early stop", c)
 	}
+}
+
+// ============================================================================
+// FAST LINE PARSER INTEGRATION (P0-1)
+// The reflection-free fast line parser handles these lines; the tests pin the
+// stdlib-parity contracts through the public API so a parser change that
+// drifts from encoding/json semantics fails loudly here.
+// ============================================================================
+
+// TestStreamJSONL_FastLine_StdlibParity pins type-for-type and value-for-value
+// parity with encoding/json on lines the fast parser accepts: duplicate keys
+// (last wins), escape/surrogate decoding, and float64 number semantics
+// (including big integers beyond float64 integer precision and negative zero).
+func TestStreamJSONL_FastLine_StdlibParity(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer processor.Close()
+
+	input := `{"dup":"first","dup":"second","esc":"caf\u00e9 \ud83d\ude00","n":12.75}
+{"big":12345678901234567890,"neg":"\ud800","arr":["\u0000",true,null]}`
+	var std []map[string]any
+	for _, line := range strings.Split(input, "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("stdlib rejected fixture line: %v", err)
+		}
+		std = append(std, m)
+	}
+
+	var got []map[string]any
+	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+		data, ok := item.GetData().(map[string]any)
+		if !ok {
+			t.Errorf("line %d: data is %T, want map[string]any", lineNum, item.GetData())
+		}
+		got = append(got, data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(got) != len(std) {
+		t.Fatalf("got %d lines, want %d", len(got), len(std))
+	}
+	for i := range std {
+		if !reflect.DeepEqual(got[i], std[i]) {
+			t.Errorf("line %d parity mismatch:\n got %#v\nwant %#v", i+1, got[i], std[i])
+		}
+	}
+	// Explicit type pins the suite already relies on elsewhere.
+	if got[0]["n"] != float64(12.75) {
+		t.Errorf("n = %T (%#v), want float64", got[0]["n"], got[0]["n"])
+	}
+}
+
+// TestStreamJSONL_FastLine_RetainedStrings pins the never-alias-the-scanner
+// contract: strings retained from an early line must survive every later Scan
+// (the serial engine reuses the scanner buffer per line).
+func TestStreamJSONL_FastLine_RetainedStrings(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer processor.Close()
+
+	input := `{"v":"first-\u00e9"}
+{"v":"second"}
+{"v":"third"}`
+	var retained []string
+	err = processor.StreamJSONL(strings.NewReader(input), func(lineNum int, item *IterableValue) error {
+		if lineNum == 1 {
+			retained = append(retained, item.GetString("v"))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(retained) != 1 || retained[0] != "first-é" {
+		t.Fatalf("retained = %#v, want [%q]", retained, "first-é")
+	}
+}
+
+// TestNDJSON_NonObjectErrorText pins the historical stdlib-derived error text: NDJSON non-object line keeps the historical stdlib-derived error text.
+func TestNDJSON_NonObjectErrorText(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+	nd := NewNDJSONProcessor(DefaultConfig())
+	err := nd.ProcessReader(strings.NewReader("[1,2]\n"), func(lineNum int, obj map[string]any) error { return nil })
+	if err == nil {
+		t.Fatal("expected error for non-object line")
+	}
+	if !strings.Contains(err.Error(), "cannot unmarshal array into Go value of type map[string]interface {}") {
+		t.Fatalf("error text drifted: %v", err)
+	}
+}
+
+// ============================================================================
+// SEGMENTED JSONL STREAMING (JSONL-001 F1) — merged from jsonl_segmented_test.go.
+// The tiny per-call JSONLMaxMemory values below stay effective through
+// resolveJSONLOptions (checkInt64Clamp only adjusts values <= 0 or above the max);
+// with the JSONLMaxLineSize floor at 1024 they push the engine into its degenerate
+// target=1 mode — one line per segment — the strongest forcing function for
+// line-number continuity and Break propagation.
+// ============================================================================
+// tinySegCfg returns a per-call Config whose memory budget forces
+// line-per-segment splitting while still admitting short lines.
+func tinySegCfg() Config {
+	c := DefaultConfig()
+	c.JSONLMaxMemory = 300
+	return c
+}
+
+func writeSegFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.jsonl")
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	return path
+}
+
+func TestProcessor_StreamJSONLFileSegmented_SmallFileDelegates(t *testing.T) {
+	path := writeSegFile(t, `{"i":1}`+"\n"+`{"i":2}`+"\n")
+
+	p, _ := New()
+	defer p.Close()
+
+	var segItems, refItems []any
+	var segLines, refLines []int
+	if err := p.StreamJSONLFileSegmented(path, func(lineNum int, item *IterableValue) error {
+		segItems = append(segItems, item.GetData())
+		segLines = append(segLines, lineNum)
+		return nil
+	}); err != nil {
+		t.Fatalf("segmented: %v", err)
+	}
+	if err := p.StreamJSONLFile(path, func(lineNum int, item *IterableValue) error {
+		refItems = append(refItems, item.GetData())
+		refLines = append(refLines, lineNum)
+		return nil
+	}); err != nil {
+		t.Fatalf("reference: %v", err)
+	}
+	if fmt.Sprint(segItems) != fmt.Sprint(refItems) || fmt.Sprint(segLines) != fmt.Sprint(refLines) {
+		t.Errorf("delegate mismatch: items %v vs %v, lines %v vs %v", segItems, refItems, segLines, refLines)
+	}
+
+	p2, _ := New()
+	defer p2.Close()
+	before := p2.GetStats().OperationCount
+	_ = p2.StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { return nil })
+	if after := p2.GetStats().OperationCount; after != before+1 {
+		t.Errorf("OperationCount delta = %d, want 1 for the whole call", after-before)
+	}
+}
+
+// segILines builds n `{"i":k}` JSONL lines (k = 1..n), each newline-terminated.
+func segILines(n int) string {
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+	}
+	return sb.String()
+}
+
+// TestProcessor_StreamJSONLFileSegmented_Contracts folds the five small single-behavior
+// segmented-engine pins (skipped-line continuity, mid-stream Break, callback-error abort,
+// PreserveNumbers literals, per-line security scan) into one table. The multi-phase or
+// heavyweight segmented tests (oversized lines, edge shapes, path validation, end-to-end,
+// segment budget, MaxJSONSize divergence) stay as separate functions.
+func TestProcessor_StreamJSONLFileSegmented_Contracts(t *testing.T) {
+	boom := errors.New("boom")
+
+	tests := []struct {
+		name        string
+		content     string
+		mutateCfg   func(*Config)
+		breakAtI    int      // return item.Break() when {"i"} equals this (0 = never)
+		errAtLine   int      // return boom when lineNum equals this (0 = never)
+		wantLines   []int    // delivered physical line numbers (nil = not checked)
+		wantI       []int    // delivered {"i"} values (nil = not checked)
+		wantLiteral []string // PreserveNumbers literals for {"price"} (nil = not checked)
+		wantErr     error    // errors.Is target (nil = err must be nil)
+		errContains string   // substring required in the error text (optional)
+		wantFirst   int      // first delivered line number (0 = not checked)
+	}{
+		{
+			// Blank (2, 6) and comment (4) lines must be COUNTED but never delivered —
+			// the delivered physical line numbers prove continuity is preserved.
+			name: "lineContinuityCountsSkippedLines",
+			content: `{"i":1}` + "\n" +
+				"\n" +
+				`{"i":2}` + "\n" +
+				"# comment\n" +
+				`{"i":3}` + "\n" +
+				"\n" +
+				`{"i":4}` + "\n",
+			mutateCfg: func(c *Config) { c.JSONLSkipComments = true },
+			wantLines: []int{1, 3, 5, 7},
+			wantI:     []int{1, 2, 3, 4},
+		},
+		{
+			name:      "breakMidSegmentStopsWholeStream",
+			content:   segILines(20),
+			breakAtI:  3,
+			wantLines: []int{1, 2, 3},
+			wantI:     []int{1, 2, 3},
+		},
+		{
+			name:      "callbackErrorAborts",
+			content:   segILines(10),
+			errAtLine: 2,
+			wantErr:   boom,
+			wantLines: []int{1, 2},
+			wantI:     []int{1, 2},
+		},
+		{
+			name:        "preserveNumbersKeepsLiterals",
+			content:     `{"price":1.50}` + "\n" + `{"price":2.25}` + "\n" + `{"price":3.00}` + "\n",
+			mutateCfg:   func(c *Config) { c.PreserveNumbers = true },
+			wantLiteral: []string{"1.50", "2.25", "3.00"},
+		},
+		{
+			name:        "lineSecurityScanNamesPhysicalLine",
+			content:     `{"i":1}` + "\n" + `{"x":"__proto__"}` + "\n" + `{"i":3}` + "\n",
+			mutateCfg:   func(c *Config) { c.JSONLLineSecurityScan = true },
+			wantErr:     ErrSecurityViolation,
+			errContains: "line 2",
+			wantFirst:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSegFile(t, tt.content)
+
+			cfg := tinySegCfg()
+			if tt.mutateCfg != nil {
+				tt.mutateCfg(&cfg)
+			}
+
+			p, _ := New()
+			defer p.Close()
+
+			var lines []int
+			var is []int
+			var literals []string
+			var first int
+			err := p.StreamJSONLFileSegmented(path, func(lineNum int, item *IterableValue) error {
+				if first == 0 {
+					first = lineNum
+				}
+				lines = append(lines, lineNum)
+				is = append(is, item.GetInt("i"))
+				if v := item.Get("price"); v != nil {
+					if n, ok := v.(Number); ok {
+						literals = append(literals, string(n))
+					} else {
+						literals = append(literals, fmt.Sprintf("%T", v))
+					}
+				}
+				if tt.breakAtI > 0 && item.GetInt("i") == tt.breakAtI {
+					return item.Break()
+				}
+				if tt.errAtLine > 0 && lineNum == tt.errAtLine {
+					return boom
+				}
+				return nil
+			}, cfg)
+
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tt.wantErr)
+				}
+				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("err = %v, want it to name %q", err, tt.errContains)
+				}
+			} else if err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if tt.wantLines != nil && fmt.Sprint(lines) != fmt.Sprint(tt.wantLines) {
+				t.Errorf("line numbers = %v, want %v", lines, tt.wantLines)
+			}
+			if tt.wantI != nil && fmt.Sprint(is) != fmt.Sprint(tt.wantI) {
+				t.Errorf("values = %v, want %v", is, tt.wantI)
+			}
+			if tt.wantLiteral != nil && fmt.Sprint(literals) != fmt.Sprint(tt.wantLiteral) {
+				t.Errorf("literals = %v, want %v", literals, tt.wantLiteral)
+			}
+			if tt.wantFirst != 0 && first != tt.wantFirst {
+				t.Errorf("first delivered = %d, want %d", first, tt.wantFirst)
+			}
+		})
+	}
+}
+
+func TestProcessor_StreamJSONLFileSegmented_OversizedLine(t *testing.T) {
+	// (a) a line longer than the degenerate per-segment target but within the memory budget must
+	// be delivered whole with the right number.
+	med := `{"pad":"` + strings.Repeat("x", 200) + `"}`
+	content := `{"i":1}` + "\n" + med + "\n" + `{"i":3}` + "\n"
+	path := writeSegFile(t, content)
+
+	p, _ := New()
+	defer p.Close()
+
+	var lines []int
+	if err := p.StreamJSONLFileSegmented(path, func(lineNum int, _ *IterableValue) error {
+		lines = append(lines, lineNum)
+		return nil
+	}, tinySegCfg()); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if fmt.Sprint(lines) != "[1 2 3]" {
+		t.Errorf("lines = %v, want [1 2 3]", lines)
+	}
+
+	// (b) a single line longer than the memory budget fails with the same
+	// sentinel the serial engine reports for the same cfg.
+	big := `{"pad":"` + strings.Repeat("y", 400) + `"}`
+	bigPath := writeSegFile(t, big+"\n")
+	if err := p.StreamJSONLFileSegmented(bigPath, func(_ int, _ *IterableValue) error { return nil }, tinySegCfg()); !errors.Is(err, ErrSizeLimit) {
+		t.Errorf("segmented err = %v, want ErrSizeLimit", err)
+	}
+	if err := p.StreamJSONL(strings.NewReader(big+"\n"), func(_ int, _ *IterableValue) error { return nil }, tinySegCfg()); !errors.Is(err, ErrSizeLimit) {
+		t.Errorf("serial err = %v, want ErrSizeLimit (differential pin)", err)
+	}
+}
+
+func TestProcessor_StreamJSONLFileSegmented_EdgeShapes(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+
+	t.Run("EmptyFile", func(t *testing.T) {
+		path := writeSegFile(t, "")
+		var n int
+		if err := p.StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { n++; return nil }); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if n != 0 {
+			t.Errorf("delivered %d, want 0", n)
+		}
+	})
+
+	t.Run("NoTrailingNewline", func(t *testing.T) {
+		path := writeSegFile(t, `{"i":1}`+"\n"+`{"i":2}`)
+		var lines []int
+		if err := p.StreamJSONLFileSegmented(path, func(lineNum int, _ *IterableValue) error {
+			lines = append(lines, lineNum)
+			return nil
+		}, tinySegCfg()); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if fmt.Sprint(lines) != "[1 2]" {
+			t.Errorf("lines = %v, want [1 2]", lines)
+		}
+	})
+
+	t.Run("ExactLimitDelegates", func(t *testing.T) {
+		content := `{"i":1}` + "\n"
+		path := writeSegFile(t, content)
+		cfg := DefaultConfig()
+		cfg.JSONLMaxMemory = int64(len(content)) // file size == budget → single pass
+		var n int
+		if err := p.StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { n++; return nil }, cfg); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if n != 1 {
+			t.Errorf("delivered %d, want 1", n)
+		}
+	})
+}
+
+func TestProcessor_StreamJSONLFileSegmented_PathValidation(t *testing.T) {
+	p, _ := New()
+	defer p.Close()
+
+	if err := p.StreamJSONLFileSegmented(filepath.Join(t.TempDir(), "missing.jsonl"), func(_ int, _ *IterableValue) error { return nil }); err == nil {
+		t.Error("missing file: want open error")
+	} else if !strings.Contains(err.Error(), "failed to open file") {
+		t.Errorf("err = %v, want open failure", err)
+	}
+
+	// Traversal shape is rejected by the shared path validation before open.
+	if err := p.StreamJSONLFileSegmented("..\\..\\windows\\system32\\config.jsonl", func(_ int, _ *IterableValue) error { return nil }); err == nil {
+		t.Error("traversal path: want rejection")
+	} else if !errors.Is(err, ErrSecurityViolation) {
+		t.Errorf("err = %v, want ErrSecurityViolation", err)
+	}
+}
+
+func TestProcessor_StreamJSONLFileSegmented_EndToEnd(t *testing.T) {
+	var sb strings.Builder
+	sb.Grow(100000 * 120)
+	for i := 1; i <= 100000; i++ {
+		fmt.Fprintf(&sb, "{\"id\":%d,\"name\":\"user-%d\",\"tags\":[\"a\",\"b\"],\"score\":12.75,\"active\":true}\n", i, i)
+	}
+	path := writeSegFile(t, sb.String())
+
+	cfg := DefaultConfig()
+	cfg.JSONLMaxMemory = 10 * 1024 * 1024 // ~11.5MB input → ≥2 segments
+
+	p, _ := New()
+	defer p.Close()
+
+	var count int
+	var lastLine int
+	var idSum int64
+	if err := p.StreamJSONLFileSegmented(path, func(lineNum int, item *IterableValue) error {
+		count++
+		lastLine = lineNum
+		idSum += int64(item.GetInt("id"))
+		return nil
+	}, cfg); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if count != 100000 || lastLine != 100000 {
+		t.Errorf("count=%d lastLine=%d, want 100000/100000", count, lastLine)
+	}
+	if want := int64(100000) * 100001 / 2; idSum != want {
+		t.Errorf("idSum=%d, want %d", idSum, want)
+	}
+}
+
+func TestPackageLevel_StreamJSONLFileSegmented(t *testing.T) {
+	path := writeSegFile(t, `{"i":1}`+"\n"+`{"i":2}`+"\n")
+
+	var n int
+	if err := StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { n++; return nil }); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if n != 2 {
+		t.Errorf("delivered %d, want 2", n)
+	}
+}
+
+// TestProcessor_StreamJSONLFileSegmented_MaxJSONSizeNotAppliedToWholeFile pins that the segmented
+// engine does NOT inherit the document APIs' whole-file MaxJSONSize gate: a file larger
+// than MaxJSONSize (but within the streaming budgets) must stream — the input bound
+// is the per-segment JSONLMaxMemory budget, not the document cap.
+func TestProcessor_StreamJSONLFileSegmented_MaxJSONSizeNotAppliedToWholeFile(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+	}
+	path := writeSegFile(t, sb.String()) // ~200 bytes
+
+	p, _ := New()
+	defer p.Close()
+
+	// (a) small-file delegate path with MaxJSONSize far below the file size.
+	delegCfg := DefaultConfig()
+	delegCfg.MaxJSONSize = 100 // document cap: 100B < file ~200B
+	delegCfg.JSONLMaxMemory = 1024
+	var nA int
+	if err := p.StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { nA++; return nil }, delegCfg); err != nil {
+		t.Fatalf("delegate path: %v", err)
+	}
+	if nA != 20 {
+		t.Errorf("delegate path delivered %d, want 20", nA)
+	}
+
+	// (b) multi-segment path under the same tiny document cap.
+	segCfg := DefaultConfig()
+	segCfg.MaxJSONSize = 100
+	segCfg.JSONLMaxMemory = 80 // forces segmentation
+	var nB int
+	if err := p.StreamJSONLFileSegmented(path, func(_ int, _ *IterableValue) error { nB++; return nil }, segCfg); err != nil {
+		t.Fatalf("segmented path: %v", err)
+	}
+	if nB != 20 {
+		t.Errorf("segmented path delivered %d, want 20", nB)
+	}
+
+	// Contrast: the DOCUMENT file entry still applies the whole-file cap
+	// (both file-stream entries skip it — pinned so the divergence stays
+	// visible and intentional).
+	if _, err := p.LoadFromFile(path, delegCfg); !errors.Is(err, ErrSizeLimit) {
+		t.Errorf("LoadFromFile err = %v, want ErrSizeLimit under MaxJSONSize=100", err)
+	}
+
+	// The serial file-stream entry skips the cap the same way as segmented.
+	var nC int
+	if err := p.StreamJSONLFile(path, func(_ int, _ *IterableValue) error { nC++; return nil }, delegCfg); err != nil {
+		t.Fatalf("StreamJSONLFile: %v", err)
+	}
+	if nC != 20 {
+		t.Errorf("StreamJSONLFile delivered %d, want 20", nC)
+	}
+}
+
+// TestProcessor_StreamJSONLFileSegmented_SegmentBudgetRespected pins the per-segment memory
+// invariant with a walk long enough to expose segment sizing drift: with a tiny budget every
+// segment must stay within it, so a many-line file processes to completion (a mis-sized segment —
+// e.g. lengths confused with absolute ends — trips the core's ErrSizeLimit or truncates a line
+// well before the file ends).
+func TestProcessor_StreamJSONLFileSegmented_SegmentBudgetRespected(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 300; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d,\"pad\":\"%06d\"}\n", i, i)
+	}
+	path := writeSegFile(t, sb.String())
+
+	cfg := DefaultConfig()
+	cfg.JSONLMaxMemory = 120 // ~22 bytes/line → per-line segments, 300 of them
+
+	p, _ := New()
+	defer p.Close()
+
+	var count, lastLine int
+	if err := p.StreamJSONLFileSegmented(path, func(lineNum int, item *IterableValue) error {
+		count++
+		lastLine = lineNum
+		if got := item.GetInt("i"); got != lineNum {
+			t.Errorf("line %d carries i=%d (misalignment)", lineNum, got)
+		}
+		return nil
+	}, cfg); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if count != 300 || lastLine != 300 {
+		t.Errorf("count=%d lastLine=%d, want 300/300", count, lastLine)
+	}
+}
+
+// TestProcessor_StreamJSONLParallelFileSegmented_SmallFileDelegates pins the parallel variant's
+// delegate path: identical delivery and line numbers to StreamJSONLParallel on a small file.
+// TestProcessor_StreamJSONLParallelFileSegmented_Contracts folds the four small
+// single-behavior parallel-segmented pins (small-file delegate, skipped-line continuity,
+// pre-cancelled context, package-level mirror) into one table; BreakAndError and
+// ConcurrentBreak stay separate functions (multi-phase bodies).
+func TestProcessor_StreamJSONLParallelFileSegmented_Contracts(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		workers   int
+		useTiny   bool // pass tinySegCfg (segmented path); false = no cfg (default → delegate path)
+		mutateCfg func(*Config)
+		cancelCtx bool        // pre-cancel the context before the call
+		packageFn bool        // exercise the package-level wrapper instead of the processor method
+		wantLines []int       // sorted delivered line numbers (nil = not checked)
+		wantI     map[int]int // delivered line → {"i"} (nil = not checked)
+		wantErr   error
+	}{
+		{
+			name:      "smallFileStreamsAllLines",
+			content:   segILines(3),
+			workers:   2,
+			wantLines: []int{1, 2, 3},
+		},
+		{
+			// Skipped lines 2/4 are counted, never delivered — continuity across segments.
+			name:      "lineContinuityCountsSkippedLines",
+			content:   `{"i":1}` + "\n" + "\n" + `{"i":2}` + "\n" + "# c\n" + `{"i":3}` + "\n",
+			workers:   3,
+			useTiny:   true,
+			mutateCfg: func(c *Config) { c.JSONLSkipComments = true },
+			wantI:     map[int]int{1: 1, 3: 2, 5: 3},
+		},
+		{
+			name:      "preCancelledContextSurfacesCancel",
+			content:   segILines(30),
+			workers:   2,
+			useTiny:   true,
+			cancelCtx: true,
+			wantErr:   context.Canceled,
+		},
+		{
+			name:      "packageMirrorDeliversAllLines",
+			content:   segILines(2),
+			workers:   2,
+			packageFn: true,
+			wantLines: []int{1, 2},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSegFile(t, tt.content)
+
+			cfg := tinySegCfg()
+			if tt.mutateCfg != nil {
+				tt.mutateCfg(&cfg)
+			}
+
+			p, _ := New()
+			defer p.Close()
+
+			var mu sync.Mutex
+			var lines []int
+			got := make(map[int]int)
+			var n int64
+			callback := func(lineNum int, item *IterableValue) error {
+				atomic.AddInt64(&n, 1)
+				mu.Lock()
+				lines = append(lines, lineNum)
+				got[lineNum] = item.GetInt("i")
+				mu.Unlock()
+				return nil
+			}
+
+			ctx := context.Background()
+			if tt.cancelCtx {
+				cctx, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = cctx
+			}
+
+			var err error
+			switch {
+			case tt.packageFn:
+				err = StreamJSONLParallelFileSegmented(ctx, path, tt.workers, callback)
+			case tt.useTiny:
+				err = p.StreamJSONLParallelFileSegmented(ctx, path, tt.workers, callback, cfg)
+			default:
+				err = p.StreamJSONLParallelFileSegmented(ctx, path, tt.workers, callback)
+			}
+
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if tt.wantLines != nil {
+				sort.Ints(lines)
+				if fmt.Sprint(lines) != fmt.Sprint(tt.wantLines) {
+					t.Errorf("lines = %v, want %v", lines, tt.wantLines)
+				}
+			}
+			if tt.wantI != nil {
+				if len(got) != len(tt.wantI) {
+					t.Fatalf("delivered %d lines (%v), want %d", len(got), got, len(tt.wantI))
+				}
+				for line, wantVal := range tt.wantI {
+					if gotVal, ok := got[line]; !ok || gotVal != wantVal {
+						t.Errorf("line %d: got %d/%v, want %d", line, gotVal, ok, wantVal)
+					}
+				}
+			}
+			if atomic.LoadInt64(&n) == 0 && tt.wantErr == nil {
+				t.Error("callback never invoked")
+			}
+		})
+	}
+}
+
+// TestProcessor_StreamJSONLParallelFileSegmented_BreakAndError pin Break's
+// whole-stream stop and verbatim callback-error propagation.
+func TestProcessor_StreamJSONLParallelFileSegmented_BreakAndError(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+	}
+	path := writeSegFile(t, sb.String())
+	p, _ := New()
+	defer p.Close()
+
+	var count int64
+	if err := p.StreamJSONLParallelFileSegmented(context.Background(), path, 2, func(_ int, item *IterableValue) error {
+		atomic.AddInt64(&count, 1)
+		if item.GetInt("i") == 2 {
+			return item.Break()
+		}
+		return nil
+	}, tinySegCfg()); err != nil {
+		t.Fatalf("Break: err = %v, want nil", err)
+	}
+	if c := atomic.LoadInt64(&count); c >= 30 {
+		t.Errorf("Break: delivered %d lines, want early stop", c)
+	}
+
+	boom := errors.New("boom")
+	count = 0
+	err := p.StreamJSONLParallelFileSegmented(context.Background(), path, 2, func(lineNum int, _ *IterableValue) error {
+		atomic.AddInt64(&count, 1)
+		if lineNum == 2 {
+			return boom
+		}
+		return nil
+	}, tinySegCfg())
+	if !errors.Is(err, boom) {
+		t.Errorf("error propagation: err = %v, want boom verbatim", err)
+	}
+}
+
+// TestProcessor_StreamJSONLParallelFileSegmented_ConcurrentBreak exercises the Break-capture flag
+// under concurrent Breaks (every line breaks, 4 workers) and pins the behavior: nil error, early
+// stop, repeatable. The flag's atomicity is required by the memory model (workers write it
+// with no ordering edge); note the race detector's power here is probabilistic — a negative
+// control with a plain bool printed zero warnings in one run, so this test pins behavior
+// and best-effort race coverage, not proof.
+func TestProcessor_StreamJSONLParallelFileSegmented_ConcurrentBreak(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&sb, "{\"i\":%d}\n", i)
+	}
+	path := writeSegFile(t, sb.String())
+
+	p, _ := New()
+	defer p.Close()
+
+	var count int64
+	for range 5 {
+		atomic.StoreInt64(&count, 0)
+		err := p.StreamJSONLParallelFileSegmented(context.Background(), path, 4, func(_ int, item *IterableValue) error {
+			atomic.AddInt64(&count, 1)
+			return item.Break() // every line breaks
+		}, tinySegCfg())
+		if err != nil {
+			t.Fatalf("round: err = %v, want nil (Break stops with nil)", err)
+		}
+		if c := atomic.LoadInt64(&count); c >= 40 {
+			t.Errorf("delivered %d lines, want early stop", c)
+		}
+	}
+}
+
+// TestAlignSegmentEnd drives the segmented-engine cut aligner directly (white box; it
+// is a package-level func over an *os.File): the multi-iteration path when one line
+// outgrows the scratch window, the EOF path for a tail without a final newline, and
+// the non-EOF ReadAt error propagation.
+func TestAlignSegmentEnd(t *testing.T) {
+	writeTemp := func(t *testing.T, content string) *os.File {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "seg.jsonl")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() }) // best-effort cleanup
+		return f
+	}
+
+	t.Run("lineLongerThanScratch", func(t *testing.T) {
+		// A long first line (way past any sane scratch) followed by a short second:
+		// the aligner must walk past the scratch window and cut at the second line end.
+		content := strings.Repeat("x", 4096) + "\n" + "short\n"
+		f := writeTemp(t, content)
+		got, err := alignSegmentEnd(f, 2048, int64(len(content)), make([]byte, 256))
+		if err != nil {
+			t.Fatalf("alignSegmentEnd: %v", err)
+		}
+		if want := int64(len(`` + strings.Repeat("x", 4096) + "\n")); got != want {
+			t.Errorf("cut = %d, want %d (just past the long line)", got, want)
+		}
+	})
+
+	t.Run("tailWithoutFinalNewlineExtendsToEOF", func(t *testing.T) {
+		content := "line1\npartial tail"
+		f := writeTemp(t, content)
+		got, err := alignSegmentEnd(f, 7, int64(len(content)), make([]byte, 256))
+		if err != nil {
+			t.Fatalf("alignSegmentEnd: %v", err)
+		}
+		if got != int64(len(content)) {
+			t.Errorf("cut = %d, want %d (EOF)", got, len(content))
+		}
+	})
+
+	t.Run("readErrorPropagates", func(t *testing.T) {
+		content := "line1\nline2\n"
+		f := writeTemp(t, content)
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := alignSegmentEnd(f, 1, int64(len(content)), make([]byte, 256)); err == nil {
+			t.Fatal("alignSegmentEnd over a closed file must propagate the ReadAt error")
+		}
+	})
 }

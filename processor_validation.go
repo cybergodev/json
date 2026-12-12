@@ -25,6 +25,37 @@ func (p *Processor) validateInput(jsonString string) error {
 	return p.securityValidator.validateJSONInput(jsonString)
 }
 
+// additionalPatternsEqual reports whether two AdditionalDangerousPatterns slices carry the same
+// patterns: nil and empty compare equal, otherwise element-wise == (order-sensitive), mirroring
+// the value semantics of api.go's configFieldList entry.
+func additionalPatternsEqual(a, b []DangerousPattern) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// securityFieldsMatch reports whether cfg's validator-shaping fields equal the processor's baked
+// configuration, i.e. whether p.securityValidator is EXACTLY the validator a transient
+// per-call build would produce (maxPathLength is a package const on both sides — not compared).
+// Options are post-Validate() clamped copies at every call site (prepareOperation validates
+// after prepareOptions), so the comparison reads clamped values with no staleness window.
+func (p *Processor) securityFieldsMatch(cfg *Config) bool {
+	return cfg.MaxJSONSize == p.config.MaxJSONSize &&
+		cfg.MaxNestingDepthSecurity == p.config.MaxNestingDepthSecurity &&
+		cfg.FullSecurityScan == p.config.FullSecurityScan &&
+		cfg.DisableDefaultPatterns == p.config.DisableDefaultPatterns &&
+		cfg.DetectDuplicateKeys == p.config.DetectDuplicateKeys &&
+		cfg.MaxObjectKeys == p.config.MaxObjectKeys &&
+		cfg.MaxArrayElements == p.config.MaxArrayElements &&
+		additionalPatternsEqual(cfg.AdditionalDangerousPatterns, p.config.AdditionalDangerousPatterns)
+}
+
 // validateInputForOptions validates jsonStr against the effective security limits: per-call
 // options when the caller supplied a Config, otherwise the processor's baked-in config.
 //
@@ -37,30 +68,17 @@ func (p *Processor) validateInput(jsonString string) error {
 //
 // The branching keys off the shared &defaultConfigSingleton sentinel — exactly
 // the value prepareOptions returns when len(cfg)==0 — so the common no-cfg hot
-// path stays on the cached p.securityValidator with no allocation. The per-call
-// path builds a transient, cache-less validator from options (Valid is not a hot
-// path; cfg'd Get/Set/Delete are less common than the no-cfg path).
+// path stays on the cached p.securityValidator with no allocation. A per-call cfg whose eight
+// validator-shaping fields equal the baked ones (securityFieldsMatch) routes to the same cached
+// validator: sharing its validation cache is exactly equivalent because MaxJSONSize is
+// re-checked before the cache lookup and the global pattern-generation counter covers registry
+// changes (a cfg with DIFFERENT patterns must not share — the generation counter does not track
+// per-config patterns). Any other cfg builds a transient, cache-less validator.
 func (p *Processor) validateInputForOptions(jsonStr string, options *Config) error {
-	if options == &defaultConfigSingleton {
+	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.validateInput(jsonStr)
 	}
-	sv := newSecurityValidator(
-		options.MaxJSONSize,
-		maxPathLength,
-		options.MaxNestingDepthSecurity,
-		options.FullSecurityScan,
-		options.DisableDefaultPatterns,
-		options.DetectDuplicateKeys,
-		toInternalPatterns(options.AdditionalDangerousPatterns),
-		options.MaxObjectKeys,
-		options.MaxArrayElements,
-	)
-	// Transient one-shot validator: caching is opted out (the
-	// lazy CAS otherwise allocates a validationCache + entry on first
-	// success, ~14KB per cfg'd call, pinning large inputs until GC).
-	// Nothing is ever allocated or cached here.
-	sv.disableValidationCache()
-	return sv.validateJSONInput(jsonStr)
+	return buildTransientValidator(options).validateJSONInput(jsonStr)
 }
 
 // validateInputForOptionsHashed is validateInputForOptions for callers that already hold
@@ -69,9 +87,54 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 // and the per-call-cfg transient validator (whose cache is disabled anyway, so the shared hash
 // only replaces its internal computation). jsonHash MUST equal hashStringToUint64(jsonStr).
 func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
-	if options == &defaultConfigSingleton {
+	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
+	return buildTransientValidator(options).validateJSONInputPrehashed(jsonStr, jsonHash)
+}
+
+// validateInputEssentialFor performs only the essential DoS-floor checks (size, nesting
+// depth, per-container caps, opt-in duplicate keys) against the limits EFFECTIVE for this
+// call. SECURITY: these checks protect the process from DoS and are always enforced, even
+// when SkipValidation is true for trusted input. options is a prepareOptions product: the
+// shared singleton — or nil, on the ungoverned no-cfg Unmarshal/Prettify/Parse fast paths —
+// means "no cfg supplied" and resolves to the processor's baked config. Resolving per call
+// keeps SkipValidation consistent with the merge/Compare funnels, where a per-call cfg
+// tightening MaxJSONSize/depth/container caps is honored (the baked-only variant silently
+// ignored it).
+func (p *Processor) validateInputEssentialFor(jsonStr string, options *Config) error {
+	limits := options
+	if options == nil || options == &defaultConfigSingleton {
+		limits = &p.config
+	}
+	return validateEssentialLimits(jsonStr, limits.MaxJSONSize, limits.MaxNestingDepthSecurity,
+		limits.MaxObjectKeys, limits.MaxArrayElements, limits.DetectDuplicateKeys)
+}
+
+// validatePath validates a JSON path string with enhanced security and efficiency
+func (p *Processor) validatePath(path string) error {
+	// Use the cached security validator instead of creating a new one each time
+	return p.securityValidator.validatePathInput(path)
+}
+
+// validatePathForOptions resolves path validation for an operation's SkipValidation state:
+// the full security scan normally, the cheaper syntax-only internal.ValidatePath under skip,
+// so one cfg cannot accept a path in one operation and reject the same path in another.
+// The raw error is returned unwrapped — callers shape it into their own operation error
+// (validateOperationInputHashed adds the newPathError wrap on its skip branch).
+func (p *Processor) validatePathForOptions(path string, options *Config) error {
+	if p.effectiveSkipValidation(options) {
+		return internal.ValidatePath(path)
+	}
+	return p.validatePath(path)
+}
+
+// buildTransientValidator constructs the one-shot validator for a per-call cfg whose
+// validator-shaping fields differ from the baked ones, with result caching disabled: a
+// single-use lifetime makes caching pure waste (the lazy CAS would allocate a validationCache
+// + entry on first success, ~14KB per cfg'd call, pinning large inputs until GC).
+// newJSONLLineValidator is the deliberately different-caps variant of this shape.
+func buildTransientValidator(options *Config) *securityValidator {
 	sv := newSecurityValidator(
 		options.MaxJSONSize,
 		maxPathLength,
@@ -83,21 +146,6 @@ func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Confi
 		options.MaxObjectKeys,
 		options.MaxArrayElements,
 	)
-	// Transient one-shot validator: caching is opted out (see
-	// validateInputForOptions). Nothing is ever allocated or cached here.
 	sv.disableValidationCache()
-	return sv.validateJSONInputPrehashed(jsonStr, jsonHash)
-}
-
-// validateInputEssential performs only essential safety checks (size + depth).
-// SECURITY: These checks protect the process from DoS and must always be enforced,
-// even when SkipValidation is true for trusted input.
-func (p *Processor) validateInputEssential(jsonString string) error {
-	return p.securityValidator.validateJSONInputEssential(jsonString)
-}
-
-// validatePath validates a JSON path string with enhanced security and efficiency
-func (p *Processor) validatePath(path string) error {
-	// Use the cached security validator instead of creating a new one each time
-	return p.securityValidator.validatePathInput(path)
+	return sv
 }

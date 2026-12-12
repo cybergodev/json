@@ -1,6 +1,7 @@
-// Package json provides a thread-safe JSON processing library with encoding/json-compatible
-// signatures and JSON path operations. Unlike encoding/json, input validation
-// (size/depth/UTF-8/content patterns) is on by default — see Default Security Validation below.
+// Package json provides a thread-safe JSON processing library,
+// with encoding/json-compatible signatures and JSON path operations.
+// Unlike encoding/json, input validation (size/depth/UTF-8/content patterns) is on by default —
+// see Default Security Validation below.
 //
 // # Basic Usage
 //
@@ -47,9 +48,10 @@
 //
 // # Package-level API and Processor Mirror
 //
-// Every operation exists in two equivalent forms: a package-level function and a Processor
-// method. The package-level form is a thin mirror of the Processor form — json.Foo(args, cfg)
-// behaves like p.Foo(args, cfg) on a processor with the matching configuration:
+// Every operation exists in two equivalent forms: a package-level function and a Processor method.
+// The package-level form is a thin mirror of the Processor form —
+// json.Foo(args, cfg) behaves like p.Foo(args, cfg),
+// on a processor with the matching configuration:
 //
 //	// Package-level (routes through a shared default processor; the JSONL
 //	// family and CompareJSON additionally select a config-cached processor)
@@ -60,21 +62,23 @@
 //	defer p.Close()
 //	v, err = p.Get(data, "user.name")
 //
-// Both accept an optional trailing Config (cfg ...Config) so the encoding/json drop-in signatures
-// (Marshal, Unmarshal, MarshalIndent, Valid) stay byte-compatible while still allowing
-// configuration. When cfg is supplied, its security limits (MaxJSONSize, MaxNestingDepthSecurity,
-// FullSecurityScan) and encoding options take effect on that call; when omitted, the processor's
-// own configuration applies. The JSONL/stream family (StreamJSONL, MapJSONL, ReduceJSONL,
+// Both accept an optional trailing Config (cfg ...Config),
+// so the encoding/json drop-in signatures (Marshal, Unmarshal, MarshalIndent,
+// Valid) stay byte-compatible while still allowing configuration.
+// When cfg is supplied, its security limits (MaxJSONSize, MaxNestingDepthSecurity,
+// FullSecurityScan) and encoding options take effect on that call;
+// when omitted, the processor's own configuration applies.
+// The JSONL/stream family (StreamJSONL, MapJSONL, ReduceJSONL,
 // StreamJSONLFile/StreamJSONLFileSegmented, ...) follows the same convention on both layers:
-// the package-level form selects a config-cached processor, the Processor methods take
-// the per-call Config directly.
+// the package-level form selects a config-cached processor,
+// the Processor methods take the per-call Config directly.
 //
 // Canonical names: Encode is the canonical string-returning encoder —
-// EncodeWithConfig is a deprecated alias retained for compatibility. Likewise
-// NewSchema replaces NewSchemaWithConfig, the error-returning ForeachWithError
-// / ForeachNestedWithError replace the void Foreach / ForeachNested (which drop
-// errors), and the StreamJSONL family replaces NDJSONProcessor. Deprecated
-// symbols are kept for the lifetime of v1.
+// EncodeWithConfig is a deprecated alias retained for compatibility.
+// Likewise NewSchema replaces NewSchemaWithConfig,
+// and the StreamJSONL family replaces NDJSONProcessor.
+// ForeachWithError / ForeachNestedWithError replace the void Foreach / ForeachNested (which drop errors).
+// Deprecated symbols are kept for the lifetime of v1.
 //
 // Four intentional exceptions to the trailing-cfg convention:
 //
@@ -89,15 +93,42 @@
 //     via the standard-library encoder (a documented fast path); the Processor method always
 //     validates. Pass a cfg — or call the method — to validate untrusted input.
 //
+// # Byte-Level Compatibility Notes
+//
+// Marshal targets byte compatibility with encoding/json for JSON-native Go data, with three
+// documented divergences:
+//
+//   - Number literal form: the default (fast) path writes a library Number / json.Number
+//     literal VERBATIM (Number("1e3") stays "1e3", matching stdlib). A non-default encoding
+//     option (SortKeys, FloatPrecision >= 0, IncludeNulls=false, the escaping options, ...)
+//     routes the same value through the custom encoder, which normalizes it ("1e3" becomes
+//     "1000"). This mirrors stdlib's own fast-vs-custom split for json.Number — but the flip
+//     follows unrelated options, so pin the form you depend on (see Number.MarshalJSON).
+//   - json.RawMessage internal whitespace: the fast path appends RawMessage bytes verbatim
+//     (`{"a": 1}` keeps its space); the custom encoder path compacts like stdlib
+//     (`{"a":1}`). Byte-compat claims hold for whitespace-free RawMessages; decoding the
+//     output always yields equal values.
+//   - Custom-path struct approximations: embedded-name conflicts resolve first-wins
+//     (stdlib: shallowest depth wins) and unexported embedded structs are dropped
+//     (stdlib promotes their exported fields). Both matter only for exotic embed shapes.
+//
 // # Default Security Validation
 //
-// Unlike encoding/json, the default configuration validates input: documents beyond MaxJSONSize,
-// deeper than the nesting cap, with invalid UTF-8, or carrying built-in dangerous content
-// patterns (<script, javascript:, onerror, eval(, ...) anywhere in their text are rejected —
-// Valid returns false for them. This is deliberate hardening for untrusted input, at the cost
-// of rejecting some payloads encoding/json accepts (e.g. JSON that legitimately embeds HTML
-// fragments or code samples). Use Config.SkipValidation for stdlib-exact behavior,
-// or Config.DisableDefaultPatterns to keep the size/depth/UTF-8 limits while dropping the content
-// patterns (prototype-pollution patterns remain). See docs/COMPATIBILITY.md
-// for the full difference list.
+// Unlike encoding/json, the default configuration validates input:
+// documents beyond MaxJSONSize, deeper than the nesting cap, with invalid UTF-8,
+// or carrying built-in dangerous content patterns (<script, javascript:, onerror,
+// eval(, ...) anywhere in their text are rejected —
+// Valid returns false for them.
+// This is deliberate hardening for untrusted input,
+// at the cost of rejecting some payloads encoding/json accepts,
+// (e.g. JSON that legitimately embeds HTML fragments or code samples).
+// Use Config.SkipValidation for stdlib-exact behavior,
+// or Config.DisableDefaultPatterns to keep the size/depth/UTF-8 limits,
+// while dropping the content patterns (prototype-pollution patterns remain).
+// The critical prototype-pollution patterns are additionally re-gated on
+// Set / SetMultiple RESULTS: input validation rejects any input carrying them,
+// so the write path (path, value, or root replace) cannot emit a document
+// the library itself would refuse to read back; SkipValidation opts out of
+// this gate along with the input scan.
+// See docs/COMPATIBILITY.md for the full difference list.
 package json
