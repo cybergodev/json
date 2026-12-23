@@ -181,6 +181,22 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 		// "integer" values passed validateType above (integral only); their numeric range
 		// constraints share validateNumber with "number".
 		p.validateNumber(value, schema, path, errors)
+	case "":
+		// JSON Schema keyword applicability: constraint keywords (required, properties,
+		// minItems, pattern, minimum, ...) apply by the VALUE's runtime type even when the
+		// schema declares no `type` keyword — a type-less schema (`{"required": ["id"]}` is
+		// a complete, common schema) previously enforced none of them (fail-open).
+		// validateNumber rejects non-numeric values internally, mirroring the "number" case.
+		switch v := value.(type) {
+		case map[string]any:
+			p.validateObject(v, schema, path, errors, depth, maxDepth)
+		case []any:
+			p.validateArray(v, schema, path, errors, depth, maxDepth)
+		case string:
+			p.validateString(v, schema, path, errors)
+		default:
+			p.validateNumber(value, schema, path, errors)
+		}
 	}
 }
 
@@ -286,20 +302,31 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 		})
 	}
 
-	// Unique items validation
+	// Unique items validation. NUMERIC uniqueness is value-based (1 == 1.0 == Number("1")),
+	// normalized through the same numericAsFloat the enum check (valuesEqual) uses — the
+	// former %T-keyed map treated Number("1") and float64(1) as distinct under PreserveNumbers,
+	// contradicting that check in the same file (AD-002 R2). Non-numbers keep the type-qualified
+	// %T:%v key: %v alone collides across JSON types ([1, "1"] both render "1"); Go's sorted %v
+	// rendering keeps container keys deterministic.
 	if schema.UniqueItems {
 		seen := make(map[string]bool)
+		seenNums := make(map[float64]bool)
 		for i, item := range arr {
-			// Include the dynamic type in the key: %v alone collides across JSON types ([1, "1"]
-			// both render "1"), producing spurious "duplicate item" errors for distinct values.
-			itemStr := fmt.Sprintf("%T:%v", item, item)
-			if seen[itemStr] {
+			dup := false
+			if f, ok := numericAsFloat(item); ok {
+				dup = seenNums[f]
+				seenNums[f] = true
+			} else {
+				itemStr := fmt.Sprintf("%T:%v", item, item)
+				dup = seen[itemStr]
+				seen[itemStr] = true
+			}
+			if dup {
 				*errors = append(*errors, ValidationError{
 					Path:    fmt.Sprintf("%s[%d]", path, i),
 					Message: fmt.Sprintf("duplicate item found: %v", item),
 				})
 			}
-			seen[itemStr] = true
 		}
 	}
 

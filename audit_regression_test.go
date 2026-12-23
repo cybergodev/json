@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -476,13 +477,13 @@ func TestAD002_P1R2_ExtendHelperSegmentTypeGuard(t *testing.T) {
 	sliceSeg := gapSliceSeg(3, 5, 1, true, true, false)
 
 	err = p.extendArrayAndSetValue([]any{[]any{1, 2}},
-		[]internal.PathSegment{propSeg, idxSeg(9)}, 9, "x")
+		[]internal.PathSegment{propSeg, idxSeg(9)}, 9, "x", nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid segment type property") {
 		t.Fatalf("extendArrayAndSetValue must reject a property segment on an array parent, got %v", err)
 	}
 
 	err = p.extendArrayAndSetSliceValue([]any{[]any{1, 2}},
-		[]internal.PathSegment{propSeg, sliceSeg}, 3, 5, 1, "x")
+		[]internal.PathSegment{propSeg, sliceSeg}, 3, 5, 1, "x", nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid segment type property") {
 		t.Fatalf("extendArrayAndSetSliceValue must reject a property segment on an array parent, got %v", err)
 	}
@@ -490,7 +491,7 @@ func TestAD002_P1R2_ExtendHelperSegmentTypeGuard(t *testing.T) {
 	// Control: an explicit index segment still extends the right element.
 	root := []any{[]any{1, 2}}
 	if err := p.extendArrayAndSetValue(root,
-		[]internal.PathSegment{idxSeg(0), idxSeg(4)}, 4, "x"); err != nil {
+		[]internal.PathSegment{idxSeg(0), idxSeg(4)}, 4, "x", nil); err != nil {
 		t.Fatalf("index-segment control: %v", err)
 	}
 	inner := root[0].([]any)
@@ -2374,6 +2375,7 @@ func TestSSP002_ForEachWithContextNilCtx(t *testing.T) {
 	}
 	var calls int32
 	it := NewParallelIterator(data)
+	//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
 	if err := it.ForEachWithContext(nil, func(idx int, val any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
 		atomic.AddInt32(&calls, 1)
 		return nil
@@ -2400,6 +2402,7 @@ func TestSSP002_ForEachBatchWithContextNilCtx(t *testing.T) {
 	var calls int32
 	it := NewParallelIterator(data)
 	defer it.Close()
+	//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
 	if err := it.ForEachBatchWithContext(nil, 10, func(batch int, items []any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
 		atomic.AddInt32(&calls, int32(len(items)))
 		return nil
@@ -3467,4 +3470,1129 @@ func TestAD002_SPLIT_CustomParserFunnelParity(t *testing.T) {
 			t.Fatal("splitPath with invalid built-in path must error")
 		}
 	})
+}
+
+// --------------------------------------------------------------------------- audit batch R7
+// regression tests. Pins: pure-pointer-cycle encode crash/livelock, Decode(UseNumber)
+// validation bypass, type-less schema fail-open, PreserveNumbers+Pretty indentation,
+// big-integer Number value change, CustomEscapes value validation, SetFromParsed
+// boundary gates, SetMultiple batch create-path budget, mutation-gate escape parity,
+// rate-limiter clock step, new dangerous patterns, JSON Pointer root parity, per-call
+// allowlist fail-closed fallback, fast/slow stray-']' parser parity.
+// ---------------------------------------------------------------------------
+
+// CR7a: a cyclic PURE-POINTER chain (type L *L; *a = &b; *b = &a) previously reached stdlib
+// encoding, which dies with a fatal, unrecoverable stack overflow (the validator's visited
+// set treated any revisit as "already validated", and json/v2's cycle detection misses
+// pure-pointer shapes). Now rejected with ErrDepthLimit before any encoder runs.
+func TestR7_PurePointerCycleMarshalReturnsDepthError(t *testing.T) {
+	type L *L
+	a := L(new(L))
+	b := L(new(L))
+	*a = &b
+	*b = &a
+
+	// Default route (fast path → stdlib).
+	_, err := Marshal(a)
+	if err == nil || !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("Marshal(cyclic pointers) = %v, want ErrDepthLimit", err)
+	}
+
+	// Custom route (PreserveNumbers forces the custom encoder, whose pointer-deref loop
+	// previously LIVELOCKED at full CPU on this shape).
+	cfg := DefaultConfig()
+	cfg.SortKeys = true
+	if _, err := Marshal(a, cfg); err == nil || !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("Marshal(cyclic pointers, custom) = %v, want ErrDepthLimit", err)
+	}
+}
+
+// CR7b: a deep FINITE pure-pointer chain previously overflowed the validator's own stack
+// (pointer hops occupy no container level, so the depth counter could not bound them).
+func TestR7_DeepPointerChainReturnsDepthError(t *testing.T) {
+	type L *L
+	const depth = 2_000_000 // trivially buildable (~16MB); fatal before the fix
+	head := L(nil)
+	for range depth {
+		p := L(new(L))
+		*p = head
+		head = p
+	}
+	_, err := Marshal(head)
+	if err == nil || !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("Marshal(deep pointer chain) = %v, want ErrDepthLimit", err)
+	}
+}
+
+// Control: legitimate pointer-heavy data (nil pointers, shared DAG subtrees, embedded
+// self-reference that encoding/json terminates) must keep encoding.
+func TestR7_PointerDataControlsStillEncode(t *testing.T) {
+	type Node struct {
+		Name string
+		*Node
+	}
+	n := &Node{Name: "root"}
+	n.Node = n
+	got, err := Marshal(n)
+	if err != nil {
+		t.Fatalf("embedded self-reference must keep encoding like stdlib: %v", err)
+	}
+	want, _ := json.Marshal(n)
+	if string(got) != string(want) {
+		t.Fatalf("embedded self-reference output diverges:\n got %s\nwant %s", got, want)
+	}
+
+	shared := map[string]any{"x": 1}
+	doc := map[string]any{"a": &shared, "b": &shared}
+	if _, err := Marshal(doc); err != nil {
+		t.Fatalf("shared DAG subtree must encode: %v", err)
+	}
+}
+
+// F1: Decoder.Decode with UseNumber previously bypassed ALL default security validation
+// (dangerous patterns + invalid UTF-8 accepted with the flag, rejected without it).
+func TestR7_DecoderUseNumberValidatesLikeDefault(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	payloads := []string{
+		`{"x":"<script>alert(1)</script>"}`,
+		"{\"x\":\"a\xFF\xFEb\"}",
+	}
+	for _, payload := range payloads {
+		var withFlag any
+		dec := NewDecoder(strings.NewReader(payload))
+		dec.UseNumber()
+		if err := dec.Decode(&withFlag); err == nil {
+			t.Fatalf("UseNumber Decode accepted %q without validation", payload)
+		}
+
+		var withoutFlag any
+		dec2 := NewDecoder(strings.NewReader(payload))
+		if err := dec2.Decode(&withoutFlag); err == nil {
+			t.Fatalf("control: plain Decode must reject %q", payload)
+		}
+	}
+
+	// Control: clean payloads decode fine with UseNumber.
+	var ok any
+	dec3 := NewDecoder(strings.NewReader(`{"n":1}`))
+	dec3.UseNumber()
+	if err := dec3.Decode(&ok); err != nil {
+		t.Fatalf("clean UseNumber Decode errored: %v", err)
+	}
+}
+
+// F2: a schema without a `type` keyword previously enforced NONE of the constraint
+// keywords (required/properties/minLength/minimum/... all dead) — fail-open.
+func TestR7_TypelessSchemaEnforcesConstraints(t *testing.T) {
+	s := NewSchema(SchemaConfig{Required: []string{"id"}})
+	violations, err := ValidateSchema(`{"name":"x"}`, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) == 0 {
+		t.Fatal("type-less schema must enforce required")
+	}
+
+	// Runtime-kind dispatch: string keywords on strings, number keywords on numbers.
+	n := 10
+	sMin := NewSchema(SchemaConfig{MinLength: &n})
+	if v, _ := ValidateSchema(`"short"`, sMin); len(v) == 0 {
+		t.Fatal("string under type-less minLength schema must violate")
+	}
+	f := 10.0
+	sNum := NewSchema(SchemaConfig{Minimum: &f})
+	if v, _ := ValidateSchema(`5`, sNum); len(v) == 0 {
+		t.Fatal("number under type-less minimum schema must violate")
+	}
+
+	// Control: typed schema behavior unchanged.
+	sObj := NewSchema(SchemaConfig{Type: "object", Required: []string{"id"}})
+	if v, _ := ValidateSchema(`{"name":"x"}`, sObj); len(v) != 1 {
+		t.Fatalf("typed required: %v", v)
+	}
+}
+
+// F3: PreserveNumbers + Pretty previously indented NESTED structs from column 0 (stdlib
+// MarshalIndent embedded verbatim at the custom encoder's depth), corrupting the output.
+func TestR7_PreserveNumbersPrettyNestedStructIndentation(t *testing.T) {
+	type inner struct {
+		A int `json:"a"`
+	}
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	cfg.Pretty = true
+	cfg.Indent = "  "
+	out, err := Encode(map[string]any{"s": inner{A: 1}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "\n    \"a\": 1") {
+		t.Fatalf("nested struct not indented to depth 2:\n%s", out)
+	}
+
+	// Control: root-level struct keeps the pinned stdlib-parity output.
+	rootOut, err := Encode(struct {
+		A int `json:"a"`
+	}{1}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(rootOut), "{\n  \"a\": 1\n}") {
+		t.Fatalf("root struct pretty output changed:\n%s", rootOut)
+	}
+}
+
+// F4: a big-integer Number literal (no '.', 'e'; does not fit int64) previously rounded
+// through float64 on the custom route — a silent VALUE change (99999999999999999999 →
+// 100000000000000000000). The literal is valid JSON and must be emitted verbatim.
+func TestR7_BigIntegerNumberLiteralVerbatimOnCustomRoute(t *testing.T) {
+	n := Number("99999999999999999999")
+	cfg := DefaultConfig()
+	cfg.SortKeys = true // forces the custom encoder
+	out, err := Marshal(map[string]any{"n": n}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "99999999999999999999") {
+		t.Fatalf("big-integer literal changed value on custom route: %s", out)
+	}
+
+	// Fast-path control: verbatim there too (byte-parity claim).
+	fast, _ := Marshal(map[string]any{"n": n})
+	if string(fast) != string(out) {
+		t.Fatalf("fast vs custom divergence:\n fast %s\ncustom %s", fast, out)
+	}
+}
+
+// F5: a hand-built Config whose CustomEscapes VALUE would produce invalid JSON (raw '"')
+// previously emitted invalid JSON with nil error. The encoder now falls back to the standard
+// escape instead of corrupting the document.
+func TestR7_CustomEscapesInvalidValueFallsBack(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SortKeys = true
+	cfg.CustomEscapes = map[rune]string{'<': `"`}
+	out, err := Marshal(map[string]any{"s": "a<b"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !Valid(out) {
+		t.Fatalf("invalid JSON emitted via CustomEscapes: %s", out)
+	}
+	if !strings.Contains(string(out), `\u003c`) {
+		t.Fatalf("expected standard escape fallback, got: %s", out)
+	}
+}
+
+// P1: SetFromParsed previously planted arbitrary Go values verbatim; a planted reference
+// cycle crashed the process on the next GetFromParsed (three uncapped same-segment
+// distribution recursions in the engine). The boundary now rejects cycles/over-deep data,
+// and the engine distribution hops are depth-capped (defense in depth).
+func TestR7_SetFromParsedRejectsCyclicValue(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	parsed, err := p.PreParse(`{"arr":[1,2]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Root replace with a cyclic map.
+	m := map[string]any{}
+	m["self"] = m
+	if _, err := p.SetFromParsed(parsed, "", m); err == nil {
+		t.Fatal("SetFromParsed root replace must reject a cyclic value")
+	}
+
+	// Value plant with a cyclic map.
+	m2 := map[string]any{"trap": map[string]any{"self": nil}}
+	m2["trap"].(map[string]any)["self"] = m2
+	if _, err := p.SetFromParsed(parsed, "out", m2); err == nil {
+		t.Fatal("SetFromParsed value plant must reject a cyclic value")
+	}
+
+	// Control: acyclic values keep working.
+	p2, err := p.SetFromParsed(parsed, "", map[string]any{"k": "v"})
+	if err != nil {
+		t.Fatalf("acyclic root replace failed: %v", err)
+	}
+	v, err := p.GetFromParsed(p2, "k")
+	if err != nil || v != "v" {
+		t.Fatalf("GetFromParsed after root replace = (%v, %v)", v, err)
+	}
+}
+
+// P2 (SEC): SetFromParsed is the one write path with no encode step, so a planted
+// __proto__ key could escape via Data() into a document the library refuses to read back.
+// The tree-level gate now rejects the critical trio in keys and string values.
+func TestR7_SetFromParsedRejectsCriticalPatternKeys(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	parsed, err := p.PreParse(`{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := p.SetFromParsed(parsed, "user.__proto__.isAdmin", true); err == nil {
+		t.Fatal("SetFromParsed must reject a planted __proto__ key")
+	}
+	if _, err := p.SetFromParsed(parsed, "note", "see __proto__ docs"); err == nil {
+		t.Fatal("SetFromParsed must reject the critical pattern inside string values")
+	}
+
+	// Control: benign values pass.
+	if _, err := p.SetFromParsed(parsed, "note", "see prototype-based docs"); err != nil {
+		t.Fatalf("benign value rejected: %v", err)
+	}
+}
+
+// P3: SetMultiple previously had no batch-wide create-path budget — 50 per-site-legal
+// "k[i][999999]" updates allocated gigabytes before the output-size gate fired. One shared
+// budget now bounds the SUM of extensions across the batch.
+func TestR7_SetMultipleBatchCreatePathBudget(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	updates := map[string]any{}
+	for i := 0; i < 50; i++ {
+		updates[fmt.Sprintf("k%d[999999]", i)] = 1
+	}
+	_, err = p.SetMultiple(`{}`, updates)
+	if err == nil {
+		t.Fatal("batch of 50 × 1M-element extensions must exceed the batch budget")
+	}
+	if !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("want ErrSizeLimit, got %v", err)
+	}
+
+	// Control: a single legal extension (one update within the budget) still works.
+	out, err := p.SetMultiple(`{}`, map[string]any{"a[4]": 1})
+	if err != nil {
+		t.Fatalf("small batch failed: %v", err)
+	}
+	if !strings.Contains(out, `"a"`) {
+		t.Fatalf("small batch result malformed: %s", out)
+	}
+}
+
+// S1: the mutation result gate previously scanned RAW re-encoded bytes while the read
+// funnel scans escape-NORMALIZED text — a RawMessage value carrying a \uXXXX-escaped
+// critical key was emitted by Set and then REJECTED on read-back. The write gate now
+// normalizes first, giving byte-exact parity with the read gate.
+func TestR7_MutationGateCatchesEscapedCriticalKey(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	_, err = p.Set(`{"a":1}`, "", json.RawMessage(`{"k":{"\u005f\u005fproto__":1}}`))
+	if err == nil || !errors.Is(err, ErrSecurityViolation) {
+		t.Fatalf("Set must reject a \\u-escaped __proto__ payload, got %v", err)
+	}
+}
+
+// LC2: a wall-clock step backward previously rejected every governed operation until wall
+// time re-passed the stale stamp (negative window comparison). A future-dated stamp now
+// resets the window instead of wedging the limiter.
+func TestR7_RateLimiterSurvivesClockStepBackward(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxOperationsPerSecond = 10
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Stamp "last operation" 1 hour in the future — simulates a backward clock step.
+	atomic.StoreInt64(&p.metrics.lastOperationTime, time.Now().Add(time.Hour).UnixNano())
+
+	if _, err := p.Get(`{"a":1}`, "a"); err != nil {
+		t.Fatalf("governed op after clock-step-backward must succeed, got %v", err)
+	}
+}
+
+// S7: the eval-equivalent gadget chains added to the dangerous list.
+func TestR7_NewDangerousPatternsRejected(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	payloads := []string{
+		`{"p":"a.constructor.constructor('return this')()"}`,
+		`{"p":"document.write('<b>x</b>')"}`,
+		`{"p":"import('evil.js')"}`,
+		`{"p":"<a href='data:text/html,<script>alert(1)</script>'>"}`,
+	}
+	for _, payload := range payloads {
+		if _, err := p.Get(payload, "p"); err == nil {
+			t.Fatalf("dangerous payload accepted: %s", payload)
+		}
+	}
+
+	// Control: benign lookalikes stay accepted (word-boundary context rules).
+	for _, benign := range []string{
+		`{"p":"the constructor of the class"}`,
+		`{"p":"my document written yesterday"}`,
+	} {
+		if _, err := p.Get(benign, "p"); err != nil {
+			t.Fatalf("benign payload rejected: %s (%v)", benign, err)
+		}
+	}
+}
+
+// ITER1: IterableValue.Get("/") previously resolved the literal key "/" instead of the
+// root object's empty-key member (JSON Pointer root, RFC 6901) — diverging from Processor.Get.
+func TestR7_IterableValueJSONPointerRootParity(t *testing.T) {
+	doc := map[string]any{"": map[string]any{"a": 1}}
+	iv := newIterableValue(doc)
+
+	got, found := iv.lookup("/")
+	if !found {
+		t.Fatal(`Get("/") must resolve the empty-key member like Processor.Get`)
+	}
+	if m, ok := got.(map[string]any); !ok || m["a"] != 1 {
+		t.Fatalf(`Get("/") = %v`, got)
+	}
+
+	// Non-object root: not found (matches Get).
+	ivArr := newIterableValue([]any{1})
+	if _, found := ivArr.lookup("/"); found {
+		t.Fatal(`Get("/") on a non-object root must not resolve`)
+	}
+}
+
+// FILE1: a per-call AllowedFileDirs override whose entries ALL normalize away previously
+// disabled the allowlist for that call; the processor's list now stays in force.
+func TestR7_PerCallAllowlistAllDroppedStaysRestricted(t *testing.T) {
+	tmpDir := t.TempDir()
+	allowedFile := filepath.Join(tmpDir, "ok.json")
+	outsideFile := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(allowedFile, []byte(`{"a":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte(`{"a":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{tmpDir}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Per-call cfg whose entries are all empty strings must NOT widen access.
+	perCall := DefaultConfig()
+	perCall.AllowedFileDirs = []string{"", ""}
+	if _, err := p.LoadFromFile(outsideFile, perCall); err == nil {
+		t.Fatal("all-dropped per-call allowlist must not bypass the processor's restriction")
+	}
+	// The allowed file stays readable with the same degenerate per-call cfg.
+	if _, err := p.LoadFromFile(allowedFile, perCall); err != nil {
+		t.Fatalf("allowed file must stay readable: %v", err)
+	}
+}
+
+// PATH1: a bracket-free path containing a stray ']' previously parsed differently depending
+// on dot count (≤8 dots split on every dot; >8 dots merged via the slow path's negative-depth
+// accounting). Both tiers now agree.
+func TestR7_StrayCloseBracketParserParity(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	scratch := make([]internal.PathSegment, 0, 16)
+
+	few, err := p.splitPath("a]b.c", scratch)
+	if err != nil {
+		t.Fatalf("splitPath(a]b.c): %v", err)
+	}
+	scratch2 := make([]internal.PathSegment, 0, 16)
+	many, err := p.splitPath("a]b.c.d.e.f.g.h.i.j", scratch2)
+	if err != nil {
+		t.Fatalf("ParsePath(9-dot): %v", err)
+	}
+	// The stray-']' prefix must segment identically on both tiers: dots after a stray ']'
+	// do not split (slow path's negative-depth accounting), and the fast path now routes
+	// there too — same shape, same segments regardless of dot count.
+	if few[0].Key != "a]b.c" {
+		t.Fatalf("unexpected first segment %q", few[0].Key)
+	}
+	// The >8-dot twin must agree: one merged segment, not a dot-split.
+	if len(many) != 1 || many[0].Key != "a]b.c.d.e.f.g.h.i.j" {
+		t.Fatalf("9-dot stray-']' path = %d segments, first %q", len(many), many[0].Key)
+	}
+}
+
+// FILE2: Config.SaveFileSync — the durability smoke test (temp fsync + dir sync runs; content
+// correct; the flag participates in the config hash).
+func TestR7_SaveFileSyncSmoke(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.json")
+	cfg := DefaultConfig()
+	cfg.SaveFileSync = true
+	if err := SaveToFile(path, map[string]any{"a": 1}, cfg); err != nil {
+		t.Fatalf("SaveToFile with SaveFileSync: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"a":1`) {
+		t.Fatalf("content mismatch: %s", data)
+	}
+}
+
+// FILE3: NDJSONProcessor.ProcessFile now enforces the processor's AllowedFileDirs (the
+// deprecated path previously ignored the allowlist entirely).
+func TestR7_NDJSONProcessFileHonorsAllowlist(t *testing.T) {
+	outsideFile := filepath.Join(t.TempDir(), "outside.jsonl")
+	if err := os.WriteFile(outsideFile, []byte("{\"a\":1}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{t.TempDir()} // a DIFFERENT directory
+	np := NewNDJSONProcessor(cfg)
+	err := np.ProcessFile(outsideFile, func(_ int, _ map[string]any) error { return nil })
+	if err == nil {
+		t.Fatal("ProcessFile must enforce AllowedFileDirs")
+	}
+	if !strings.Contains(err.Error(), "AllowedFileDirs") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// --- AD-002 round-2 P0 ---
+
+// C1 (fast-path twin of CR1): with MaxDepth=0 the fast-path funnels gated the typed-root depth
+// pre-walk on maxDepth > 0, so a typed root skipped the walk and reached the fast encoder's
+// uncapped stdlib fallback — a deep chain silently exceeded the documented package cap and a
+// self-referencing typed value died in a fatal (unrecoverable) stack overflow. The funnels now
+// resolve 0 to internal.MaxNestingDepth (effectiveEncodeDepth) before the gate.
+func TestAD002_R2_C1_FastPathTypedRootDepthCapWithMaxDepthZero(t *testing.T) {
+	type chainNode struct {
+		Next *chainNode
+	}
+	deep := &chainNode{}
+	cur := deep
+	for i := 0; i < 250; i++ { // beyond the package cap of 200
+		cur.Next = &chainNode{}
+		cur = cur.Next
+	}
+
+	cfg := DefaultConfig()
+	cfg.MaxDepth = 0 // documented as "falls back to the package cap (200)"
+
+	_, err := Encode(deep, cfg)
+	if err == nil {
+		t.Fatal("expected a depth-limit error for a 250-level typed chain with MaxDepth=0, got nil")
+	}
+	if !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("expected ErrDepthLimit, got: %v", err)
+	}
+
+	// Cyclic typed root through the same funnel: an error, never a fatal stack overflow.
+	// (The pre-walk's cycle protection terminates pointer cycles gracefully, so the sentinel
+	// here is the encoder's cycle detection, not ErrDepthLimit.)
+	cycle := &chainNode{}
+	cycle.Next = cycle
+	_, err = Encode(cycle, cfg)
+	if err == nil {
+		t.Fatal("expected an error for a cyclic typed root with MaxDepth=0, got nil")
+	}
+
+	// Encoder.Encode funnel: same gate, same cap.
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf, cfg)
+	if err := enc.Encode(deep); !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("Encoder.Encode: expected ErrDepthLimit for a 250-level typed chain, got: %v", err)
+	}
+	if err := enc.Encode(cycle); err == nil {
+		t.Fatal("Encoder.Encode: expected an error for a cyclic typed root, got nil")
+	}
+
+	// Control: a typed chain within the cap still encodes with MaxDepth=0 (fast path intact).
+	shallow := &chainNode{}
+	shallow.Next = &chainNode{}
+	out, err := Encode(shallow, cfg)
+	if err != nil {
+		t.Fatalf("shallow typed chain failed with MaxDepth=0: %v", err)
+	}
+	if !strings.Contains(out, "Next") {
+		t.Fatalf("unexpected encode output: %s", out)
+	}
+}
+
+// C4: StreamJSONLChunked mapped errBreak to nil only on the FULL-chunk flush; Break from the
+// trailing partial chunk (total lines not a multiple of chunkSize) leaked the sentinel as an
+// error, violating the documented "Break stops cleanly" contract.
+func TestAD002_R2_C4_ChunkedBreakOnTrailingChunkStopsCleanly(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"
+
+	// Break from the trailing partial chunk (line 3 alone): must stop cleanly.
+	calls := 0
+	err = p.StreamJSONLChunked(strings.NewReader(input), 2, func(chunk []*IterableValue) error {
+		calls++
+		if calls == 2 {
+			return chunk[0].Break()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Break from the trailing chunk must stop cleanly, got: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("callback invocations = %d, want 2", calls)
+	}
+
+	// Control: Break from a FULL chunk still stops cleanly (existing pinned behavior).
+	calls = 0
+	err = p.StreamJSONLChunked(strings.NewReader(input), 2, func(chunk []*IterableValue) error {
+		calls++
+		return chunk[0].Break() // the first chunk is full (2 lines)
+	})
+	if err != nil {
+		t.Fatalf("Break from a full chunk must stop cleanly, got: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("full-chunk callback invocations = %d, want 1", calls)
+	}
+}
+
+// --- AD-002 round-2 review follow-ups ---
+
+// C4-follow-up (AD-002 R2 review): the parallel engine reports ctx.Err() only when the
+// cancellation actually dropped work. A cancellation firing AFTER the only line's callback
+// completed (single line, single worker — the worker then exits via channel close without
+// another receive, and the feed exits via EOF without another ctx check) drops nothing — the
+// stream is fully successful and must return nil, not context.Canceled. The former
+// unconditional retErr = ctx.Err() failed exactly this shape. (Pre-cancelled contexts stay
+// pinned by TestJSONL_ContextCancel.)
+func TestAD002_R2_Followup_ParallelLateCancelReturnsNil(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var processed int64
+	err = p.StreamJSONLParallelWithContext(ctx, strings.NewReader("{\"a\":1}\n"), 1,
+		func(_ int, _ *IterableValue) error {
+			atomic.AddInt64(&processed, 1)
+			cancel() // after the callback completed; no lines were or can be dropped
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("fully-successful stream must return nil despite the in-callback cancel: %v", err)
+	}
+	if processed != 1 {
+		t.Fatalf("processed = %d, want 1", processed)
+	}
+}
+
+// Iterator follow-up (AD-002 R2 review): forEachParallel had the same unconditional post-join
+// ctx.Err() the JSONL engine did. With a single element and a single worker, a cancellation
+// inside the callback drops no work (the worker exits via channel close without another
+// receive; the feed exits via range exhaustion) — the run is fully successful and must return
+// nil, matching the documented "cancelled BEFORE completion" contract. Mid-run cancellations
+// with real work loss stay pinned by TestParallelIteratorContextContract.
+func TestAD002_R2_Followup_IteratorLateCancelReturnsNil(t *testing.T) {
+	it := NewParallelIterator([]any{1}, Config{MaxConcurrency: 1})
+	defer it.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var processed int32
+	err := it.ForEachWithContext(ctx, func(_ int, _ any) error {
+		atomic.AddInt32(&processed, 1)
+		cancel() // after the callback completed; nothing was or can be dropped
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("fully-successful run must return nil despite the in-callback cancel: %v", err)
+	}
+	if processed != 1 {
+		t.Fatalf("processed = %d, want 1", processed)
+	}
+}
+
+// --- AD-002 round-2 P1 ---
+
+// M1: Config.Validate dropped AllowedFileDirs entries that all normalize away (e.g. [""]),
+// silently DISABLING the configured file-access restriction at the processor level (the per-call
+// path already had the fail-closed guard). Validate now keeps the original list with a warning,
+// and pathWithinDir rejects non-absolute dirs — every file operation fails closed.
+func TestAD002_R2_M1_AllJunkAllowlistStaysFailClosed(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "doc.json")
+	if err := os.WriteFile(file, []byte(`{"a":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{""} // every entry normalizes away
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.LoadFromFile(file); err == nil {
+		t.Fatal("load must fail closed when every allowlist entry normalizes away")
+	}
+	if err := p.SaveToFile(file, `{"a":2}`); err == nil {
+		t.Fatal("save must fail closed when every allowlist entry normalizes away")
+	}
+
+	// Control: a properly configured allowlist still works.
+	ok, err := New(Config{AllowedFileDirs: []string{t.TempDir()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ok.Close() }()
+	if _, err := ok.LoadFromFile(file); err == nil {
+		t.Fatal("proper allowlist must still restrict out-of-tree loads")
+	}
+}
+
+// M14: NewDecoder read MaxNestingDepthSecurity/MaxJSONSize from the RAW config, bypassing
+// Config.Validate's clamps (NewEncoder is the parity baseline) — a raw 1<<30 depth value
+// silently disarmed the decoder's nesting-depth defense.
+func TestAD002_R2_M14_NewDecoderValidatesConfig(t *testing.T) {
+	deep := strings.Repeat("[", 250) + strings.Repeat("]", 250)
+
+	dec := NewDecoder(strings.NewReader(deep), Config{MaxNestingDepthSecurity: 1 << 30})
+	var v any
+	if err := dec.Decode(&v); err == nil {
+		t.Fatal("decoder must keep the 200-level nesting clamp for an unvalidated raw value")
+	}
+
+	// Control: a tightened limit is still honored.
+	dec2 := NewDecoder(strings.NewReader(deep), Config{MaxNestingDepthSecurity: 50})
+	var v2 any
+	if err := dec2.Decode(&v2); err == nil {
+		t.Fatal("decoder must honor a tightened MaxNestingDepthSecurity")
+	}
+
+	// Control: a small MaxJSONSize is honored.
+	big := `{"a":"` + strings.Repeat("x", 300) + `"}`
+	dec3 := NewDecoder(strings.NewReader(big), Config{MaxJSONSize: 100})
+	var v3 any
+	if err := dec3.Decode(&v3); err == nil {
+		t.Fatal("decoder must honor a small MaxJSONSize")
+	}
+
+	// Control: defaults still decode fine.
+	dec4 := NewDecoder(strings.NewReader(`{"a":[1,2,3]}`))
+	var v4 any
+	if err := dec4.Decode(&v4); err != nil {
+		t.Fatalf("default decode failed: %v", err)
+	}
+}
+
+// M4: NDJSONProcessor.ProcessFile re-validated the resolved path WITHOUT the allowlist — the
+// one file entry point whose openValidatedFile callback skipped it, leaving a T0→T1 leaf-symlink
+// swap window. The allowlist now rides the same closure used for re-validation.
+func TestAD002_R2_M4_NDJSONRevalidationKeepsAllowlist(t *testing.T) {
+	allowed := t.TempDir()
+	np := NewNDJSONProcessor(Config{AllowedFileDirs: []string{allowed}})
+
+	outside := filepath.Join(t.TempDir(), "doc.jsonl")
+	if err := os.WriteFile(outside, []byte("{\"a\":1}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := np.ProcessFile(outside, func(_ int, _ map[string]any) error { return nil }); err == nil {
+		t.Fatal("outside file must be rejected")
+	}
+
+	// Control: a file inside the allowlist still processes.
+	inside := filepath.Join(allowed, "doc.jsonl")
+	if err := os.WriteFile(inside, []byte("{\"a\":1}\n{\"a\":2}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := np.ProcessFile(inside, func(_ int, obj map[string]any) error {
+		if obj["a"] == nil {
+			t.Fatalf("unexpected line content: %v", obj)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inside file must process: %v", err)
+	}
+}
+
+// M6: getSliceParameters clamps the slice step to the range width. A CustomPathParser supplies
+// segments directly, bypassing the built-in parse-time MaxArrayIndex step cap — a near-MaxInt
+// step wrapped past MinInt in the i += step loops and wrote outside [start, end) (a[0] was hit
+// for a [2:5) slice).
+type hugeStepSliceParser struct{}
+
+func (h *hugeStepSliceParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	_ = path // grammar irrelevant; the segment carries the planted step
+	return []internal.PathSegment{
+		{Type: internal.PropertySegment, Key: "a"},
+		{Type: internal.ArraySliceSegment, Index: 2, End: 5, Step: math.MaxInt,
+			Flags: internal.FlagHasStart | internal.FlagHasEnd | internal.FlagHasStep},
+	}, nil
+}
+
+func TestAD002_R2_M6_CustomParserHugeSliceStepCannotWriteOutOfRange(t *testing.T) {
+	p, err := New(Config{CustomPathParser: &hugeStepSliceParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	out, err := p.Set(`{"a":["0","1","2","3","4"]}`, "a.b", "X")
+	if err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	// Verify with the DEFAULT processor: p's baked custom parser would re-parse "a[0]"
+	// into the same planted slice segment.
+	first, err := Get(out, "a[0]")
+	if err != nil || first != "0" {
+		t.Fatalf("out-of-range write hit a[0]: v=%v err=%v", first, err)
+	}
+	third, err := Get(out, "a[2]")
+	if err != nil || third != "X" {
+		t.Fatalf("in-range start position must be written: v=%v err=%v", third, err)
+	}
+}
+
+// M16 boundary (review follow-up): the shared extend engine's length cap must keep the INDEX
+// caller's historical maxArrayExtension+1 length (index 1000000 valid), while the slice caller
+// keeps end <= maxArrayExtension — a uniform maxArrayExtension check regressed a[1000000] from
+// success to failure with a misleading 1000001 error text. The boundary is reached over a
+// ONE-element array (budget charge 1000000 = the budget exactly; an empty target's charge
+// 1000001 exceeds the budget on both sides of the refactor and is not the boundary case).
+func TestAD002_R2_M16B_MaxArrayExtensionBoundary(t *testing.T) {
+	// Index extension at exactly maxArrayExtension over a one-element array: historical success.
+	out, err := Set(`{"a":[1]}`, "a[1000000]", "x")
+	if err != nil {
+		t.Fatalf("a[1000000] over a one-element array must still extend (historical boundary): %v", err)
+	}
+	// The extended document (1e6+1 elements) exceeds MaxArrayElements for any re-parse, so
+	// verify the tail directly instead of reading back through Get.
+	if !strings.HasSuffix(out, `"x"]}`) {
+		t.Fatalf("extended tail missing: ...%q", out[min(len(out)-1, 40):])
+	}
+	if _, err := Set(`{"a":[1]}`, "a[1000001]", "x"); err == nil {
+		t.Fatal("a[1000001] must still be rejected with the raw-index text")
+	}
+
+	// Slice extension at end == maxArrayExtension: unchanged success (empty target's charge
+	// equals the budget exactly).
+	out2, err := Set(`{"a":[]}`, "a[0:1000000]", "x", Config{CreatePaths: true})
+	if err != nil {
+		t.Fatalf("a[0:1000000] must still extend: %v", err)
+	}
+	// Re-parse of the 1e6-element output exceeds MaxArrayElements — verify the tail directly.
+	if !strings.HasSuffix(out2, `"x"]}`) {
+		t.Fatalf("slice-extended tail missing: ...%q", out2[min(len(out2)-1, 40):])
+	}
+}
+
+// M19: a canonical all-digit index token whose magnitude overflows int silently degraded to a
+// PROPERTY KEY on dot and JSON Pointer syntax, while bracket syntax errored — "one token one
+// addressing" was broken and the Pointer branch violated RFC 6901 (a canonical numeric token
+// MUST address an array index). All three syntaxes now reject the token.
+func TestAD002_R2_M19_OverflowIndexTokenErrorsOnEverySyntax(t *testing.T) {
+	const overflowToken = "99999999999999999999" // canonical digits, overflows int
+	doc := `{"a":{"` + overflowToken + `":1},"arr":[1,2]}`
+
+	if _, err := Get(doc, "arr["+overflowToken+"]"); err == nil {
+		t.Fatal("bracket syntax must reject the overflow token")
+	}
+	if _, err := Get(doc, "a."+overflowToken); err == nil {
+		t.Fatal("dot syntax must reject the overflow token instead of property fallback")
+	}
+	if _, err := Get(doc, "/a/"+overflowToken); err == nil {
+		t.Fatal("pointer syntax must reject the overflow token instead of property fallback")
+	}
+
+	// Controls: non-canonical and in-range tokens keep their semantics.
+	doc2 := `{"a":{"01":"key"},"arr":[1,2,3]}`
+	if v, err := Get(doc2, "a.01"); err != nil || v != "key" {
+		t.Fatalf(`"01" must stay a property key: v=%v err=%v`, v, err)
+	}
+	if v, err := Get(doc2, "arr.2"); err != nil || v != float64(3) {
+		t.Fatalf("in-range canonical token must still navigate: v=%v err=%v", v, err)
+	}
+	if v, err := Get(doc2, "/arr/2"); err != nil || v != float64(3) {
+		t.Fatalf("pointer in-range index must still navigate: v=%v err=%v", v, err)
+	}
+}
+
+// --- AD-002 round-2 P2 ---
+
+// M2: unifiedTypeConversion reported nil as a conversion SUCCESS, so a null wrapped in a
+// single-element array (reached via the unwrap branch) bypassed getTypedWithDefault's default
+// while a bare null took it — the default depended on whether the null happened to be wrapped.
+func TestAD002_R2_M2_NullInSingleElementArrayTakesDefault(t *testing.T) {
+	if got := GetString(`{"a":[null]}`, "a", "DFLT"); got != "DFLT" {
+		t.Fatalf(`GetString({"a":[null]}, "a", "DFLT") = %q, want DFLT`, got)
+	}
+	// Bare null keeps its documented default behavior.
+	if got := GetString(`{"a":null}`, "a", "DFLT"); got != "DFLT" {
+		t.Fatalf(`GetString({"a":null}, "a", "DFLT") = %q, want DFLT`, got)
+	}
+	// Non-null wrapped values still unwrap (the pinned distributed-access behavior).
+	if got := GetString(`{"a":["x"]}`, "a", "DFLT"); got != "x" {
+		t.Fatalf(`GetString({"a":["x"]}, "a") = %q, want x`, got)
+	}
+}
+
+// M7: {extract}[slice] semantics are INTENTIONALLY asymmetric and pinned — Get slices the
+// extraction LIST (collection semantics, the only reading that serves scalar extractions),
+// Set/Delete apply the slice to EACH extracted array (mutation semantics). This test pins all
+// three so the asymmetry cannot drift silently; changing Get requires a major-version decision.
+func TestAD002_R2_M7_ExtractSliceSemanticsPinned(t *testing.T) {
+	doc := `{"items":[{"tags":["a","b","c"]},{"tags":["d","e","f"]}],"user":{"tags":["x","y","z"]}}`
+
+	got, err := Get(doc, "items{tags}[0:1]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotJSON, _ := json.Marshal(got)
+	if want := `[["a","b","c"]]`; string(gotJSON) != want { // rows [0:1] of the 2-row list
+		t.Fatalf("Get items{tags}[0:1] = %s, want %s (collection semantics)", gotJSON, want)
+	}
+
+	out, err := Set(doc, "items{tags}[0:1]", "X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `["X","b","c"]`) || !strings.Contains(out, `["X","e","f"]`) {
+		t.Fatalf("Set must write into EACH extracted array: %s", out)
+	}
+
+	dOut, err := Delete(doc, "items{tags}[0:1]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dOut, `["b","c"]`) || !strings.Contains(dOut, `["e","f"]`) {
+		t.Fatalf("Delete must remove from EACH extracted array: %s", dOut)
+	}
+}
+
+// M9: a map-container distributed index Get swallowed every sub-error and returned a silent
+// (nil, nil) when all sub-accesses failed — contradicting the same function's non-distributed
+// contract ("out of bounds is a missing path, not a silent (nil, nil)") and the Set/Delete
+// branches' error aggregation. Empty containers return a non-nil empty slice, matching the
+// []any distribution branch's shape.
+func TestAD002_R2_M9_DistributedIndexGetSurfacesSubErrors(t *testing.T) {
+	if _, err := Get(`{"a":5,"b":6}`, "[0]"); err == nil {
+		t.Fatal("distributed index over scalars must surface the combined errors, got (nil, nil)")
+	}
+
+	v, err := Get(`{"m":{}}`, "m[0]")
+	if err != nil {
+		t.Fatalf("empty-container distribution must not error: %v", err)
+	}
+	if v == nil {
+		t.Fatal("empty-container distribution must return a non-nil empty slice")
+	}
+}
+
+// M10: ForeachReturn hand-parsed the per-call cfg instead of going through prepareOptions —
+// with a zero cfg{} the output cap shrank to the baked limit where Set resolves 0 to the
+// DefaultMaxJSONSize ceiling, diverging from the mutation family for the same input.
+func TestAD002_R2_M10_ForeachReturnOutputCapMatchesMutationFamily(t *testing.T) {
+	baked := DefaultConfig()
+	baked.MaxJSONSize = 10 * 1024
+	p, err := New(baked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	doc := `{"items":[1,2,3]}`
+	grown := strings.Repeat("x", 20*1024) // past the baked 10KB, under the 100MB ceiling
+	grow := func(_ any, item *IterableValue) {
+		// ForeachReturn iterates (key, value) pairs of the root object: the yielded item is
+		// the "items" array. Mutate it so the re-encoded document grows past the baked cap.
+		if arr, ok := item.GetData().([]any); ok {
+			arr[0] = grown
+		}
+	}
+
+	// A zero cfg{} inherits the validated ceiling for BOTH mutation paths.
+	if _, setErr := p.Set(doc, "items[0]", grown, Config{}); setErr != nil {
+		t.Fatalf("control: Set with zero cfg must use the validated ceiling: %v", setErr)
+	}
+	if _, frErr := p.ForeachReturn(doc, grow, Config{}); frErr != nil {
+		t.Fatalf("ForeachReturn with zero cfg must match Set's validated ceiling: %v", frErr)
+	}
+
+	// Control: a tightened per-call cap is honored by both.
+	if _, setErr := p.Set(doc, "items[0]", grown, Config{MaxJSONSize: 1024}); setErr == nil {
+		t.Fatal("control: tightened Set cap must reject the grown output")
+	}
+	if _, frErr := p.ForeachReturn(doc, grow, Config{MaxJSONSize: 1024}); frErr == nil {
+		t.Fatal("tightened ForeachReturn cap must reject the grown output")
+	}
+}
+
+// M11: Get/Set/Delete ran the built-in path security scan regardless of CustomPathParser —
+// CompilePath accepted JSONPath-style ".." paths that the same processor's Get then rejected,
+// making CompilePath-accepted paths unnavigable. With a parser in effect (baked or per-call),
+// only the parser-agnostic checks remain (length bound + NUL byte).
+type doubleDotParser struct{}
+
+func (d *doubleDotParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	_ = path // grammar irrelevant: every path addresses root.a.b
+	return []internal.PathSegment{
+		{Type: internal.PropertySegment, Key: "a"},
+		{Type: internal.PropertySegment, Key: "b"},
+	}, nil
+}
+
+func TestAD002_R2_M11_CustomParserPathsNavigableWithoutCompilePath(t *testing.T) {
+	p, err := New(Config{CustomPathParser: &doubleDotParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	v, err := p.Get(`{"a":{"b":42}}`, "a..b")
+	if err != nil || v != float64(42) {
+		t.Fatalf("custom-parser path rejected by the built-in scan: v=%v err=%v", v, err)
+	}
+
+	// Parser-agnostic checks still enforced: length cap and NUL byte.
+	long := strings.Repeat("a", 5000) + "..b"
+	if _, err := p.Get(`{"a":{"b":42}}`, long); err == nil {
+		t.Fatal("length cap must still apply to custom-parser paths")
+	}
+	if _, err := p.Get("{\"a\":{\"b\":42}}", "a\x00b"); err == nil {
+		t.Fatal("NUL byte must still be rejected for custom-parser paths")
+	}
+
+	// Control: without a custom parser the built-in scan still rejects "..".
+	if _, err := Get(`{"a":{"b":42}}`, "a..b"); err == nil {
+		t.Fatal("built-in scan must still reject '..' without a custom parser")
+	}
+}
+
+// M12: SetFromParsed's planted-value depth gate used the fixed package constant instead of the
+// scan-cap-derived effectiveMutationEncodeDepth Set's re-encode enforces — a processor with a
+// tightened MaxNestingDepthSecurity accepted planted values Set would reject.
+func TestAD002_R2_M12_SetFromParsedDepthGateHonorsScanCap(t *testing.T) {
+	c := DefaultConfig()
+	c.MaxNestingDepthSecurity = 10
+	p, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	deep := any(map[string]any{})
+	cur := deep.(map[string]any)
+	for i := 0; i < 50; i++ {
+		next := map[string]any{}
+		cur["n"] = next
+		cur = next
+	}
+
+	parsed, err := p.PreParse(`{"a":1}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SetFromParsed(parsed, "x", deep); err == nil {
+		t.Fatal("SetFromParsed must honor the tightened MaxNestingDepthSecurity like Set")
+	}
+
+	// Control: a value within the cap still plants fine.
+	parsed2, err := p.PreParse(`{"a":1}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SetFromParsed(parsed2, "x", map[string]any{"k": "v"}); err != nil {
+		t.Fatalf("shallow planted value rejected: %v", err)
+	}
+}
+
+// M13: SetIndent("", "") is documented as disabling indentation (stdlib parity), but a
+// Pretty=true inherited from the constructor cfg kept the encoder indenting — the disabled
+// state was indistinguishable from the initial state on enc.indent/prefix alone.
+func TestAD002_R2_M13_SetIndentEmptyDisablesInheritedPretty(t *testing.T) {
+	var buf bytes.Buffer
+	enc := NewEncoder(&buf, Config{Pretty: true})
+
+	if err := enc.Encode(map[string]any{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "\n  ") {
+		t.Fatalf("precondition: pretty encoding expected, got %q", buf.String())
+	}
+
+	buf.Reset()
+	enc.SetIndent("", "")
+	if err := enc.Encode(map[string]any{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "\n  ") {
+		t.Fatalf(`SetIndent("", "") must disable inherited Pretty: %q`, buf.String())
+	}
+
+	// Control: SetIndent with a real indent re-enables indentation.
+	buf.Reset()
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(map[string]any{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "\n  ") {
+		t.Fatalf(`SetIndent("", "  ") must re-enable indentation: %q`, buf.String())
+	}
+}
+
+// M18: the init-time fallbackCfg was a hand-copied Config literal that silently missed
+// FloatPrecision: -1 — a fallback-processor encode routed through the custom encoder with
+// precision 0 and truncated every float64 to an integer. The fallback is now derived from
+// DefaultConfig() with only the heavy features disabled; this test replicates that recipe.
+func TestAD002_R2_M18_FallbackConfigKeepsFloatPrecision(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableCache = false
+	cfg.CacheResults = false
+	cfg.EnableMetrics = false
+	cfg.EnableHealthCheck = false
+
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	out, err := p.Encode(map[string]any{"f": 3.14})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "3.14") {
+		t.Fatalf("float truncated by fallback-config encode: %s", out)
+	}
 }

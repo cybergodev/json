@@ -423,9 +423,13 @@ func getTypedWithDefault[T any](processor *Processor, jsonStr, path string, defa
 func unifiedTypeConversion[T any](value any) (T, bool) {
 	var zero T
 
-	// Handle nil values
+	// Handle nil values: nil (a JSON null) is NOT a conversion success. Reporting true here let
+	// a null wrapped in a single-element array ({"a":[null]}, reached via the unwrap below)
+	// bypass getTypedWithDefault's default — a bare null takes the default upstream, so the
+	// wrapped shape must agree. The false fallthrough reaches the marshal/unmarshal fallback,
+	// which errors on "[null]" → scalar and lets the caller's default apply.
 	if value == nil {
-		return zero, true
+		return zero, false
 	}
 
 	// Direct type assertion (fastest path)
@@ -1111,6 +1115,7 @@ func CompareJSON(json1, json2 string, cfg ...Config) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the comparison completes
 	return p.CompareJSON(json1, json2, cfg...)
 }
 
@@ -1477,7 +1482,9 @@ func normalizeNumbersForCompareDepth(data any, depth int) (any, error) {
 // isIntegerFormNumberLiteral reports whether s is an integer-form JSON number literal —
 // an optional '-' followed by digits only (no '.', 'e', or 'E'). Valid JSON has no leading
 // zeros or '+' sign, so the literal itself is its canonical form and byte comparison of two
-// such literals is exact numeric equality.
+// such literals is exact numeric equality — with ONE exception: "-0" and "0" are distinct
+// literals but equal values (pinned as intentional: CompareJSON({"v":-0}, {"v":0}) is false,
+// mirroring the fast path's verbatim literal comparison; float-form "-0.0" folds to 0).
 func isIntegerFormNumberLiteral(s string) bool {
 	if s == "" {
 		return false

@@ -3930,11 +3930,13 @@ func TestGetProcessorWithConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("First call error: %v", err)
 		}
+		defer releaseProcessorLease(p1)
 
 		p2, err := getProcessorWithConfig(cfg)
 		if err != nil {
 			t.Fatalf("Second call error: %v", err)
 		}
+		releaseProcessorLease(p2)
 
 		if p1 != p2 {
 			t.Error("Expected cached processor to be returned")
@@ -3952,11 +3954,13 @@ func TestGetProcessorWithConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("First call error: %v", err)
 		}
+		defer releaseProcessorLease(p1)
 
 		p2, err := getProcessorWithConfig(cfg2)
 		if err != nil {
 			t.Fatalf("Second call error: %v", err)
 		}
+		defer releaseProcessorLease(p2)
 
 		if p1 == p2 {
 			t.Error("Expected different processors for different configs")
@@ -3983,6 +3987,7 @@ func TestGetProcessorWithConfig(t *testing.T) {
 				mu.Lock()
 				processors = append(processors, p)
 				mu.Unlock()
+				releaseProcessorLease(p)
 			}()
 		}
 		wg.Wait()
@@ -4011,10 +4016,11 @@ func TestMaybeEvictConfigCache(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			cfg := DefaultConfig()
 			cfg.MaxCacheSize = 50 + i // Unique config
-			_, err := getProcessorWithConfig(cfg)
+			p, err := getProcessorWithConfig(cfg)
 			if err != nil {
 				t.Fatalf("getProcessorWithConfig error: %v", err)
 			}
+			releaseProcessorLease(p)
 		}
 		// Verify cache has entries
 		var count int
@@ -4032,10 +4038,11 @@ func TestMaybeEvictConfigCache(t *testing.T) {
 		for i := 0; i < 110; i++ {
 			cfg := DefaultConfig()
 			cfg.MaxCacheSize = 1000 + i // Unique config
-			_, err := getProcessorWithConfig(cfg)
+			p, err := getProcessorWithConfig(cfg)
 			if err != nil {
 				t.Fatalf("getProcessorWithConfig error at %d: %v", i, err)
 			}
+			releaseProcessorLease(p)
 		}
 
 		// Verify cache was evicted (should be below limit now)
@@ -4057,16 +4064,18 @@ func TestMaybeEvictConfigCache(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getProcessorWithConfig error: %v", err)
 		}
+		releaseProcessorLease(p)
 		p.Close()
 
 		// Fill cache more to trigger eviction which should remove closed processors
 		for i := 0; i < 100; i++ {
 			cfg := DefaultConfig()
 			cfg.MaxCacheSize = 2000 + i // Unique
-			_, err := getProcessorWithConfig(cfg)
+			pFill, err := getProcessorWithConfig(cfg)
 			if err != nil {
 				t.Fatalf("getProcessorWithConfig error at %d: %v", i, err)
 			}
+			releaseProcessorLease(pFill)
 		}
 
 		// A closed processor must never be served again: re-requesting the closed config yields
@@ -4075,6 +4084,7 @@ func TestMaybeEvictConfigCache(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getProcessorWithConfig re-request error: %v", err)
 		}
+		releaseProcessorLease(p2)
 		if p2 == p {
 			t.Error("closed processor was re-served from the config cache")
 		}
@@ -4518,7 +4528,7 @@ func TestSetExtractHandlers(t *testing.T) {
 	t.Run("navigateToExtraction on array returns current", func(t *testing.T) {
 		arr := []any{1, 2}
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "a"}
-		got, err := p.navigateToExtraction(arr, seg, true, nil, 0)
+		got, err := p.navigateToExtraction(arr, seg, true, nil, 0, nil)
 		if err != nil {
 			t.Fatalf("navigateToExtraction: %v", err)
 		}
@@ -4535,7 +4545,7 @@ func TestSetExtractHandlers(t *testing.T) {
 		segs := []internal.PathSegment{{Type: internal.ExtractSegment, Key: "name"}}
 		// currentIndex is the last segment => createContainerForNextSegment
 		// returns nil (the slot will be filled by the caller's value).
-		got, err := p.navigateToExtraction(obj, segs[0], true, segs, 0)
+		got, err := p.navigateToExtraction(obj, segs[0], true, segs, 0, nil)
 		if err != nil {
 			t.Fatalf("navigateToExtraction: %v", err)
 		}
@@ -4549,7 +4559,7 @@ func TestSetExtractHandlers(t *testing.T) {
 
 	t.Run("navigateToExtraction missing field without createPaths errors", func(t *testing.T) {
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "nope"}
-		if _, err := p.navigateToExtraction(map[string]any{}, seg, false, nil, 0); err == nil {
+		if _, err := p.navigateToExtraction(map[string]any{}, seg, false, nil, 0, nil); err == nil {
 			t.Error("expected error for missing field without createPaths")
 		}
 	})

@@ -64,20 +64,17 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.Set(jsonStr, path, value)
 	}
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics. Writes on large
-	// documents are the paths most likely to exceed the threshold, so they get the same
-	// Debug/Warn signal reads already emit.
-	if tail.metrics != nil {
-		defer func() { tail.metrics.endOpMetrics(p, opNameSet, path, err != nil) }()
-	}
-	// Run registered hooks around the operation. A Before hook may abort; an After hook may
-	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
-	// (hooksForOptions — done inside the funnel).
+	// Shared epilogue (opEpilogue): hooks unwind first and see the raw result (After hooks may
+	// observe or transform the (string) result/error — per-call cfg.Hooks merged with the
+	// processor's hooks inside the funnel), then metrics record the final error flag. Writes on
+	// large documents are the paths most likely to exceed the slow-op threshold, so they get the
+	// same Debug/Warn signal reads already emit. Conditional registration — see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameSet, path, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Determine if we should create paths. A per-call Config (when supplied) fully overrides
@@ -126,7 +123,11 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 		data = value
 	} else {
-		err = p.setValueAtPathWithOptions(data, path, value, createPaths)
+		// One shared create-path budget per Set call — the same aggregate cap the recursive
+		// engine applies per operation (reserveCreateBudget). Per-site maxArrayExtension caps
+		// bound one allocation; the budget bounds their SUM across a multi-extension path.
+		budget := int64(maxArrayExtension)
+		err = p.setValueAtPathWithOptions(data, path, value, createPaths, &budget)
 	}
 	if err != nil {
 		p.incrementErrorCount()
@@ -149,7 +150,7 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// Convert modified data back to JSON string. The mutation re-encode fuses the HTML escape
 	// into the encode pass (encode-funnel parity) and leans on the optimized encoder pools —
 	// see mutationResultString.
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails
@@ -257,7 +258,8 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// set_multiple hooks can see the batch contents like single Set hooks do.
 	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
 	// signature simplicity on this batch entry, where per-update work dominates.
-	tail, err := p.beginSharedOpTail("set_multiple", jsonStr, fmt.Sprintf("(%d updates)", len(updates)), updates, options)
+	label := fmt.Sprintf("(%d updates)", len(updates))
+	tail, err := p.beginSharedOpTail(opNameSetMultiple, jsonStr, label, updates, options)
 	if err != nil {
 		return jsonStr, err
 	}
@@ -265,16 +267,15 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.SetMultiple(jsonStr, updates)
 	}
-	if tail.metrics != nil {
-		defer func() {
-			tail.metrics.endOpMetrics(p, "set_multiple", fmt.Sprintf("(%d updates)", len(updates)), err != nil)
-		}()
-	}
+	// Shared epilogue (opEpilogue) — see Set: hooks unwind first (After observes or transforms
+	// the (string) result), then metrics record the final error flag. Conditional registration —
+	// see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		// After observes or transforms the (string) result.
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameSetMultiple, label, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Empty updates are a validated no-op — checked AFTER cfg and input validation so one
@@ -357,9 +358,16 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// on the shared tree, and a typed-nil map stored by an earlier update would panic
 	// that navigation (assignment to entry in nil map). Copy-on-write — nil-free values
 	// are stored as passed.
+	// One create-path budget shared across the WHOLE batch (SECURITY: per-update
+	// maxArrayExtension caps bound a single extension, but without an aggregate cap a batch of
+	// N per-site-legal updates — e.g. 2000 × "k[i][999999]" — allocates N × 16MB before the
+	// output-size gate fires; measured 2.14GB from a 50-update rejected batch). The budget is
+	// charged by reserveCreateBudget at every walker extension/creation site and inside the
+	// recursive engine, so the batch cannot allocate more than maxArrayExtension elements total.
+	batchBudget := int64(maxArrayExtension)
 	for _, path := range sortedPaths {
 		value := normalizeJSONNullContainers(updates[path])
-		err := p.setValueAtPathWithOptions(data, path, value, createPaths)
+		err := p.setValueAtPathWithOptions(data, path, value, createPaths, &batchBudget)
 		if err != nil {
 			msg := fmt.Sprintf("failed to set path '%s'", path)
 			lastError = &JsonsError{
@@ -384,7 +392,9 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		return jsonStr, &JsonsError{
 			Op:      "set_multiple",
 			Message: fmt.Sprintf("all %d updates failed, last error: %v", len(updates), lastError),
-			Err:     lastError,
+			// errors.Join parity with the partial-failure path below: every failed path stays
+			// errors.Is/As-able, not just the last one (AD-002 R2).
+			Err: errors.Join(failures...),
 		}
 	}
 
@@ -396,7 +406,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 
 	// Convert modified data back to JSON string — see mutationResultString
 	// (fused HTML escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails

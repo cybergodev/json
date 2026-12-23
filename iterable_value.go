@@ -123,6 +123,17 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 	if path == "" || path == "." {
 		return iv.data, true
 	}
+	// JSON Pointer root parity with Processor.Get: "/" addresses the ROOT OBJECT'S EMPTY-KEY
+	// member (RFC 6901, documented on Get). Without this special case the simple-dot-path loop
+	// below would resolve the LITERAL key "/" — so on {"":{"a":1}}, Get("/") returned {"a":1}
+	// while item.Get("/") returned nil. Non-object roots behave like Get (not found).
+	if path == "/" {
+		if obj, ok := iv.data.(map[string]any); ok {
+			val, exists := obj[""]
+			return val, exists
+		}
+		return nil, false
+	}
 
 	// Use enhanced path navigation for complex paths
 	if isComplexPathIterator(path) {

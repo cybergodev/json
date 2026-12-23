@@ -29,8 +29,24 @@ type Processor struct {
 	cleanupOnce          sync.Once
 	deferredTeardownOnce sync.Once // one-shot post-CloseTimedOut resource release
 	metrics              *processorMetrics
-	logger               atomic.Value // *slog.Logger - thread-safe logger storage
-	securityValidator    *securityValidator
+	// cacheLeased marks processors created (and stored) by getProcessorWithConfig as
+	// cache-resident. Written by the creator before the sync.Map store publishes the
+	// processor (plain bool is safe: happens-before via the store), read by
+	// releaseProcessorLease to make the release a no-op for default/user processors.
+	cacheLeased bool
+	// leaseCount counts cache handouts currently held by package-level callers
+	// (acquired at handout under configProcessorLeaseMu's read lock, released when the
+	// call completes). Retired-processor close decisions read it under the lease mutex
+	// write lock: the RLock-before-Load protocol guarantees any handout that observed a
+	// cache entry has completed its Add before the decision reads the count.
+	leaseCount atomic.Int64
+	// retiredByEviction is set when eviction/shutdown retires a still-leased processor
+	// (delete-from-cache done, close deferred). The lease release path closes the
+	// processor when it observes retired && count==0; the evictionLeaseFallbackDelay
+	// one-shot timer is the leak-proof backstop for a missed release.
+	retiredByEviction atomic.Bool
+	logger            atomic.Value // *slog.Logger - thread-safe logger storage
+	securityValidator *securityValidator
 	// Cached recursiveProcessor for reuse across operations (performance optimization)
 	recursiveProcessor *recursiveProcessor
 	// Extension points for hooks
@@ -68,8 +84,10 @@ type processorMetrics struct {
 
 // New creates a JSON processor from the given configuration,
 // or from DefaultConfig() when none is supplied.
-// Invalid configuration returns an error (see Config.Validate);
-// always call Close() when done to release resources.
+// Invalid values are silently clamped to valid ranges (see Config.Validate — the
+// validate-and-clamp authority; it never errors on a value config), so the returned error is a
+// forward-compatibility guard: always check it.
+// Always call Close() when done to release resources.
 //
 // Example:
 //
@@ -345,9 +363,10 @@ func (p *Processor) abandonGovernedOp() {
 // cache is enabled (computed ONCE here, shared with the validation prehash — validation skips
 // its internal full-document scan — and reused by the mutation callers for cache invalidation
 // instead of re-hashing there). The hash is 0 when EnableCache is off; callers must not use it
-// in that case. The caller MUST defer releaseConfig(options) and p.endGovernedOp() —
-// in that registration order, so they unwind in the correct reverse-acquire sequence (options
-// first, then the governance slot). On failure every acquired resource is released here
+// in that case. The caller MUST defer p.endGovernedOp() and releaseConfig(options) —
+// in that registration order, so they unwind in the correct reverse-acquire sequence (the
+// LAST registered defer runs FIRST: options are released before the governance slot).
+// On failure every acquired resource is released here
 // and a non-nil error is returned. Replaces the previous closure-returning form so no cleanup
 // closure escapes to the heap.
 func (p *Processor) prepareOperation(jsonStr, path string, cfg ...Config) (*Config, uint64, error) {
@@ -435,11 +454,25 @@ func (m *opMetrics) endOpMetrics(p *Processor, op, path string, failed bool) {
 // off, raw output. <style escapes already present in the input stay escaped (parse →
 // tree → encode re-emits them as \u00XX). Size gating stays with the callers so the limit sees
 // the final bytes, matching the encode funnel.
-func mutationResultString(data any, escapeHTML bool) (string, error) {
+//
+// maxDepth is the effective MaxNestingDepthSecurity scan cap: the re-encode must not emit a
+// document deeper than the library's own read-back gate would accept, so the encoder cap is
+// clamped to the caller's configured scan cap (they coincide at the default 200; a tightened
+// cap without this clamp let Set emit documents Get then rejects with ErrDepthLimit).
+func mutationResultString(data any, escapeHTML bool, maxDepth int) (string, error) {
 	if escapeHTML {
-		return internal.FastMarshalToStringHTMLEscaped(data)
+		return internal.FastMarshalToStringHTMLEscapedCapped(data, maxDepth)
 	}
-	return internal.FastMarshalToString(data)
+	return internal.FastMarshalToStringCapped(data, maxDepth)
+}
+
+// effectiveMutationEncodeDepth reports the scan-cap-derived encode depth for mutation results:
+// the validated MaxNestingDepthSecurity when set, otherwise the package default.
+func (p *Processor) effectiveMutationEncodeDepth() int {
+	if p.config.MaxNestingDepthSecurity > 0 {
+		return p.config.MaxNestingDepthSecurity
+	}
+	return DefaultMaxNestingDepth
 }
 
 // sharedOpTail carries the handles the shared governed-op tail (delegation check → operation
@@ -540,6 +573,23 @@ func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, valu
 	return tail, nil
 }
 
+// opEpilogue returns the single epilogue closure for the caller to defer, replacing the five
+// hand-registered metrics/hook defer pairs (AD-002 R2 M17 — the copies had already drifted:
+// a label literal vs the opName* constant, and a batch label formatted twice). Inside the
+// closure, hooks apply FIRST and see the raw result (applyAfter mutates the caller's named
+// returns; nil when hooks are absent), then metrics record the FINAL error flag — reproducing
+// the historical unwind order (hooks → metrics) exactly.
+func (p *Processor) opEpilogue(tail *sharedOpTail, operation, label string, failed func() bool, applyAfter func()) func() {
+	return func() {
+		if applyAfter != nil {
+			applyAfter()
+		}
+		if tail.metrics != nil {
+			tail.metrics.endOpMetrics(p, operation, label, failed())
+		}
+	}
+}
+
 // validateOperationInputHashed validates JSON input and path for an operation. Handles
 // the SkipValidation flag: when true, only essential size/depth checks run. It reuses
 // a caller-held document hash: callers that already computed hashStringToUint64(jsonStr)
@@ -558,7 +608,9 @@ func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *
 			return err
 		}
 		if !isSimplePropertyAccess(path) {
-			if err := p.validatePath(path); err != nil {
+			// Parser-aware: a custom-path-parser processor must accept the same paths here
+			// that CompilePath accepts (see validatePathForOptions).
+			if err := p.validatePathForOptions(path, options); err != nil {
 				return err
 			}
 		}

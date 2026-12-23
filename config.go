@@ -464,7 +464,19 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 			}
 			cleaned = append(cleaned, abs)
 		}
-		c.AllowedFileDirs = cleaned
+		if len(cleaned) == 0 {
+			// SECURITY: the caller configured a restriction, so "every entry normalized away"
+			// must not silently disable it (fail-open). Keep the original list: its entries
+			// cannot match a resolved physical path (pathWithinDir rejects non-absolute dirs),
+			// so every file operation fails closed with the allowlist still in force — the
+			// aggregate-level mirror of the per-call guard in validateFileDirAllowlist.
+			warnings = append(warnings, ConfigWarning{
+				Field:  "AllowedFileDirs",
+				Reason: "all entries normalized away; restriction kept (fail-closed)",
+			})
+		} else {
+			c.AllowedFileDirs = cleaned
+		}
 	}
 
 	// SaveFileMode: permission bits only. Masking (rather than rejecting) matches

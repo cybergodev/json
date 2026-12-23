@@ -1304,6 +1304,7 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 // follow the optimized/sampling scan path unless FullSecurityScan = true.
 "__defineGetter__"    // Getter definition
 "__defineSetter__"    // Setter definition
+"constructor."        // Constructor access (dot form: the a.constructor.constructor(...) eval-equivalent chain)
 ```
 
 #### HTML/XML Injection Patterns
@@ -1339,13 +1340,16 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 "setInterval("        // Interval manipulation
 "require("            // Code injection
 "new function("       // Dynamic function creation
+"import("             // Dynamic import execution
 ```
 
 #### DOM Access Patterns
 ```go
 "document.cookie"     // Cookie access
+"document.write"      // Document write injection
 "window.location"     // Redirect manipulation
 "innerhtml"           // DOM manipulation
+"data:text/html"      // Data-URI HTML injection (XSS vector)
 ```
 
 #### Encoding Bypass Patterns

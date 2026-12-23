@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/cybergodev/json/internal"
 )
@@ -100,6 +102,19 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]b
 	}
 	defer func() { _ = f.Close() }() // best-effort cleanup
 
+	// REGULAR-FILE GATE: a non-regular file inside the allowlist (a FIFO, a character device
+	// such as /dev/urandom on POSIX, or a directory) is not a JSON document source. Without
+	// this check a FIFO blocks os.Open/io.ReadAll until a writer appears — a hang-DoS — and a
+	// character device reads unbounded device output up to the size cap. Fail closed with the
+	// same error shape as the size gate's callers expect.
+	if fi, serr := f.Stat(); serr == nil && fi.Mode()&os.ModeType != 0 {
+		return nil, &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("not a regular file: %s", RedactedPath(filePath)),
+			Err:     errOperationFailed,
+		}
+	}
+
 	maxSize := p.effectiveReadMaxSize(cfg...)
 
 	// Read up to maxSize+1 bytes: if we get more than maxSize, the file is too large
@@ -172,6 +187,13 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 // is case-insensitive, matching its case-insensitive filesystem; a '/' separator is accepted
 // alongside the platform separator for defensiveness.
 func pathWithinDir(path, dir string) bool {
+	// An empty dir is the only entry that wildcard-matches resolved absolute paths ("" is a
+	// prefix of everything): Validate keeps an all-junk allowlist raw (fail-closed), so the
+	// consumer must reject that entry instead of granting everything. A relative NON-empty dir
+	// can never prefix-match an absolute path, so it already fails closed via the comparison.
+	if dir == "" {
+		return false
+	}
 	if len(path) < len(dir) {
 		return false
 	}
@@ -195,6 +217,27 @@ func pathWithinDir(path, dir string) bool {
 	return rest[0] == os.PathSeparator || rest[0] == '/'
 }
 
+// normalizeAllowedDirs applies the per-entry normalization the allowlist check needs: empty
+// entries dropped, every entry resolved to absolute (Clean+Abs) so it can match the physical
+// path. Sole caller: validateFileDirAllowlist's per-call branch (per-call entries bypass
+// Config.Validate). The NDJSON gate iterates its processor-level list RAW — Validate already
+// normalized those entries, and all-junk lists stay fail-closed via pathWithinDir (AD-002 R2:
+// this note previously described an NDJSON use and a Validate bypass that no longer exist).
+func normalizeAllowedDirs(dirs []string) []string {
+	out := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(filepath.Clean(dir))
+		if err != nil {
+			continue
+		}
+		out = append(out, abs)
+	}
+	return out
+}
+
 // validateFileDirAllowlist enforces Config.AllowedFileDirs: when configured, every file path must
 // resolve inside one of the allowed directories. The check runs on the PHYSICAL path (symlinks
 // resolved) so a link cannot bridge out of an allowed tree. A per-call cfg with a non-empty
@@ -205,20 +248,15 @@ func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) erro
 		// Per-call entries bypass Config.Validate, so a relative or uncleaned entry never matches
 		// the absolute, symlink-resolved physical path — every operation fails closed with no
 		// hint why (processor-level entries are normalized to absolute by Validate). Apply
-		// the same Abs(Clean()) normalization here; empty and unresolvable entries are dropped,
-		// never widened.
-		perCall := make([]string, 0, len(cfg[0].AllowedFileDirs))
-		for _, dir := range cfg[0].AllowedFileDirs {
-			if dir == "" {
-				continue
-			}
-			abs, err := filepath.Abs(filepath.Clean(dir))
-			if err != nil {
-				continue
-			}
-			perCall = append(perCall, abs)
+		// the same Abs(Clean()) normalization here.
+		perCall := normalizeAllowedDirs(cfg[0].AllowedFileDirs)
+		// SECURITY: a per-call slice whose entries ALL normalize away must not disable the
+		// allowlist for the call — the processor's list stays in force (fail-closed fallback).
+		// "Empty and unresolvable entries are dropped" holds per entry; the aggregate must not
+		// turn a configured restriction into an unrestricted call.
+		if len(perCall) > 0 {
+			dirs = perCall
 		}
-		dirs = perCall
 	}
 	if len(dirs) == 0 {
 		return nil
@@ -363,28 +401,46 @@ func (p *Processor) createDirectoryIfNotExists(filePath string) error {
 	return nil
 }
 
+// renameSharingRetryBounds bounds the Windows rename retry for a target held open by another
+// handle: Go's Windows os.Open does not grant FILE_SHARE_DELETE, so MoveFileEx(REPLACE_EXISTING)
+// fails with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while any reader (another goroutine,
+// an editor, a tailer, antivirus) holds the file open — a failure POSIX does not have. A short
+// bounded retry covers the common transient case (an in-library LoadFromFile closes its handle
+// in milliseconds); a permanently-open target still errors after ~0.5s instead of hanging.
+const (
+	renameSharingRetries = 10
+	renameSharingBackoff = 50 * time.Millisecond
+)
+
 // atomicWriteFile writes data to path atomically: it writes to a sibling temp file in the same
 // directory, then renames it over the target. Rename is atomic on POSIX (rename(2))
 // and on Windows (MoveFileEx with REPLACE_EXISTING), so a PROCESS crash or I/O error mid-write
 // cannot leave the existing file truncated/half-written. Scope note: rename atomicity protects
-// the NAME swap, not data durability — the temp file is not fsynced before the rename,
-// so a POWER-LOSS can still surface the target with unflushed/zero blocks, filesystem-dependent.
-// Callers needing power-loss durability must fsync themselves. Existing file permissions
-// are preserved (matching os.WriteFile, which does not change perms on truncate).
-func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+// the NAME swap, not data durability — syncFile=false (the default, matching os.WriteFile)
+// leaves the temp file unfsynced before the rename, so a POWER-LOSS can still surface the target
+// with unflushed/zero blocks, filesystem-dependent; syncFile=true fsyncs the temp before the
+// rename and the parent directory after it (best-effort on platforms where a directory handle
+// cannot be synced). Existing file permissions are preserved (matching os.WriteFile, which does
+// not change perms on truncate); the NEW-file mode is applied through the process umask on POSIX
+// (os.WriteFile parity — a hardened umask 077 yields 0600, not the literal 0644). A Windows
+// target carrying the readonly attribute rejects the rename (os.WriteFile parity): such
+// files are an explicit immutability marker and must be unlocked by the caller.
+func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool) error {
 	// SYMLINK PRESERVATION: os.Rename replaces the directory ENTRY, so writing to a symlinked
 	// path would destroy the link and leave the real target stale — the opposite of os.WriteFile,
 	// which followed the link and updated the target. Resolve the link first so the atomic rename
 	// lands on the target file, matching the write-through semantics callers had
-	// before atomization. (A dangling link cannot be resolved and is replaced,
-	// as os.Rename alone would.)
+	// before atomization. (A dangling link is unreachable here: validateFilePathCommon rejects
+	// any path whose symlink cannot be resolved at T0, fail-closed.)
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
 	}
+	existed := false
 	dir := filepath.Dir(path)
 	if fi, err := os.Stat(path); err == nil {
 		// Preserve existing permissions; os.WriteFile keeps them on truncate.
 		mode = fi.Mode()
+		existed = true
 	}
 	f, err := os.CreateTemp(dir, ".json-tmp-*")
 	if err != nil {
@@ -398,13 +454,78 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 		_ = f.Close() // best-effort; the primary Write error is being returned
 		return err
 	}
+	if syncFile {
+		// Durability (Config.SaveFileSync): flush file data+metadata to disk before the
+		// rename commits the name swap, so a crash after the rename cannot surface a
+		// zero-length or unflushed target.
+		if err := f.Sync(); err != nil {
+			_ = f.Close() // best-effort; the primary Sync error is being returned
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
+	// umask applies to the NEW-file mode only: os.WriteFile ignores perm for an existing
+	// target, so masking preserved permissions here would silently tighten them (umask 022
+	// turning an existing 0666 into 0644).
+	chmodMode := mode
+	if !existed {
+		chmodMode = applyUmaskToMode(mode)
+	}
+	if err := os.Chmod(tmp, chmodMode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := renameWithSharingRetry(tmp, path); err != nil {
+		return err
+	}
+	if syncFile {
+		// POSIX durability: the rename is a directory-entry change — sync the parent
+		// directory so the new entry survives a crash. Best-effort: platforms/filesystems
+		// that refuse a directory sync (Windows FlushFileBuffers on a read-only dir handle)
+		// have already committed the file data by the f.Sync above.
+		if d, derr := os.Open(dir); derr == nil {
+			_ = d.Sync() // best-effort durability
+			_ = d.Close()
+		}
+	}
+	return nil
+}
+
+// renameWithSharingRetry renames tmp over target, retrying briefly when the failure is a
+// Windows sharing violation (target held open by another handle — see
+// renameSharingRetryBounds). Non-Windows platforms return the first error untouched.
+func renameWithSharingRetry(tmp, target string) error {
+	var err error
+	for attempt := 0; attempt <= renameSharingRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(renameSharingBackoff)
+		}
+		err = os.Rename(tmp, target)
+		if err == nil || !isWindowsSharingViolation(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// isWindowsSharingViolation reports whether err is an os rename/access failure caused by
+// another handle holding the target open: ERROR_ACCESS_DENIED (5) or
+// ERROR_SHARING_VIOLATION (32) — the two errnos MoveFileEx(REPLACE_EXISTING) yields when the
+// destination is open without FILE_SHARE_DELETE. Checked only on Windows.
+// TRADEOFF (documented, AD-002 R2): errno 5 also comes from permanent causes (ACL denial, the
+// readonly attribute), so those pay the ~0.5s retry budget before failing with the same error.
+// Keeping 5 is deliberate: MoveFileEx yields it for some share modes where a retry DOES succeed
+// once the conflicting handle closes — the retry's documented purpose.
+func isWindowsSharingViolation(err error) bool {
+	if runtime.GOOS != goosWindows {
+		return false
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return errno == syscall.Errno(5) || errno == syscall.Errno(32)
 }
 
 // atomicWriteFileValidated re-applies the write-path security checks on the symlink-resolved
@@ -424,7 +545,8 @@ func (p *Processor) atomicWriteFileValidated(filePath string, data []byte, mode 
 			return err
 		}
 	}
-	return atomicWriteFile(resolved, data, mode)
+	syncFile := p.config.SaveFileSync
+	return atomicWriteFile(resolved, data, mode, syncFile)
 }
 
 // SaveToFile saves data to a JSON file using Config.
@@ -701,6 +823,28 @@ func NewNDJSONProcessor(cfg ...Config) *NDJSONProcessor {
 	return &NDJSONProcessor{bufferSize: bufferSize, config: config}
 }
 
+// validateNDJSONPath applies the standalone path checks plus the processor's AllowedFileDirs
+// allowlist on the resolved physical path. Used both as the T0 check and as openValidatedFile's
+// re-validation callback, so the allowlist is enforced after symlink resolution as well. The
+// raw list is iterated (no per-entry re-normalization): Validate already normalized entries to
+// absolute and keeps junk that matches nothing fail-closed via pathWithinDir.
+func (np *NDJSONProcessor) validateNDJSONPath(path string) error {
+	if err := validateFilePathStandalone(path); err != nil {
+		return err
+	}
+	if len(np.config.AllowedFileDirs) == 0 {
+		return nil
+	}
+	physical := resolvePhysicalPath(path)
+	for _, dir := range np.config.AllowedFileDirs {
+		if pathWithinDir(physical, dir) {
+			return nil
+		}
+	}
+	return newSecurityError("ndjson_process",
+		"path resolves outside the configured AllowedFileDirs")
+}
+
 // ProcessFile processes an NDJSON file line by line
 //
 // Deprecated: use Processor.StreamJSONLFile,
@@ -715,10 +859,20 @@ func (np *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj
 	if np == nil {
 		return &JsonsError{Op: "ndjson_process", Message: "nil NDJSONProcessor", Err: errInternalError}
 	}
+	// SECURITY: honor the processor's AllowedFileDirs like every other file entry point —
+	// without this check a config that restricts file access to an allowlist tree was silently
+	// inert on the deprecated ProcessFile path. The check runs on the resolved physical path
+	// (symlinks cannot bridge out of the allowlist), mirroring validateFileDirAllowlist.
+	if err := np.validateNDJSONPath(filename); err != nil {
+		return err
+	}
 	// Validate → resolve symlinks → revalidate → open the resolved string (shared
-	// implementation — see openValidatedFile).
+	// implementation — see openValidatedFile). The re-validation callback carries the allowlist
+	// too: validateFilePathStandalone alone re-checks only the traversal rules, so a leaf
+	// symlink swapped in between the T0 check and open could point outside the configured tree
+	// (ProcessFile was the one file entry point whose re-validation skipped the allowlist).
 	file, err := openValidatedFile(filename,
-		validateFilePathStandalone,
+		np.validateNDJSONPath,
 		func(e error) error {
 			return &JsonsError{Op: "ndjson_process", Message: fmt.Sprintf("failed to open file: %v", e), Err: e}
 		})

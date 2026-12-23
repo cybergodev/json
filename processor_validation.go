@@ -1,6 +1,11 @@
 package json
 
-import "github.com/cybergodev/json/internal"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/cybergodev/json/internal"
+)
 
 // Processor validation funnel: the per-operation input/path validation
 // entry points and the path-segment pool. Split out of processor_stats.go
@@ -120,13 +125,46 @@ func (p *Processor) validatePath(path string) error {
 // validatePathForOptions resolves path validation for an operation's SkipValidation state:
 // the full security scan normally, the cheaper syntax-only internal.ValidatePath under skip,
 // so one cfg cannot accept a path in one operation and reject the same path in another.
+// CustomParser parity: a custom-path-parser processor accepts paths the built-in grammar's
+// security scan legitimately rejects (e.g. JSONPath's ".." recursive descent) — CompilePath
+// already does (length bound only), so path-based Get/Set/Delete must not reject the same
+// paths, or CompilePath-accepted paths are unnavigable on the same processor. With a parser
+// in effect, only the parser-agnostic checks remain; grammar concerns belong to the parser.
 // The raw error is returned unwrapped — callers shape it into their own operation error
 // (validateOperationInputHashed adds the newPathError wrap on its skip branch).
 func (p *Processor) validatePathForOptions(path string, options *Config) error {
+	if p.hasCustomPathParser(options) {
+		return validateCustomParserPath(path, p.securityValidator.maxPathLength)
+	}
 	if p.effectiveSkipValidation(options) {
 		return internal.ValidatePath(path)
 	}
 	return p.validatePath(path)
+}
+
+// hasCustomPathParser reports whether a custom parser is in effect for this call: a per-call
+// cfg parser delegates the op (delegateForPerCallParser semantics), and a baked parser wins
+// otherwise — either source routes the path to the custom-grammar check.
+func (p *Processor) hasCustomPathParser(options *Config) bool {
+	if options != nil && options != &defaultConfigSingleton && options.CustomPathParser != nil {
+		return true
+	}
+	return p.config.CustomPathParser != nil
+}
+
+// validateCustomParserPath applies the parser-agnostic path checks shared with CompilePath's
+// custom-parser branch: the length bound (same error shape) and NUL-byte rejection. Grammar-
+// level concerns (traversal patterns, percent encodings, zero-width characters) are the custom
+// syntax's domain — the built-in scan's rejections there are exactly what a custom grammar may
+// legitimately use (see CompilePath).
+func validateCustomParserPath(path string, maxLen int) error {
+	if len(path) > maxLen {
+		return newPathError(path, fmt.Sprintf("path length %d exceeds maximum %d", len(path), maxLen), ErrInvalidPath)
+	}
+	if strings.IndexByte(path, 0) != -1 {
+		return newPathError(path, "null byte injection detected", ErrSecurityViolation)
+	}
+	return nil
 }
 
 // buildTransientValidator constructs the one-shot validator for a per-call cfg whose

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cybergodev/json/internal"
@@ -87,7 +88,12 @@ type validationCache struct {
 	// disabled permanently stops the cache: set by disable() (validator Close).
 	// Distinguished from a merely not-yet-created (nil) map so lazy creation
 	// cannot resurrect caching after Close().
-	disabled bool
+	//
+	// CONCURRENCY: atomic so validateJSONInput's lock-free fast-path read
+	// (security.go) cannot race disable()'s write — ungoverned operations
+	// (Unmarshal/Indent fast paths) may still be inside a validator that an
+	// evicted-cached-processor Close or ShutdownGlobalProcessor is tearing down.
+	disabled atomic.Bool
 }
 
 // disable permanently stops the cache and releases its memory. Nil-cache safe.
@@ -97,7 +103,7 @@ func (vc *validationCache) disable() {
 	}
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
-	vc.disabled = true
+	vc.disabled.Store(true)
 	vc.entries = nil
 	vc.cachedBytes = 0
 }
@@ -169,7 +175,7 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string, generat
 	defer vc.mu.Unlock()
 
 	// SAFETY: Skip caching after disable().
-	if vc.disabled {
+	if vc.disabled.Load() {
 		return
 	}
 

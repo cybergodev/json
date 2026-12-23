@@ -341,7 +341,10 @@ func (hc hookChain) executeBefore(ctx HookContext) error {
 
 // executeAfter runs all After hooks in reverse order.
 // Recovers from panics to prevent a misbehaving hook from crashing the processor.
-// Logs recovered panics so they are not silently lost.
+// Logs recovered panics so they are not silently lost — with the SAME redaction
+// discipline as every other production log site (sanitizePath/sanitizeError): the raw
+// path may carry credentials (.users[0].auth.token) and an unrecovered panic value can
+// embed document fragments, so neither may reach logs verbatim.
 func (hc hookChain) executeAfter(ctx HookContext, result any, err error) (any, error) {
 	for i := len(hc) - 1; i >= 0; i-- {
 		func() {
@@ -349,9 +352,9 @@ func (hc hookChain) executeAfter(ctx HookContext, result any, err error) (any, e
 				if r := recover(); r != nil {
 					slog.Error("hook panicked in After",
 						slog.String("operation", ctx.Operation),
-						slog.String("path", ctx.Path),
+						slog.String("path", sanitizePath(ctx.Path)),
 						slog.Int("hook_index", i),
-						slog.Any("panic", r),
+						slog.String("panic", sanitizeError(fmt.Errorf("%v", r))),
 					)
 				}
 			}()

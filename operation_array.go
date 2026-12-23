@@ -149,7 +149,19 @@ func containsDeletedMarkerDepth(data any, depth int) bool {
 	return false
 }
 
+// cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders. DEPTH-BOUND like
+// its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth): beyond the cap the subtree is
+// returned unchanged — the probe reports "no markers" there too, so both walks share the same
+// bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both
+// (AD-002 R2: the rebuild previously recursed unbounded, a pure defense-in-depth gap).
 func (p *Processor) cleanupDeletedMarkers(data any) any {
+	return p.cleanupDeletedMarkersDepth(data, 0)
+}
+
+func (p *Processor) cleanupDeletedMarkersDepth(data any, depth int) any {
+	if depth > deepCopyMaxDepth {
+		return data // matches containsDeletedMarkerDepth's bound
+	}
 	switch v := data.(type) {
 	case []any:
 		// PERFORMANCE: Count non-deleted elements for precise pre-allocation
@@ -162,7 +174,7 @@ func (p *Processor) cleanupDeletedMarkers(data any) any {
 		result := make([]any, 0, n)
 		for _, item := range v {
 			if item != deletedMarker {
-				result = append(result, p.cleanupDeletedMarkers(item))
+				result = append(result, p.cleanupDeletedMarkersDepth(item, depth+1))
 			}
 		}
 		return result
@@ -171,7 +183,7 @@ func (p *Processor) cleanupDeletedMarkers(data any) any {
 		result := make(map[string]any, len(v))
 		for key, value := range v {
 			if value != deletedMarker {
-				result[key] = p.cleanupDeletedMarkers(value)
+				result[key] = p.cleanupDeletedMarkersDepth(value, depth+1)
 			}
 		}
 		return result

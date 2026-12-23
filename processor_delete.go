@@ -47,18 +47,16 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.Delete(jsonStr, path)
 	}
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics.
-	if tail.metrics != nil {
-		defer func() { tail.metrics.endOpMetrics(p, opNameDelete, path, err != nil) }()
-	}
-	// Run registered hooks around the operation. A Before hook may abort; an After hook may
-	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
-	// (hooksForOptions — done inside the funnel).
+	// Shared epilogue (opEpilogue): hooks unwind first and see the raw result (After hooks may
+	// observe or transform the (string) result/error — per-call cfg.Hooks merged with the
+	// processor's hooks inside the funnel), then metrics record the final error flag.
+	// Conditional registration — see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameDelete, path, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Determine cleanup options — replacement semantics: a supplied cfg
@@ -91,7 +89,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 			// below: mutation output honors the effective EscapeHTML option.
 			// The fast path requires len(cfg)==0, so the effective value is
 			// the processor's baked setting (not the default singleton's).
-			result, err := mutationResultString(m, p.config.EscapeHTML)
+			result, err := mutationResultString(m, p.config.EscapeHTML, p.effectiveMutationEncodeDepth())
 			if err != nil {
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
@@ -155,7 +153,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 
 	// Convert back to JSON string — see mutationResultString (fused HTML
 	// escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
 	if err != nil {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{

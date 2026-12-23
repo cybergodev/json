@@ -308,7 +308,18 @@ type Config struct {
 	// them on overwrite). Zero falls back to 0644. Use 0600 when the data is sensitive
 	// and the file should not be group/world-readable. Validated to permission bits
 	// only (<= 0777).
+	//
+	// Platform notes: on Windows only the owner-write bit maps to the readonly attribute
+	// (0222 complement) — ACLs always inherit from the parent directory regardless of this
+	// value; on POSIX the mode is applied through the process umask, matching os.WriteFile.
 	SaveFileMode os.FileMode `json:"save_file_mode,omitempty"`
+
+	// SaveFileSync makes SaveToFile / MarshalToFile durable across power loss: the temp file
+	// is fsynced before the atomic rename, and (on POSIX) the parent directory is synced after
+	// the rename so the new directory entry itself survives a crash. Default false matches
+	// os.WriteFile semantics (no fsync); enable for finance/medical records where a crash must
+	// never surface a stale or zero-length file. Each enabled save pays two fsyncs of latency.
+	SaveFileSync bool `json:"save_file_sync,omitempty"`
 
 	// SamplingEnabled was intended to toggle sampling for very large inputs.
 	//
@@ -1015,6 +1026,8 @@ type Result[T any] struct {
 }
 
 // Ok returns true if the result is valid (no error and exists).
+// NOTE: AccessResult.Ok uses a DIFFERENT predicate (Exists only — it carries no Error field);
+// when migrating between the two result types, re-check Ok call sites (AD-002 R2).
 func (r Result[T]) Ok() bool { return r.Error == nil && r.Exists }
 
 // Unwrap returns the value or zero value if there's an error or value doesn't exist.
@@ -1058,7 +1071,8 @@ type AccessResult struct {
 	Type string
 }
 
-// Ok returns true if the value exists.
+// Ok returns true if the value exists. NOTE: unlike Result[T].Ok, there is no Error field here —
+// this predicate is Exists alone (AD-002 R2 cross-reference).
 func (r AccessResult) Ok() bool { return r.Exists }
 
 // Unwrap returns the value or nil if it doesn't exist.

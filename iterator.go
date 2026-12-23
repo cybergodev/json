@@ -572,11 +572,13 @@ type BatchIterator struct {
 
 // NewBatchIterator creates a new batch iterator.
 // The optional cfg parameter allows customization using the unified Config pattern.
-// When config is provided, cfg.MaxBatchSize is used as the batch size.
+// When config is provided, cfg.MaxBatchSize is used as the batch size. With NO cfg the
+// DefaultConfig batch size applies (MaxBatchSize = 2000); only an explicitly non-positive
+// MaxBatchSize clamps to the 100 fallback below.
 //
 // Example:
 //
-//	// Default settings (batch size = 100)
+//	// Default settings (batch size = DefaultConfig.MaxBatchSize, 2000)
 //	iter := json.NewBatchIterator(data)
 //
 //	// With custom batch size

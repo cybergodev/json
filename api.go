@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/cybergodev/json/internal"
 )
@@ -24,7 +25,80 @@ const (
 var (
 	configProcessorCache   sync.Map   // map[uint64]*Processor
 	configProcessorCacheMu sync.Mutex // Mutex for eviction serialization
+	// configProcessorLeaseMu guards the handout-to-lease pairing: cache handouts take
+	// the read lock across Load->leaseCount.Add, and a retired processor's close
+	// decision takes the write lock before reading leaseCount. Because Load happens
+	// UNDER the read lock, any handout that observed a cache entry has completed its
+	// Add before the write lock can be taken — so a zero count at decision time proves
+	// no caller holds (or can still obtain) the processor. Never held across New/Close;
+	// nested only briefly (read side nanoseconds, write side one atomic load).
+	configProcessorLeaseMu sync.RWMutex
 )
+
+// evictionLeaseFallbackDelay bounds how long a retired processor may stay unclosed
+// while waiting for its leases to drain. The normal release path closes it as soon as
+// the count hits zero; this one-shot timer is the backstop for a missed release (a
+// future call site forgetting the defer), so a lease leak degrades to a delayed close
+// instead of a permanently pinned processor. Var, not const, so tests can shorten it.
+// Must stay >= closeOperationTimeout: an in-flight op on the retired processor may
+// legitimately run that long, and closing under it is exactly what the fallback must
+// not do prematurely (Close's own drain then covers the remainder).
+var evictionLeaseFallbackDelay = 5 * time.Second
+
+// leaseCacheProcessor registers a cache handout. Caller must hold
+// configProcessorLeaseMu (read) and pass the lease mu release as the unlock func —
+// kept here only so the Add and its lock bracket stay visibly paired.
+func leaseCacheProcessor(p *Processor, unlock func()) {
+	p.leaseCount.Add(1)
+	unlock()
+}
+
+// releaseProcessorLease drops one cache handout. No-op for anything that is not a
+// cache-resident processor (default processor, user-created processors, uncached
+// one-shot fallbacks) — they never acquired a lease. When the last lease on a retired
+// processor drops, the release performs the close that retirement deferred.
+func releaseProcessorLease(p *Processor) {
+	if p == nil || !p.cacheLeased {
+		return
+	}
+	if p.leaseCount.Add(-1) == 0 && p.retiredByEviction.Load() {
+		asyncCloseProcessor(p)
+	}
+}
+
+// retireOrCloseCacheProcessor detaches a still-referenced cache processor from the
+// cache (the caller must have already deleted its entry) and either closes it
+// immediately — provably no holder exists — or retires it, deferring the close to the
+// last lease release (or the evictionLeaseFallbackDelay backstop timer, whichever
+// comes first). Retiring instead of closing closes the SSP-002 residual window #1: a
+// caller between handout and its first registered operation can no longer observe a
+// spurious ErrProcessorClosed, because the processor stays fully alive until every
+// handout that observed it has either registered (drain-protected via activeOps) or
+// released.
+//
+// SOUNDNESS: configProcessorLeaseMu's write lock waits for all in-flight read-lock
+// handouts; with the RLock-before-Load protocol, count is exact at decision time.
+func retireOrCloseCacheProcessor(p *Processor) {
+	configProcessorLeaseMu.Lock()
+	drained := p.leaseCount.Load() == 0
+	if !drained {
+		p.retiredByEviction.Store(true)
+	}
+	configProcessorLeaseMu.Unlock()
+
+	if drained {
+		asyncCloseProcessor(p)
+		return
+	}
+	// Holders exist: the release path closes on the last release. The timer is the
+	// leak-proof backstop (idempotent: Close is cleanupOnce-guarded, and a retired
+	// processor is unreachable by new handouts, so late closes race nothing).
+	time.AfterFunc(evictionLeaseFallbackDelay, func() {
+		if !p.IsClosed() {
+			asyncCloseProcessor(p)
+		}
+	})
+}
 
 // getProcessorOrFail returns the default processor or an error if unavailable.
 // SAFETY: Use this for public APIs that return errors.
@@ -41,10 +115,11 @@ func getProcessorOrFail() (*Processor, error) {
 //
 // It lets package-level functions that delegate to Processor methods honor an optional trailing
 // Config by selecting the right processor, rather than threading cfg through every method
-// signature. The JSONL/stream Processor methods also accept a per-call Config themselves,
-// but the package level keeps the baked-processor route: it reuses the config-keyed processor
-// cache across repeated calls. With no cfg it is identical to getProcessorOrFail. This mirrors
-// how CompareJSON applies cfg via getProcessorWithConfig.
+// signature. The JSONL/stream Processor methods ALSO resolve a per-call Config themselves
+// (resolveJSONLOptions re-validates the same cfg on each call) — so a supplied cfg is processed
+// on two paths: baked into the selected cached processor, and re-resolved per call where the
+// per-call value wins. With no cfg it is identical to getProcessorOrFail. This mirrors how
+// CompareJSON applies cfg via getProcessorWithConfig.
 func processorForCfg(cfg ...Config) (*Processor, error) {
 	if len(cfg) == 0 {
 		return getProcessorOrFail()
@@ -495,6 +570,9 @@ var configFieldList = []configFieldAccessor{
 	{"SaveFileMode",
 		func(a, b Config) bool { return a.SaveFileMode == b.SaveFileMode },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, int(c.SaveFileMode)) }},
+	{"SaveFileSync",
+		func(a, b Config) bool { return a.SaveFileSync == b.SaveFileSync },
+		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.SaveFileSync) }},
 	{"AllowedFileDirs",
 		func(a, b Config) bool {
 			if len(a.AllowedFileDirs) != len(b.AllowedFileDirs) {
@@ -730,6 +808,10 @@ func GetMultiple(jsonStr string, paths []string, cfg ...Config) (map[string]any,
 // SafeGet performs a type-safe get operation,
 // returning an AccessResult with type conversion methods (AsString, AsInt, AsFloat64, AsBool).
 // Accepts optional Config for controlling validation, security, and caching behavior.
+//
+// DEGRADED-MODE DISCLOSURE: when the processor is unavailable (getProcessorOrFail fails),
+// SafeGet returns Exists:false — indistinguishable from a missing path (AD-002 R2). The typed
+// getters additionally warn on stderr in that mode.
 //
 // Example:
 //
@@ -1115,6 +1197,9 @@ func Prettify(jsonStr string, cfg ...Config) (string, error) {
 // ValidWithConfig returns (bool, error) for callers that need to inspect the validation error,
 // while Valid intentionally collapses errors to a bool.
 //
+// DEGRADED-MODE DISCLOSURE (AD-002 R2): when the processor is unavailable, Valid falls back to
+// the purely syntactic isValidJSON — security limits (size, depth, patterns) are NOT applied in
+// that window, unlike the documented no-cfg route through the default processor.
 // Example:
 //
 //	// Drop-in compatible with encoding/json (no config)
@@ -1590,12 +1675,22 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 	// including the rare race where a concurrent store lands right after our delete — we fall
 	// through to the slow path, whose LoadOrStore resolves the winner correctly
 	// (closing the loser).
+	//
+	// LEASE (SSP-002 window #1 fix): the Load runs under configProcessorLeaseMu's read lock and
+	// the handout increments the processor's leaseCount before releasing it. A retired processor's
+	// close decision takes the write lock, so it cannot observe a zero count while a handout is
+	// between Load and Add — the eviction can no longer close a processor a caller has received
+	// but not yet used. Callers release via releaseProcessorLease when their operation completes
+	// (every processorForCfg/getProcessorWithConfig call site defers it).
+	configProcessorLeaseMu.RLock()
 	if cached, ok := configProcessorCache.Load(cacheKey); ok {
 		if p, ok := cached.(*Processor); ok && !p.IsClosed() {
+			leaseCacheProcessor(p, configProcessorLeaseMu.RUnlock)
 			return p, nil
 		}
 		configProcessorCache.CompareAndDelete(cacheKey, cached)
 	}
+	configProcessorLeaseMu.RUnlock()
 
 	// Slow path: create new processor
 	p, err := New(cfg)
@@ -1605,15 +1700,29 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 
 	// Try to store in cache with retry for stale entries
 	for range 3 {
+		// Mark cache-resident BEFORE the store publishes the processor: a concurrent handout
+		// could Load it the instant the store lands, and its releaseProcessorLease must see
+		// the flag (plain bool is safe — happens-before via the sync.Map store). Marking a
+		// processor that ends up NOT stored (LoadOrStore loser, exhausted-retry return below)
+		// is harmless: its lease count is never read because no evictor can select an
+		// uncached processor, and releaseProcessorLease's retired check keeps the stray
+		// decrement inert.
+		p.cacheLeased = true
+
+		configProcessorLeaseMu.RLock()
 		if existing, loaded := configProcessorCache.LoadOrStore(cacheKey, p); loaded {
 			// Another goroutine stored first
 			if ep, ok := existing.(*Processor); ok && !ep.IsClosed() {
-				// Theirs is valid, close ours and use theirs
+				// Theirs is valid, lease it, close ours and use theirs
+				leaseCacheProcessor(ep, configProcessorLeaseMu.RUnlock)
 				_ = p.Close() // best-effort cleanup; error ignored as we're returning a valid processor
 				return ep, nil
 			}
-			// Existing entry is stale; try to replace it atomically
+			// Existing entry is stale; try to replace it atomically. The CAS stays inside the
+			// read lock so our lease on the replacement is registered before any concurrent
+			// retire decision (which needs the write lock) can observe the entry.
 			if configProcessorCache.CompareAndSwap(cacheKey, existing, p) {
+				leaseCacheProcessor(p, configProcessorLeaseMu.RUnlock)
 				// Successfully replaced stale entry
 				// Close the old stale processor asynchronously with timeout
 				if staleProc, ok := existing.(*Processor); ok {
@@ -1624,6 +1733,7 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 				maybeEvictConfigCache(cacheKey)
 				return p, nil
 			}
+			configProcessorLeaseMu.RUnlock()
 			// CAS failed - close our processor and create a fresh one for retry
 			_ = p.Close() // best-effort cleanup; orphaned processor on CAS failure
 			p, err = New(cfg)
@@ -1633,6 +1743,7 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 			continue
 		}
 		// Successfully stored new entry
+		leaseCacheProcessor(p, configProcessorLeaseMu.RUnlock)
 		// Check cache size and evict if necessary, protecting the key we just
 		// stored (see maybeEvictConfigCache)
 		maybeEvictConfigCache(cacheKey)
@@ -1648,22 +1759,21 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 }
 
 // maybeEvictConfigCache evicts cache entries when the processor cache exceeds its size limit,
-// serialized by configProcessorCacheMu. Evictees are closed asynchronously
-// via asyncCloseProcessor, whose goroutine is bounded by closeOperationTimeout so it cannot hang;
+// serialized by configProcessorCacheMu. Evictees are retired via retireOrCloseCacheProcessor —
+// closed immediately when no lease holder exists, otherwise left fully alive until the last
+// holder's releaseProcessorLease (or the evictionLeaseFallbackDelay backstop) closes them;
 // eviction order is hash-based, so behavior is consistent across runs.
 //
 // SAFETY: entries are deleted from the cache BEFORE their processor is closed, so a concurrent
 // store racing the delete falls through to getProcessorWithConfig's slow path, whose LoadOrStore
 // resolves the winner; configs carrying a custom parser are never served from the cache at all.
 //
-// ACCEPTED RESIDUAL WINDOW: the fast path in getProcessorWithConfig Loads a LIVE processor
-// and returns it with no lease — a concurrent eviction (needs ≥64 concurrent distinct configs)
-// can asyncClose that exact processor after the Load but before the caller's beginGovernedOp
-// registers, producing one spurious ErrProcessorClosed. The slow path has the same no-lease
-// window: maybeEvictConfigCache protects only the CALLER'S OWN key, so a concurrent eviction
-// may select and asyncClose ANOTHER call's just-stored processor before its first op registers.
-// Closing only waits for REGISTERED in-flight ops, so no close-side ordering can cover either
-// gap; a full fix needs reference counting or generational eviction.
+// SSP-002 WINDOW #1 (CLOSED): handouts carry a lease (see getProcessorWithConfig's fast path),
+// so eviction can no longer close a processor a caller has received but not yet registered an
+// operation on — the former "one spurious ErrProcessorClosed under ≥64 concurrent distinct
+// configs" residual window is gone. Retired processors stay fully operational until the lease
+// drains; operations that registered in time are drain-protected by Close's activeOps wait as
+// before.
 //
 // protect is the cache key the CALLER is about to return a processor for: it is excluded
 // from eviction candidates so a fresh store cannot evict-and-close its own processor, which would
@@ -1746,15 +1856,16 @@ func maybeEvictConfigCache(protect uint64) {
 		}
 	}
 
-	// Release the cache mutex BEFORE the async close sends on asyncCloseSem.
-	// Each asyncCloseProcessor blocks acquiring a slot on the 8-slot asyncCloseSem; holding
-	// configProcessorCacheMu across those sends would stall every getProcessorWithConfig
-	// slow-path (and thus every config-based package-level call) for up to ~5s when the semaphore
-	// is saturated under churn.
+	// Release the cache mutex BEFORE the async close sends on asyncCloseSem. The sends are
+	// NON-BLOCKING (asyncCloseProcessor's select falls through to a direct Close when the
+	// 8-slot semaphore is saturated), so holding configProcessorCacheMu across them would not
+	// stall — but releasing first keeps the close path entirely off the cache lock, matching
+	// ShutdownGlobalProcessor's unlock-before-close ordering.
 	configProcessorCacheMu.Unlock()
 
-	// Close evicted processors with bounded concurrency
+	// Retire (or close, when no lease holder remains) evicted processors with bounded
+	// concurrency
 	for _, proc := range toClose {
-		asyncCloseProcessor(proc)
+		retireOrCloseCacheProcessor(proc)
 	}
 }

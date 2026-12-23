@@ -566,22 +566,25 @@ func (d *numberPreservingDecoder) decodeToAnyBytes(data []byte) (any, error) {
 	return result, nil
 }
 
-// convertStdJSONNumbers converts standard library json.Number to our Number type.
-// This preserves the original number representation for UseNumber() compatibility.
-func (d *numberPreservingDecoder) convertStdJSONNumbers(value any) any {
+// convertNumbersWithLeaf is the shared recursive skeleton of the two number converters: the
+// map/slice walk is identical and only the json.Number leaf differs (std JSON → Number type vs
+// numeric conversion with precision handling). One skeleton keeps the type cases in sync.
+func (d *numberPreservingDecoder) convertNumbersWithLeaf(value any, leaf func(json.Number) any) any {
 	switch v := value.(type) {
 	case json.Number:
-		return Number(string(v))
+		return leaf(v)
 	case map[string]any:
+		// Pre-allocate map with known size for better performance
 		result := make(map[string]any, len(v))
 		for key, val := range v {
-			result[key] = d.convertStdJSONNumbers(val)
+			result[key] = d.convertNumbersWithLeaf(val, leaf)
 		}
 		return result
 	case []any:
+		// Pre-allocate slice with known size
 		result := make([]any, len(v))
 		for i, val := range v {
-			result[i] = d.convertStdJSONNumbers(val)
+			result[i] = d.convertNumbersWithLeaf(val, leaf)
 		}
 		return result
 	default:
@@ -589,29 +592,16 @@ func (d *numberPreservingDecoder) convertStdJSONNumbers(value any) any {
 	}
 }
 
+// convertStdJSONNumbers converts standard library json.Number to our Number type.
+// This preserves the original number representation for UseNumber() compatibility.
+func (d *numberPreservingDecoder) convertStdJSONNumbers(value any) any {
+	return d.convertNumbersWithLeaf(value, func(n json.Number) any { return Number(string(n)) })
+}
+
 // convertNumbers recursively converts json.Number to native types (int, float64) when possible,
 // falling back to Number type for very large numbers. Used by preservingUnmarshal.
 func (d *numberPreservingDecoder) convertNumbers(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		return d.convertJSONNumber(v)
-	case map[string]any:
-		// Pre-allocate map with known size for better performance
-		result := make(map[string]any, len(v))
-		for key, val := range v {
-			result[key] = d.convertNumbers(val)
-		}
-		return result
-	case []any:
-		// Pre-allocate slice with known size
-		result := make([]any, len(v))
-		for i, val := range v {
-			result[i] = d.convertNumbers(val)
-		}
-		return result
-	default:
-		return v
-	}
+	return d.convertNumbersWithLeaf(value, d.convertJSONNumber)
 }
 
 // convertJSONNumber converts json.Number with precision handling

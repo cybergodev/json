@@ -2287,6 +2287,7 @@ func (gapErrText) MarshalText() ([]byte, error) { return nil, errors.New("gap te
 type gapStrTagStruct struct {
 	// SA5008 is intentional: `string` on a chan field is exactly the invalid
 	// combination this arm must reject (see TestCustomEncoder).
+	//lint:ignore SA5008 invalid tag pinned on purpose
 	C chan int `json:"c,string"` //nolint:staticcheck // SA5008: invalid tag pinned on purpose
 }
 

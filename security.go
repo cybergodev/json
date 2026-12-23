@@ -34,7 +34,13 @@ const (
 	securityMaxTotalBrackets = 1000000
 
 	// securityMaxConsecutiveOpens is the maximum consecutive opening brackets (100)
-	// Detects anomaly patterns that could indicate attacks
+	// Detects anomaly patterns that could indicate attacks.
+	//
+	// NOTE: this is an independent ANOMALY limit, not the nesting cap — a document
+	// larger than 64KB with more than 100 UNBROKEN opening brackets is rejected even when
+	// MaxNestingDepthSecurity (default 200, configurable) would permit that depth. Whitespace
+	// between brackets resets the counter, so the same structure pretty-printed passes; tightening
+	// MaxNestingDepthSecurity below 100 does NOT tighten this limit.
 	securityMaxConsecutiveOpens = 100
 
 	// securityCacheHighWatermark is the entry-count high watermark for age-ordered eviction
@@ -80,10 +86,14 @@ var dangerousPatterns = []dangerousPattern{
 	{"setInterval(", "interval manipulation"},
 	{"require(", "code injection"},
 	{"new function(", "dynamic function creation"},
+	{"import(", "dynamic import execution"},
 	// DOM access patterns
 	{"document.cookie", "cookie access"},
+	{"document.write", "document write injection"},
 	{"window.location", "redirect manipulation"},
 	{"innerhtml", "DOM manipulation"},
+	// Data-URI XSS vector (sibling of the javascript:/vbscript: protocol patterns)
+	{"data:text/html", "data URI html injection"},
 	// Encoding bypass patterns
 	{"fromcharcode(", "character encoding bypass"},
 	{"atob(", "base64 decoding"},
@@ -97,6 +107,7 @@ var dangerousPatterns = []dangerousPattern{
 	// Prototype pollution patterns
 	{"__defineGetter__", "getter definition"},
 	{"__defineSetter__", "setter definition"},
+	{"constructor.", "constructor access"}, // dot form: a.constructor.constructor(...) is the eval-equivalent chain (the bracket form is critical-tier)
 }
 
 // criticalPatternCount is the size of the always-reject critical prefix of
@@ -404,7 +415,13 @@ func recomputeMaxPatternLen() int {
 }
 
 // sensitivePatterns contains patterns for detecting sensitive data in cache values PERFORMANCE:
-// Defined at package level to avoid allocation on each containsSensitivePatterns() call
+// Defined at package level to avoid allocation on each containsSensitivePatterns() call.
+//
+// MATCHING CAVEAT: entries match as SUBSTRINGS with no word boundaries, so short high-collision
+// entries ("auth", "pin") also match "author", "shipping", "authorized" — a false positive only
+// SKIPS the result cache for that value (performance, never correctness: this gate is not a
+// security decision, see containsSensitiveData). Entries stay short on purpose: a missed
+// sensitive key is the costlier failure mode.
 var sensitivePatterns = []string{
 	// Authentication and authorization
 	"password", "passwd", "pwd",
@@ -519,7 +536,11 @@ func (sv *securityValidator) disableValidationCache() {
 // disabledValidationCache is the Close() sentinel: a cache whose disabled flag is already set.
 // Swapping it in (rather than leaving nil) guarantees a concurrent cacheForStore cannot create
 // a fresh, caching-capable instance after Close.
-var disabledValidationCache = &validationCache{disabled: true}
+var disabledValidationCache = func() *validationCache {
+	vc := &validationCache{}
+	vc.disabled.Store(true)
+	return vc
+}()
 
 // cacheForStore returns the validation cache, creating it on first use
 // (lazy allocation; CAS so concurrent first-stores agree on one
@@ -644,7 +665,7 @@ func (sv *securityValidator) validateJSONInput(jsonStr string) error {
 	if err := checkSizeAndEmpty(jsonStr, sv.maxJSONSize); err != nil {
 		return err
 	}
-	if sv.cacheForStore().disabled {
+	if sv.cacheForStore().disabled.Load() {
 		// Disabled cache: the key is never consulted — skip the hash. The length-only
 		// key is inert on a disabled cache (lookup and store both no-op).
 		return sv.validateJSONInputWithKey(jsonStr, validationKey{length: len(jsonStr)})
@@ -1002,10 +1023,64 @@ func (sv *securityValidator) checkCriticalPatterns(jsonStr string) error {
 // read path (blocked) to the write path (open). Callers honoring SkipValidation must not
 // invoke this guard — SkipValidation is the documented stdlib-exact opt-out — while
 // DisableDefaultPatterns keeps critical patterns enforced, matching the input funnel.
+//
+// The scan runs on escape-NORMALIZED text: the re-encoder passes json.RawMessage payloads and
+// custom Marshaler output through verbatim (syntax-checked only), so a value carrying
+// `\u005f\u005fproto__` would otherwise slip past this raw-byte scan and then be REJECTED by
+// the read funnel, which normalizes first (validateJSONSecurity). Normalizing here gives
+// byte-exact parity with the read gate; normalization only decodes, so it can never remove a
+// match the raw scan would have caught.
 func guardMutationResultCritical(op, path, result string) error {
+	if strings.Contains(result, "\\u") {
+		result = normalizeJSONEscapes(result)
+	}
 	for _, cp := range criticalPatterns {
 		if internal.IndexIgnoreCase(result, cp.pattern) >= 0 {
 			return newOperationPathError(op, path, fmt.Sprintf("mutation result contains dangerous pattern: %s", cp.name), ErrSecurityViolation)
+		}
+	}
+	return nil
+}
+
+// maxParsedTreeScanDepth bounds guardParsedTreeCritical's walk. Callers run the planted value
+// through validateDepth first, so trees deeper than this are already rejected; the bound keeps
+// the guard safe for any future caller that skips that pre-check.
+const maxParsedTreeScanDepth = DefaultMaxNestingDepth
+
+// guardParsedTreeCritical is the tree-level counterpart of guardMutationResultCritical for the
+// FromParsed family: SetFromParsed plants raw Go values into a parsed tree WITHOUT any encode
+// step, so the string-result gate never sees them. It rejects the critical prototype-pollution
+// patterns appearing in map keys or string values — the same substring semantics the result
+// guard applies to re-encoded documents, so a tree this API plants can never be marshaled into
+// a document the library refuses to read back. Depth-bounded; safe on cyclic-free trees
+// (validateDepth has already rejected cycles at the SetFromParsed boundary).
+func guardParsedTreeCritical(value any, depth int) error {
+	if depth > maxParsedTreeScanDepth {
+		return nil // bounded above by the caller's validateDepth gate
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		for k, val := range v {
+			for _, cp := range criticalPatterns {
+				if internal.IndexIgnoreCase(k, cp.pattern) >= 0 {
+					return newSecurityError("set_from_parsed", fmt.Sprintf("planted map key contains dangerous pattern: %s", cp.name))
+				}
+			}
+			if err := guardParsedTreeCritical(val, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, val := range v {
+			if err := guardParsedTreeCritical(val, depth+1); err != nil {
+				return err
+			}
+		}
+	case string:
+		for _, cp := range criticalPatterns {
+			if internal.IndexIgnoreCase(v, cp.pattern) >= 0 {
+				return newSecurityError("set_from_parsed", fmt.Sprintf("planted string value contains dangerous pattern: %s", cp.name))
+			}
 		}
 	}
 	return nil
@@ -1682,6 +1757,10 @@ func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
 func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
 	maxCheckDepth := maxNestingDepth
 	if maxCheckDepth <= 0 {
+		// DELIBERATELY 100, not DefaultMaxNestingDepth (200): this is the merge funnels'
+		// essential DoS floor for a caller that passed an unset depth, an independent contract
+		// pinned by TestP003StructureLimits ("zero-depth-defaults-to-100") — do not unify it
+		// with the decode default (AD-002 R2 review note).
 		maxCheckDepth = 100
 	}
 	large := len(jsonStr) >= securityNestingValidationThreshold

@@ -126,9 +126,15 @@
 // or Config.DisableDefaultPatterns to keep the size/depth/UTF-8 limits,
 // while dropping the content patterns (prototype-pollution patterns remain).
 // The critical prototype-pollution patterns are additionally re-gated on
-// Set / SetMultiple RESULTS: input validation rejects any input carrying them,
-// so the write path (path, value, or root replace) cannot emit a document
-// the library itself would refuse to read back; SkipValidation opts out of
-// this gate along with the input scan.
+// Set / SetMultiple / Delete / ForeachReturn RESULTS (and on values planted
+// via SetFromParsed): input validation rejects any input carrying them, so
+// the write path (path, value, or root replace) cannot emit a document whose
+// TEXT carries one of the critical trio; SkipValidation opts out of
+// this gate along with the input scan. The invariant is critical-patterns-only
+// and text-scoped: warning-level patterns (e.g. HTML/script content) and
+// escape-encoded critical keys are caught by this gate too, but a Set whose
+// VALUE is benign HTML (e.g. "<script>sample</script>" as data) produces a
+// result the library's own read gate will refuse — write-then-read of such
+// values needs DisableDefaultPatterns or SkipValidation on the read side.
 // See docs/COMPATIBILITY.md for the full difference list.
 package json

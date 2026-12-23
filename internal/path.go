@@ -291,20 +291,18 @@ func UnescapePathSegment(segment string) string {
 // EscapedPathChars are the bytes a single backslash escapes in path syntax —
 // the documented escape table \. \\ \[ \] \{ \}. Exported so the root package's
 // routing predicates apply the same escape model when scanning paths.
+// (The former unexported alias was merged into this single name, AD-002 R2.)
 const EscapedPathChars = ".\\[]{}"
-
-// escapedPathChars is the in-package alias kept for existing call sites.
-const escapedPathChars = EscapedPathChars
 
 // IndexUnescapedSpecial returns the byte index of the first UNESCAPED occurrence of any byte
 // in targets within s. A backslash escapes the byte following it only when that byte
-// is in escapedPathChars — the same escape model as smartSplitPath and UnescapePathSegment,
+// is in EscapedPathChars — the same escape model as smartSplitPath and UnescapePathSegment,
 // so every layer (parser, IterableValue.lookup, callers of this helper) answers
 // "which characters are syntax" identically. Returns len(s) when no unescaped target exists.
 func IndexUnescapedSpecial(s, targets string) int {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c == '\\' && i+1 < len(s) && strings.IndexByte(escapedPathChars, s[i+1]) >= 0 {
+		if c == '\\' && i+1 < len(s) && strings.IndexByte(EscapedPathChars, s[i+1]) >= 0 {
 			i++ // escaped char is data — skip it
 			continue
 		}
@@ -573,15 +571,21 @@ func ParsePath(path string) ([]PathSegment, error) {
 				// Single segment with no special chars. Branch on numeric/wildcard
 				// to match multi-segment dot-notation (parseDotNotation) and JSON
 				// Pointer behavior: a bare "0" equals "[0]", a bare "*" equals "[*]".
-				if seg, ok := indexTokenSegment(path); ok {
+				seg, tokStatus := indexTokenSegment(path)
+				switch tokStatus {
+				case indexTokenOK:
 					segments = []PathSegment{seg}
-				} else if path == "*" {
-					segments = []PathSegment{{
-						Type:  WildcardSegment,
-						Flags: FlagIsWildcard,
-					}}
-				} else {
-					segments = []PathSegment{{Type: PropertySegment, Key: path}}
+				case indexTokenOverflow:
+					return nil, fmt.Errorf("invalid array index '%s'", path)
+				default: // indexTokenNone
+					if path == "*" {
+						segments = []PathSegment{{
+							Type:  WildcardSegment,
+							Flags: FlagIsWildcard,
+						}}
+					} else {
+						segments = []PathSegment{{Type: PropertySegment, Key: path}}
+					}
 				}
 				setCachedPathSegments(path, segments)
 				return segments, nil
@@ -609,12 +613,16 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 
 	// FAST PATH: Check for simple dot-separated properties (no brackets/braces/escapes)
 	// This handles cases like "user.name" or "a.b.c" efficiently
+	// SECURITY/CONSISTENCY: a stray ']' routes to the slow path exactly like '}' — without it,
+	// a bracket-free path containing ']' parsed differently depending on dot count (≤8 dots
+	// split on every dot here; >8 dots hit smartSplitPath's negative-depth accounting and
+	// merged), so the same syntax shape changed meaning with segment count.
 	hasBrackets := false
 	hasEscape := false
 	dotCount := 0
 	for i := 0; i < pathLen; i++ {
 		c := path[i]
-		if c == '[' || c == '{' || c == '}' {
+		if c == '[' || c == '{' || c == '}' || c == ']' {
 			hasBrackets = true
 			break
 		}
@@ -650,17 +658,23 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 				}
 				// Numeric index, bare wildcard ("*"), or property name — one token,
 				// one addressing, on every syntax form (indexTokenSegment).
-				if seg, ok := indexTokenSegment(part); ok {
+				seg, tokStatus := indexTokenSegment(part)
+				switch tokStatus {
+				case indexTokenOK:
 					segments[idx] = seg
-				} else if part == "*" {
-					segments[idx] = PathSegment{
-						Type:  WildcardSegment,
-						Flags: FlagIsWildcard,
-					}
-				} else {
-					segments[idx] = PathSegment{
-						Type: PropertySegment,
-						Key:  part,
+				case indexTokenOverflow:
+					return nil, fmt.Errorf("invalid array index '%s'", part)
+				default: // indexTokenNone
+					if part == "*" {
+						segments[idx] = PathSegment{
+							Type:  WildcardSegment,
+							Flags: FlagIsWildcard,
+						}
+					} else {
+						segments[idx] = PathSegment{
+							Type: PropertySegment,
+							Key:  part,
+						}
 					}
 				}
 				idx++
@@ -752,18 +766,24 @@ func parseDotNotation(path string) ([]PathSegment, error) {
 		} else {
 			// Numeric index or property name (indexTokenSegment — canonical-token
 			// rule shared with the pointer parser: "01" is the object key "01").
-			if seg, ok := indexTokenSegment(part); ok {
+			seg, tokStatus := indexTokenSegment(part)
+			switch tokStatus {
+			case indexTokenOK:
 				segments = append(segments, seg)
-			} else if part == "*" {
-				segments = append(segments, PathSegment{
-					Type:  WildcardSegment,
-					Flags: FlagIsWildcard,
-				})
-			} else {
-				segments = append(segments, PathSegment{
-					Type: PropertySegment,
-					Key:  UnescapePathSegment(part),
-				})
+			case indexTokenOverflow:
+				return nil, fmt.Errorf("invalid array index '%s'", part)
+			default: // indexTokenNone
+				if part == "*" {
+					segments = append(segments, PathSegment{
+						Type:  WildcardSegment,
+						Flags: FlagIsWildcard,
+					})
+				} else {
+					segments = append(segments, PathSegment{
+						Type: PropertySegment,
+						Key:  UnescapePathSegment(part),
+					})
+				}
 			}
 		}
 	}
@@ -1230,21 +1250,40 @@ func parseSliceAccess(slicePart string) (PathSegment, error) {
 	}, nil
 }
 
+// indexTokenStatus classifies a numeric-looking token for the element-addressing parsers.
+type indexTokenStatus int
+
+const (
+	// indexTokenNone: not a canonical index token ("01", "1a", "") — the caller falls through
+	// to its wildcard/property branches (RFC 6901 §3 leading-zero rule).
+	indexTokenNone indexTokenStatus = iota
+	// indexTokenOverflow: canonical but unrepresentable (int overflow) — addressing fails
+	// loudly on every syntax form, never a silent property fallback.
+	indexTokenOverflow
+	// indexTokenOK: canonical and representable — seg holds the ArrayIndexSegment.
+	indexTokenOK
+)
+
 // indexTokenSegment builds the ArrayIndexSegment for a canonical index token ("0", "7",
-// "-3" — no leading zeros, per IsCanonicalIndexToken). ok=false when the token is not a
-// canonical index; the caller then falls through to its wildcard/property branches. The
-// canonical-token rule is funneled through here so one token addresses one way on every
+// "-3" — no leading zeros, per IsCanonicalIndexToken). indexTokenNone when the token is not a
+// canonical index; the caller then falls through to its wildcard/property branches.
+// indexTokenOverflow when the token is canonical but its magnitude overflows int — bracket
+// syntax already errors on that (parseArrayAccess), so dot and Pointer callers must too.
+// The canonical-token rule is funneled through here so one token addresses one way on every
 // syntax form (fast single-segment path, parseDotNotation fast/slow, parseJSONPointer).
-func indexTokenSegment(token string) (PathSegment, bool) {
+func indexTokenSegment(token string) (PathSegment, indexTokenStatus) {
+	if !IsCanonicalIndexToken(token) {
+		return PathSegment{}, indexTokenNone
+	}
 	index, ok := ParseIntFast(token)
-	if !ok || !IsCanonicalIndexToken(token) {
-		return PathSegment{}, false
+	if !ok {
+		return PathSegment{}, indexTokenOverflow
 	}
 	var flags PathSegmentFlags
 	if index < 0 {
 		flags |= FlagIsNegative
 	}
-	return PathSegment{Type: ArrayIndexSegment, Index: index, Flags: flags}, true
+	return PathSegment{Type: ArrayIndexSegment, Index: index, Flags: flags}, indexTokenOK
 }
 
 // IsCanonicalIndexToken reports whether s is a canonical array-index token,
@@ -1299,9 +1338,16 @@ func parseJSONPointer(path string) ([]PathSegment, error) {
 		// for canonical digit-only tokens — "01" is the object key "01", never index 1
 		// (leading zeros rejected; "0" alone stays index 0). Negative tokens keep the
 		// library's documented from-the-end extension.
-		if seg, ok := indexTokenSegment(part); ok {
+		seg, tokStatus := indexTokenSegment(part)
+		switch tokStatus {
+		case indexTokenOK:
 			segments = append(segments, seg)
 			continue
+		case indexTokenOverflow:
+			// RFC 6901: a canonical all-digit token MUST address an array index — an
+			// unrepresentable magnitude errors instead of silently becoming an object key
+			// (parity with bracket syntax, which rejects the same token).
+			return nil, fmt.Errorf("invalid array index '%s'", part)
 		}
 
 		// Property access

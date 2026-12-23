@@ -330,6 +330,7 @@ func TestP002_ConfigProcessorCacheChurn(t *testing.T) {
 					t.Errorf("getProcessorWithConfig(config %d): %v", idx, err)
 					return
 				}
+				releaseProcessorLease(p)
 				if _, err := p.Get(`{"ok":true}`, "ok"); err != nil && !errors.Is(err, ErrProcessorClosed) {
 					t.Errorf("Get via cached processor %d: %v", idx, err)
 					return
@@ -764,7 +765,9 @@ func TestGoroutineLeakHygiene(t *testing.T) {
 					for i := 0; i < configProcessorCacheLimit+configProcessorCacheEvictNum; i++ {
 						cfg := DefaultConfig()
 						cfg.MaxConcurrency = round*1000 + i // unique config
-						_, _ = getProcessorWithConfig(cfg)
+						if p, err := getProcessorWithConfig(cfg); err == nil {
+							releaseProcessorLease(p)
+						}
 					}
 					time.Sleep(100 * time.Millisecond)
 				}
@@ -1271,7 +1274,9 @@ func TestShutdownGlobalProcessorClearsConfigCache(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		cfg := DefaultConfig()
 		cfg.MaxConcurrency = 100 + i // unique config key
-		_, _ = getProcessorWithConfig(cfg)
+		if p, err := getProcessorWithConfig(cfg); err == nil {
+			releaseProcessorLease(p)
+		}
 	}
 
 	// Count cached entries before shutdown

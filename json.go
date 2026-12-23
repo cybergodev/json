@@ -29,43 +29,26 @@ func init() {
 	// json.ErrPathNotFound) works across package boundaries.
 	internal.SetErrorSentinels(ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath)
 
-	// Use minimal config for fallback processor to reduce memory footprint.
-	// The fallback is only used when default processor creation fails,
-	// so it doesn't need caching, metrics, or other heavy features.
-	fallbackCfg := Config{
-		MaxJSONSize:               DefaultMaxJSONSize,
-		MaxPathDepth:              DefaultMaxPathDepth,
-		MaxNestingDepthSecurity:   DefaultMaxNestingDepth,
-		MaxConcurrency:            DefaultMaxConcurrency,
-		EnableCache:               false,
-		CacheResults:              false,
-		EnableValidation:          true,
-		ValidateInput:             true,
-		CreatePaths:               true,
-		EscapeHTML:                true,
-		Indent:                    "  ",
-		ValidateUTF8:              true,
-		MaxDepth:                  DefaultMaxDepth,
-		IncludeNulls:              true,
-		EscapeNewlines:            true,
-		EscapeTabs:                true,
-		ValidateFilePath:          true,
-		CacheTTL:                  DefaultCacheTTL,
-		MaxBatchSize:              DefaultMaxBatchSize,
-		MaxSecurityValidationSize: DefaultMaxSecuritySize,
-		MaxObjectKeys:             DefaultMaxObjectKeys,
-		MaxArrayElements:          DefaultMaxArrayElements,
-		ParallelThreshold:         DefaultParallelThreshold,
-		MergeMode:                 MergeUnion,
-	}
+	fallbackProcessor.Store(newFallbackProcessor())
+}
+
+// newFallbackProcessor builds the minimal fallback processor — the panic-safety net used when
+// default processor creation fails. Derived from DefaultConfig() with only the heavy features
+// disabled (cache/metrics/health): the former hand-copied literal silently missed FloatPrecision
+// (AD-002 R2 M18), so future default fields are inherited instead of hand-synced. Returns nil
+// (with a stderr warning) on construction failure — callers must handle nil gracefully.
+func newFallbackProcessor() *Processor {
+	fallbackCfg := DefaultConfig()
+	fallbackCfg.EnableCache = false
+	fallbackCfg.CacheResults = false
+	fallbackCfg.EnableMetrics = false
+	fallbackCfg.EnableHealthCheck = false
 	p, err := New(fallbackCfg)
 	if err != nil {
-		// This should never happen with fallbackCfg (every clamped value above is valid).
-		// Log warning and continue - callers must handle nil processor gracefully.
 		fmt.Fprintf(os.Stderr, "json: warning: failed to create fallback processor: %v\n", err)
-		return
+		return nil
 	}
-	fallbackProcessor.Store(p)
+	return p
 }
 
 // getDefaultProcessor returns the default processor in a panic-safe manner.
@@ -173,12 +156,15 @@ func ShutdownGlobalProcessor() {
 	// Without this, processors in the config cache retain their caches, goroutines,
 	// and other resources until process exit.
 	//
-	// Closes run in PARALLEL with the asyncCloseSem budget (the same budget eviction uses) —
-	// but the bound is SOFT: when the semaphore is full the close proceeds without a slot rather
-	// than blocking shutdown. Sequential Close() could stall for up to ~64 × 5s when every cached
-	// processor has an in-flight op draining; each Close is still internally bounded
-	// by closeOperationTimeout, so the whole batch finishes within roughly one timeout.
-	var closeWG sync.WaitGroup
+	// Swept processors are RETIRED, not closed inline (SSP-002 window #1): a processor
+	// with live cache handouts stays operational until the last holder releases, then the
+	// release path (or the evictionLeaseFallbackDelay backstop) closes it via
+	// asyncCloseProcessor — which carries the same soft asyncCloseSem budget and panic
+	// recovery the previous inline goroutine spawn provided. Holders that already
+	// registered their operation are additionally drain-protected by Close's activeOps
+	// wait. With no holders (the common shutdown case) retirement closes immediately,
+	// preserving the prompt-release contract.
+	//
 	// Bounded re-sweep. getProcessorWithConfig stores through the sync.Map
 	// without configProcessorCacheMu, so a processor stored while the Range below is mid-flight
 	// survived the sweep and kept its cache goroutines alive past "shutdown". One extra pass
@@ -190,25 +176,7 @@ func ShutdownGlobalProcessor() {
 			configProcessorCache.Delete(key)
 			swept++
 			if p, ok := value.(*Processor); ok {
-				closeWG.Add(1)
-				go func(p *Processor) {
-					// SAFETY: this goroutine runs library cleanup as a side effect of a public
-					// shutdown call; a panic in Close() must not crash the caller. Registered
-					// first so closeWG.Done() and the semaphore release still run on panic
-					// (defers are LIFO) — matching asyncCloseProcessor.
-					defer func() {
-						if r := recover(); r != nil {
-							fmt.Fprintf(os.Stderr, "json: warning: shutdown processor close panicked: %v\n", r)
-						}
-					}()
-					defer closeWG.Done()
-					select {
-					case asyncCloseSem <- struct{}{}:
-						defer func() { <-asyncCloseSem }()
-					default:
-					}
-					_ = p.Close() // best-effort cleanup
-				}(p)
+				retireOrCloseCacheProcessor(p)
 			}
 			return true
 		})
@@ -216,7 +184,13 @@ func ShutdownGlobalProcessor() {
 			break
 		}
 	}
-	closeWG.Wait()
+
+	// Rebuild the fallback processor: shutdown closed the init-time one, and without a rebuild
+	// the "getDefaultProcessor returns a fallback instead of panicking" safety contract would
+	// degrade after the FIRST shutdown — a later New failure would leave every package-level
+	// call on errInternalError with no net. Store is unconditional (a discarded duplicate from
+	// a concurrent shutdown is inert: no cache goroutines, GC-collected).
+	fallbackProcessor.Store(newFallbackProcessor())
 }
 
 // Package-level API functions are organized in the following files:
@@ -278,6 +252,7 @@ func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return StreamLinesIntoWithProcessor(p, reader, fn, cfg...)
 }
 
@@ -637,6 +612,9 @@ func (w *JSONLWriter) WriteRaw(line []byte) (err error) {
 	// Add newline if not present
 	if len(line) == 0 || line[len(line)-1] != '\n' {
 		if _, err := w.writer.Write(jsonNewline); err != nil {
+			// Accounting convention: the LINE bytes already reached the writer, but the sticky
+			// error retires this writer — the line stays excluded from Stats().LinesProcessed
+			// (and bytesOut excludes the newline) (AD-002 R2: previously undocumented).
 			w.err = err
 			return err
 		}
@@ -695,6 +673,7 @@ func ParseJSONL(data []byte, cfg ...Config) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the parse completes
 	return p.ParseJSONL(data, cfg...)
 }
 
@@ -763,6 +742,7 @@ func ToJSONL(data []any, cfg ...Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the encode completes
 	return p.ToJSONL(data, cfg...)
 }
 

@@ -405,6 +405,7 @@ func TestGetProcessorWithConfig_Branches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getProcessorWithConfig: %v", err)
 	}
+	releaseProcessorLease(p1)
 	if err := p1.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -412,6 +413,7 @@ func TestGetProcessorWithConfig_Branches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getProcessorWithConfig after close: %v", err)
 	}
+	releaseProcessorLease(p2)
 	if p1 == p2 {
 		t.Error("closed processor must not be handed out again")
 	}

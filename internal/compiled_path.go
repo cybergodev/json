@@ -519,10 +519,13 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 }
 
 // cloneCompiledPathLocked creates an independent copy of a CompiledPath. The caller MUST hold
-// c.mu (read or write): cached entries are immutable once stored, and eviction only removes
+// c.mu (read or write): cached entries are immutable once stored, and FIFO eviction only removes
 // the map entry — it does not return the object to the pool — so the source pointer is never
-// mutated or alias-reused while in the cache. A read lock is therefore sufficient for concurrent
-// cloning; the lock must be held across the clone so the source fields are observed atomically.
+// mutated or alias-reused while in the cache. EXCEPTION: Clear() RELEASES every cached entry
+// back to the pool, but under the WRITE lock, which is exclusive with the cloning read lock —
+// the invariant holds under either lock granularity (AD-002 R2: the note previously denied the
+// exception outright). A read lock is therefore sufficient for concurrent cloning; the lock must
+// be held across the clone so the source fields are observed atomically.
 func cloneCompiledPathLocked(src *CompiledPath) *CompiledPath {
 	dst := compiledPathPool.Get().(*CompiledPath)
 	dst.segments = dst.segments[:0]

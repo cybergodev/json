@@ -375,6 +375,10 @@ func (p *Processor) runJSONLOp(op, panicLabel string, reader io.Reader, cfg []Co
 	// only; resolveJSONLOptions keeps the no-cfg path on &p.config.
 	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
+		// The operation was counted above, so the failure must be counted too — otherwise
+		// GetStats() shows an operation with no matching error (same accounting as Get's
+		// prepareOptions failure path).
+		p.incrementErrorCount()
 		return err
 	}
 	return run(opts)
@@ -478,6 +482,12 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 // fn MUST be safe for concurrent use — it runs on the worker goroutines.
 // Callback invocation order across lines is unspecified; line numbers stay monotonic per line.
 //
+// ERROR WINDOW (parallel-engine disclosure): when the feed loop decides on an error (memory
+// limit, depth gate, parse error) or the context cancels, up to workers*2 buffered jobs plus
+// the jobs in worker hands (≤ 3×workers lines total) may STILL be decoded and passed to fn —
+// "no callbacks after the error decision" holds for the serial engine, not this one. The
+// returned error is unaffected; only side effects inside fn must tolerate those in-flight lines.
+//
 // Example:
 //
 //	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -550,6 +560,10 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 	// stopRequested carries the consumer's item.Break() signal separately from errCount: Break
 	// only sets this flag; errCount is reserved for real errors, so firstErr survives.
 	var stopRequested atomic.Bool
+	// droppedLines counts buffered jobs a worker discarded on its ctx.Done check — the deferred
+	// error selection distinguishes "cancellation dropped work" (report ctx.Err) from "the
+	// cancellation fired after every job was consumed and all workers had exited" (report nil).
+	var droppedLines atomic.Int64
 	var wg sync.WaitGroup
 
 	// Start workers
@@ -579,6 +593,8 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 				// Check context cancellation in workers
 				select {
 				case <-ctx.Done():
+					// The buffered job is dropped unprocessed — count it (see droppedLines).
+					droppedLines.Add(1)
 					return
 				default:
 				}
@@ -634,6 +650,10 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, parBufSize), parMaxToken)
 
+	// cancelled records that THIS call's feed exited via ctx.Done (top-of-loop or send-select) —
+	// one input to the deferred "did the cancellation actually drop work" decision below.
+	cancelled := false
+
 	// close(jobs) and wg.Wait() run on EVERY exit path — including a panic in the feed loop
 	// below (it has no recover, unlike the workers). The wait must also happen BEFORE firstErr
 	// is read (workers publish their error before wg.Done), so the post-loop error selection
@@ -657,14 +677,19 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 		// A clean Break (stopRequested) must win over a concurrent ctx cancellation here: Break's
 		// documented contract is "stop with nil error", and a caller that cancels
 		// from inside its callback before returning Break would otherwise see context.Canceled
-		// replace the clean stop (and abort a segmented walk as an error). A cancellation
-		// that fired after EOF while buffered jobs were still being drained still lands
-		// on ctx.Err() below — those lines were dropped, so reporting
-		// the cancellation stays conservative-correct.
+		// replace the clean stop (and abort a segmented walk as an error).
 		if stopRequested.Load() {
 			return
 		}
-		retErr = ctx.Err()
+		// Report the cancellation only when it actually affected work: the feed loop exited via
+		// ctx.Done (cancelled), or a worker discarded a buffered job (dropped > 0). A
+		// cancellation firing after every job was consumed and all workers had exited drops
+		// nothing — the former unconditional ctx.Err() replaced a fully successful stream with
+		// context.Canceled (AD-002 R2). Post-EOF cancellation while buffered jobs drain still
+		// reports: the workers' ctx.Done check drops those lines and increments the counter.
+		if cancelled || droppedLines.Load() > 0 {
+			retErr = ctx.Err()
+		}
 	}()
 
 	// SAFETY (parity with StreamJSONL / StreamJSONLChunked): the feed loop runs library code
@@ -683,6 +708,7 @@ feedLoop:
 		// Check context on each iteration
 		select {
 		case <-ctx.Done():
+			cancelled = true
 			break feedLoop
 		default:
 		}
@@ -701,15 +727,16 @@ feedLoop:
 			continue
 		}
 
+		// Check if error occurred before sending — BEFORE the line clone: an aborted/errored
+		// feed previously paid the (up to 1MB) clone only to drop it (AD-002 R2).
+		if atomic.LoadInt32(&errCount) > 0 || stopRequested.Load() {
+			break
+		}
+
 		// bytes.Clone: scanner.Bytes() is invalidated by the next Scan while workers consume
 		// asynchronously. Deliberately not sync.Pool — clones dropped on abort/ctx paths would
 		// never return to the pool.
 		lineCopy := bytes.Clone(line)
-
-		// Check if error occurred before sending
-		if atomic.LoadInt32(&errCount) > 0 || stopRequested.Load() {
-			break
-		}
 
 		// Select on ctx.Done() when sending to jobs channel
 		// to prevent blocking if all workers are busy and context is cancelled.
@@ -721,6 +748,7 @@ feedLoop:
 		case <-aborted:
 			break feedLoop
 		case <-ctx.Done():
+			cancelled = true
 			break feedLoop
 		}
 	}
@@ -773,6 +801,14 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 			if chunkSize <= 0 {
 				chunkSize = 1000
 			}
+		}
+		// Clamp an EXPLICIT chunkSize to the JSONLChunkSize ceiling: a huge explicit value was the
+		// memory-amplification bypass (decoded maps inflate ~3-5x the raw bytes and stay resident
+		// until the chunk fills, so the JSONLMaxMemory gate on RAW bytes fires far too late).
+		// The FLOOR stays open — small explicit chunks (1-2 lines) are legitimate low-latency
+		// flush patterns and are pinned by tests (AD-002 R2: upper clamp only).
+		if chunkSize > 10000 {
+			chunkSize = 10000
 		}
 
 		// Determine effective memory limit for JSONL processing (shared helper)
@@ -848,6 +884,12 @@ func (p *Processor) StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(
 			if err := fn(chunk); err != nil {
 				releaseIterableValues(chunk)
 				chunk = chunk[:0]
+				// Map errBreak to a clean stop exactly like the full-chunk flush above:
+				// Break from the trailing partial chunk must honor the same contract
+				// documented at StreamJSONLChunked (and the serial/parallel engines).
+				if errors.Is(err, errBreak) {
+					return nil
+				}
 				return err
 			}
 			releaseIterableValues(chunk)
@@ -1159,6 +1201,7 @@ func StreamJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) err
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONL(reader, fn)
 }
 
@@ -1175,6 +1218,7 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLParallel(reader, workers, fn)
 }
 
@@ -1194,6 +1238,7 @@ func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, worke
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLParallelWithContext(ctx, reader, workers, fn)
 }
 
@@ -1210,6 +1255,7 @@ func StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(chunk []*Iterab
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLChunked(reader, chunkSize, fn)
 }
 
@@ -1226,6 +1272,7 @@ func ForeachJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) er
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.ForeachJSONL(reader, fn)
 }
 
@@ -1244,6 +1291,7 @@ func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, 
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the mapping completes
 	return p.MapJSONL(reader, fn)
 }
 
@@ -1268,6 +1316,7 @@ func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableV
 	if err != nil {
 		return initial, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the reduce completes
 	return p.ReduceJSONL(reader, initial, fn)
 }
 
@@ -1289,6 +1338,7 @@ func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the filter completes
 	return p.FilterJSONL(reader, predicate)
 }
 
@@ -1305,6 +1355,7 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLFile(filename, fn)
 }
 
@@ -1327,6 +1378,7 @@ func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the collection completes
 	return p.CollectJSONL(reader)
 }
 
@@ -1351,5 +1403,6 @@ func FirstJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg 
 	if err != nil {
 		return nil, false, err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the scan completes
 	return p.FirstJSONL(reader, predicate)
 }

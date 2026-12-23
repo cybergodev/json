@@ -346,7 +346,10 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 //   - ErrSizeLimit: src exceeds MaxJSONSize
 //   - any error returned while writing to dst
 func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) error {
-	compacted, err := p.Compact(string(src), cfg...)
+	// BytesToString aliases src READ-ONLY (Compact never mutates its input, and WriteString
+	// only copies from it), saving the full string(src) copy — the remaining copies are
+	// Compact's output buffer and the write into dst (AD-002 R2: was a full round trip).
+	compacted, err := p.Compact(internal.BytesToString(src), cfg...)
 	if err != nil {
 		return err
 	}

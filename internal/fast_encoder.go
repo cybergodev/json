@@ -720,7 +720,8 @@ func (e *FastEncoder) escapeString(s string) {
 				// literal escape text � (same on every library route). TOOLCHAIN NOTE:
 				// json/v2-backed stdlib instead emits raw U+FFFD bytes, so a struct root
 				// routed through the stdlib fallback diverges byte-wise; kept for v1 output
-				// stability (see encoding.go escapeRune).
+				// stability (see the ROOT package's customEncoder.escapeRune — encoding.go, not
+				// internal/encoding.go).
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
 				}
@@ -1509,10 +1510,11 @@ func FastParseInt(b []byte) (int64, error) {
 // ============================================================================
 
 // FastMarshal marshals a value to JSON using the fast encoder.
-// Test/benchmark-only helper: production callers use FastMarshalToString /
-// FastMarshalToStringHTMLEscaped, which own HTML post-processing.
-//
-// Currently test-only: FastMarshalToString is the live path.
+// Test/benchmark-only helper: the production re-encode funnel is
+// FastMarshalToStringCapped / FastMarshalToStringHTMLEscapedCapped (processor.go's
+// mutation re-encode), which carry the caller's depth cap and own HTML post-processing
+// (AD-002 R2: the previous note claimed production callers use the uncapped
+// FastMarshalToString pair — they do not).
 func fastMarshal(v any) ([]byte, error) {
 	e := GetEncoder()
 	defer PutEncoder(e)
@@ -1581,6 +1583,64 @@ func FastMarshalToStringHTMLEscaped(v any) (result string, err error) {
 	// Rare fixup: RawMessage content arrived raw — escape the whole output exactly as the old
 	// post-pass did. The buffer copy owns its memory, so the returned string is independent
 	// of the pooled encoder buffer.
+	if e.HTMLFixupNeeded() {
+		var buf bytes.Buffer
+		buf.Grow(len(e.buf) + 16)
+		HTMLEscapeBytesTo(&buf, e.buf)
+		return buf.String(), nil
+	}
+
+	return string(e.buf), nil
+}
+
+// FastMarshalToStringCapped is FastMarshalToString with a per-call container-depth cap:
+// n <= 0 uses the package default. The mutation re-encode path uses it so a result document
+// can never be deeper than the caller's MaxNestingDepthSecurity scan cap — otherwise a
+// tightened scan cap could emit a document the library itself refuses to read back.
+// PutEncoder resets the cap, so the pool contract is unchanged.
+func FastMarshalToStringCapped(v any, maxDepth int) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = fmt.Errorf("fast marshal panicked: %v", r)
+		}
+	}()
+
+	e := GetEncoder()
+	defer PutEncoder(e)
+
+	if maxDepth > 0 {
+		e.SetMaxEncodeDepth(maxDepth)
+	}
+	err = e.EncodeValue(v)
+	if err != nil {
+		return "", err
+	}
+	return string(e.buf), nil
+}
+
+// FastMarshalToStringHTMLEscapedCapped is FastMarshalToStringHTMLEscaped with the per-call
+// container-depth cap of FastMarshalToStringCapped.
+func FastMarshalToStringHTMLEscapedCapped(v any, maxDepth int) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = ""
+			err = fmt.Errorf("fast marshal panicked: %v", r)
+		}
+	}()
+
+	e := GetEncoder()
+	defer PutEncoder(e)
+
+	e.SetHTMLEscape(true)
+	if maxDepth > 0 {
+		e.SetMaxEncodeDepth(maxDepth)
+	}
+	err = e.EncodeValue(v)
+	if err != nil {
+		return "", err
+	}
+
 	if e.HTMLFixupNeeded() {
 		var buf bytes.Buffer
 		buf.Grow(len(e.buf) + 16)

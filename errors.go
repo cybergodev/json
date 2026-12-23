@@ -51,11 +51,15 @@ var (
 	errBreak = errors.New("iteration break")
 
 	// ErrSizeLimit indicates that the JSON size exceeds the configured limit.
-	// Increase MaxJSONSize in Config to handle larger inputs.
+	// MaxJSONSize is a CEILING, not a knob: Config.Validate clamps values back to the default
+	// (100MB), so a caller already at the default cannot raise it — larger inputs need the
+	// streaming APIs (the JSONL family) instead (AD-002 R2: the old "increase MaxJSONSize"
+	// advice was a no-op at the default).
 	ErrSizeLimit = errors.New("size limit exceeded")
 
 	// ErrDepthLimit indicates that the JSON nesting depth exceeds the configured limit.
-	// Increase MaxNestingDepthSecurity in Config for deeply nested structures.
+	// For DECODING, MaxNestingDepthSecurity is likewise a ceiling (its default IS the max, 200);
+	// for ENCODING, MaxDepth can be raised up to 1000.
 	ErrDepthLimit = errors.New("depth limit exceeded")
 
 	// ErrConcurrencyLimit indicates that the concurrent operation count exceeds the limit.

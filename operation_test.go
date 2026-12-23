@@ -2844,7 +2844,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// value is replaced by the extended array.
 		root := map[string]any{"a": "str"}
 		if err := p.extendArrayAndSetSliceValue(root,
-			[]internal.PathSegment{gapSeg("a"), sliceSeg(3, 5)}, 3, 5, 1, 9); err != nil {
+			[]internal.PathSegment{gapSeg("a"), sliceSeg(3, 5)}, 3, 5, 1, 9, nil); err != nil {
 			t.Fatalf("extend: %v", err)
 		}
 		arr, ok := root["a"].([]any)
@@ -2856,7 +2856,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("sliceScalarParentRejected", func(t *testing.T) {
 		// extendArrayAndSetSliceValue default arm: scalar parent container.
 		err := p.extendArrayAndSetSliceValue("scalar",
-			[]internal.PathSegment{gapSeg("a"), sliceSeg(3, 5)}, 3, 5, 1, 9)
+			[]internal.PathSegment{gapSeg("a"), sliceSeg(3, 5)}, 3, 5, 1, 9, nil)
 		if err == nil {
 			t.Fatal("expected parent-of-type error")
 		} else if !strings.Contains(err.Error(), "cannot extend array in parent of type string") {
@@ -2868,7 +2868,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// extendArrayAndSetSliceValue navigation loop: an array-index segment
 		// against a map container fails inside the parent walk.
 		err := p.extendArrayAndSetSliceValue(map[string]any{},
-			[]internal.PathSegment{idxSeg(0), gapSeg("a"), sliceSeg(0, 2)}, 0, 2, 1, 9)
+			[]internal.PathSegment{idxSeg(0), gapSeg("a"), sliceSeg(0, 2)}, 0, 2, 1, 9, nil)
 		if err == nil {
 			t.Fatal("expected navigation error")
 		} else if !strings.Contains(err.Error(), "failed to navigate to segment") {
@@ -2880,7 +2880,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// extendArrayAndSetSliceValue []any parent: extends the nested array.
 		root := []any{[]any{1, 2}}
 		if err := p.extendArrayAndSetSliceValue(root,
-			[]internal.PathSegment{idxSeg(0), sliceSeg(3, 5)}, 3, 5, 1, 9); err != nil {
+			[]internal.PathSegment{idxSeg(0), sliceSeg(3, 5)}, 3, 5, 1, 9, nil); err != nil {
 			t.Fatalf("extend: %v", err)
 		}
 		inner := root[0].([]any)
@@ -2892,7 +2892,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("sliceNestedParentNotArray", func(t *testing.T) {
 		// extendArrayAndSetSliceValue []any parent: element is not an array.
 		err := p.extendArrayAndSetSliceValue([]any{1, 2},
-			[]internal.PathSegment{idxSeg(0), sliceSeg(3, 5)}, 3, 5, 1, 9)
+			[]internal.PathSegment{idxSeg(0), sliceSeg(3, 5)}, 3, 5, 1, 9, nil)
 		if err == nil {
 			t.Fatal("expected nested-not-array error")
 		} else if !strings.Contains(err.Error(), "cannot extend nested array at index 0") {
@@ -2904,7 +2904,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// extendArrayAndSetSliceValue []any parent: raw index -5 is out of range for the parent
 		// (resolveParentArrayIndex error wrap).
 		err := p.extendArrayAndSetSliceValue([]any{1, 2},
-			[]internal.PathSegment{idxSeg(-5), sliceSeg(3, 5)}, 3, 5, 1, 9)
+			[]internal.PathSegment{idxSeg(-5), sliceSeg(3, 5)}, 3, 5, 1, 9, nil)
 		if err == nil {
 			t.Fatal("expected parent-index error")
 		} else if !strings.Contains(err.Error(), "cannot extend nested array") {
@@ -2916,7 +2916,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// extendArrayAndSetValue: property parent whose value is not an array.
 		root := map[string]any{"a": "str"}
 		if err := p.extendArrayAndSetValue(root,
-			[]internal.PathSegment{gapSeg("a"), idxSeg(3)}, 3, 9); err != nil {
+			[]internal.PathSegment{gapSeg("a"), idxSeg(3)}, 3, 9, nil); err != nil {
 			t.Fatalf("extend: %v", err)
 		}
 		arr, ok := root["a"].([]any)
@@ -2928,7 +2928,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("indexScalarParentRejected", func(t *testing.T) {
 		// extendArrayAndSetValue default arm: scalar parent container.
 		err := p.extendArrayAndSetValue("scalar",
-			[]internal.PathSegment{gapSeg("a"), idxSeg(3)}, 3, 9)
+			[]internal.PathSegment{gapSeg("a"), idxSeg(3)}, 3, 9, nil)
 		if err == nil {
 			t.Fatal("expected parent-of-type error")
 		} else if !strings.Contains(err.Error(), "cannot extend array in parent of type string") {
@@ -2939,7 +2939,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("indexNavFailureMidLoop", func(t *testing.T) {
 		// extendArrayAndSetValue navigation loop failure.
 		err := p.extendArrayAndSetValue(map[string]any{},
-			[]internal.PathSegment{idxSeg(0), gapSeg("a"), idxSeg(3)}, 3, 9)
+			[]internal.PathSegment{idxSeg(0), gapSeg("a"), idxSeg(3)}, 3, 9, nil)
 		if err == nil {
 			t.Fatal("expected navigation error")
 		} else if !strings.Contains(err.Error(), "failed to navigate to segment") {
@@ -2951,7 +2951,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 		// extendArrayAndSetValue []any parent: extends the nested array.
 		root := []any{[]any{1, 2}}
 		if err := p.extendArrayAndSetValue(root,
-			[]internal.PathSegment{idxSeg(0), idxSeg(3)}, 3, 9); err != nil {
+			[]internal.PathSegment{idxSeg(0), idxSeg(3)}, 3, 9, nil); err != nil {
 			t.Fatalf("extend: %v", err)
 		}
 		inner := root[0].([]any)
@@ -2963,7 +2963,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("indexNestedParentNotArray", func(t *testing.T) {
 		// extendArrayAndSetValue []any parent: element is not an array.
 		err := p.extendArrayAndSetValue([]any{1, 2},
-			[]internal.PathSegment{idxSeg(0), idxSeg(3)}, 3, 9)
+			[]internal.PathSegment{idxSeg(0), idxSeg(3)}, 3, 9, nil)
 		if err == nil {
 			t.Fatal("expected nested-not-array error")
 		} else if !strings.Contains(err.Error(), "cannot extend nested array at index 0") {
@@ -2974,7 +2974,7 @@ func TestSet_ExtendHelpersContainers(t *testing.T) {
 	t.Run("indexNestedParentBadIndex", func(t *testing.T) {
 		// extendArrayAndSetValue []any parent: raw index out of parent range.
 		err := p.extendArrayAndSetValue([]any{1, 2},
-			[]internal.PathSegment{idxSeg(-5), idxSeg(3)}, 3, 9)
+			[]internal.PathSegment{idxSeg(-5), idxSeg(3)}, 3, 9, nil)
 		if err == nil {
 			t.Fatal("expected parent-index error")
 		} else if !strings.Contains(err.Error(), "cannot extend nested array") {
@@ -3161,7 +3161,7 @@ func TestSet_WalkerDispatches(t *testing.T) {
 
 	t.Run("emptySegmentsRejected", func(t *testing.T) {
 		// operation_set.go setValueWithSegments no-segments guard.
-		if err := p.setValueWithSegments(map[string]any{}, nil, 1, true); err == nil {
+		if err := p.setValueWithSegments(map[string]any{}, nil, 1, true, nil); err == nil {
 			t.Fatal("expected no-segments error")
 		}
 	})

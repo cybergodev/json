@@ -77,7 +77,9 @@ func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 //
 // Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
-//   - ctx cancellation returns ctx.Err(); iterator Close returns nil
+//   - a ctx cancellation that DROPS work returns ctx.Err() (the feed exited via ctx with unfed
+//     items, or workers skipped fed items on their ctx check); a cancellation observed after
+//     every item was processed returns nil; iterator Close returns nil
 //   - a callback panic is converted to an error instead of crashing
 //
 // DISPATCH: workers drain an index channel from a fixed worker pool, so throughput is bounded
@@ -98,6 +100,12 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 
 	errCh := make(chan error, 1)
 	var hasError int32
+	// skippedByCtx counts fed items a worker skipped on its ctx.Done check. Together with the
+	// feed's cancelled flag it discriminates "cancellation dropped work" (report ctx.Err) from
+	// "the cancellation fired after every item was processed" (report nil) — the former
+	// unconditional post-join ctx.Err() replaced a fully-successful run with context.Canceled,
+	// the same defect the JSONL parallel engine had (AD-002 R2 review follow-up).
+	var skippedByCtx atomic.Int64
 
 	workers := it.workers
 	if workers > len(items) {
@@ -121,6 +129,9 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 				// Per-item checks: the ctx/Close select plus the hasError gate.
 				select {
 				case <-ctx.Done():
+					// The fed item is skipped unprocessed — count it for the post-join
+					// "did the cancellation drop work" decision (see skippedByCtx).
+					skippedByCtx.Add(1)
 					continue
 				case <-it.done:
 					continue
@@ -159,6 +170,11 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}()
 	}
 
+	// cancelled records that THIS call's feed exited via ctx.Done (top-of-loop or send-select) —
+	// one input to the post-join "did the cancellation drop work" decision below. Feed-loop-local
+	// (written and read on this goroutine; the join defer runs here too).
+	cancelled := false
+
 	// Parity with StreamJSONLParallelWithContext (processor_streamjsonl.go): close(jobs)
 	// and wg.Wait() run on EVERY exit path — including a panic in the feed loop below. The join
 	// must also precede the error selection (workers publish errCh entries before wg.Done),
@@ -171,14 +187,22 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}
 		// Post-join error selection, applied in priority order after the join (a fully-buffered
 		// feed completes before the join, so mid-run cancellation can only be observed here): ctx
-		// cancellation > Close > recorded error. This preserves the documented contracts
-		// (ctx.Err() when cancelled before completion; the first fn error otherwise)
-		// and the TestParallelIteratorContextContract table.
-		select {
-		case <-ctx.Done():
-			retErr = ctx.Err()
-			return
-		default:
+		// cancellation > Close > recorded error. The ctx branch reports ONLY when the
+		// cancellation actually dropped work — the feed exited via ctx (cancelled; unfed items
+		// lost) or a worker skipped fed items (skippedByCtx > 0) — which is what the documented
+		// "ctx.Err() when cancelled BEFORE completion" contract always meant. A cancellation
+		// firing after every item was processed drops nothing and returns nil. Both signals are
+		// load-bearing here: the fully-buffered feed finishes feeding almost instantly, so a
+		// mid-run cancellation is normally observed through the WORKER skips, not the feed flag.
+		// The TestParallelIteratorContextContract rows all cancel mid-run with real work loss and
+		// are unchanged.
+		if cancelled || skippedByCtx.Load() > 0 {
+			select {
+			case <-ctx.Done():
+				retErr = ctx.Err()
+				return
+			default:
+			}
 		}
 		select {
 		case <-it.done:
@@ -210,6 +234,7 @@ feed:
 	for i := range items {
 		select {
 		case <-ctx.Done():
+			cancelled = true
 			break feed
 		case <-it.done:
 			break feed
@@ -221,6 +246,7 @@ feed:
 		select {
 		case jobs <- i:
 		case <-ctx.Done():
+			cancelled = true
 			break feed
 		case <-it.done:
 			break feed
@@ -231,7 +257,9 @@ feed:
 
 // ForEachWithContext processes each element in parallel with context support for cancellation.
 // The function receives the index and value of each element.
-// Returns the first error encountered, or ctx.Err() if context is cancelled.
+// Returns the first error encountered, or ctx.Err() when the cancellation dropped work
+// (cancelled before completion — unfed or worker-skipped items); a cancellation observed after
+// every element was processed returns nil.
 func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int, any) error) error {
 	// NIL SAFETY: the argument expression below derefs it.data, ahead of
 	// forEachParallel's own guard — check here first.

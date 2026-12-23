@@ -80,7 +80,13 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 			result.Error = err
 		default:
 			p.incrementErrorCount() // same accounting as the size bound above
-			result.Error = fmt.Errorf("unknown operation type: %s", op.Type)
+			// *JsonsError parity: every other library failure path is errors.As-able with Op/Path;
+			// the bare fmt.Errorf here was the one exception (AD-002 R2).
+			result.Error = &JsonsError{
+				Op:      "process_batch",
+				Message: fmt.Sprintf("unknown operation type: %s", op.Type),
+				Err:     fmt.Errorf("unknown operation type: %s", op.Type),
+			}
 		}
 
 		results[i] = result
@@ -376,7 +382,12 @@ func (p *Processor) checkRateLimit() error {
 
 	for range maxCASRetries {
 		lastOp := atomic.LoadInt64(&p.metrics.lastOperationTime)
-		if lastOp > 0 && now-lastOp < int64(time.Second)/p.metrics.operationWindow {
+		// CLOCK-STEP GUARD: a wall-clock step backward (NTP correction, VM host resume)
+		// would make now-lastOp negative — always < window — and reject every governed
+		// operation until wall time re-passes lastOp+window, a potentially minutes-long
+		// outage. A backward step past the stamped time means the window has no meaningful
+		// history: reset it (admit) instead of rejecting.
+		if lastOp > 0 && now >= lastOp && now-lastOp < int64(time.Second)/p.metrics.operationWindow {
 			return &JsonsError{
 				Op:      "rate_limit",
 				Message: "operation rate limit exceeded",

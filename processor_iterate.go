@@ -110,20 +110,28 @@ func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key 
 // the returned document honors the effective EscapeHTML option (default true —
 // see Set's SECURITY note).
 func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
+	// prepareOptions resolves the per-call cfg through Config.Validate — the same funnel
+	// Set/SetMultiple/Delete use. The previous hand-parsed reads diverged from the mutation
+	// family: with a zero cfg{} the output cap shrank to the processor's baked limit where
+	// Set resolves 0 to the DefaultMaxJSONSize ceiling (mutationOutputMaxSize), and an
+	// oversized per-call cap was hand-clamped here instead of validated once.
+	options, err := p.prepareOptions(cfg...)
+	if err != nil {
+		return "", err
+	}
+	defer releaseConfig(options)
+	hasCfg := len(cfg) > 0
+
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
 		return "", err
 	}
 	foreachWithIterableValue(data, fn)
 	// Per-call override convention for the fused HTML escape: a supplied cfg
-	// wins, else the processor's setting. (resolveBoolOption is inlined here —
-	// cfg[0] must not be indexed eagerly when no cfg was supplied.) The escape
-	// is fused into the re-encode pass — see mutationResultString.
-	escapeHTML := p.config.EscapeHTML
-	if len(cfg) > 0 {
-		escapeHTML = cfg[0].EscapeHTML
-	}
-	result, err := mutationResultString(data, escapeHTML)
+	// wins, else the processor's setting (resolveBoolOption — the same rule
+	// Set applies). The escape is fused into the re-encode pass — see mutationResultString.
+	escapeHTML := resolveBoolOption(hasCfg, options.EscapeHTML, p.config.EscapeHTML)
+	result, err := mutationResultString(data, escapeHTML, p.effectiveMutationEncodeDepth())
 	if err != nil {
 		// Wrapped like every other mutation path's encode failure
 		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
@@ -134,19 +142,9 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 		}
 	}
 	// Like Set/Delete, the re-encoded output honors MaxJSONSize (a mutation callback can grow
-	// the document past the limit). cfg arrives raw here (no prepareOptions validation), so only
-	// a positive per-call value overrides the baked limit; a per-call 0 inherits the baked limit,
-	// where governed ops would have resolved it to the DefaultMaxJSONSize default
-	// during validation. MaxJSONSize is a ceiling, not a knob (config.go Validate down-clamps it)
-	// — clamp the raw value to keep the output guard effective when a caller passes an oversized
-	// cfg, matching what Set/Delete see for the same input.
-	maxSize := p.config.MaxJSONSize
-	if len(cfg) > 0 && cfg[0].MaxJSONSize > 0 {
-		maxSize = cfg[0].MaxJSONSize
-	}
-	if maxSize > DefaultMaxJSONSize {
-		maxSize = DefaultMaxJSONSize
-	}
+	// the document past the limit) — mutationOutputMaxSize reads the validated options, so a
+	// per-call 0 resolves to the DefaultMaxJSONSize default exactly as it does for Set.
+	maxSize := p.mutationOutputMaxSize(options, hasCfg)
 	if err := p.checkMutationOutputSize(result, maxSize, "foreach_return", ""); err != nil {
 		return jsonStr, err
 	}
@@ -156,10 +154,7 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	// refuses to read back. SkipValidation mirrors Set's per-call resolution: a supplied
 	// cfg REPLACES the processor's baked flag, no cfg uses the baked flag.
 	// DisableDefaultPatterns keeps critical patterns enforced (input-funnel parity).
-	skipValidation := p.config.SkipValidation
-	if len(cfg) > 0 {
-		skipValidation = cfg[0].SkipValidation
-	}
+	skipValidation := resolveBoolOption(hasCfg, options.SkipValidation, p.config.SkipValidation)
 	if !skipValidation {
 		if guardErr := guardMutationResultCritical("foreach_return", "", result); guardErr != nil {
 			return jsonStr, guardErr

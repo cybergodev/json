@@ -259,6 +259,7 @@ func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *Iterab
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLFileSegmented(filename, fn)
 }
 
@@ -359,5 +360,6 @@ func StreamJSONLParallelFileSegmented(ctx context.Context, filename string, work
 	if err != nil {
 		return err
 	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
 	return p.StreamJSONLParallelFileSegmented(ctx, filename, workers, fn)
 }

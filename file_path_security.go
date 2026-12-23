@@ -392,9 +392,11 @@ var criticalUnixDirs = []string{
 func validateUnixPath(absPath string) error {
 	// Match case-sensitively on case-sensitive filesystems: on Linux,
 	// /Var/log/app/events.json and /ROOT2/… are ordinary directories there,
-	// distinct from /var/log and /root. Windows
-	// and macOS default filesystems are case-insensitive, so the folded match
-	// is kept for them.
+	// distinct from /var/log and /root. Windows and macOS default filesystems
+	// are case-insensitive, so the folded match is kept for them. (Windows never
+	// reaches this function in PRODUCTION — both call sites are guarded by
+	// GOOS != windows — but the windows clause is retained for the unit tests,
+	// which exercise the folded arm on any GOOS; AD-002 R2 review note.)
 	caseFold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 	for _, dir := range criticalUnixDirs {
 		blocked := caseFold && hasPrefixIgnoreCase(absPath, dir) ||

@@ -46,10 +46,9 @@ func (p *Processor) logErrorExcluded(ctx context.Context, operation, path string
 
 // logOperation logs a successful operation with structured logging and performance warnings
 func (p *Processor) logOperation(ctx context.Context, operation, path string, duration time.Duration) {
+	// getLogger never returns nil (see logErrorExcluded) — no nil guard here, matching it
+	// (AD-002 R2: the unreachable nil branch contradicted that documented invariant).
 	logger := p.getLogger()
-	if logger == nil {
-		return
-	}
 
 	// Use modern structured logging with typed attributes. The path is sanitized exactly
 	// as logError does — a successful slow operation on "users.admin.password" must not leak

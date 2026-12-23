@@ -2158,16 +2158,20 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			shouldSucceed: true,
 		},
 		{
+			// AD-002 R2 M2: a JSON null is NOT a conversion success — reporting success let a
+			// null wrapped in a single-element array bypass getTypedWithDefault's default
+			// while a bare null took it. nil now reports false so the caller's default
+			// (or the fallback's type-mismatch error) applies.
 			name:          "nil to string",
 			input:         nil,
 			expected:      "",
-			shouldSucceed: true,
+			shouldSucceed: false,
 		},
 		{
 			name:          "nil to int",
 			input:         nil,
 			expected:      0,
-			shouldSucceed: true,
+			shouldSucceed: false,
 		},
 		{
 			name:          "invalid conversion",

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // SafeGet performs a type-safe get operation with comprehensive error handling.
@@ -136,15 +138,17 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	// flag reflects the final return value. tail.metrics also carries the collector for the
 	// cache hit/miss counters below.
 	m := tail.metrics
-	if m != nil {
-		defer func() { m.endOpMetrics(p, "get", path, err != nil) }()
-	}
+	// Shared epilogue (opEpilogue): hooks unwind first and see the raw result, then metrics
+	// record the final error flag — the historical order, in one place so the label/flag
+	// handling cannot drift again (AD-002 R2 M17). Registered ONLY when metrics or hooks are
+	// present: on the default configuration the epilogue is a no-op, and an unconditional
+	// registration paid two closure allocations + a non-open-coded defer per operation.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		// Registered last so it unwinds first, letting hooks see the raw result before
-		// metrics/logging cleanup run.
-		defer func() {
-			result, err = tail.hooks.executeAfter(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfter(tail.hookCtx, result, err) }
+	}
+	if m != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameGet, path, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// PERFORMANCE: Fast path for simple property access without cache overhead.
@@ -470,7 +474,19 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	// PERFORMANCE: Skip the copy when CacheSharedResults is enabled (caller has
 	// opted into the "do not mutate" contract — see Config.CacheSharedResults).
 	if !p.config.CacheSharedResults {
-		result = safeCopyResult(result)
+		copied := safeCopyResult(result)
+		if copied == nil && result != nil {
+			// safeCopyResult maps a deep-copy depth failure (>200 levels) to nil; surfacing
+			// that as (nil, nil) would make a deep-but-real subtree indistinguishable from a
+			// JSON null / missing path. Fail closed with the depth-limit error instead.
+			return nil, &JsonsError{
+				Op:      "get_from_parsed",
+				Path:    path,
+				Message: fmt.Sprintf("result exceeds the %d-level copy limit and cannot be returned safely", deepCopyMaxDepth),
+				Err:     ErrDepthLimit,
+			}
+		}
+		result = copied
 	}
 
 	// NOTE: no cache write here. Processor.Get looks up CacheKey{Op: "get", ...} keys built
@@ -484,6 +500,11 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 // Returns a new ParsedJSON with the modified data (original is not modified).
 //
 // OPTIMIZED: Skips JSON parsing, works directly on parsed data.
+//
+// SKIPVALIDATION EXCEPTION: the critical-pattern gates (path scan + planted-tree scan) run
+// UNCONDITIONALLY — unlike Set's result guard, they do not honor SkipValidation. Planting Go
+// values straight into a navigable tree has no encode/re-scan step to catch a planted
+// prototype-pollution pattern later, so the gate stays on (AD-002 R2).
 func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cfg ...Config) (out *ParsedJSON, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -514,6 +535,36 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	defer releaseConfig(options)
 
 	if err := p.validatePathForOptions(path, options); err != nil {
+		return nil, err
+	}
+
+	// SECURITY: the planted value enters the parsed tree verbatim and every later
+	// GetFromParsed/SetFromParsed/DeleteFromParsed navigates it with the recursive engine,
+	// whose segment-driven bounds cannot cap same-segment distribution through a reference
+	// cycle — a planted cycle (e.g. map[string]any containing itself, or a pure-pointer
+	// `type L *L` chain) would otherwise crash the process with a fatal, unrecoverable stack
+	// overflow on a later read. validateDepth rejects cycles and over-cap data with
+	// ErrDepthLimit up front, matching Set/SetMultiple's planted-value contract: the cap is
+	// the same scan-cap-derived effectiveMutationEncodeDepth Set's re-encode enforces (a
+	// tightened MaxNestingDepthSecurity bound BOTH paths), not a fixed package constant that
+	// let SetFromParsed accept values Set would reject. Such values cannot be encoded to
+	// JSON either, so nothing representable is lost. The walk is O(value size) on an
+	// already-cold API.
+	if err := p.validateDepth(value, p.effectiveMutationEncodeDepth(), 0); err != nil {
+		return nil, &JsonsError{Op: "set_from_parsed", Path: path, Message: "planted value rejected (depth limit or reference cycle)", Err: err}
+	}
+	// Defense-in-depth matching Set's result gate: the FromParsed family has no encode step,
+	// so the critical prototype-pollution patterns must be rejected at the tree level or a
+	// planted `__proto__` key could escape via Data() into a document the library refuses
+	// to read back. The PATH is scanned too: path segments become map keys in the planted
+	// tree (user.__proto__.isAdmin), which the value-side walk below cannot see.
+	for _, cp := range criticalPatterns {
+		if internal.IndexIgnoreCase(path, cp.pattern) >= 0 {
+			return nil, newOperationPathError("set_from_parsed", RedactedPath(path),
+				fmt.Sprintf("path contains dangerous pattern: %s", cp.name), ErrSecurityViolation)
+		}
+	}
+	if err := guardParsedTreeCritical(value, 0); err != nil {
 		return nil, err
 	}
 
@@ -616,7 +667,12 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 	return getTypedWithDefault(processor, jsonStr, path, defaultValue...)
 }
 
-// GetMultiple retrieves multiple values from JSON using multiple path expressions
+// GetMultiple retrieves multiple values from JSON using multiple path expressions.
+//
+// PARTIAL-FAILURE CONTRACT: on failure the returned map is still usable — failed paths hold a
+// nil entry, succeeded paths hold their value, and err is non-nil (the first failure). A caller
+// that treats err != nil as "discard everything" loses the partial results; one that ignores
+// err must nil-check each entry. (AD-002 R2: previously undocumented.)
 func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (results map[string]any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -657,7 +713,8 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	// what honors a cfg-carried parser — mirroring Get/Set/SetMultiple/Delete.
 	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
 	// signature simplicity on this batch entry, where per-path work dominates.
-	tail, err := p.beginSharedOpTail("get_multiple", jsonStr, fmt.Sprintf("(%d paths)", len(paths)), nil, options)
+	label := fmt.Sprintf("(%d paths)", len(paths))
+	tail, err := p.beginSharedOpTail(opNameGetMultiple, jsonStr, label, nil, options)
 	if err != nil {
 		return nil, err
 	}
@@ -665,23 +722,21 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.GetMultiple(jsonStr, paths)
 	}
-	// Metrics defer registered BEFORE the hooks defer so hooks unwind first and observe
-	// the raw result.
-	if tail.metrics != nil {
-		defer func() {
-			tail.metrics.endOpMetrics(p, "get_multiple", fmt.Sprintf("(%d paths)", len(paths)), err != nil)
-		}()
-	}
+	// Shared epilogue (opEpilogue) — see Get: hooks unwind first (coerce like executeAfterString:
+	// a non-map After result is a no-op on the result, original kept; the error still propagates),
+	// then metrics record the final error flag. Conditional registration — see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		defer func() {
-			// Coerce like executeAfterString: a non-map After result is a no-op on the result
-			// (original kept); the error still propagates.
+		applyAfter = func() {
 			r, e := tail.hooks.executeAfter(tail.hookCtx, results, err)
 			if m, ok := r.(map[string]any); ok {
 				results = m
 			}
 			err = e
-		}()
+		}
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameGetMultiple, label, func() bool { return err != nil }, applyAfter)()
 	}
 
 	if len(paths) == 0 {
