@@ -60,7 +60,7 @@ func TestFloatEncoding_MatchesStdlib(t *testing.T) {
 func TestEncodingAdvanced(t *testing.T) {
 	helper := newTestHelper(t)
 
-	t.Run("EncodeWithConfig", func(t *testing.T) {
+	t.Run("Encode", func(t *testing.T) {
 		processor, _ := New(DefaultConfig())
 		defer processor.Close()
 
@@ -85,7 +85,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config.Pretty = true
 			config.Indent = "  "
 
-			result, err := processor.EncodeWithConfig(user, config)
+			result, err := processor.Encode(user, config)
 			helper.AssertNoError(err)
 			helper.AssertTrue(strings.Contains(result, "\n"))
 			helper.AssertTrue(strings.Contains(result, "  "))
@@ -95,7 +95,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.Pretty = false
 
-			result, err := processor.EncodeWithConfig(user, config)
+			result, err := processor.Encode(user, config)
 			helper.AssertNoError(err)
 			helper.AssertFalse(strings.Contains(result, "\n"))
 		})
@@ -104,7 +104,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.SortKeys = true
 
-			result, err := processor.EncodeWithConfig(user, config)
+			result, err := processor.Encode(user, config)
 			helper.AssertNoError(err)
 
 			// Check that keys are in alphabetical order
@@ -132,7 +132,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			encodeConfig := DefaultConfig()
 			encodeConfig.Pretty = true
 
-			result, err := processor.EncodeWithConfig(config, encodeConfig)
+			result, err := processor.Encode(config, encodeConfig)
 			helper.AssertNoError(err)
 
 			// Empty fields with omitempty tag should be omitted
@@ -152,7 +152,7 @@ func TestEncodingAdvanced(t *testing.T) {
 				config := DefaultConfig()
 				config.FloatPrecision = 2
 
-				result, err := processor.EncodeWithConfig(data, config)
+				result, err := processor.Encode(data, config)
 				helper.AssertNoError(err)
 				// 3.141592653589793 rounds to 3.14 at precision 2.
 				helper.AssertEqual(`{"value":3.14}`, result)
@@ -162,7 +162,7 @@ func TestEncodingAdvanced(t *testing.T) {
 				config := DefaultConfig()
 				config.FloatPrecision = 4
 
-				result, err := processor.EncodeWithConfig(data, config)
+				result, err := processor.Encode(data, config)
 				helper.AssertNoError(err)
 				// 3.141592653589793 rounds to 3.1416 at precision 4 — pinned exactly
 				// so a regression to truncation ("3.1415") or to a full-precision pass-through
@@ -201,7 +201,7 @@ func TestEncodingAdvanced(t *testing.T) {
 					config.FloatPrecision = tt.precision
 					config.FloatTruncate = tt.truncate
 
-					result, err := processor.EncodeWithConfig(data, config)
+					result, err := processor.Encode(data, config)
 					helper.AssertNoError(err)
 					helper.AssertTrue(strings.Contains(result, tt.expectedSubstr),
 						"Expected %q in result, got %q", tt.expectedSubstr, result)
@@ -224,7 +224,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.EscapeHTML = true
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 
 			// Should be escaped as unicode
@@ -235,7 +235,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.EscapeHTML = false
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 			helper.AssertTrue(strings.Contains(result, "<script>"))
 			helper.AssertFalse(strings.Contains(result, "\\u003c"))
@@ -256,7 +256,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.EscapeUnicode = true
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 			// Non-ASCII must not survive as raw UTF-8.
 			helper.AssertFalse(strings.Contains(result, "世界"))
@@ -266,7 +266,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config := DefaultConfig()
 			config.EscapeUnicode = false
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 
 			// Unicode should be preserved
@@ -294,7 +294,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config.IncludeNulls = true
 			config.Pretty = true
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 			helper.AssertTrue(strings.Contains(result, "\"name\""))
 			// Nil any field must be emitted as an explicit null.
@@ -306,7 +306,7 @@ func TestEncodingAdvanced(t *testing.T) {
 			config.IncludeNulls = false
 			config.Pretty = true
 
-			result, err := processor.EncodeWithConfig(data, config)
+			result, err := processor.Encode(data, config)
 			helper.AssertNoError(err)
 			helper.AssertTrue(strings.Contains(result, "\"name\""))
 			// Nil any field must be omitted; empty strings are unaffected.
@@ -327,7 +327,7 @@ func TestEncodeTime_RFC3339(t *testing.T) {
 
 	now := time.Now()
 
-	result, err := processor.EncodeWithConfig(now, DefaultConfig())
+	result, err := processor.Encode(now, DefaultConfig())
 	helper.AssertNoError(err)
 
 	// Should be RFC3339 format
@@ -435,8 +435,8 @@ func TestEncodingErrors(t *testing.T) {
 				}
 				p.Close()
 
-				if _, err = p.EncodeWithConfig(map[string]string{"key": "value"}, DefaultConfig()); err == nil {
-					t.Error("EncodeWithConfig on a closed processor must fail")
+				if _, err = p.Encode(map[string]string{"key": "value"}, DefaultConfig()); err == nil {
+					t.Error("Encode on a closed processor must fail")
 				}
 			},
 		},
@@ -460,8 +460,8 @@ func TestEncodingErrors(t *testing.T) {
 					},
 				}
 
-				if _, err = p.EncodeWithConfig(deepData, cfg); err == nil {
-					t.Error("EncodeWithConfig beyond MaxDepth must fail")
+				if _, err = p.Encode(deepData, cfg); err == nil {
+					t.Error("Encode beyond MaxDepth must fail")
 				}
 			},
 		},
@@ -478,8 +478,8 @@ func TestEncodingErrors(t *testing.T) {
 				ch := make(chan int)
 				defer close(ch)
 
-				if _, err = p.EncodeWithConfig(ch, DefaultConfig()); err == nil {
-					t.Error("EncodeWithConfig of a channel must fail")
+				if _, err = p.Encode(ch, DefaultConfig()); err == nil {
+					t.Error("Encode of a channel must fail")
 				}
 			},
 		},
@@ -535,7 +535,7 @@ func TestEncodeDecodeIntegration(t *testing.T) {
 		}
 
 		// Encode
-		encoded, err := processor.EncodeWithConfig(original, DefaultConfig())
+		encoded, err := processor.Encode(original, DefaultConfig())
 		helper.AssertNoError(err)
 
 		// Decode
@@ -575,7 +575,7 @@ func TestEncodeDecodeIntegration(t *testing.T) {
 			"object": map[string]interface{}{"nested": "value"},
 		}
 
-		encoded, err := processor.EncodeWithConfig(data, DefaultConfig())
+		encoded, err := processor.Encode(data, DefaultConfig())
 		helper.AssertNoError(err)
 
 		var decoded map[string]interface{}
@@ -1333,6 +1333,153 @@ func TestEncodeStruct_OmitEmpty_ZeroFields(t *testing.T) {
 	}
 }
 
+// TestEncodeStruct_UnsupportedKindsAlwaysRejected pins the chan/func omitempty contract
+// (FIX-001 boundary): BOTH encoder paths reject channel/func kinds outright — even when the
+// field is nil and tagged omitempty — because stdlib's isEmptyValue has no chan/func case, so
+// the field never qualifies as omittable. The custom encoder previously omitted a nil chan/func
+// (its isEmpty had a Chan/Func arm) — a stdlib divergence found by this boundary test and fixed
+// in encoding.go (FIX-001).
+func TestEncodeStruct_UnsupportedKindsAlwaysRejected(t *testing.T) {
+	type tagged struct {
+		Ch chan int `json:"ch,omitempty"`
+		Fn func()   `json:"fn,omitempty"`
+		N  int      `json:"n"`
+	}
+	cfg := DefaultConfig()
+	cfg.SortKeys = true // force the custom encoder
+
+	for _, tc := range []struct {
+		name  string
+		value tagged
+		cfg   *Config
+	}{
+		{"nil chan/func, custom encoder", tagged{}, &cfg},
+		{"nil chan/func, fast path", tagged{}, nil},
+		{"live chan, custom encoder", tagged{Ch: make(chan int)}, &cfg},
+		{"live chan, fast path", tagged{Ch: make(chan int)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.cfg != nil {
+				_, err = Encode(tc.value, *tc.cfg)
+			} else {
+				_, err = Encode(tc.value)
+			}
+			if err == nil || !strings.Contains(err.Error(), "unsupported type") {
+				t.Fatalf("chan/func field must be rejected on every path (stdlib parity), got: %v", err)
+			}
+		})
+	}
+}
+
+// TestCompact_EscapedContentPreserved pins appendCompactJSON's escape-pair handling
+// (FIX-001 boundary): whitespace removal must never eat string content — escaped quotes stay
+// content, an escaped backslash is copied verbatim, and bulk-copy handoffs at backslashes keep
+// the pair semantics exact.
+func TestCompact_EscapedContentPreserved(t *testing.T) {
+	rows := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"escaped quote stays content", `{"a": "he said \"hi\" , okay"}`, `{"a":"he said \"hi\" , okay"}`},
+		{"escaped backslash verbatim", `{"a": "path \\ temp , x"}`, `{"a":"path \\ temp , x"}`},
+		{"quote after escaped backslash", `{"a": "x\\" , "b": 1}`, `{"a":"x\\","b":1}`},
+		{"whitespace outside strings only", ` { "a" : 1 , "b" : [ 2 , 3 ] } `, `{"a":1,"b":[2,3]}`},
+	}
+	for _, tt := range rows {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := CompactString(tt.in)
+			if err != nil {
+				t.Fatalf("CompactString: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("CompactString(%s) = %s, want %s", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestEncodeStruct_StringTagNilPointerStdlibParity pins the json:",string" nil-pointer arm
+// (FIX-001 boundary): a nil pointer under the `,string` tag encodes plain null on the CUSTOM
+// encoder path too — byte-identical with stdlib (a quoted "null" would be the historical bug).
+func TestEncodeStruct_StringTagNilPointerStdlibParity(t *testing.T) {
+	type strTag struct {
+		P *int `json:",string"`
+	}
+	cfg := DefaultConfig()
+	cfg.SortKeys = true // force the custom encoder
+
+	got, err := Encode(strTag{}, cfg)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	want, _ := json.Marshal(strTag{})
+	if got != string(want) {
+		t.Fatalf("custom encoder `,string` nil-ptr output = %s, stdlib = %s", got, want)
+	}
+}
+
+// TestEncodePretty_CustomEncoderStruct pins the pretty-mode writeIndent arm of the CUSTOM
+// encoder (FIX-001 boundary): Pretty structs previously fell through to stdlib MarshalIndent,
+// so the custom encoder's own indentation never ran on struct roots.
+func TestEncodePretty_CustomEncoderStruct(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Pretty = true
+	cfg.Indent = "\t"
+
+	got, err := Encode(map[string]any{"a": struct{ X int }{1}}, cfg)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	want := "{\n\t\"a\": {\n\t\t\"X\": 1\n\t}\n}"
+	if got != want {
+		t.Fatalf("pretty struct output = %q, want %q", got, want)
+	}
+}
+
+// TestParseAny_PreserveNumbers_LiteralPins pins isStrictLiteralPrefix through ParseAny with
+// PreserveNumbers (FIX-001 boundary): exact literals decode to their native kinds, and a
+// literal-plus-suffix (truex) is rejected as invalid structure rather than truncated.
+func TestParseAny_PreserveNumbers_LiteralPins(t *testing.T) {
+	pres := DefaultConfig()
+	pres.PreserveNumbers = true
+
+	for _, tt := range []struct {
+		in   string
+		want any
+	}{
+		{"true", true},
+		{"false", false},
+		{"null", nil},
+		{"123", Number("123")},
+	} {
+		got, err := ParseAny(tt.in, pres)
+		if err != nil {
+			t.Fatalf("ParseAny(%q): %v", tt.in, err)
+		}
+		switch want := tt.want.(type) {
+		case bool:
+			if got != want {
+				t.Fatalf("ParseAny(%q) = %v(%T), want %v", tt.in, got, got, want)
+			}
+		case nil:
+			if got != nil {
+				t.Fatalf("ParseAny(%q) = %v(%T), want nil", tt.in, got, got)
+			}
+		case Number:
+			n, ok := got.(Number)
+			if !ok || string(n) != string(want) {
+				t.Fatalf("ParseAny(%q) = %v(%T), want Number(%s)", tt.in, got, got, want)
+			}
+		}
+	}
+
+	if _, err := ParseAny("truex", pres); err == nil {
+		t.Fatal("ParseAny(\"truex\") must be rejected — a literal plus suffix is not valid JSON")
+	}
+}
+
 // TestEncodeStructFields exercises the field-iteration branches of encodeStructCustom
 // (encoding.go:1747) that no other test reaches:
 //   - json:"-" excludes the field entirely
@@ -1441,9 +1588,9 @@ func TestEncodeStruct_StdlibFallback(t *testing.T) {
 	t.Run("pretty encoding", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Pretty = true
-		result, err := EncodeWithConfig(simple{Name: "test", Value: 42}, cfg)
+		result, err := Encode(simple{Name: "test", Value: 42}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig() failed: %v", err)
+			t.Fatalf("Encode() failed: %v", err)
 		}
 		if !strings.Contains(result, "\n") {
 			t.Fatal("expected newlines in pretty output")
@@ -2247,7 +2394,7 @@ func TestEncoder(t *testing.T) {
 
 	t.Run("writeFailure", func(t *testing.T) {
 		// encoding.go Encode full path: underlying writer failure propagates.
-		enc := NewEncoder(errWriter{})
+		enc := NewEncoder(&failWriter{})
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(gapSmallStruct{A: 1}); err == nil {
 			t.Fatal("expected write error")
@@ -2885,9 +3032,9 @@ func TestEncodeStringSpecialAndEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := processor.EncodeWithConfig(tt.input, DefaultConfig())
+			result, err := processor.Encode(tt.input, DefaultConfig())
 			if err != nil {
-				t.Errorf("EncodeWithConfig failed: %v", err)
+				t.Errorf("Encode failed: %v", err)
 			}
 			// Verify it can be decoded back
 			var decoded map[string]any
@@ -2912,9 +3059,9 @@ func TestEncodeStructEdgeCases(t *testing.T) {
 		}
 
 		data := TestStruct{Name: "test"}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if strings.Contains(result, "skipped") {
 			t.Error("OmitEmpty field should be omitted when empty")
@@ -2928,9 +3075,9 @@ func TestEncodeStructEdgeCases(t *testing.T) {
 		}
 
 		data := TestStruct{}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Fatalf("EncodeWithConfig failed: %v", err)
+			t.Fatalf("Encode failed: %v", err)
 		}
 		// All fields are empty with omitempty, so nothing should be serialized.
 		var decoded map[string]any
@@ -2952,9 +3099,9 @@ func TestEncodeStructEdgeCases(t *testing.T) {
 		}
 
 		data := Outer{Name: "outer", Inner: Inner{Value: "inner"}}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "inner") {
 			t.Error("Result should contain nested struct")
@@ -2969,9 +3116,9 @@ func TestEncodeStructEdgeCases(t *testing.T) {
 
 		name := "test"
 		data := TestStruct{Name: &name}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "test") {
 			t.Error("Result should contain pointer value")
@@ -2986,9 +3133,9 @@ func TestEncodeArrayEdgeCases(t *testing.T) {
 
 	t.Run("EmptyArray", func(t *testing.T) {
 		data := map[string]any{"items": []any{}}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "[]") {
 			t.Error("Result should contain empty array")
@@ -3002,9 +3149,9 @@ func TestEncodeArrayEdgeCases(t *testing.T) {
 				{4, 5, 6},
 			},
 		}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "[[") {
 			t.Error("Result should contain nested arrays")
@@ -3015,9 +3162,9 @@ func TestEncodeArrayEdgeCases(t *testing.T) {
 		data := map[string]any{
 			"mixed": []any{1, "two", 3.0, true, nil, map[string]any{"key": "value"}},
 		}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Fatalf("EncodeWithConfig failed: %v", err)
+			t.Fatalf("Encode failed: %v", err)
 		}
 		// Every element type must survive the round trip.
 		for _, want := range []string{`"two"`, "true", "null", `"key":"value"`} {
@@ -3035,9 +3182,9 @@ func TestEncodeMapEdgeCases(t *testing.T) {
 
 	t.Run("EmptyMap", func(t *testing.T) {
 		data := map[string]any{"obj": map[string]any{}}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "{}") {
 			t.Error("Result should contain empty object")
@@ -3052,9 +3199,9 @@ func TestEncodeMapEdgeCases(t *testing.T) {
 				},
 			},
 		}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Fatalf("EncodeWithConfig failed: %v", err)
+			t.Fatalf("Encode failed: %v", err)
 		}
 		// Nested key and deepest value must both be present.
 		for _, want := range []string{`"level3"`, `"deep"`} {
@@ -3067,9 +3214,9 @@ func TestEncodeMapEdgeCases(t *testing.T) {
 	t.Run("MapWithNumericKeys", func(t *testing.T) {
 		// Map with non-string keys should still encode
 		data := map[int]string{1: "one", 2: "two"}
-		result, err := processor.EncodeWithConfig(data, DefaultConfig())
+		result, err := processor.Encode(data, DefaultConfig())
 		if err != nil {
-			t.Fatalf("EncodeWithConfig failed: %v", err)
+			t.Fatalf("Encode failed: %v", err)
 		}
 		// Numeric keys become JSON object keys; values must round-trip.
 		for _, want := range []string{`"one"`, `"two"`} {
@@ -3241,8 +3388,8 @@ func TestDecoderStreaming(t *testing.T) {
 	})
 }
 
-// TestProcessorEncodeWithConfig tests Processor.EncodeWithConfig function
-func TestProcessorEncodeWithConfig(t *testing.T) {
+// TestProcessorEncode tests the Processor.Encode function with a custom config
+func TestProcessorEncode(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
 
@@ -3251,9 +3398,9 @@ func TestProcessorEncodeWithConfig(t *testing.T) {
 	config.Indent = "    "
 
 	data := map[string]any{"key": "value"}
-	result, err := processor.EncodeWithConfig(data, config)
+	result, err := processor.Encode(data, config)
 	if err != nil {
-		t.Errorf("EncodeWithConfig failed: %v", err)
+		t.Errorf("Encode failed: %v", err)
 	}
 
 	if !strings.Contains(result, "    ") {
@@ -3270,13 +3417,17 @@ func TestEncodeNumberEdgeCases(t *testing.T) {
 	processor, _ := New()
 	defer processor.Close()
 
+	// The int64 extremes flow through int64 locals: as untyped constants in an any slot
+	// they default to int and overflow the compile on 32-bit GOARCH (linux/386, arm).
+	largeInt := int64(9223372036854775807)
+	smallInt := int64(-9223372036854775808)
 	tests := []struct {
 		name  string
 		input any
 		want  string // must appear verbatim in the encoded output
 	}{
-		{"LargeInt", map[string]any{"value": 9223372036854775807}, "9223372036854775807"},
-		{"SmallInt", map[string]any{"value": -9223372036854775808}, "-9223372036854775808"},
+		{"LargeInt", map[string]any{"value": largeInt}, "9223372036854775807"},
+		{"SmallInt", map[string]any{"value": smallInt}, "-9223372036854775808"},
 		{"LargeFloat", map[string]any{"value": 1.7976931348623157e+308}, "1.7976931348623157e+308"},
 		{"SmallFloat", map[string]any{"value": -1.7976931348623157e+308}, "-1.7976931348623157e+308"},
 		{"NegativeZero", map[string]any{"value": 0.0}, "0"},
@@ -3285,9 +3436,9 @@ func TestEncodeNumberEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := processor.EncodeWithConfig(tt.input, DefaultConfig())
+			result, err := processor.Encode(tt.input, DefaultConfig())
 			if err != nil {
-				t.Fatalf("EncodeWithConfig failed: %v", err)
+				t.Fatalf("Encode failed: %v", err)
 			}
 			if !strings.Contains(result, tt.want) {
 				t.Errorf("result %q missing %q", result, tt.want)
@@ -3304,7 +3455,6 @@ func TestCustomEncoderEdgeCases(t *testing.T) {
 			Indent:          "  ",
 			EscapeHTML:      false,
 			SortKeys:        true,
-			ValidateUTF8:    true,
 			MaxDepth:        50,
 			PreserveNumbers: true,
 			EscapeUnicode:   false,
@@ -3708,7 +3858,7 @@ func TestDecoderParseNumber(t *testing.T) {
 	})
 }
 
-// TestCustomEncoderEscapeRune tests escapeRune paths via EncodeWithConfig;
+// TestCustomEncoderEscapeRune tests escapeRune paths via Encode;
 // the EscapeHTML-branch rows moved to boundary_test.go
 // (TestEscapeRune_ConfigBranches) in the FIX-001 consolidation.
 func TestCustomEncoderEscapeRune(t *testing.T) {
@@ -3716,9 +3866,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EscapeUnicode = true
 
-		result, err := EncodeWithConfig(map[string]any{"text": "cafe\u0301"}, cfg)
+		result, err := Encode(map[string]any{"text": "cafe\u0301"}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		// Characters > 0x7F should be escaped to \uXXXX when EscapeUnicode is true
 		if !strings.Contains(result, `\u`) {
@@ -3730,9 +3880,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EscapeSlash = true
 
-		result, err := EncodeWithConfig(map[string]any{"path": "a/b/c"}, cfg)
+		result, err := Encode(map[string]any{"path": "a/b/c"}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, `\/`) {
 			t.Errorf("EscapeSlash should escape / to \\/, got %q", result)
@@ -3741,9 +3891,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		// Verify without EscapeSlash
 		cfgNoEscape := DefaultConfig()
 		cfgNoEscape.EscapeSlash = false
-		result2, err := EncodeWithConfig(map[string]any{"path": "a/b/c"}, cfgNoEscape)
+		result2, err := Encode(map[string]any{"path": "a/b/c"}, cfgNoEscape)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if strings.Contains(result2, `\/`) {
 			t.Errorf("without EscapeSlash, / should not be escaped, got %q", result2)
@@ -3754,9 +3904,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EscapeNewlines = false
 
-		result, err := EncodeWithConfig(map[string]any{"text": "line1\nline2"}, cfg)
+		result, err := Encode(map[string]any{"text": "line1\nline2"}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		// With EscapeNewlines=false, literal newline should be kept
 		if !strings.Contains(result, "\n") {
@@ -3771,9 +3921,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EscapeTabs = false
 
-		result, err := EncodeWithConfig(map[string]any{"text": "col1\tcol2"}, cfg)
+		result, err := Encode(map[string]any{"text": "col1\tcol2"}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		// With EscapeTabs=false, literal tab should be kept
 		if !strings.Contains(result, "\t") {
@@ -3785,9 +3935,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		// Default config has EscapeNewlines=true, EscapeTabs=true
 
-		result, err := EncodeWithConfig(map[string]any{"text": string([]byte{0x01, 0x02})}, cfg)
+		result, err := Encode(map[string]any{"text": string([]byte{0x01, 0x02})}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		// Control chars < 0x20 should be escaped as \uXXXX
 		if !strings.Contains(result, `\u0001`) {
@@ -3799,9 +3949,9 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.DisableEscaping = true
 
-		result, err := EncodeWithConfig(map[string]any{"text": "Hello <World> & /Friends\\"}, cfg)
+		result, err := Encode(map[string]any{"text": "Hello <World> & /Friends\\"}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		// With DisableEscaping, HTML chars and slash should appear literally
 		if !strings.Contains(result, "<") {
@@ -3813,16 +3963,16 @@ func TestCustomEncoderEscapeRune(t *testing.T) {
 	})
 }
 
-// TestTruncateFloatExtended tests truncateFloat via EncodeWithConfig with FloatPrecision
+// TestTruncateFloatExtended tests truncateFloat via Encode with FloatPrecision
 func TestTruncateFloatExtended(t *testing.T) {
 	t.Run("FloatPrecision2", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.FloatPrecision = 2
 		cfg.FloatTruncate = true
 
-		result, err := EncodeWithConfig(map[string]any{"pi": 3.14159}, cfg)
+		result, err := Encode(map[string]any{"pi": 3.14159}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, "3.14") {
 			t.Errorf("FloatPrecision=2 should truncate 3.14159 to 3.14, got %q", result)
@@ -3834,9 +3984,9 @@ func TestTruncateFloatExtended(t *testing.T) {
 		cfg.FloatPrecision = 0
 		cfg.FloatTruncate = true
 
-		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		result, err := Encode(map[string]any{"val": 3.14159}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, "3") || strings.Contains(result, "3.") {
 			t.Errorf("FloatPrecision=0 should remove decimal, got %q", result)
@@ -3848,9 +3998,9 @@ func TestTruncateFloatExtended(t *testing.T) {
 		cfg.FloatPrecision = 5
 		cfg.FloatTruncate = true
 
-		result, err := EncodeWithConfig(map[string]any{"val": 3.14}, cfg)
+		result, err := Encode(map[string]any{"val": 3.14}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, "3.14000") {
 			t.Errorf("FloatPrecision=5 should pad with zeros, got %q", result)
@@ -3862,9 +4012,9 @@ func TestTruncateFloatExtended(t *testing.T) {
 		cfg.FloatPrecision = 2
 		cfg.FloatTruncate = false
 
-		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		result, err := Encode(map[string]any{"val": 3.14159}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, "3.14") {
 			t.Errorf("FloatPrecision=2 (round) should produce 3.14, got %q", result)
@@ -3875,9 +4025,9 @@ func TestTruncateFloatExtended(t *testing.T) {
 		cfg := DefaultConfig()
 		// Default FloatPrecision is -1, which means disabled
 
-		result, err := EncodeWithConfig(map[string]any{"val": 3.14159}, cfg)
+		result, err := Encode(map[string]any{"val": 3.14159}, cfg)
 		if err != nil {
-			t.Fatalf("EncodeWithConfig error: %v", err)
+			t.Fatalf("Encode error: %v", err)
 		}
 		if !strings.Contains(result, "3.14159") {
 			t.Errorf("FloatPrecision=-1 should use default formatting, got %q", result)
@@ -4031,15 +4181,15 @@ func TestProcessorBufferMethods_HTML(t *testing.T) {
 // NUMBER PRESERVING DECODER TESTS
 // ============================================================================
 
-// TestEncodeWithConfig tests EncodeWithConfig with custom config
-func TestEncodeWithConfig(t *testing.T) {
+// TestEncodeWithCustomConfig tests Encode with a custom config
+func TestEncodeWithCustomConfig(t *testing.T) {
 	t.Run("WithPretty", func(t *testing.T) {
 		opts := DefaultConfig()
 		opts.Pretty = true
 
-		result, err := EncodeWithConfig(map[string]any{"key": "value"}, opts)
+		result, err := Encode(map[string]any{"key": "value"}, opts)
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if !strings.Contains(result, "\n") {
 			t.Error("Result should be pretty-printed")
@@ -4050,9 +4200,9 @@ func TestEncodeWithConfig(t *testing.T) {
 		opts := DefaultConfig()
 		opts.Pretty = false
 
-		result, err := EncodeWithConfig(map[string]any{"key": "value"}, opts)
+		result, err := Encode(map[string]any{"key": "value"}, opts)
 		if err != nil {
-			t.Errorf("EncodeWithConfig failed: %v", err)
+			t.Errorf("Encode failed: %v", err)
 		}
 		if strings.Contains(result, "\n") {
 			t.Error("Result should not be pretty-printed")

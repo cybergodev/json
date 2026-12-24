@@ -658,12 +658,11 @@ func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
 // op-level result transforms, and the AddHook/Get race for the -race suite.
 // ============================================================================
 
-// TestAddHookNilPin pins the CURRENT contract of p.AddHook(nil) on a live
-// processor: the nil hook is stored unconditionally (processor_lifecycle.go
-// has no nil guard), and the next operation surfaces the chain's recovered
-// "hook panicked" error instead of crashing the process or silently skipping
-// the hook. Pins current contract; a nil-argument guard is a production
-// decision — if one is ever added, this test is where it shows up.
+// TestAddHookNilPin pins the contract of p.AddHook(nil) on a live processor: the
+// nil hook is IGNORED (processor_lifecycle.go's nil guard) — nothing is stored and
+// no subsequent operation is affected. The previous contract stored the nil hook
+// unconditionally, after which every operation surfaced a misleading recovered
+// "hook panicked" error instead of running.
 func TestAddHookNilPin(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -675,18 +674,13 @@ func TestAddHookNilPin(t *testing.T) {
 	p.hooksMu.Lock()
 	stored := len(p.hooks)
 	p.hooksMu.Unlock()
-	if stored != 1 {
-		t.Fatalf("AddHook(nil) stored %d hooks, want 1", stored)
+	if stored != 0 {
+		t.Fatalf("AddHook(nil) stored %d hooks, want 0 (nil hooks must be ignored)", stored)
 	}
 
-	// Invoking Before on a nil Hook interface panics; executeBefore recovers
-	// it and returns it as the operation error.
-	_, getErr := p.Get(`{"key":"value"}`, "key")
-	if getErr == nil {
-		t.Fatal("Get with a nil hook in the chain returned nil error; want the recovered panic")
-	}
-	if !strings.Contains(getErr.Error(), "hook panicked") {
-		t.Errorf("Get error = %v, want it to carry the recovered hook panic", getErr)
+	// With nothing stored, hasHooks stays false and the operation runs normally.
+	if _, getErr := p.Get(`{"key":"value"}`, "key"); getErr != nil {
+		t.Fatalf("Get after AddHook(nil) failed: %v", getErr)
 	}
 }
 

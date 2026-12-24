@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1191,6 +1192,189 @@ func TestFastMarshalToString(t *testing.T) {
 	if m["a"] != 1 || m["b"] != 2 {
 		t.Errorf("unexpected result: %v", m)
 	}
+}
+
+// ============================================================================
+// FAST MARSHAL VARIANTS — HTML-ESCAPED AND DEPTH-CAPPED (mutation re-encode funnel)
+// ============================================================================
+
+// boomLiteral is a string-kind literal-holder type registered with a panicking
+// extractor for the panic-net tests; nothing else constructs it, so the global
+// registration cannot affect other tests. (panicMarshaler lives in encoding_test.go
+// now — it exercises MarshalStdSafe's recover net there, FIX-001.)
+type boomLiteral string
+
+func nestedMaps(depth int) map[string]any {
+	leaf := map[string]any{"d": depth}
+	for range depth - 1 {
+		leaf = map[string]any{"n": leaf}
+	}
+	return leaf
+}
+
+// TestFastMarshalToStringHTMLEscapedParity pins the fused-escape contract:
+// output byte-identical to FastMarshalToString followed by the whole-output
+// HTMLEscapeBytes post-pass — including the HTMLFixupNeeded branch (a
+// json.RawMessage carrying raw escapables the fused string escaping cannot cover).
+func TestFastMarshalToStringHTMLEscapedParity(t *testing.T) {
+	v := map[string]any{
+		"s":   `<a> & "b" >`,
+		"n":   1,
+		"raw": json.RawMessage(`{"r":"<x>"}`),
+	}
+	fused, err := FastMarshalToStringHTMLEscaped(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(fused, `\u003c`) {
+		t.Fatalf("fused output missing escaped '<': %s", fused)
+	}
+	raw, err := FastMarshalToString(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := string(HTMLEscapeBytes([]byte(raw))); fused != want {
+		t.Fatalf("fused output not byte-identical to the post-pass:\n got: %s\nwant: %s", fused, want)
+	}
+}
+
+// TestFastMarshal_PanicNetFamily pins the shared panic net on ALL FOUR package-level marshal
+// variants (table-merged from the per-variant tests, FIX-001): a panic escaping EncodeValue
+// surfaces as the "fast marshal panicked" error, never a crash. A panicking MarshalJSON cannot
+// trigger it (encodeSlow's MarshalStdSafe recovers those into errors — see
+// TestMarshalStdSafe_PanicNetAndError in encoding_test.go), so the reachable trigger is a
+// registered raw-literal extractor that panics — the user-facing extension point
+// (RegisterRawNumberType) with no panic net of its own.
+func TestFastMarshal_PanicNetFamily(t *testing.T) {
+	RegisterRawNumberType(reflect.TypeFor[boomLiteral](), func(any) string { panic("boom: literal extract") })
+	input := boomLiteral("1")
+
+	tests := []struct {
+		name string
+		fn   func(any) (string, error)
+	}{
+		{"FastMarshalToString", func(v any) (string, error) { return FastMarshalToString(v) }},
+		{"FastMarshalToStringHTMLEscaped", func(v any) (string, error) { return FastMarshalToStringHTMLEscaped(v) }},
+		{"FastMarshalToStringCapped", func(v any) (string, error) { return FastMarshalToStringCapped(v, 10) }},
+		{"FastMarshalToStringHTMLEscapedCapped", func(v any) (string, error) { return FastMarshalToStringHTMLEscapedCapped(v, 10) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.fn(input)
+			if err == nil || !strings.Contains(err.Error(), "fast marshal panicked") {
+				t.Fatalf("expected panic-net error, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestFastMarshal_ErrorPaths pins the error-return arms of the same family: an unencodable
+// value (NaN) errors with the funnel's own wrapping instead of emitting invalid JSON.
+func TestFastMarshal_ErrorPaths(t *testing.T) {
+	if _, err := fastMarshal(math.NaN()); err == nil {
+		t.Error("fastMarshal(NaN) must error")
+	}
+	if _, err := FastMarshalToString(math.NaN()); err == nil {
+		t.Error("FastMarshalToString(NaN) must error")
+	}
+	if _, err := FastMarshalToStringHTMLEscaped(math.NaN()); err == nil {
+		t.Error("FastMarshalToStringHTMLEscaped(NaN) must error")
+	}
+}
+
+// TestFastMarshalToStringHTMLEscaped_Plain pins the plain-success arm (no RawMessage in the
+// session): the fused output equals FastMarshalToString's raw bytes post-passed.
+func TestFastMarshalToStringHTMLEscaped_Plain(t *testing.T) {
+	v := map[string]any{"plain": "x", "s": "<a>&"}
+	fused, err := FastMarshalToStringHTMLEscaped(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	raw, err := FastMarshalToString(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := string(HTMLEscapeBytes([]byte(raw))); fused != want {
+		t.Fatalf("fused = %s, want post-passed %s", fused, want)
+	}
+}
+
+// TestFastMarshalToStringCapped pins the per-call depth cap of the mutation
+// re-encode funnel: a deeper tree errors with the effective cap named, a
+// shallower one matches the uncapped output byte-for-byte, and maxDepth <= 0
+// keeps the package default instead of imposing a zero cap.
+func TestFastMarshalToStringCapped(t *testing.T) {
+	deep := nestedMaps(5)
+
+	if _, err := FastMarshalToStringCapped(deep, 2); err == nil || !strings.Contains(err.Error(), "nesting exceeds maximum depth 2") {
+		t.Fatalf("expected depth-2 cap error, got: %v", err)
+	}
+
+	shallow := map[string]any{"a": 1}
+	capped, err := FastMarshalToStringCapped(shallow, 2)
+	if err != nil {
+		t.Fatalf("unexpected error under the cap: %v", err)
+	}
+	uncapped, err := FastMarshalToString(shallow)
+	if err != nil {
+		t.Fatalf("unexpected error uncapped: %v", err)
+	}
+	if capped != uncapped {
+		t.Fatalf("capped output diverges from uncapped: %s vs %s", capped, uncapped)
+	}
+
+	// maxDepth <= 0 must reset to the package default, not cap at zero.
+	if _, err := FastMarshalToStringCapped(nestedMaps(20), 0); err != nil {
+		t.Fatalf("maxDepth 0 must keep the package default, got: %v", err)
+	}
+	if _, err := FastMarshalToStringCapped(nestedMaps(20), -1); err != nil {
+		t.Fatalf("negative maxDepth must keep the package default, got: %v", err)
+	}
+}
+
+// TestFastMarshalToStringHTMLEscapedCapped — both modes fused: escaping applies
+// on success and the cap errors before any bytes are produced.
+func TestFastMarshalToStringHTMLEscapedCapped(t *testing.T) {
+	if _, err := FastMarshalToStringHTMLEscapedCapped(nestedMaps(5), 2); err == nil || !strings.Contains(err.Error(), "nesting exceeds maximum depth 2") {
+		t.Fatalf("expected depth-2 cap error, got: %v", err)
+	}
+	got, err := FastMarshalToStringHTMLEscapedCapped(map[string]any{"s": "<b>"}, 2)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := `{"s":"\u003cb\u003e"}`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+// TestFastEncoderSlowPathUsed pins the mixed-escape detector: a JSON-native-only
+// session never marks it; one typed leaf inside a native root does (its stdlib
+// fallback always HTML-escapes, so SetEscapeHTML(false) callers must re-encode).
+// PutEncoder's resetState must clear the flag before the next checkout.
+func TestFastEncoderSlowPathUsed(t *testing.T) {
+	e := GetEncoder()
+	e.SetHTMLEscape(false)
+
+	if err := e.EncodeValue(map[string]any{"a": 1, "s": "x"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if e.SlowPathUsed() {
+		t.Error("native-only session must not mark the slow path")
+	}
+
+	if err := e.EncodeValue(map[string]any{"a": struct{ X int }{1}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !e.SlowPathUsed() {
+		t.Error("typed leaf inside a native root must mark the slow path")
+	}
+	PutEncoder(e)
+
+	e = GetEncoder()
+	if e.SlowPathUsed() {
+		t.Error("slowPathUsed flag leaked across a pool checkout")
+	}
+	PutEncoder(e)
 }
 
 // ============================================================================

@@ -199,13 +199,6 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	return nil, validateWindowsPath(realPath)
 }
 
-// validateFilePathStandalone performs security validation without Processor dependency.
-// This is used by NDJSONProcessor and other standalone types.
-func validateFilePathStandalone(filePath string) error {
-	_, _, err := validatePathCommon(filePath)
-	return err
-}
-
 // validatePathFileSize checks if file size is within limits.
 // maxSize is the effective limit (processor config or per-call cfg — see
 // effectiveReadMaxSize), not always the processor's baked-in value: a per-call
@@ -214,18 +207,11 @@ func validateFilePathStandalone(filePath string) error {
 //
 // info is the leaf's FileInfo from validatePathSymlinks when available: for a non-symlink it
 // carries the same size a separate os.Stat would report, so that syscall is skipped. A symlink
-// leaf still falls back to Stat — its on-disk "size" describes the link, not the target —
-// and a nil info means the path does not exist yet (no size check).
-func (p *Processor) validatePathFileSize(absPath string, info os.FileInfo, maxSize int64) error {
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		statted, err := os.Stat(absPath)
-		if err != nil {
-			// Target of the symlink is not reachable; no size check possible
-			return nil
-		}
-		info = statted
-	}
-
+// leaf arrives as nil info — validatePathSymlinks hands out the target's FileInfo only for
+// non-symlink leaves — so the validate-time size check does NOT run for reads through a leaf
+// symlink; the read-time io.LimitReader in readValidatedFileOp enforces the cap there. nil info
+// also covers a not-yet-existing path (no size check).
+func (p *Processor) validatePathFileSize(_ string, info os.FileInfo, maxSize int64) error {
 	if info != nil && info.Size() > maxSize {
 		return newSizeLimitError("validate_file_path", info.Size(), maxSize)
 	}
@@ -367,7 +353,11 @@ func hasPrefixIgnoreCase(s, prefix string) bool {
 	return true
 }
 
-// criticalUnixDirs lists critical system directories blocked by validateUnixPath.
+// criticalUnixDirs lists critical system directories blocked by validateUnixPath. The list
+// targets the classic persistence vectors alongside the core system trees: per-file entries
+// (/etc/passwd, ...) block that file AND same-prefix siblings (fail-closed over-ban), while
+// trailing-slash entries block the whole directory subtree. An explicit AllowedFileDirs
+// allowlist remains the strong control; this list is the baseline deny set.
 // Package-level and immutable after init.
 var criticalUnixDirs = []string{
 	"/dev/",
@@ -376,16 +366,53 @@ var criticalUnixDirs = []string{
 	"/etc/passwd",
 	"/etc/shadow",
 	"/etc/sudoers",
+	"/etc/sudoers.d/",
+	"/etc/crontab",
+	"/etc/cron.d/",
+	"/etc/cron.hourly/",
+	"/etc/cron.daily/",
+	"/etc/cron.weekly/",
+	"/etc/cron.monthly/",
+	"/etc/anacrontab",
+	"/etc/modules-load.d/",
+	"/etc/udev/rules.d/",
+	"/etc/systemd/",
+	"/etc/init.d/",
+	"/etc/rc.local",
+	"/etc/rc.d/",
+	"/etc/profile",
+	"/etc/profile.d/",
+	"/etc/environment",
+	"/etc/pam.d/",
+	"/etc/ld.so.preload",
+	"/etc/ld.so.conf.d/",
+	"/etc/ssh/",
+	"/etc/xinetd.d/",
+	"/etc/inetd.conf",
+	"/etc/exports",
+	"/etc/apt/",
+	"/etc/yum.repos.d/",
+	"/etc/NetworkManager/dispatcher.d/",
+	"/etc/network/if-up.d/",
+	"/etc/network/if-down.d/",
+	"/etc/dhcp/dhclient-enter-hooks.d/",
+	"/etc/dhcp/dhclient-exit-hooks.d/",
 	"/etc/hosts",
 	"/etc/fstab",
-	"/etc/crontab",
 	"/root/",
 	"/boot/",
 	"/var/log/",
+	"/var/spool/cron/",
 	"/usr/bin/",
 	"/usr/sbin/",
+	"/usr/lib/",
+	"/usr/local/bin/",
+	"/usr/local/sbin/",
+	"/usr/local/lib/",
 	"/sbin/",
 	"/bin/",
+	"/lib/",
+	"/lib64/",
 }
 
 // validateUnixPath validates Unix-specific path security
@@ -458,6 +485,11 @@ func validateWindowsPath(absPath string) error {
 	if idx := strings.Index(filename, "."); idx > 0 {
 		filename = filename[:idx]
 	}
+	// The "device<spaces>.ext" spelling ("NUL  .json") survives both steps above — the leaf
+	// ends in 'n' and the stem keeps the spaces — yet Win32 still resolves the stem to the
+	// device. Strip the stem's trailing spaces/dots too, mirroring the resolution order the
+	// comment describes.
+	filename = strings.TrimRight(filename, " .")
 
 	// Check reserved device names (complete list including extended)
 	for _, name := range windowsReservedDeviceNames {

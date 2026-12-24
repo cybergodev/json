@@ -118,9 +118,23 @@ func getProcessorOrFail() (*Processor, error) {
 // signature. The JSONL/stream Processor methods ALSO resolve a per-call Config themselves
 // (resolveJSONLOptions re-validates the same cfg on each call) — so a supplied cfg is processed
 // on two paths: baked into the selected cached processor, and re-resolved per call where the
-// per-call value wins. With no cfg it is identical to getProcessorOrFail. This mirrors how
-// CompareJSON applies cfg via getProcessorWithConfig.
-func processorForCfg(cfg ...Config) (*Processor, error) {
+// per-call value wins. With no cfg it is identical to getProcessorOrFail. CompareJSON's cfg
+// branch routes through this function too.
+//
+// SAFETY: this is the panic boundary for the whole processorForCfg family (the JSONL/stream
+// package wrappers and ParseJSONL/StreamLinesInto/ToJSONL call it instead of withProcessor,
+// and their own recover nets only start AFTER this acquisition returns) — a panic in
+// processor construction surfaces as an error, never crashes the caller. No lease can leak
+// on the panic path: the handout happens at getProcessorWithConfig's return, so a panic
+// leaves nothing to release. Exposure is theoretical today — construction runs no user code
+// — the net keeps the family contract ("never crash the caller") uniform with withProcessor.
+func processorForCfg(cfg ...Config) (p *Processor, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			p = nil
+			err = recoverInternalPanic("processor acquisition", r)
+		}
+	}()
 	if len(cfg) == 0 {
 		return getProcessorOrFail()
 	}
@@ -248,10 +262,8 @@ func isDefaultConfig(cfg Config) bool {
 	// Fast checks for common non-default values
 	// These are ordered by likelihood of being modified
 	if cfg.Pretty ||
-		cfg.StrictMode ||
 		!cfg.CreatePaths ||
 		!cfg.EnableCache ||
-		!cfg.EnableValidation ||
 		cfg.CacheSharedResults {
 		return false
 	}
@@ -293,9 +305,6 @@ var configFieldList = []configFieldAccessor{
 	{"MaxJSONSize",
 		func(a, b Config) bool { return a.MaxJSONSize == b.MaxJSONSize },
 		func(h uint64, c Config) uint64 { return internal.HashInt64(h, c.MaxJSONSize) }},
-	{"MaxPathDepth",
-		func(a, b Config) bool { return a.MaxPathDepth == b.MaxPathDepth },
-		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.MaxPathDepth) }},
 	{"MaxBatchSize",
 		func(a, b Config) bool { return a.MaxBatchSize == b.MaxBatchSize },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.MaxBatchSize) }},
@@ -303,9 +312,6 @@ var configFieldList = []configFieldAccessor{
 	{"MaxNestingDepthSecurity",
 		func(a, b Config) bool { return a.MaxNestingDepthSecurity == b.MaxNestingDepthSecurity },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.MaxNestingDepthSecurity) }},
-	{"MaxSecurityValidationSize",
-		func(a, b Config) bool { return a.MaxSecurityValidationSize == b.MaxSecurityValidationSize },
-		func(h uint64, c Config) uint64 { return internal.HashInt64(h, c.MaxSecurityValidationSize) }},
 	{"MaxObjectKeys",
 		func(a, b Config) bool { return a.MaxObjectKeys == b.MaxObjectKeys },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.MaxObjectKeys) }},
@@ -326,12 +332,6 @@ var configFieldList = []configFieldAccessor{
 		func(a, b Config) bool { return a.ParallelThreshold == b.ParallelThreshold },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.ParallelThreshold) }},
 	// Processing options
-	{"EnableValidation",
-		func(a, b Config) bool { return a.EnableValidation == b.EnableValidation },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.EnableValidation) }},
-	{"StrictMode",
-		func(a, b Config) bool { return a.StrictMode == b.StrictMode },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.StrictMode) }},
 	{"CreatePaths",
 		func(a, b Config) bool { return a.CreatePaths == b.CreatePaths },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.CreatePaths) }},
@@ -345,18 +345,9 @@ var configFieldList = []configFieldAccessor{
 		func(a, b Config) bool { return a.ContinueOnError == b.ContinueOnError },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.ContinueOnError) }},
 	// Input/Output options
-	{"AllowComments",
-		func(a, b Config) bool { return a.AllowComments == b.AllowComments },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.AllowComments) }},
 	{"PreserveNumbers",
 		func(a, b Config) bool { return a.PreserveNumbers == b.PreserveNumbers },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.PreserveNumbers) }},
-	{"ValidateInput",
-		func(a, b Config) bool { return a.ValidateInput == b.ValidateInput },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.ValidateInput) }},
-	{"ValidateFilePath",
-		func(a, b Config) bool { return a.ValidateFilePath == b.ValidateFilePath },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.ValidateFilePath) }},
 	{"SkipValidation",
 		func(a, b Config) bool { return a.SkipValidation == b.SkipValidation },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.SkipValidation) }},
@@ -376,9 +367,6 @@ var configFieldList = []configFieldAccessor{
 	{"SortKeys",
 		func(a, b Config) bool { return a.SortKeys == b.SortKeys },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.SortKeys) }},
-	{"ValidateUTF8",
-		func(a, b Config) bool { return a.ValidateUTF8 == b.ValidateUTF8 },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.ValidateUTF8) }},
 	{"MaxDepth",
 		func(a, b Config) bool { return a.MaxDepth == b.MaxDepth },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.MaxDepth) }},
@@ -413,29 +401,17 @@ var configFieldList = []configFieldAccessor{
 	{"EnableMetrics",
 		func(a, b Config) bool { return a.EnableMetrics == b.EnableMetrics },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.EnableMetrics) }},
-	{"EnableHealthCheck",
-		func(a, b Config) bool { return a.EnableHealthCheck == b.EnableHealthCheck },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.EnableHealthCheck) }},
 	// Merge Options
 	{"MergeMode",
 		func(a, b Config) bool { return a.MergeMode == b.MergeMode },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, int(c.MergeMode)) }},
 	// Large File Processing
-	{"ChunkSize",
-		func(a, b Config) bool { return a.ChunkSize == b.ChunkSize },
-		func(h uint64, c Config) uint64 { return internal.HashInt64(h, c.ChunkSize) }},
 	{"MaxMemory",
 		func(a, b Config) bool { return a.MaxMemory == b.MaxMemory },
 		func(h uint64, c Config) uint64 { return internal.HashInt64(h, c.MaxMemory) }},
 	{"BufferSize",
 		func(a, b Config) bool { return a.BufferSize == b.BufferSize },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.BufferSize) }},
-	{"SamplingEnabled",
-		func(a, b Config) bool { return a.SamplingEnabled == b.SamplingEnabled },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.SamplingEnabled) }},
-	{"SampleSize",
-		func(a, b Config) bool { return a.SampleSize == b.SampleSize },
-		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.SampleSize) }},
 	// JSONL Configuration
 	{"JSONLBufferSize",
 		func(a, b Config) bool { return a.JSONLBufferSize == b.JSONLBufferSize },
@@ -443,9 +419,6 @@ var configFieldList = []configFieldAccessor{
 	{"JSONLMaxLineSize",
 		func(a, b Config) bool { return a.JSONLMaxLineSize == b.JSONLMaxLineSize },
 		func(h uint64, c Config) uint64 { return internal.HashInt(h, c.JSONLMaxLineSize) }},
-	{"JSONLSkipEmpty",
-		func(a, b Config) bool { return a.JSONLSkipEmpty == b.JSONLSkipEmpty },
-		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.JSONLSkipEmpty) }},
 	{"JSONLSkipComments",
 		func(a, b Config) bool { return a.JSONLSkipComments == b.JSONLSkipComments },
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.JSONLSkipComments) }},
@@ -468,95 +441,17 @@ var configFieldList = []configFieldAccessor{
 	{"CustomEscapes",
 		func(a, b Config) bool { return customEscapesEqual(a.CustomEscapes, b.CustomEscapes) },
 		func(h uint64, c Config) uint64 { return hashCustomEscapes(h, c.CustomEscapes) }},
-	{"CustomEncoder",
-		func(a, b Config) bool {
-			if (a.CustomEncoder == nil) != (b.CustomEncoder == nil) {
-				return false
-			}
-			if a.CustomEncoder == nil {
-				return true
-			}
-			return fmt.Sprintf("%T", a.CustomEncoder) == fmt.Sprintf("%T", b.CustomEncoder)
-		},
-		func(h uint64, c Config) uint64 {
-			if c.CustomEncoder != nil {
-				h = internal.HashBool(h, true)
-				h = internal.HashString(h, fmt.Sprintf("%T", c.CustomEncoder))
-				return h
-			}
-			return h
-		}},
-	{"CustomTypeEncoders",
-		func(a, b Config) bool {
-			if len(a.CustomTypeEncoders) != len(b.CustomTypeEncoders) {
-				return false
-			}
-			for k, v := range a.CustomTypeEncoders {
-				// Type-only comparison, matching the hash: encoder values are often funcs,
-				// which are not comparable with == (a func-based TypeEncoder would panic
-				// on the interface != below).
-				if bv, ok := b.CustomTypeEncoders[k]; !ok || reflect.TypeOf(v) != reflect.TypeOf(bv) {
-					return false
-				}
-			}
-			return true
-		},
-		func(h uint64, c Config) uint64 {
-			h = internal.HashInt(h, len(c.CustomTypeEncoders))
-			// Map iteration order is random, so combining per-entry sub-hashes with XOR
-			// (commutative & associative) yields a stable key regardless of iteration order.
-			// Each sub-hash incorporates the encoder's concrete type (not just nil-ness)
-			// to reduce collisions between distinct encoder functions. (Same residual
-			// instance-collision limitation as CustomEncoder/Hooks above.)
-			var combined uint64
-			for typ, enc := range c.CustomTypeEncoders {
-				eh := internal.FNVOffsetBasis
-				eh = internal.HashString(eh, typ.String())
-				eh = internal.HashString(eh, fmt.Sprintf("%T", enc))
-				combined ^= eh
-			}
-			return internal.HashUint64(h, combined)
-		}},
-	{"CustomValidators",
-		func(a, b Config) bool {
-			if len(a.CustomValidators) != len(b.CustomValidators) {
-				return false
-			}
-			for i, v := range a.CustomValidators {
-				// Type-only comparison, matching the hash: validator values are funcs and not
-				// comparable with ==.
-				if reflect.TypeOf(v) != reflect.TypeOf(b.CustomValidators[i]) {
-					return false
-				}
-			}
-			return true
-		},
-		func(h uint64, c Config) uint64 {
-			h = internal.HashInt(h, len(c.CustomValidators))
-			// Incorporate each validator's concrete type (not just nil-ness) to reduce
-			// collisions between distinct validator functions. Slice order is stable,
-			// so order-dependent folding is safe here (unlike the map cases above).
-			for _, v := range c.CustomValidators {
-				h = internal.HashString(h, fmt.Sprintf("%T", v))
-			}
-			return h
-		}},
 	{"AdditionalDangerousPatterns",
 		func(a, b Config) bool {
-			if len(a.AdditionalDangerousPatterns) != len(b.AdditionalDangerousPatterns) {
-				return false
-			}
-			for i, p := range a.AdditionalDangerousPatterns {
-				if p != b.AdditionalDangerousPatterns[i] {
-					return false
-				}
-			}
-			return true
+			return additionalPatternsEqual(a.AdditionalDangerousPatterns, b.AdditionalDangerousPatterns)
 		},
 		func(h uint64, c Config) uint64 {
 			h = internal.HashInt(h, len(c.AdditionalDangerousPatterns))
 			for _, p := range c.AdditionalDangerousPatterns {
+				// Hash EVERY field additionalPatternsEqual compares — an asymmetric pair
+				// lets two distinct configs share one cache key (Name is compared there).
 				h = internal.HashString(h, p.Pattern)
+				h = internal.HashString(h, p.Name)
 				h = internal.HashInt(h, int(p.Level))
 			}
 			return h
@@ -575,15 +470,7 @@ var configFieldList = []configFieldAccessor{
 		func(h uint64, c Config) uint64 { return internal.HashBool(h, c.SaveFileSync) }},
 	{"AllowedFileDirs",
 		func(a, b Config) bool {
-			if len(a.AllowedFileDirs) != len(b.AllowedFileDirs) {
-				return false
-			}
-			for i, d := range a.AllowedFileDirs {
-				if d != b.AllowedFileDirs[i] {
-					return false
-				}
-			}
-			return true
+			return allowedDirsEqual(a.AllowedFileDirs, b.AllowedFileDirs)
 		},
 		func(h uint64, c Config) uint64 {
 			h = internal.HashInt(h, len(c.AllowedFileDirs))
@@ -810,8 +697,9 @@ func GetMultiple(jsonStr string, paths []string, cfg ...Config) (map[string]any,
 // Accepts optional Config for controlling validation, security, and caching behavior.
 //
 // DEGRADED-MODE DISCLOSURE: when the processor is unavailable (getProcessorOrFail fails),
-// SafeGet returns Exists:false — indistinguishable from a missing path (AD-002 R2). The typed
-// getters additionally warn on stderr in that mode.
+// SafeGet returns Exists:false — indistinguishable from a missing path (AD-002 R2). The
+// typed getters degrade to the default value SILENTLY in that same mode; their stderr
+// warning fires only on the other degradation path (an internal panic).
 //
 // Example:
 //
@@ -1091,6 +979,9 @@ func Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config)
 // escaping is a pure byte-level rewrite with no validation gates, so no Config affects it.
 // The parameters exist for signature symmetry with the rest of the package-level API.
 //
+// dst must be non-nil: a nil dst panics (encoding/json parity) rather than silently
+// skipping the escaping.
+//
 // Example:
 //
 //	var buf bytes.Buffer
@@ -1148,19 +1039,6 @@ func Encode(value any, cfg ...Config) (string, error) {
 func EncodePretty(value any, cfg ...Config) (string, error) {
 	return withProcessor(func(p *Processor) (string, error) {
 		return p.EncodePretty(value, cfg...)
-	})
-}
-
-// EncodeWithConfig converts any Go value to JSON string using the unified Config.
-//
-// Deprecated: EncodeWithConfig is functionally identical to Encode;
-// use Encode(value, cfg) (or the PrettyConfig()/SecurityConfig() presets).
-// It will not be removed within v1.
-//
-// Errors: see Encode.
-func EncodeWithConfig(value any, cfg ...Config) (string, error) {
-	return withProcessor(func(p *Processor) (string, error) {
-		return p.Encode(value, cfg...)
 	})
 }
 
@@ -1613,8 +1491,10 @@ func GetCompiled(jsonStr string, cp *CompiledPath) (any, error) {
 	})
 }
 
-// asyncCloseSem limits concurrent async close goroutines to prevent unbounded
-// goroutine growth when many stale processors are replaced simultaneously.
+// asyncCloseSem is a SOFT budget, not a cap: a close goroutine holds a slot when one is
+// free and runs Close() unbudgeted when the budget is full (never blocks the eviction
+// caller) — goroutine growth is bounded by cache churn, not by this semaphore; see
+// asyncCloseProcessor for the tradeoff disclosure.
 var asyncCloseSem = make(chan struct{}, maxConcurrentCloses)
 
 // asyncCloseProcessor closes a processor asynchronously (in a detached
@@ -1658,10 +1538,16 @@ func getProcessorWithConfig(cfg Config) (*Processor, error) {
 	// The cache key (hashConfig) cannot distinguish two different CustomPathParser functions —
 	// the field contributes a single "is set" bit (see configFieldList). A cached processor built
 	// with parser A would silently serve every call made with parser B, so configs carrying
-	// a custom parser are never served from the registry. (Hooks/CustomEncoder/CustomValidators
-	// have the same instance-vs-type collision, which is documented as an accepted limitation
-	// on those entries.)
+	// a custom parser are never served from the registry. (Hooks have the same
+	// instance-vs-type collision — see below.)
 	if cfg.CustomPathParser != nil {
+		return New(cfg)
+	}
+	// Same instance-vs-type collision for Hooks: hashConfig cannot tell two hook sets apart
+	// (the field contributes a single "is set" bit), so the second caller's hooks would be
+	// silently dropped and the first caller's hook chain would run on the second caller's
+	// data. Never serve hook-carrying configs from the registry — mirror CustomPathParser.
+	if len(cfg.Hooks) > 0 {
 		return New(cfg)
 	}
 

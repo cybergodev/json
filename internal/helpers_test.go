@@ -889,7 +889,7 @@ func BenchmarkCleanupNullValues_AB(b *testing.B) {
 // ancestor) must alias the input when compactArrays=false.
 func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
 	arr := []any{float64(1), nil, float64(2)}
-	got, changed := cleanupNullValuesCOW(arr, false)
+	got, changed := cleanupNullValuesCOW(arr, false, 0)
 	if changed {
 		t.Fatal("array with a kept null slot reported divergence")
 	}
@@ -899,7 +899,7 @@ func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
 
 	// A map holding such an array stays aliased too (no ancestor copies).
 	m := map[string]any{"k": arr}
-	gotM, changedM := cleanupNullValuesCOW(m, false)
+	gotM, changedM := cleanupNullValuesCOW(m, false, 0)
 	if changedM {
 		t.Fatal("map holding a null-containing array reported divergence")
 	}
@@ -909,7 +909,7 @@ func TestR6_COWKeptNullSlotDoesNotDiverge(t *testing.T) {
 
 	// Control: a real cleanup still diverges.
 	dirty := []any{float64(1), map[string]any{"drop": nil}}
-	if _, changed := cleanupNullValuesCOW(dirty, false); !changed {
+	if _, changed := cleanupNullValuesCOW(dirty, false, 0); !changed {
 		t.Fatal("array with cleanable content must diverge")
 	}
 }

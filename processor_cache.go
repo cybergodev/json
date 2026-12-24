@@ -170,7 +170,10 @@ func (p *Processor) setCachedResult(key internal.CacheKey, result any, options *
 // setCachedResultInternal stores a result in cache without sensitive data check
 // PERFORMANCE: For trusted internal results (parsed JSON, navigation results) where
 // security validation already happened at input. Skips expensive sensitive data scanning.
-func (p *Processor) setCachedResultInternal(key internal.CacheKey, result any) {
+// floorBytes forwards a caller-known lower bound on the value's size (see
+// CacheManager.SetWithFloor); the parse-cache sites pass the source document's byte length
+// so the admission gate cannot be defeated by bulk parked below the estimator's node budget.
+func (p *Processor) setCachedResultInternal(key internal.CacheKey, result any, floorBytes int) {
 	// The zero CacheKey must stay inert here. Under SkipValidation validateAndCacheKey returns
 	// the zero key while EnableCache may still be true — caching under it would collide every
 	// skip-mode document onto one entry and serve wrong results.
@@ -178,7 +181,7 @@ func (p *Processor) setCachedResultInternal(key internal.CacheKey, result any) {
 		return
 	}
 
-	p.cache.Set(key, result)
+	p.cache.SetWithFloor(key, result, floorBytes)
 }
 
 // invalidateCachedResult removes a cache entry by key.

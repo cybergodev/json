@@ -143,7 +143,6 @@ func TestConfigConstantsComprehensive(t *testing.T) {
 		helper.AssertTrue(config.MaxCacheSize > 0)
 		helper.AssertTrue(config.CacheTTL > 0)
 		helper.AssertTrue(config.MaxJSONSize > 0)
-		helper.AssertTrue(config.MaxPathDepth > 0)
 		helper.AssertTrue(config.MaxConcurrency > 0)
 		helper.AssertTrue(config.MaxNestingDepthSecurity >= 0)
 	})
@@ -152,7 +151,6 @@ func TestConfigConstantsComprehensive(t *testing.T) {
 		sec := SecurityConfig()
 		// The security preset tightens limits and turns on strict scanning.
 		helper.AssertTrue(sec.FullSecurityScan)
-		helper.AssertTrue(sec.StrictMode)
 		helper.AssertTrue(sec.MaxJSONSize <= DefaultConfig().MaxJSONSize)
 	})
 
@@ -514,6 +512,13 @@ func TestConvertToFloat64(t *testing.T) {
 
 // TestconvertToInt tests integer conversion with various types
 func TestConvertToInt(t *testing.T) {
+	// The >MaxInt32 probe values exist as int64 VARIABLES: int(...) of a typed constant
+	// overflows the 32-bit compile, while a runtime variable conversion is legal there
+	// (same pattern as internal/encoding.go's ParseInt64Fast 64-bit gate).
+	bigPlatformInt64 := int64(2147483648)
+	bigPlatformNegInt64 := int64(-2147483649)
+	platformInt64Fits := math.MaxInt == math.MaxInt64
+
 	tests := []struct {
 		name          string
 		input         any
@@ -551,16 +556,20 @@ func TestConvertToInt(t *testing.T) {
 			shouldSucceed: true,
 		},
 		{
+			// int64 VARIABLES: int(int64(<const>)) is a constant-folded conversion that
+			// overflows the 32-bit compile; through variables the conversion is runtime,
+			// and shouldSucceed follows the platform width (the value fits int only on
+			// 64-bit — convertToInt bounds-checks and rejects it on 32-bit).
 			name:          "from int64 in range positive (platform-dependent)",
-			input:         int64(2147483648), // > MaxInt32 but fits in int on 64-bit
-			expected:      int(int64(2147483648)),
-			shouldSucceed: true,
+			input:         int64(2147483648), //nolint:gosec // deliberate >MaxInt32 probe value
+			expected:      int(bigPlatformInt64),
+			shouldSucceed: platformInt64Fits,
 		},
 		{
 			name:          "from int64 in range negative (platform-dependent)",
-			input:         int64(-2147483649), // < MinInt32 but fits in int on 64-bit
-			expected:      int(int64(-2147483649)),
-			shouldSucceed: true,
+			input:         int64(-2147483649),
+			expected:      int(bigPlatformNegInt64),
+			shouldSucceed: platformInt64Fits,
 		},
 		{
 			name:          "from uint in range",
@@ -1240,7 +1249,6 @@ func TestStringers_Table(t *testing.T) {
 // This replaces: processor_concurrency_test.go, concurrency_test.go
 func TestProcessorConcurrencyComprehensive(t *testing.T) {
 	helper := newTestHelper(t)
-	generator := newTestDataGenerator()
 
 	t.Run("Processoroperations", func(t *testing.T) {
 		processor, _ := New()
@@ -1316,7 +1324,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 	t.Run("Concurrentoperations", func(t *testing.T) {
 		t.Run("ConcurrentReads", func(t *testing.T) {
-			jsonStr := generator.generateComplexJSON()
+			jsonStr := generateComplexJSON()
 			concurrencyTester := newConcurrencyTester(t, 20, 100)
 
 			concurrencyTester.run(func(workerID, iteration int) error {
@@ -1380,7 +1388,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			processor, _ := New()
 			defer processor.Close()
 
-			jsonStr := generator.generateComplexJSON()
+			jsonStr := generateComplexJSON()
 			concurrencyTester := newConcurrencyTester(t, 25, 200)
 
 			concurrencyTester.run(func(workerID, iteration int) error {
@@ -1767,7 +1775,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			proc, _ := New(DefaultConfig())
 			defer proc.Close()
 
-			testData := newTestDataGenerator().generateComplexJSON()
+			testData := generateComplexJSON()
 
 			concurrency := 50
 			operations := 1000
@@ -2644,16 +2652,21 @@ func TestContainerGetProperty(t *testing.T) {
 // TestSafeCopyResult exercises safeCopyResult + the deepCopy family (helpers.go).
 func TestSafeCopyResult(t *testing.T) {
 	t.Run("primitive_returned_as_is", func(t *testing.T) {
-		if got := safeCopyResult(float64(42)); got != float64(42) {
-			t.Errorf("primitive not returned as-is: %v", got)
+		got, err := safeCopyResult(float64(42))
+		if err != nil || got != float64(42) {
+			t.Errorf("primitive not returned as-is: (%v, %v)", got, err)
 		}
-		if got := safeCopyResult(Number("42")); got != Number("42") {
-			t.Errorf("Number not returned as-is: %v", got)
+		got, err = safeCopyResult(Number("42"))
+		if err != nil || got != Number("42") {
+			t.Errorf("Number not returned as-is: (%v, %v)", got, err)
 		}
 	})
 	t.Run("container_deep_copied", func(t *testing.T) {
 		orig := map[string]any{"a": []any{1, 2, 3}}
-		got := safeCopyResult(orig)
+		got, err := safeCopyResult(orig)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		cp, ok := got.(map[string]any)
 		if !ok {
 			t.Fatalf("expected map, got %T", got)
@@ -2664,14 +2677,50 @@ func TestSafeCopyResult(t *testing.T) {
 			t.Error("safeCopyResult returned a shallow reference, not a deep copy")
 		}
 	})
-	t.Run("depth_limit_returns_nil", func(t *testing.T) {
+	t.Run("depth_limit_returns_error", func(t *testing.T) {
 		// Build a structure nested deeper than deepCopyMaxDepth (200).
 		deep := any(map[string]any{"v": 1})
 		for i := 0; i < 210; i++ {
 			deep = map[string]any{"n": deep}
 		}
-		if got := safeCopyResult(deep); got != nil {
-			t.Error("expected nil from safeCopyResult on pathologically deep input")
+		got, err := safeCopyResult(deep)
+		// The error must propagate; the value side is a nil (or typed-nil, which an
+		// interface comparison reports as non-nil) container — never a populated copy.
+		if err == nil {
+			t.Fatal("expected an error on pathologically deep input, got nil")
+		}
+		if got != nil && !reflect.ValueOf(got).IsNil() {
+			t.Errorf("expected a nil container alongside the error, got %v", got)
+		}
+	})
+	t.Run("typed_nil_containers_stay_null", func(t *testing.T) {
+		// A typed-nil map/slice is JSON null (containerIsMap): the copy must preserve
+		// the typed null, not rewrite it into an empty container.
+		got, err := safeCopyResult(map[string]any(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok || m != nil {
+			t.Errorf("typed-nil map rewritten: got %#v, want typed-nil map", got)
+		}
+		got, err = safeCopyResult([]any(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s, ok := got.([]any)
+		if !ok || s != nil {
+			t.Errorf("typed-nil slice rewritten: got %#v, want typed-nil slice", got)
+		}
+		got, err = safeCopyResult(map[string]any{"m": map[string]any(nil), "s": []any(nil)})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		top := got.(map[string]any)
+		nm, okM := top["m"].(map[string]any)
+		ns, okS := top["s"].([]any)
+		if !okM || nm != nil || !okS || ns != nil {
+			t.Errorf("nested typed-nil containers rewritten: %#v", got)
 		}
 	})
 }
@@ -2991,5 +3040,20 @@ func TestDeepCopySliceBranch(t *testing.T) {
 				t.Errorf("deepCopy is not deep: mutating the copy changed the original (k=%q)", m["k"])
 			}
 		}
+	}
+}
+
+// String renders the operation enum; kept beside the test that pins it — production code
+// routes op names through the opName* constants directly.
+func (op operation) String() string {
+	switch op {
+	case opGet:
+		return opNameGet
+	case opSet:
+		return opNameSet
+	case opDelete:
+		return opNameDelete
+	default:
+		return "unknown"
 	}
 }

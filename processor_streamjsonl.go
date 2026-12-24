@@ -24,10 +24,9 @@ const (
 )
 
 // jsonlScanLimits resolves the effective scanner buffer capacity and maximum
-// line size for a JSONL engine from its Config. All five scanner sites
-// (StreamJSONL / Parallel / Chunked, NDJSONProcessor.ProcessReader,
-// StreamLinesInto) share this helper so the same input meets the same limits
-// regardless of entry point.
+// line size for a JSONL engine from its Config. All four scanner sites
+// (StreamJSONL / Parallel / Chunked, StreamLinesInto) share this helper so
+// the same input meets the same limits regardless of entry point.
 //
 // The token cap is maxLine+1 so a line of EXACTLY JSONLMaxLineSize bytes is accepted, matching
 // MaxJSONSize's "exceeds" semantics elsewhere.
@@ -207,73 +206,58 @@ func wrapJSONLScannerError(op string, err error) error {
 	return err
 }
 
-// jsonlDecoder owns the per-stream line decoding strategy. PERFORMANCE: on the
-// default (non-PreserveNumbers) path it drives a reflection-free FastLineParser
-// whose per-stream key cache cuts steady-state lines to single-digit
-// allocations — profiling showed the previous per-line json.Unmarshal at ~24
-// allocs/line dominated by stdlib decoder machinery (reflect.unsafe_New, 35.6%
-// of allocation objects on BenchmarkStreamJSONL_100k). Lines the parser cannot
-// guarantee exact stdlib parity for fall back to json.Unmarshal, which then
-// produces the error text callers have always seen. A decoder instance is NOT
-// safe for concurrent use: give each stream — and each parallel worker
-// goroutine — its own.
+// preserveNumberLeaf converts one grammar-valid number literal into the package
+// Number type — the exact value the stdlib UseNumber decode plus the
+// stdlib→Number conversion walk produces for the same literal. string(lit)
+// copies: literal slices alias the line, whose scanner buffer the next Scan
+// reuses (SP-001: this leaf replaces the per-line stdlib decoder + full-tree
+// conversion walk on the PreserveNumbers JSONL path — pprof showed
+// decodeToAnyBytes at ~31% of all allocation objects on the 100k-line
+// benchmarks, 39 allocs/line vs the fast path's single digits).
+func preserveNumberLeaf(lit []byte) any { return Number(string(lit)) }
+
+// jsonlDecoder owns the per-stream line decoding strategy. PERFORMANCE: it
+// drives a reflection-free FastLineParser in both modes — the default mode
+// produces float64 numbers, PreserveNumbers mode produces Number(literal)
+// leaves via preserveNumberLeaf (SP-001; previously the preserve path paid the
+// per-line stdlib decoder + full-tree conversion walk at ~39 allocs/line, 4.2x
+// the default mode's end-to-end cost). Lines the parser cannot guarantee exact
+// stdlib parity for fall back to the mode's stdlib decode, which then produces
+// the error text callers have always seen. A decoder instance is NOT safe for
+// concurrent use: give each stream — and each parallel worker goroutine —
+// its own.
 type jsonlDecoder struct {
 	preserve bool
-	fast     *internal.FastLineParser // nil when preserve (number-preserving path untouched)
+	fast     *internal.FastLineParser
 }
 
 // newJSONLDecoder builds the decoder for one stream's effective PreserveNumbers setting.
 func newJSONLDecoder(preserve bool) *jsonlDecoder {
-	d := &jsonlDecoder{preserve: preserve}
-	if !preserve {
-		d.fast = internal.NewFastLineParser()
-	}
-	return d
+	return &jsonlDecoder{preserve: preserve, fast: internal.NewFastLineParser()}
 }
 
 // decodeLine parses one already-depth-checked JSONL line into a fresh any.
 func (d *jsonlDecoder) decodeLine(line []byte) (any, error) {
+	var v any
+	var ok bool
+	if d.preserve {
+		v, ok = d.fast.ParseLineAnyPreserving(line, preserveNumberLeaf)
+	} else {
+		v, ok = d.fast.ParseLineAny(line)
+	}
+	if ok {
+		return v, nil
+	}
+	// Bail: let stdlib produce the exact verdict — and error text — each mode
+	// has always produced.
 	if d.preserve {
 		return newNumberPreservingDecoder(true).decodeToAnyBytes(line)
-	}
-	if v, ok := d.fast.ParseLineAny(line); ok {
-		return v, nil
 	}
 	var data any
 	if err := json.Unmarshal(line, &data); err != nil {
 		return nil, err
 	}
 	return data, nil
-}
-
-// decodeObject parses one JSONL line into a map[string]any. A
-// valid-JSON-but-not-an-object line fails with the same condition
-// encoding/json reports for a map destination — produced by re-running the
-// stdlib on the line rather than by synthesizing the message here.
-func (d *jsonlDecoder) decodeObject(line []byte) (map[string]any, error) {
-	if d.preserve {
-		data, err := newNumberPreservingDecoder(true).decodeToAnyBytes(line)
-		if err != nil {
-			return nil, err
-		}
-		obj, ok := data.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("json: cannot unmarshal %s into Go value of type map[string]any", jsonKindOfLiteral(line))
-		}
-		return obj, nil
-	}
-	if v, ok := d.fast.ParseLineAny(line); ok {
-		if obj, isMap := v.(map[string]any); isMap {
-			return obj, nil
-		}
-		// Valid JSON but not an object: stdlib re-decode yields the exact
-		// historical "cannot unmarshal X into map[string]any" error.
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(line, &obj); err != nil {
-		return nil, err
-	}
-	return obj, nil
 }
 
 // resolveJSONLOptions returns the Config governing a JSONL/stream operation.
@@ -342,8 +326,12 @@ func (p *Processor) StreamJSONL(reader io.Reader, fn func(lineNum int, item *Ite
 // governance release unwinds first on panic (defers run LIFO), and it wraps the whole run —
 // entry-window panics (governance, options resolution) surface as errors, never crashes.
 // run receives the resolved opts and its error is returned as-is; panicLabel names the
-// callback class in the recovered-panic message. The segmented file entries own a two-phase
-// variant (guards once, cores per segment) and do not route through here.
+// dominant panic source for the window — for the serial/chunked engines the recover spans
+// the whole scan loop (callback, caller reader, scanner), so a reader/scanner panic also
+// surfaces under the callback label. The nil-reader guard above catches the most misleading
+// case up front, and the parallel entry registers separate feed/worker nets. The segmented
+// file entries own a two-phase variant (guards once, cores per segment) and do not route
+// through here.
 func (p *Processor) runJSONLOp(op, panicLabel string, reader io.Reader, cfg []Config, run func(opts *Config) error) (err error) {
 	// Reject a nil reader up front — the scanner panic would otherwise be caught by the
 	// recover below, but the surfaced error would blame the CALLBACK ("jsonl callback
@@ -351,8 +339,15 @@ func (p *Processor) runJSONLOp(op, panicLabel string, reader io.Reader, cfg []Co
 	if reader == nil {
 		return &JsonsError{Op: op, Message: "reader cannot be nil", Err: errOperationFailed}
 	}
+	// counted flips once the op is registered (below); the recover pairs its error count
+	// with the operation count — the same accounting parity the resolve/run failure paths
+	// below keep (GetStats() must not show an operation without its matching error).
+	counted := false
 	defer func() {
 		if r := recover(); r != nil {
+			if counted {
+				p.incrementErrorCount()
+			}
 			err = fmt.Errorf("%s panicked: %v", panicLabel, r)
 		}
 	}()
@@ -370,6 +365,7 @@ func (p *Processor) runJSONLOp(op, panicLabel string, reader io.Reader, cfg []Co
 	// GetStats().OperationCount for capacity planning and health checks. (Rate limiting stays
 	// scoped to Get/Set/Delete per the MaxOperationsPerSecond field contract.)
 	p.incrementOperationCount()
+	counted = true
 
 	// Per-call Config: a supplied cfg's JSONL settings replace the baked ones for this call
 	// only; resolveJSONLOptions keeps the no-cfg path on &p.config.
@@ -381,7 +377,32 @@ func (p *Processor) runJSONLOp(op, panicLabel string, reader io.Reader, cfg []Co
 		p.incrementErrorCount()
 		return err
 	}
-	return run(opts)
+	runErr := run(opts)
+	if runErr != nil && !isContextCancellation(runErr) {
+		// Same accounting parity as the resolve failure above: the stream was counted as
+		// ONE operation, so a mid-run failure (size limit, callback error, scan error)
+		// must count its matching error or GetStats() shows the operation again.
+		// Context cancellation is the exception: it is a lifecycle rejection, not an
+		// operation error — the same policy as Get's pre-op cancellation branch. Without
+		// the exemption a timeout-driven workload inflates ErrorCount with phantom
+		// failures for streams that merely ran out of time. DECISION (2026-12-25 retro):
+		// the exemption is errors.Is-based, so a callback returning (or wrapping) a
+		// cancellation-class error is ALSO exempt — a real failure that wraps ctx.Err()
+		// wins the error selection (firstErr over ctx.Err() in the parallel core) and
+		// surfaces, but does not count; deliberate, uniform across all four engines.
+		// The operation itself IS counted (registration precedes the run — there is no
+		// pre-op ctx check here, unlike GetWithContext) — a cancelled stream shows as
+		// one operation without an error.
+		p.incrementErrorCount()
+	}
+	return runErr
+}
+
+// isContextCancellation reports whether err is (or wraps) context.Canceled or
+// context.DeadlineExceeded — the library-wide "cancellation is a lifecycle rejection" class
+// that Get's pre-op branch already exempts from the operation error count.
+func isContextCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // streamJSONLCore is StreamJSONL's scan loop without the entry guards (nil-reader check, panic
@@ -433,8 +454,11 @@ func streamJSONLCore(reader io.Reader, baseLine int, fn func(lineNum int, item *
 			return lineNum, fmt.Errorf("line %d: %w", lineNum, derr)
 		}
 
-		// Create IterableValue and call user callback
-		item := newIterableValue(data)
+		// Create IterableValue and call user callback. Plain construction, NOT the pool:
+		// this engine never returns the value (StreamJSONL items may be retained past the
+		// callback — CollectJSONL/FilterJSONL do exactly that), so a pool draw here would be
+		// a one-way drain that only starves the Foreach walkers' pool hit rate.
+		item := &IterableValue{data: data}
 		if ferr := fn(lineNum, item); ferr != nil {
 			if errors.Is(ferr, errBreak) {
 				return lineNum, nil // Clean stop
@@ -501,7 +525,7 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 func (p *Processor) StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
 	// The in-flight slot is held by this (scanner) goroutine for the whole run; worker
 	// goroutines do not register separately (see runJSONLOp).
-	return p.runJSONLOp("stream_jsonl_parallel", "jsonl callback", reader, cfg, func(opts *Config) error {
+	return p.runJSONLOp("stream_jsonl_parallel", "jsonl parallel coordination", reader, cfg, func(opts *Config) error {
 		_, err := streamJSONLParallelCore(ctx, reader, workers, 0, fn, opts)
 		return err
 	})
@@ -539,12 +563,27 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 
 	// Job structure for parallel processing: raw line bytes — the decode runs
 	// in the worker so N workers parallelize the parse, not just the callback.
+	// DISPATCH GRANULARITY IS A PINNED SEMANTIC, not a tunable (SP-001
+	// finding): lines within one handoff unit run on ONE worker sequentially,
+	// and contract tests require genuinely concurrent per-line callbacks
+	// (TestAD002_P1_O2_ParallelBreakDoesNotSwallowErrors blocks line 1 until
+	// line 2 is in-flight on another worker). Batching the handoff — however
+	// attractive the per-line channel/select cost looks in profiles —
+	// serializes intra-batch lines and deadlocks such tests; reverted after
+	// exactly that failure.
 	type job struct {
 		lineNum int
 		line    []byte
 	}
 
 	jobs := make(chan job, workers*2)
+
+	// PERFORMANCE: snapshot Done() once. The untracked API (StreamJSONLParallel
+	// without a ctx) runs on context.Background, whose Done() returns nil — a
+	// nil channel is never ready, so the per-line non-blocking probes below can
+	// skip the select entirely instead of paying a selectgo call per line in
+	// both the feed and every worker. A live ctx keeps the identical probes.
+	done := ctx.Done()
 
 	// aborted is closed when a worker dies (panic recovery — the recover defer returns
 	// the goroutine without consuming another job, unlike the error path which loops back
@@ -591,12 +630,14 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 			}()
 			for job := range jobs {
 				// Check context cancellation in workers
-				select {
-				case <-ctx.Done():
-					// The buffered job is dropped unprocessed — count it (see droppedLines).
-					droppedLines.Add(1)
-					return
-				default:
+				if done != nil {
+					select {
+					case <-done:
+						// The buffered job is dropped unprocessed — count it (see droppedLines).
+						droppedLines.Add(1)
+						return
+					default:
+					}
 				}
 				if atomic.LoadInt32(&errCount) > 0 || stopRequested.Load() {
 					// Another worker hit an error or the consumer requested a break. Exit
@@ -622,7 +663,10 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 					// jobs channel always gets one more receive to unblock.
 					continue
 				}
-				item := newIterableValue(data)
+				// Plain construction, NOT the pool — same one-way-retention contract as the
+				// serial engine above (and workers can never satisfy the single-putter
+				// invariant anyway).
+				item := &IterableValue{data: data}
 				if jobErr := fn(job.lineNum, item); jobErr != nil {
 					if errors.Is(jobErr, errBreak) {
 						// Clean stop: signal the feed loop and other workers, mirroring serial
@@ -706,11 +750,13 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 feedLoop:
 	for scanner.Scan() {
 		// Check context on each iteration
-		select {
-		case <-ctx.Done():
-			cancelled = true
-			break feedLoop
-		default:
+		if done != nil {
+			select {
+			case <-done:
+				cancelled = true
+				break feedLoop
+			default:
+			}
 		}
 
 		lineNum++
@@ -1075,7 +1121,9 @@ func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *
 	// (family contract; StreamJSONL registers the same guard at its entry).
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("jsonl callback panicked: %v", r)
+			// The net covers the WHOLE file window (path validation, symlink resolution,
+			// open, Stat, callback) — the label names the window, not just the callback.
+			err = fmt.Errorf("jsonl file stream panicked: %v", r)
 		}
 	}()
 	if err := p.checkClosed(); err != nil {
@@ -1202,7 +1250,7 @@ func StreamJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) err
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONL(reader, fn)
+	return p.StreamJSONL(reader, fn, cfg...)
 }
 
 // StreamJSONLParallel processes JSONL data in parallel with multiple workers.
@@ -1219,7 +1267,7 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallel(reader, workers, fn)
+	return p.StreamJSONLParallel(reader, workers, fn, cfg...)
 }
 
 // StreamJSONLParallelWithContext processes JSONL data in parallel,
@@ -1239,7 +1287,7 @@ func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, worke
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallelWithContext(ctx, reader, workers, fn)
+	return p.StreamJSONLParallelWithContext(ctx, reader, workers, fn, cfg...)
 }
 
 // StreamJSONLChunked processes JSONL data in chunks for memory-efficient processing.
@@ -1256,7 +1304,7 @@ func StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(chunk []*Iterab
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLChunked(reader, chunkSize, fn)
+	return p.StreamJSONLChunked(reader, chunkSize, fn, cfg...)
 }
 
 // ForeachJSONL iterates over JSONL data with IterableValue callback.
@@ -1273,7 +1321,7 @@ func ForeachJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) er
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.ForeachJSONL(reader, fn)
+	return p.ForeachJSONL(reader, fn, cfg...)
 }
 
 // MapJSONL maps JSONL data into a new format using a mapping function.
@@ -1292,7 +1340,7 @@ func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, 
 		return nil, err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the mapping completes
-	return p.MapJSONL(reader, fn)
+	return p.MapJSONL(reader, fn, cfg...)
 }
 
 // ReduceJSONL reduces JSONL data to a single aggregated result using a reducer function.
@@ -1317,7 +1365,7 @@ func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableV
 		return initial, err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the reduce completes
-	return p.ReduceJSONL(reader, initial, fn)
+	return p.ReduceJSONL(reader, initial, fn, cfg...)
 }
 
 // FilterJSONL filters JSONL data based on a predicate function.
@@ -1339,7 +1387,7 @@ func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg
 		return nil, err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the filter completes
-	return p.FilterJSONL(reader, predicate)
+	return p.FilterJSONL(reader, predicate, cfg...)
 }
 
 // StreamJSONLFile streams JSONL data from a file with IterableValue callback.
@@ -1356,7 +1404,7 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLFile(filename, fn)
+	return p.StreamJSONLFile(filename, fn, cfg...)
 }
 
 // CollectJSONL collects all JSONL items into a slice.
@@ -1379,7 +1427,7 @@ func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
 		return nil, err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the collection completes
-	return p.CollectJSONL(reader)
+	return p.CollectJSONL(reader, cfg...)
 }
 
 // FirstJSONL returns the first JSONL item that matches a predicate.
@@ -1404,5 +1452,5 @@ func FirstJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg 
 		return nil, false, err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the scan completes
-	return p.FirstJSONL(reader, predicate)
+	return p.FirstJSONL(reader, predicate, cfg...)
 }

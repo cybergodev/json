@@ -25,17 +25,3 @@ const (
 	// opName* convention (AD-002 R2 M17).
 	opNameSetMultiple = "set_multiple"
 )
-
-// String returns the string representation of the operation
-func (op operation) String() string {
-	switch op {
-	case opGet:
-		return opNameGet
-	case opSet:
-		return opNameSet
-	case opDelete:
-		return opNameDelete
-	default:
-		return "unknown"
-	}
-}

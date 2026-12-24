@@ -415,6 +415,10 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 // Instead the owning loop alone recycles the value after the callback returns,
 // with the data already cleared. On the non-pooling serial APIs Release is safe too:
 // it simply clears the caller-owned value's data.
+//
+// GOROUTINE CONTRACT: Release (like the pools' Put paths) writes iv.data unsynchronized,
+// so call it only from the goroutine that owns the iteration or received the value —
+// never concurrently from another goroutine while the iteration is live.
 func (iv *IterableValue) Release() {
 	if iv == nil {
 		return

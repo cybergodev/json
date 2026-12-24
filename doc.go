@@ -73,12 +73,19 @@
 // the package-level form selects a config-cached processor,
 // the Processor methods take the per-call Config directly.
 //
-// Canonical names: Encode is the canonical string-returning encoder —
-// EncodeWithConfig is a deprecated alias retained for compatibility.
-// Likewise NewSchema replaces NewSchemaWithConfig,
-// and the StreamJSONL family replaces NDJSONProcessor.
-// ForeachWithError / ForeachNestedWithError replace the void Foreach / ForeachNested (which drop errors).
-// Deprecated symbols are kept for the lifetime of v1.
+// Processor-level configuration fields (MaxConcurrency, MaxOperationsPerSecond, EnableCache,
+// MaxCacheSize, CacheTTL, ParallelThreshold, ...) take effect from a trailing per-call cfg
+// only where that cfg selects its own processor — today the JSONL/stream family and
+// CompareJSON. The document-family package functions (Get, Set, Delete, Parse, ...) route
+// per-call cfgs through the shared default processor: fields that shape THAT call (security
+// limits, encoding options, behavior flags) apply, while processor-level fields are ignored.
+// Use New(cfg) when a processor-level field must govern document operations.
+//
+// Canonical names: Encode is the canonical string-returning encoder, NewSchema the schema
+// constructor, and the StreamJSONL family the JSONL streaming layer — the retired
+// EncodeWithConfig / NewSchemaWithConfig / NDJSONProcessor aliases have been removed.
+// ForeachWithError / ForeachNestedWithError are the error-returning counterparts of the
+// void Foreach / ForeachNested (which drop errors); both forms are supported.
 //
 // Four intentional exceptions to the trailing-cfg convention:
 //
@@ -136,5 +143,11 @@
 // VALUE is benign HTML (e.g. "<script>sample</script>" as data) produces a
 // result the library's own read gate will refuse — write-then-read of such
 // values needs DisableDefaultPatterns or SkipValidation on the read side.
+//
+// The Compare/Merge family is a deliberate exception to the blanket statement above:
+// MergeJSON/MergeMany validate their inputs with the essential DoS-floor checks only
+// (size/depth/containers — no dangerous-pattern scan, no critical-pattern result gate),
+// so merged text can carry content the library's own read gate refuses. Treat merge
+// results like untrusted input on the read side, or validate them explicitly.
 // See docs/COMPATIBILITY.md for the full difference list.
 package json

@@ -80,6 +80,7 @@ func demonstrateStreamIterator() {
 	iter2 := json.NewStreamIterator(reader2)
 	fmt.Println("\n   Streaming object array:")
 	totalScore := 0.0
+	scored := 0
 
 	for iter2.Next() {
 		val := iter2.Value()
@@ -89,11 +90,19 @@ func demonstrateStreamIterator() {
 			fmt.Printf("   - %v: %v\n", name, score)
 			if s, ok := score.(float64); ok {
 				totalScore += s
+				scored++
 			}
 		}
 	}
 
-	fmt.Printf("   Average score: %.1f\n", totalScore/3)
+	// A truncated/failed stream must not print a silently wrong average.
+	if err := iter2.Err(); err != nil {
+		fmt.Printf("   Error: %v\n", err)
+		return
+	}
+	if scored > 0 {
+		fmt.Printf("   Average score: %.1f\n", totalScore/float64(scored))
+	}
 }
 
 func demonstrateStreamObjectIterator() {

@@ -178,7 +178,15 @@ func (p *Processor) IsClosed() bool {
 //	defer processor.Close()
 //	processor.AddHook(&LoggingHook{})
 func (p *Processor) AddHook(hook Hook) {
-	if p == nil {
+	if p == nil || hook == nil {
+		// A nil hook would panic on every subsequent operation (the per-operation
+		// recover net converts the nil-interface call into a permanent, misleading
+		// "hook panicked" failure) — ignore it, mirroring SetGlobalProcessor(nil)'s
+		// documented no-op. RESIDUAL: a TYPED-nil hook ((*MyHook)(nil)) passes this
+		// untyped-nil check and keeps the old behavior — the recover nets contain it
+		// (executeBefore errors the op, executeAfter logs), and a blanket typed-nil
+		// reject would break nil-receiver-tolerant hooks (the house NIL SAFETY
+		// convention), so it is disclosed rather than guarded.
 		return
 	}
 	p.hooksMu.Lock()
@@ -299,4 +307,22 @@ func (p *Processor) getLogger() *slog.Logger {
 		return l
 	}
 	return slog.Default().With("component", "json-processor")
+}
+
+// checkClosed returns an error if the processor is closed or closing.
+// Returns ErrProcessorClosed when called on a nil Processor to prevent
+// nil-pointer panics on every public method that delegates here.
+func (p *Processor) checkClosed() error {
+	if p == nil {
+		return &JsonsError{Op: "check_closed", Message: "processor is nil", Err: ErrProcessorClosed}
+	}
+	state := atomic.LoadInt32(&p.state)
+	if state != processorStateActive {
+		msg := "processor is closed"
+		if state == processorStateClosing {
+			msg = "processor is closing"
+		}
+		return &JsonsError{Op: "check_closed", Message: msg, Err: ErrProcessorClosed}
+	}
+	return nil
 }

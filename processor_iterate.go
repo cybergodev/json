@@ -12,7 +12,7 @@ import (
 // when Get may have handed back the SHARED cached tree itself (EnableCache + CacheSharedResults).
 // In that one mode a copy failure returns an error instead of the original data: handing
 // the cached tree to mutation callbacks would poison it for concurrent readers, mirroring
-// safeCopyResult's "return nil rather than alias" discipline.
+// safeCopyResult's error-propagating discipline (never alias the cached tree).
 func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err error) {
 	// SAFETY: the Foreach* family's shared entry — a panic here would escape
 	// every iterator method; surface it as the family's normal error path
@@ -43,9 +43,10 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err
 
 // Foreach iterates over JSON arrays or objects using this processor
 //
-// Deprecated: Foreach drops errors — an invalid document, a failed path resolution,
-// or a closed processor silently skips the callback entirely.
-// Use ForeachWithError, which returns the error (its callback must return nil to continue):
+// Foreach is the void convenience form: an invalid document, a failed path resolution, or a
+// closed processor silently skips the callback entirely. ForeachWithError is the
+// error-returning counterpart — identical traversal, but setup failures surface as an error
+// and the callback controls iteration via its return value:
 //
 //	err := p.ForeachWithError(jsonStr, ".", func(key any, item *json.IterableValue) error {
 //	    // ...
@@ -55,8 +56,6 @@ func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err
 // PANIC BEHAVIOR: a panicking fn callback is recovered and logged;
 // iteration stops and Foreach returns normally with NO error
 // (the WithError twins surface it as an error).
-//
-// Foreach will not be removed within v1.
 func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	data, err := p.iterRoot(jsonStr, ".", cfg...)
 	if err != nil {
@@ -109,6 +108,11 @@ func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key 
 // Replacing scalars in place is not possible through the IterableValue itself. Like Set,
 // the returned document honors the effective EscapeHTML option (default true —
 // see Set's SECURITY note).
+//
+// PANIC BEHAVIOR: a panicking fn callback aborts the run with an error ("iteration callback
+// panicked") and the document is NOT re-encoded — the returned string is the original input.
+// The void Foreach variants keep the recover-and-log contract instead (indistinguishable from
+// a completed run); use ForeachReturn or ForeachWithError when a partial run must be visible.
 func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	// prepareOptions resolves the per-call cfg through Config.Validate — the same funnel
 	// Set/SetMultiple/Delete use. The previous hand-parsed reads diverged from the mutation
@@ -126,7 +130,18 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	if err != nil {
 		return "", err
 	}
-	foreachWithIterableValue(data, fn)
+	// SECURITY/CONSISTENCY: the (string, error) signature implies the result reflects a
+	// COMPLETE run. The void kernel recovers a panicking callback into a log line and stops,
+	// so re-encoding afterwards would return the half-mutated tree with nil error — a caller
+	// persisting the output would silently record a partially-applied batch. Surface the
+	// panic as an error instead and skip the re-encode entirely.
+	if walkErr := foreachWithIterableValueChecked(data, fn); walkErr != nil {
+		return jsonStr, &JsonsError{
+			Op:      "foreach_return",
+			Message: "iteration callback panicked; document not re-encoded",
+			Err:     walkErr,
+		}
+	}
 	// Per-call override convention for the fused HTML escape: a supplied cfg
 	// wins, else the processor's setting (resolveBoolOption — the same rule
 	// Set applies). The escape is fused into the re-encode pass — see mutationResultString.
@@ -170,10 +185,9 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 // the void variant reports no error; ForeachNestedWithError surfaces the limit
 // as an error instead.
 //
-// Deprecated: ForeachNested drops errors the same way Foreach does —
-// a failed parse or closed processor silently skips the callback.
-// Use ForeachNestedWithError, which returns the error (its callback must return nil to continue).
-// ForeachNested will not be removed within v1.
+// ForeachNested is the void convenience form that drops errors — a failed parse or a closed
+// processor silently skips the callback. ForeachNestedWithError is the error-returning
+// counterpart with identical traversal (its callback must return nil to continue).
 //
 // PANIC BEHAVIOR: a panicking fn callback is recovered and logged;
 // iteration stops and ForeachNested returns normally with NO error
@@ -284,10 +298,12 @@ func (p *Processor) CompilePath(path string) (cp *CompiledPath, err error) {
 }
 
 // GetCompiled retrieves a value from JSON using a pre-compiled path.
-// PERFORMANCE: Skips path parsing for faster repeated operations.
-// SECURITY: the JSON input passes all configured validation (size, depth, patterns)
-// inside Parse. The path string was checked when CompilePath built it — full security
-// scan for built-in syntax, length bound only for custom parsers — and GetCompiled
+// PERFORMANCE: Skips path parsing, and with EnableCache the document parse is shared with
+// Get/PreParse through the parse cache — the second and later calls on one document pay a
+// validation-cache lookup and one map lookup instead of a full validate+unmarshal.
+// SECURITY: the JSON input passes all configured validation (size, depth, patterns) in the
+// validateAndCacheKey funnel. The path string was checked when CompilePath built it — full
+// security scan for built-in syntax, length bound only for custom parsers — and GetCompiled
 // itself takes a *CompiledPath, so no path string is re-checked here.
 //
 // SCOPE: compiled navigation does not replicate Get's distributed reads,
@@ -321,11 +337,55 @@ func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, e
 		}
 	}
 
-	// Validation happens inside Parse, which is governed via beginGovernedOp.
-	var data any
-	if err := p.Parse(jsonStr, &data); err != nil {
+	// Parse-cache reuse, mirroring Get's funnel. Parse re-validated and re-unmarshaled the
+	// WHOLE document on every call — the dominant repeated-access cost (a cached Get of the
+	// same document measured ~7x faster). ONE funnel for both cache states: with EnableCache
+	// off, validateAndCacheKey returns the zero key and every cache op below is inert, so
+	// the decode runs through the same parseJSON call — one error shape per failure class
+	// per method (a Parse-shaped decode error leaked from the cache-off branch in the
+	// funnel's first revision).
+	//
+	// Governance: Parse's beginGovernedOp covered validation+parse before; this window
+	// carries its own slot (validateAndCacheKey and parseJSON are ungoverned helpers, and
+	// cp.Get is unguarded, so the acquire is never nested).
+	if err := p.beginGovernedOp(); err != nil {
+		return nil, err
+	}
+	defer p.endGovernedOp()
+
+	// No per-call cfg surface: the options are always the no-cfg representative
+	// (OptHash-0 parse-cache keys shared with Get's no-cfg entries, baked
+	// PreserveNumbers/SkipValidation semantics). Under SkipValidation
+	// validateAndCacheKey returns the zero key — the cache lookups below stay inert
+	// and every call re-parses, mirroring Get's skip-mode contract.
+	parseCacheKey, err := p.validateAndCacheKey("parse", jsonStr, &defaultConfigSingleton)
+	if err != nil {
 		return nil, err
 	}
 
-	return cp.Get(data)
+	var data any
+	if cachedData, ok := p.getCachedResult(parseCacheKey); ok {
+		data = cachedData
+	} else {
+		var parseErr error
+		data, parseErr = p.parseJSON(jsonStr, "get_compiled", "", &defaultConfigSingleton)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		// The parse entry holds the ENTIRE decoded document for the entry's TTL — the
+		// sensitive-data policy and the len(jsonStr) admission floor match Get's parse
+		// entry exactly (see the Get funnel). Both stores are inert on a zero key.
+		if !p.containsSensitiveData(data) {
+			p.setCachedResultInternal(parseCacheKey, data, len(jsonStr))
+		}
+	}
+
+	navigated, navErr := cp.Get(data)
+	if navErr != nil {
+		return nil, navErr
+	}
+	// The parsed tree is SHARED with every other cache consumer: without the copy a caller
+	// mutation of the returned subtree would poison the parse cache for every later
+	// Get/GetCompiled on this document (Get's copyResultForCaller policy, both paths).
+	return p.copyResultForCaller(navigated, "", "get_compiled")
 }

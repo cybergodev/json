@@ -2,6 +2,7 @@ package json
 
 import (
 	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime"
@@ -9,6 +10,27 @@ import (
 	"testing"
 	"time"
 )
+
+// failWriter is an io.Writer for pinning write-error paths: it fails every Write,
+// optionally after `after` successful writes first, and optionally reports the number of
+// Write calls (successful or not) through wrote for post-hoc assertions. It replaces the
+// per-file errWriter / alwaysErrWriter / failAfterNWriter / gapWriteFailsAfter variants
+// (FIX-001 consolidation); no test asserts the injected error's text.
+type failWriter struct {
+	after int
+	wrote *int
+}
+
+func (w *failWriter) Write(p []byte) (int, error) {
+	if w.wrote != nil {
+		*w.wrote++
+	}
+	if w.after > 0 {
+		w.after--
+		return len(p), nil
+	}
+	return 0, errors.New("injected write failure")
+}
 
 // testHelper provides utilities for testing JSON operations
 type testHelper struct {
@@ -119,16 +141,8 @@ func (h *testHelper) AssertNil(value any, msgAndArgs ...any) {
 	}
 }
 
-// testDataGenerator generates test data for various scenarios
-type testDataGenerator struct{}
-
-// newTestDataGenerator creates a new test data generator
-func newTestDataGenerator() *testDataGenerator {
-	return &testDataGenerator{}
-}
-
-// generateComplexJSON generates complex nested JSON structures
-func (g *testDataGenerator) generateComplexJSON() string {
+// generateComplexJSON generates a complex nested JSON structure for scenario tests.
+func generateComplexJSON() string {
 	return `{
 		"users": [
 			{
@@ -392,24 +406,8 @@ func assertJSONEqual(t *testing.T, expected, actual string) {
 	}
 }
 
-// containsConsecutiveDots reports whether path contains at least minCount consecutive dots.
-// AD-002 (m3): moved here from file.go — it has no production caller (traversal detection
-// is covered by containsBasicTraversalPattern and the encoded-pattern list), so it lives only
-// where its tests are.
-func containsConsecutiveDots(path string, minCount int) bool {
-	dotCount := 0
-	for _, r := range path {
-		if r == '.' {
-			dotCount++
-			if dotCount >= minCount {
-				return true
-			}
-		} else {
-			dotCount = 0
-		}
-	}
-	return false
-}
+// containsConsecutiveDots moved to boundary_test.go next to its single consumer
+// TestPathSecurityDetectors (FIX-001).
 
 // ============================================================================
 // Shared comparators, goroutine probes, and stream helpers — the single hub

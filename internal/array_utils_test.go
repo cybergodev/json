@@ -369,6 +369,12 @@ func TestPerformArraySliceIndices_Boundaries(t *testing.T) {
 }
 
 func TestCalculateSliceCapacity_Bounds(t *testing.T) {
+	// 32-bit GOARCH has a 32-bit int: MaxInt32+1 as an untyped (or constant-folded)
+	// value overflows int there, so it flows through an int64 VARIABLE — the int
+	// conversion wraps deterministically to the wrapped value, and both that and the
+	// oversized 64-bit value hit the same want=0 row (same pattern as
+	// internal/encoding.go's ParseInt64Fast 64-bit gate).
+	maxInt32Plus1 := int64(math.MaxInt32) + 1
 	tests := []struct {
 		name      string
 		rangeSize int
@@ -381,7 +387,7 @@ func TestCalculateSliceCapacity_Bounds(t *testing.T) {
 		{"negative step", 5, -2, 0},
 		{"normal stride", 5, 2, 3},
 		{"single element range", 1, 5, 1},
-		{"range over MaxInt32 yields zero", math.MaxInt32 + 1, 1, 0},
+		{"range over MaxInt32 yields zero", int(maxInt32Plus1), 1, 0},
 	}
 
 	for _, tt := range tests {

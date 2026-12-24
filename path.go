@@ -180,6 +180,29 @@ func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) e
 		return nil
 	}
 
+	// SP-001 shortcut: for map/slice targets the tree above already has the
+	// exact shape the encode→preservingUnmarshal round trip reconstructs for
+	// them (preservingUnmarshal's *map[string]any/*[]any branches assign their
+	// convertNumbers-converted decode tree directly). Converting the Number
+	// leaves in place (same converter, same literals) and assigning skips the
+	// full re-encode + stdlib re-decode + second conversion walk — profiling
+	// showed that round trip at ~60% of typed preserve decode time. Shape
+	// mismatches (a JSON string for a map target, scalar roots) fall through to
+	// the historical path below, so every error text stays byte-identical.
+	// decoderPreserve is the shared stateless preserve-mode singleton.
+	switch t := target.(type) {
+	case *map[string]any:
+		if m, isMap := decoded.(map[string]any); isMap {
+			*t = decoderPreserve.convertNumbersInPlace(m).(map[string]any)
+			return nil
+		}
+	case *[]any:
+		if s, isSlice := decoded.([]any); isSlice {
+			*t = decoderPreserve.convertNumbersInPlace(s).([]any)
+			return nil
+		}
+	}
+
 	// For other types, use custom encoder/decoder to preserve numbers. COMPACT intermediate:
 	// this encode feeds preservingUnmarshal, never a reader — pretty-printing it only multiplied
 	// bytes and encode time (JSONL-002 measurement: the pretty re-encode was ~69% of this path).
@@ -469,7 +492,7 @@ func (p *Processor) handlePropertyAccess(data any, property string) propertyAcce
 		return propertyAccessResult{exists: false}
 
 	default:
-		if structValue := p.handleStructAccess(data, property); structValue != nil {
+		if structValue, found := p.handleStructAccess(data, property); found {
 			return propertyAccessResult{value: structValue, exists: true}
 		}
 		return propertyAccessResult{exists: false}
@@ -550,6 +573,24 @@ func (d *numberPreservingDecoder) decodeToAnyBytes(data []byte) (any, error) {
 		return result, nil
 	}
 
+	// SP-001 fast path: the reflection-free parser in preserving mode produces
+	// the identical tree — Number(literal) leaves with the verbatim bytes, the
+	// stdlib-UseNumber contract — without the per-call stdlib decoder or the
+	// full-tree stdlib→Number conversion walk (pprof: that pair dominated the
+	// PreserveNumbers decode benchmarks, ~2x the end-to-end cost of the
+	// non-preserve decode on the same document). The parser copies every string
+	// and number it emits, so nothing aliases data (callers pass caller-owned
+	// strings and reused scanner buffers). Any bail — trailing content,
+	// invalid escapes, nesting beyond its 500-level cap — falls to the stdlib
+	// path below, which then produces the exact historical verdict and error
+	// text; parity therefore holds in one direction, like the JSONL fast path.
+	fp := internal.GetFastLineParser()
+	v, ok := fp.ParseLineAnyPreserving(data, preserveNumberLeaf)
+	internal.PutFastLineParser(fp)
+	if ok {
+		return v, nil
+	}
+
 	// Create a new decoder for each call (json.Decoder cannot be reused with different inputs)
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -602,6 +643,33 @@ func (d *numberPreservingDecoder) convertStdJSONNumbers(value any) any {
 // falling back to Number type for very large numbers. Used by preservingUnmarshal.
 func (d *numberPreservingDecoder) convertNumbers(value any) any {
 	return d.convertNumbersWithLeaf(value, d.convertJSONNumber)
+}
+
+// convertNumbersInPlace is convertNumbers for trees THIS package just decoded
+// (freshly built, shared with nobody): number leaves are replaced in place and
+// containers are kept instead of rebuilt, so one walk serves the map/slice
+// shortcut of decodePreservingTypedBytes without the encode+re-decode round
+// trip it replaces. Accepts both number leaf flavors — root Number from the
+// fast decode path, json.Number from stdlib UseNumber.
+func (d *numberPreservingDecoder) convertNumbersInPlace(value any) any {
+	switch v := value.(type) {
+	case Number:
+		return d.convertJSONNumber(json.Number(v))
+	case json.Number:
+		return d.convertJSONNumber(v)
+	case map[string]any:
+		for key, val := range v {
+			v[key] = d.convertNumbersInPlace(val)
+		}
+		return v
+	case []any:
+		for i, val := range v {
+			v[i] = d.convertNumbersInPlace(val)
+		}
+		return v
+	default:
+		return v
+	}
 }
 
 // convertJSONNumber converts json.Number with precision handling

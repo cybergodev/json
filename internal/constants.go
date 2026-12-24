@@ -7,8 +7,11 @@ package internal
 const (
 	// Depth limits for various operations.
 
-	// MaxDeepMergeDepth is the maximum depth for deep merge operations.
-	MaxDeepMergeDepth = 100
+	// MaxDeepMergeDepth caps merge recursion, ALIGNED with MaxNestingDepth: every input the
+	// validation funnel accepts (bounded by MaxNestingDepthSecurity ≤ the same cap) now
+	// merges fully — the previous 100 silently fail-opened (returned the override subtree
+	// verbatim) for 101-200-deep accepted inputs. The cap remains defensive only.
+	MaxDeepMergeDepth = MaxNestingDepth
 	// MaxPathParseDepth is the maximum depth for path parsing.
 	MaxPathParseDepth = 100
 	// MaxNestingDepth is the maximum JSON nesting depth for security validation.

@@ -2,6 +2,7 @@ package internal
 
 import (
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1030,8 +1031,9 @@ func TestEstimateSizeAccountsNestedContent(t *testing.T) {
 func TestEstimateSizeDepthBounded(t *testing.T) {
 	cm := NewCacheManager(true, 16, time.Minute)
 
-	// A chain 50 levels deep — far beyond estimateMaxDepth — must terminate
-	// quickly (inner levels charged flat) and stay within the cap.
+	// A chain 50 levels deep — well within the 4096-node budget, so fully walked —
+	// must stay within the estimate cap (the walk is bounded by node count, no depth
+	// cutoff).
 	leaf := any("x")
 	for range 50 {
 		leaf = []any{leaf}
@@ -1058,5 +1060,116 @@ func TestEstimateSizeBudgetBounded(t *testing.T) {
 	const wantLower = 4096*(64+16+1) + 904*64
 	if got < wantLower {
 		t.Errorf("wide map estimate %d below lower bound %d", got, wantLower)
+	}
+}
+
+// TestCacheManager_LRUMoveIntervalArms pins the LRU promotion machinery (FIX-001 boundary,
+// cache.go Get): hit counts landing on the move interval (hits%64==1, e.g. 65/129/257...) must
+// re-promote the entry via moveToFront, and a saturated freq (255) must be capped without
+// overflow. The Set-initialised hit count (1) means a plain Get starts at hits=2 — misses the
+// interval — so the loop walks every arm deterministically.
+func TestCacheManager_LRUMoveIntervalArms(t *testing.T) {
+	cm := NewCacheManager(true, 100, time.Hour)
+	key := testKey("lru-arms")
+	cm.Set(key, "value")
+
+	for range 4200 {
+		if _, ok := cm.Get(key); !ok {
+			t.Fatal("live entry reported missing during the LRU walk")
+		}
+	}
+
+	shard := cm.getShard(key)
+	shard.mu.RLock()
+	entry, ok := shard.items[key]
+	shard.mu.RUnlock()
+	if !ok {
+		t.Fatal("entry disappeared")
+	}
+	// entry.freq is uint8, so "> cap" is unrepresentable (SA4003) and the old check was
+	// vacuous; the meaningful pin here is that the interval arms bumped freq at all — 4200
+	// iterations yield ~65 arms, far from the 255 saturation the `freq < 255` caps guard.
+	if entry.freq == 0 {
+		t.Errorf("freq = %d, want > 0 — the move-interval arms never bumped the frequency counter", entry.freq)
+	}
+}
+
+// TestCacheManager_MaintenanceGuards pins the cleanExpiredCache/EntryCount/clampMemoryUsage
+// guard arms (FIX-001 boundary): a disabled cache skips the sweep, a cancelled context stops
+// it immediately, a disabled cache reports zero entries, and a corrupted negative memory usage
+// is clamped back to zero.
+func TestCacheManager_MaintenanceGuards(t *testing.T) {
+	t.Run("disabledSkipsClean", func(t *testing.T) {
+		cm := NewCacheManager(false, 100, 0)
+		cm.cleanExpiredCache() // must return immediately, no panic
+		if n := cm.EntryCount(); n != 0 {
+			t.Errorf("disabled cache EntryCount = %d, want 0", n)
+		}
+	})
+
+	t.Run("cancelledContextStopsClean", func(t *testing.T) {
+		cm := NewCacheManager(true, 100, 0) // TTL<=0: the sweep guard fires first
+		cm.Set(testKey("k"), "v")
+		cm.cleanExpiredCache() // TTL<=0 → immediate return
+
+		cm.cancelFunc()
+		cm.cleanExpiredCache() // cancelled context → return at the ctx guard
+	})
+
+	t.Run("negativeMemoryClampedToZero", func(t *testing.T) {
+		cm := NewCacheManager(true, 100, time.Hour)
+		atomic.StoreInt64(&cm.memoryUsage, -1)
+		cm.clampMemoryUsage()
+		if got := atomic.LoadInt64(&cm.memoryUsage); got != 0 {
+			t.Errorf("negative memory usage = %d, want clamped 0", got)
+		}
+	})
+}
+
+// cleanExpiredCache drives a one-shot TTL sweep across all shards (goroutine-limited,
+// lifecycle-guarded). Production cleanup is lazily spawned from Get/Set; the tests use this
+// entry to exercise the sweep deterministically.
+func (cm *CacheManager) cleanExpiredCache() {
+	if cm.cacheConfig.cacheTTL <= 0 {
+		return
+	}
+
+	// Check if context is already cancelled
+	select {
+	case <-cm.ctx.Done():
+		return
+	default:
+	}
+
+	sem := getCleanupSem()
+	for _, shard := range cm.shards {
+		s := shard
+		select {
+		case <-cm.ctx.Done():
+			return // Stop spawning new goroutines if context is cancelled
+		case sem <- struct{}{}:
+			// Claim the slot under lifecycleMu — see the Set-path spawn in cache.go.
+			cm.lifecycleMu.Lock()
+			if cm.closed.Load() {
+				cm.lifecycleMu.Unlock()
+				<-sem
+				return
+			}
+			cm.wg.Add(1)
+			cm.lifecycleMu.Unlock()
+			go func() {
+				// SAFETY: see the periodic-cleanup goroutine in cache.go.
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("cache cleanup panicked", slog.Any("panic", r))
+					}
+				}()
+				defer cm.wg.Done()
+				defer func() { <-sem }()
+				cm.cleanupShard(s)
+			}()
+		default:
+			// Skip this shard if the semaphore is full — no unbounded goroutine growth.
+		}
 	}
 }

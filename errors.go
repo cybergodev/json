@@ -3,6 +3,8 @@ package json
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 )
 
 // Primary errors for common cases.
@@ -82,29 +84,9 @@ var (
 	// the default behavior matches encoding/json (last occurrence wins).
 	ErrDuplicateKey = errors.New("duplicate object key")
 
-	// ErrUnsupportedPath indicates that the path operation is not supported.
-	// This may occur with invalid path segments or operations.
-	//
-	// Deprecated: not currently returned by any operation;
-	// unsupported segments surface as ErrInvalidPath or ErrTypeMismatch.
-	// Reserved for future use.
-	ErrUnsupportedPath = errors.New("unsupported path operation")
-
 	// errCacheDisabled indicates that caching is not enabled.
 	// Internal: cache configuration detail, not actionable by callers.
 	errCacheDisabled = errors.New("cache is disabled")
-
-	// ErrOperationTimeout indicates that an operation exceeded its timeout duration.
-	// Consider increasing timeout or optimizing the operation.
-	//
-	// Deprecated: not currently returned by any operation. Reserved for future use.
-	ErrOperationTimeout = errors.New("operation timeout")
-
-	// ErrResourceExhausted indicates that system resources are exhausted.
-	// This may indicate a memory leak or excessive resource usage.
-	//
-	// Deprecated: not currently returned by any operation. Reserved for future use.
-	ErrResourceExhausted = errors.New("system resources exhausted")
 )
 
 // errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a multi-megabyte
@@ -182,7 +164,9 @@ func (e *JsonsError) Is(target error) bool {
 // SafeError returns a client-safe error message that omits internal details.
 // Use this when returning errors to external clients (HTTP responses, APIs).
 // The full Error() output may include path names and internal structure,
-// which should not be exposed to clients (CWE-209).
+// which should not be exposed to clients (CWE-209): a JsonsError renders as its
+// allowlisted sentinel's static message, its Message, or a static op-based
+// fallback — never the raw Error() text.
 //
 // Example:
 //
@@ -192,21 +176,78 @@ func (e *JsonsError) Is(target error) bool {
 //	    // Instead return: "path not found"
 //	    http.Error(w, json.SafeError(err), http.StatusBadRequest)
 //	}
+//
+// safeErrorSentinels is the allowlist of exported, caller-actionable sentinels whose
+// static messages SafeError may pass through. Any other cause renders per the chain in
+// SafeError: a JsonsError shows its Message, or — with no Message — a static op-based
+// string, never the raw Error() text (paths + internal chains, CWE-209); a non-JsonsError
+// goes through safeFallbackError, where OS-shaped errors are replaced statically and
+// anything else (parse transcripts, internal panic markers, plain fmt.Errorf wraps)
+// passes through verbatim. The full Error() output remains the operator-facing channel.
+var safeErrorSentinels = []error{
+	ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath,
+	ErrProcessorClosed, ErrSizeLimit, ErrDepthLimit, ErrConcurrencyLimit,
+	ErrRateLimit, ErrSecurityViolation, ErrDuplicateKey,
+}
+
+// safeSentinelCause returns the allowlisted sentinel matching err's chain, if any. The
+// sentinel's own static message is returned rather than the wrapped chain text, so context
+// an intermediate layer added cannot leak through a sentinel match.
+func safeSentinelCause(err error) error {
+	for _, s := range safeErrorSentinels {
+		if errors.Is(err, s) {
+			return s
+		}
+	}
+	return nil
+}
+
+// safeFallbackError renders err for SafeError's final fallback. OS-shaped errors whose TEXT
+// embeds filesystem paths (*fs.PathError, *fs.LinkError, *os.LinkError) — including ones the
+// JSONL engines wrap in plain fmt.Errorf rather than JsonsError — are replaced with a static
+// string; everything else passes through verbatim. The full Error() output remains the
+// operator-facing channel.
+func safeFallbackError(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return "file operation failed"
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return "file operation failed"
+	}
+	return err.Error()
+}
+
 func SafeError(err error) string {
 	if err == nil {
 		return ""
 	}
 	var jsErr *JsonsError
 	if errors.As(err, &jsErr) {
-		if jsErr.Err != nil {
-			return jsErr.Err.Error()
+		// SAFETY: errors.As also matches a typed-nil *JsonsError; deref only when non-nil
+		// (err.Error() on the typed-nil is safe via Error's own nil-receiver guard).
+		if jsErr != nil {
+			if jsErr.Err != nil {
+				if s := safeSentinelCause(jsErr.Err); s != nil {
+					return s.Error()
+				}
+			}
+			if jsErr.Message != "" {
+				return truncateString(jsErr.Message, errDisplayMaxLen)
+			}
+			// SAFETY (defense in depth): with no sentinel match and no Message there is no
+			// Message fallback to stay behind — err.Error() here would be the raw operator
+			// text (path + internal chain, CWE-209). Render a static op-based string instead;
+			// safeFallbackError remains only for the non-JsonsError paths below.
+			if jsErr.Op != "" {
+				return jsErr.Op + " operation failed"
+			}
+			return "operation failed"
 		}
-		if jsErr.Message != "" {
-			return jsErr.Message
-		}
-		return err.Error()
+		return safeFallbackError(err)
 	}
-	return err.Error()
+	return safeFallbackError(err)
 }
 
 // newOperationError creates a JsonsError for operation failures.
@@ -224,9 +265,18 @@ func newOperationPathError(operation, path, message string, err error) error {
 	return &JsonsError{Op: operation, Path: path, Message: message, Err: err}
 }
 
+// sizeLimitMessage is the single ErrSizeLimit message source — every oversize rejection
+// (input gates, encode funnels, mutation output gates, Encoder fast path) carries the same
+// subject-neutral text so callers can grep and alert on one string. The neutral "JSON size"
+// subject is deliberate: the input gates measure raw input/file size (nothing encoded yet),
+// while the output gates measure encoded bytes — one string stays accurate for both.
+func sizeLimitMessage(actual, limit int64) string {
+	return fmt.Sprintf("JSON size %d exceeds maximum %d", actual, limit)
+}
+
 // newSizeLimitError creates a JsonsError for size limit violations
 func newSizeLimitError(operation string, actual, limit int64) error {
-	return &JsonsError{Op: operation, Message: fmt.Sprintf("size %d exceeds limit %d", actual, limit), Err: ErrSizeLimit}
+	return &JsonsError{Op: operation, Message: sizeLimitMessage(actual, limit), Err: ErrSizeLimit}
 }
 
 // newSecurityError creates a security-related error

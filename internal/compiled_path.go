@@ -180,6 +180,13 @@ func (cp *CompiledPath) IsEmpty() bool {
 // An index over nested arrays-of-objects diverges SILENTLY:
 // {"m":[[{"id":1}],[{"id":2}]]} path "m[0]" → [{id:1},{id:2}] via json.Get,
 // but the FIRST inner array alone here — no error, a quiet wrong result.
+// A slice over a MAP's values fails loudly here:
+// {"a":[1,2],"b":[3,4]} path "[0:2]" → [[1,2],[3,4]] via json.Get,
+// ErrTypeMismatch "cannot slice non-array" here.
+// Descending through an explicit null fails loudly here:
+// {"a":null} path "a.b" → (null, nil) via json.Get, ErrPathNotFound here.
+// A wildcard over a scalar fails loudly here:
+// {"a":5} path "a[*]" → (null, nil) via json.Get, ErrTypeMismatch here.
 // Callers that need Get's distribution semantics must use Get.
 func (cp *CompiledPath) Get(data any) (result any, err error) {
 	// SAFETY: public navigation entry (users hold *CompiledPath directly,

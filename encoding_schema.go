@@ -366,13 +366,14 @@ func (p *Processor) validateString(str string, schema *Schema, path string, erro
 			schema.compiledPattern, schema.patternErr = regexp.Compile(schema.Pattern)
 		})
 		if schema.patternErr != nil {
+			// Report the schema-author error but do NOT return: the early return also
+			// skipped Format validation, so a non-compiling pattern silently disabled
+			// the format gate for every string under this schema node.
 			*errors = append(*errors, ValidationError{
 				Path:    path,
 				Message: fmt.Sprintf("invalid pattern '%s': %v", schema.Pattern, schema.patternErr),
 			})
-			return
-		}
-		if !schema.compiledPattern.MatchString(str) {
+		} else if !schema.compiledPattern.MatchString(str) {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
 				Message: fmt.Sprintf("string '%s' does not match pattern '%s'", str, schema.Pattern),
@@ -422,12 +423,24 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 		// for every number in the document.
 		f, err := v.Float64()
 		if err != nil {
+			// Out-of-float64-range literal (e.g. 1e400): Float64 yields ±Inf + ErrRange.
+			// Silently skipping made every numeric constraint fail-open — the sibling
+			// "integer" type check already reports such values, and the non-PreserveNumbers
+			// parse funnel rejects the same document outright. Fail closed.
+			*errors = append(*errors, ValidationError{
+				Path:    path,
+				Message: fmt.Sprintf("number '%s' is outside the representable range; numeric constraints cannot be evaluated", v.String()),
+			})
 			return
 		}
 		num = f
 	case json.Number:
 		f, err := v.Float64()
 		if err != nil {
+			*errors = append(*errors, ValidationError{
+				Path:    path,
+				Message: fmt.Sprintf("number '%s' is outside the representable range; numeric constraints cannot be evaluated", v.String()),
+			})
 			return
 		}
 		num = f
@@ -639,26 +652,59 @@ func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]Vali
 	}
 }
 
-// validateTimeFormat validates time format (HH:MM:SS)
+// validateTimeFormat validates time format: a bare HH:MM:SS or an RFC 3339 full-time
+// ("12:00:00Z", "12:00:00.5+01:00") — the JSON Schema "time" vocabulary. The bare form is
+// kept for backward compatibility with the original HH:MM:SS-only contract; the full-time
+// form closes the gap where a spec-valid full time was rejected while the sibling
+// date-time validator accepted its RFC 3339 layout.
 func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]ValidationError) {
-	_, err := time.Parse("15:04:05", timeStr)
-	if err != nil {
+	if _, err := time.Parse("15:04:05Z07:00", timeStr); err == nil {
+		return
+	}
+	if _, err := time.Parse("15:04:05", timeStr); err != nil {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid time format (expected HH:MM:SS)", timeStr),
+			Message: fmt.Sprintf("'%s' is not a valid time format (expected HH:MM:SS or an RFC 3339 full-time like 12:00:00Z)", timeStr),
 		})
 	}
 }
 
-// validateURIFormat validates URI format
+// validateURIFormat validates URI format: an RFC 3986 scheme (ALPHA *( ALPHA / DIGIT /
+// "+" / "-" / "." )), a non-empty remainder after the scheme colon, and no whitespace or
+// control characters anywhere in the URI. Splitting at the FIRST COLON (not "://") keeps
+// scheme-bearing non-hierarchical forms ("mailto:user@host") and paths containing "://"
+// ("a:b://c" — scheme a, path b://c) conformant, which the old Contains("://") check and
+// its first-"://" rewrite both rejected; the scheme grammar still rejects junk like
+// "a b://c" and "1abc://x".
 func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationError) {
-	// Simple URI validation - check for scheme
-	if !strings.Contains(uri, "://") {
+	colon := strings.Index(uri, ":")
+	if colon <= 0 || !validURIScheme(uri[:colon]) || colon == len(uri)-1 ||
+		strings.ContainsAny(uri, " \t\n\r\v\f\x00") {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
 			Message: fmt.Sprintf("'%s' is not a valid URI format", uri),
 		})
 	}
+}
+
+// validURIScheme reports whether s matches the RFC 3986 scheme grammar:
+// ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+func validURIScheme(s string) bool {
+	if s == "" || !isASCIIAlpha(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlpha(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// isASCIIAlpha reports whether c is an ASCII letter.
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // validateUUIDFormat validates UUID format
@@ -685,8 +731,9 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 	for _, part := range parts {
 		// Reject leading zeros ("1.2.3.010") — ambiguous with octal interpretation elsewhere
 		// and inconsistent with the IPv6 path's net.ParseIP strictness (Go's parser
-		// rejects them too).
-		if len(part) > 1 && part[0] == '0' {
+		// rejects them too). Also reject a leading sign: parseInt strips '-' and accepts
+		// "-0" as 0, which net.ParseIP (the IPv6-path reference) rejects outright.
+		if len(part) > 1 && (part[0] == '0' || part[0] == '-' || part[0] == '+') {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
 				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),

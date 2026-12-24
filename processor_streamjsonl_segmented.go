@@ -64,11 +64,20 @@ import (
 //   - any StreamJSONL per-line error (ErrInvalidJSON, ErrSizeLimit, ErrDepthLimit,
 //     ErrSecurityViolation), with physical line numbers
 func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
+	// counted flips once the segmented path registers the op (below); the entry recover pairs
+	// its error count with it — the same parity the walkErr path keeps. The small-file
+	// delegate counts its own op inside StreamJSONL, so this flag stays false there.
+	counted := false
 	// SAFETY: recover from the very first statement so panics in validation/open/Stat
 	// (not just the callback window) surface as errors — mirrors StreamJSONL.
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("jsonl callback panicked: %v", r)
+			if counted {
+				p.incrementErrorCount()
+			}
+			// The net covers the WHOLE file window (validation, open, Stat, callback) —
+			// the label names the window, not just the callback.
+			err = fmt.Errorf("jsonl file stream panicked: %v", r)
 		}
 	}()
 	if err := p.checkClosed(); err != nil {
@@ -96,6 +105,7 @@ func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum in
 	}
 	defer p.endGovernedOp()
 	p.incrementOperationCount()
+	counted = true
 
 	// Break capture: the core maps errBreak to a nil return, so the wrapper
 	// must flag it itself to distinguish "segment done" from "consumer
@@ -114,7 +124,7 @@ func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum in
 	// Segment target leaves headroom for the line-boundary extension (which
 	// is bounded by one line); floored at 1 so a degenerate config
 	// (JSONLMaxLineSize >= JSONLMaxMemory) still makes progress.
-	return forEachJSONLSegments(file, st.Size(), opts, func(r io.Reader, base int) (int, error) {
+	walkErr := forEachJSONLSegments(file, st.Size(), opts, func(r io.Reader, base int) (int, error) {
 		n, cerr := streamJSONLCore(r, base, wrapped, opts)
 		if cerr != nil {
 			return 0, cerr
@@ -124,6 +134,14 @@ func (p *Processor) StreamJSONLFileSegmented(filename string, fn func(lineNum in
 		}
 		return n, nil
 	})
+	if walkErr != nil && !isContextCancellation(walkErr) {
+		// The stream was counted as ONE operation at entry; a segment failure must count
+		// its matching error (same accounting parity as runJSONLOp's run(opts) path).
+		// Cancellation is exempt — a lifecycle rejection, not an operation error
+		// (see runJSONLOp's epilogue).
+		p.incrementErrorCount()
+	}
+	return walkErr
 }
 
 // errSegmentStopped is forEachJSONLSegments' internal clean-stop signal: the engine wrapper
@@ -175,8 +193,7 @@ func forEachJSONLSegments(file *os.File, stSize int64, opts *Config, engine func
 
 // validateJSONLStreamPath applies every validateFilePath step EXCEPT the whole-file size gate:
 // the JSONL file-stream entries bound input by the JSONLMaxMemory budget, not the document
-// MaxJSONSize cap (the deprecated NDJSONProcessor.ProcessFile never applied the size gate either
-// — this restores family consistency).
+// MaxJSONSize cap.
 func (p *Processor) validateJSONLStreamPath(filePath string, cfg ...Config) error {
 	absPath, _, err := validatePathCommon(filePath)
 	if err != nil {
@@ -260,7 +277,7 @@ func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *Iterab
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLFileSegmented(filename, fn)
+	return p.StreamJSONLFileSegmented(filename, fn, cfg...)
 }
 
 // StreamJSONLParallelFileSegmented is the parallel-decode variant of StreamJSONLFileSegmented:
@@ -289,10 +306,20 @@ func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *Iterab
 //
 // Errors: as StreamJSONLFileSegmented, plus ctx.Err() on cancellation.
 func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filename string, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
+	// counted flips once the segmented path registers the op (below); the entry recover pairs
+	// its error count with it — the same parity the walkErr path keeps. The small-file
+	// delegate counts its own op inside StreamJSONLParallelWithContext, so this flag stays
+	// false there.
+	counted := false
 	// SAFETY: recover from the very first statement (see StreamJSONLFileSegmented).
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("jsonl callback panicked: %v", r)
+			if counted {
+				p.incrementErrorCount()
+			}
+			// The net covers the WHOLE file window (validation, open, Stat, callback) —
+			// the label names the window, not just the callback.
+			err = fmt.Errorf("jsonl file stream panicked: %v", r)
 		}
 	}()
 	if err := p.checkClosed(); err != nil {
@@ -319,6 +346,7 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 	}
 	defer p.endGovernedOp()
 	p.incrementOperationCount()
+	counted = true
 
 	// Break capture (the parallel core maps errBreak to a nil segment return).
 	// ATOMIC: wrapped runs on the worker goroutines — two concurrent Breaks
@@ -334,7 +362,7 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 		return nil
 	}
 
-	return forEachJSONLSegments(file, st.Size(), opts, func(r io.Reader, base int) (int, error) {
+	walkErr := forEachJSONLSegments(file, st.Size(), opts, func(r io.Reader, base int) (int, error) {
 		n, cerr := streamJSONLParallelCore(ctx, r, workers, base, wrapped, opts)
 		if cerr != nil {
 			return 0, cerr
@@ -344,6 +372,14 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 		}
 		return n, nil
 	})
+	if walkErr != nil && !isContextCancellation(walkErr) {
+		// The stream was counted as ONE operation at entry; a segment failure must count
+		// its matching error (same accounting parity as runJSONLOp's run(opts) path).
+		// Cancellation is exempt — a lifecycle rejection, not an operation error
+		// (see runJSONLOp's epilogue).
+		p.incrementErrorCount()
+	}
+	return walkErr
 }
 
 // StreamJSONLParallelFileSegmented streams a JSONL file of any size in memory-bounded segments,
@@ -361,5 +397,5 @@ func StreamJSONLParallelFileSegmented(ctx context.Context, filename string, work
 		return err
 	}
 	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallelFileSegmented(ctx, filename, workers, fn)
+	return p.StreamJSONLParallelFileSegmented(ctx, filename, workers, fn, cfg...)
 }

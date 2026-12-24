@@ -16,6 +16,11 @@ import (
 // the same token Get and Delete resolve ("/arr/-1" is the last element on every operation),
 // including intermediate segments. An out-of-range negative index still errors.
 //
+// Write-through-null divergence: on this dot-notation route, writing through an EXISTING
+// key whose value is JSON null fails with a type error unless CreatePaths is set;
+// SetFromParsed (recursive engine) materializes the container and succeeds without it.
+// Use CreatePaths for uniform write-through-null behavior.
+//
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
 // a supplied cfg's value replaces the setting,
 // otherwise the processor's baked value applies (default true), matching the encode funnel —
@@ -96,6 +101,9 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// source and dropping it would turn "invalid JSON + root replace" from an error into a silent
 	// success. Root delete remains unsupported (a document replaced by "nothing" has no JSON
 	// representation); set a fresh value instead.
+	// ROOT NOTE: unlike Delete (which consults CustomPathParser for "/"), "/" is
+	// unconditionally a root replace here — a custom grammar's own "/" semantics are not
+	// asked on the Set path. Documented divergence between the two operations.
 	isRootPath := path == "" || path == "." || path == "/"
 	var data any
 	if !isRootPath || p.effectiveSkipValidation(options) {
@@ -454,6 +462,13 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 //
 //	result, err := processor.SetCreate(data, "users[0].profile.name", "Alice")
 func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (string, error) {
+	// SAFETY: the no-cfg branch of mergeOptionsWithOverride derefs p.config; guard the nil
+	// receiver here so the wrapper degrades to the delegate's own ErrProcessorClosed. The
+	// original jsonStr is returned, matching Set's failure contract (and the package-level
+	// SetCreate godoc's "on failure the original jsonStr is returned unmodified").
+	if err := p.checkClosed(); err != nil {
+		return jsonStr, err
+	}
 	addOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CreatePaths = true
 	})
@@ -468,6 +483,11 @@ func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (s
 //
 //	result, err := processor.SetMultipleCreate(data, map[string]any{"user.name": "Alice", "user.age": 30})
 func (p *Processor) SetMultipleCreate(jsonStr string, updates map[string]any, cfg ...Config) (string, error) {
+	// SAFETY: see SetCreate — guard the nil receiver before mergeOptionsWithOverride;
+	// the original jsonStr is returned, matching SetMultiple's failure contract.
+	if err := p.checkClosed(); err != nil {
+		return jsonStr, err
+	}
 	addOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CreatePaths = true
 	})

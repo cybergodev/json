@@ -287,6 +287,8 @@ func demonstrateCustomEscaping() {
 	cfgRaw.EscapeNewlines = false
 	cfgRaw.EscapeTabs = false
 
+	// CAUTION: without escaping, the raw LF/TAB inside the string make this
+	// NON-STANDARD JSON (RFC 8259 §7) — for lenient consumers only.
 	rawJSON, _ := json.Encode(data, cfgRaw)
 	fmt.Println("\n   Without newline/tab escaping:")
 	fmt.Println(rawJSON)

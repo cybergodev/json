@@ -3,59 +3,13 @@ package json
 import (
 	"fmt"
 	"log/slog"
-	"reflect"
 	"time"
 
 	"github.com/cybergodev/json/internal"
 )
 
 // =============================================================================
-// 1. Encoder Interfaces
-// =============================================================================
-
-// CustomEncoder provides custom JSON encoding capability.
-// Implement this interface to replace the default encoder entirely.
-//
-// Deprecated: not wired — Config.CustomEncoder is never invoked by the encoding pipeline,
-// so implementations of this interface have no effect.
-// The interface is retained only for v1 API compatibility.
-// Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
-type CustomEncoder interface {
-	// Encode converts a Go value to JSON string.
-	// Returns an error if value cannot be encoded.
-	Encode(value any) (string, error)
-}
-
-// TypeEncoder handles encoding for specific reflect.Types.
-//
-// Deprecated: not wired — Config.CustomTypeEncoders is never consulted by the encoding pipeline,
-// so implementations of this interface have no effect.
-// The interface is retained only for v1 API compatibility.
-// Implement json.Marshaler (or encoding.TextMarshaler) on your types instead.
-type TypeEncoder interface {
-	// Encode converts a specific type to its JSON representation.
-	// Return the JSON string (including quotes for strings) or an error.
-	Encode(v reflect.Value) (string, error)
-}
-
-// =============================================================================
-// 2. Validator Interfaces
-// =============================================================================
-
-// Validator validates JSON input before processing.
-//
-// Deprecated: not wired —
-// Config.CustomValidators and AddValidator are never consulted by any public operation.
-// The interface is retained only for v1 API compatibility.
-// Use Hook (Config.AddHook, Before) for pre-operation checks.
-type Validator interface {
-	// Validate checks JSON string for issues.
-	// Returns nil if valid, or an error describing the problem.
-	Validate(jsonStr string) error
-}
-
-// =============================================================================
-// 3. Security Pattern Registration
+// 1. Security Pattern Registration
 // =============================================================================
 
 // PatternLevel represents the severity level of a dangerous pattern.

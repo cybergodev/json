@@ -60,8 +60,11 @@ func (p *Processor) isPreciseComplexPath(path string) bool {
 	for i := 0; i < len(path); i++ {
 		switch c := path[i]; c {
 		case '\\':
-			if i+1 < len(path) {
-				i++ // escaped char is data — never slice syntax
+			// Parser escape model: a backslash pairs with the next byte only when that byte
+			// is itself escapable syntax (internal.EscapedPathChars); otherwise the backslash
+			// is literal data and the next byte stays live.
+			if i+1 < len(path) && strings.IndexByte(internal.EscapedPathChars, path[i+1]) >= 0 {
+				i++ // escaped syntax char is data — never slice syntax
 			}
 		case '[':
 			bracketDepth++

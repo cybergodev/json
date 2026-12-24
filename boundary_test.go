@@ -67,7 +67,7 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	min, max, multipleOf := 5.0, 10.0, 2.5
 	exclusive := true
 	build := func(mutate func(s *Schema)) *Schema {
-		s := NewSchemaWithConfig(SchemaConfig{
+		s := NewSchema(SchemaConfig{
 			Type:             "number",
 			Minimum:          &min,
 			Maximum:          &max,
@@ -114,7 +114,7 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	// Every numeric kind must reach the range check (a skipped kind would
 	// silently skip its constraints for that type). A minimum-only schema
 	// keeps the expected error count at exactly one.
-	direct := NewSchemaWithConfig(SchemaConfig{Type: "number", Minimum: &min})
+	direct := NewSchema(SchemaConfig{Type: "number", Minimum: &min})
 	for _, value := range []any{
 		int(2), int8(2), int16(2), int32(2), int64(2),
 		uint(2), uint8(2), uint16(2), uint32(2), uint64(2),
@@ -140,8 +140,8 @@ func TestValidateEmailFormat_Boundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
-	emailSchema := NewSchemaWithConfig(SchemaConfig{Type: "string", Format: "email"})
-	schema := NewSchemaWithConfig(SchemaConfig{
+	emailSchema := NewSchema(SchemaConfig{Type: "string", Format: "email"})
+	schema := NewSchema(SchemaConfig{
 		Type:       "object",
 		Properties: map[string]*Schema{"email": emailSchema},
 	})
@@ -211,10 +211,10 @@ func TestValidateStringFormat_Dispatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			schema := NewSchemaWithConfig(SchemaConfig{
+			schema := NewSchema(SchemaConfig{
 				Type: "object",
 				Properties: map[string]*Schema{
-					"v": NewSchemaWithConfig(SchemaConfig{Type: "string", Format: tt.format}),
+					"v": NewSchema(SchemaConfig{Type: "string", Format: tt.format}),
 				},
 			})
 			doc, err := json.Marshal(map[string]string{"v": tt.value})
@@ -232,12 +232,31 @@ func TestValidateStringFormat_Dispatch(t *testing.T) {
 	}
 }
 
+// containsConsecutiveDots reports whether path contains at least minCount consecutive dots.
+// AD-002 (m3): a test-only helper — it has no production caller (traversal detection is
+// covered by containsBasicTraversalPattern and the encoded-pattern list), so it lives only
+// where its tests are (moved from test_helpers_test.go, FIX-001).
+func containsConsecutiveDots(path string, minCount int) bool {
+	dotCount := 0
+	for _, r := range path {
+		if r == '.' {
+			dotCount++
+			if dotCount >= minCount {
+				return true
+			}
+		} else {
+			dotCount = 0
+		}
+	}
+	return false
+}
+
 // TestPathSecurityDetectors is the single host table for the six path-security detector helpers.
 // FIX-001 consolidation: it unions (dedup) the rows of the former TestContainsPathTraversal,
 // TestContainsConsecutiveDots, TestContainsPercentEncodingBypassTable and the zero-width half
 // of TestContainsZeroWidthAndOverlong (security_test.go), plus TestContainsUnicodeLookalike_Table
 // and TestContainsOverlongEncoding_Boundary (this file). containsConsecutiveDots is a test-only
-// helper (test_helpers_test.go); its rows pin minCount=3. Zero-width inputs are built from runes
+// helper (above); its rows pin minCount=3. Zero-width inputs are built from runes
 // because those characters cannot appear literally in Go source.
 func TestPathSecurityDetectors(t *testing.T) {
 	dots3 := func(s string) bool { return containsConsecutiveDots(s, 3) }
@@ -446,10 +465,10 @@ type fix001Tags struct {
 	NilPtr          *int           `json:"nilPtr"`
 }
 
-// TestEncodeWithConfig_StructTagSemantics pins flattenStructFields and encodeStructCustom: field
+// TestEncode_StructTagSemantics pins flattenStructFields and encodeStructCustom: field
 // promotion, tag handling, and omitempty/null filtering. The no-divergence case must stay
 // byte-identical to encoding/json.
-func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
+func TestEncode_StructTagSemantics(t *testing.T) {
 	v := fix001Tags{
 		Fix001EmbedBase: Fix001EmbedBase{Base: 1},
 		Skip:            "skipped",
@@ -460,9 +479,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 
 	// Default config delegates to encoding/json for structs.
 	want := `{"base":1,"renamed":"r","asInt":"0","anon":7,"nilMap":null,"nilPtr":null}`
-	got, err := EncodeWithConfig(v)
+	got, err := Encode(v)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig: %v", err)
+		t.Fatalf("Encode: %v", err)
 	}
 	if got != want {
 		t.Errorf("default-path encoding:\n got %s\nwant %s", got, want)
@@ -472,9 +491,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 	// except where the option itself changes output (IncludeNulls here).
 	custom := DefaultConfig()
 	custom.FloatPrecision = 6
-	gotCustom, err := EncodeWithConfig(v, custom)
+	gotCustom, err := Encode(v, custom)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(custom): %v", err)
+		t.Fatalf("Encode(custom): %v", err)
 	}
 	if gotCustom != want {
 		t.Errorf("custom-path encoding diverged:\n got %s\nwant %s", gotCustom, want)
@@ -487,9 +506,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 	noNulls := DefaultConfig()
 	noNulls.FloatPrecision = 6
 	noNulls.IncludeNulls = false
-	gotNoNulls, err := EncodeWithConfig(v, noNulls)
+	gotNoNulls, err := Encode(v, noNulls)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(noNulls): %v", err)
+		t.Fatalf("Encode(noNulls): %v", err)
 	}
 	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7}`
 	if gotNoNulls != wantNoNulls {
@@ -502,9 +521,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 		*Fix001EmbedPtr
 	}{Fix001EmbedBase{Base: 2}, &Fix001EmbedPtr{Ptr: 3}}
 	wantPtr := `{"base":2,"ptr":3}`
-	gotPtr, err := EncodeWithConfig(withPtr)
+	gotPtr, err := Encode(withPtr)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(ptr): %v", err)
+		t.Fatalf("Encode(ptr): %v", err)
 	}
 	if gotPtr != wantPtr {
 		t.Errorf("pointer embedding:\n got %s\nwant %s", gotPtr, wantPtr)
@@ -553,12 +572,12 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 			// Advanced options route strings through the custom encoder.
 			cfg.FloatPrecision = 6
 			tt.cfg(&cfg)
-			got, err := EncodeWithConfig(tt.in, cfg)
+			got, err := Encode(tt.in, cfg)
 			if err != nil {
-				t.Fatalf("EncodeWithConfig: %v", err)
+				t.Fatalf("Encode: %v", err)
 			}
 			if got != tt.want {
-				t.Errorf("EncodeWithConfig(%q) = %s, want %s", tt.in, got, tt.want)
+				t.Errorf("Encode(%q) = %s, want %s", tt.in, got, tt.want)
 			}
 		})
 	}
@@ -684,7 +703,7 @@ func TestForeach_Containers(t *testing.T) {
 // config.go, types.go) moves toward the >= 90% target:
 //   - JSONLWriter nil-receiver guards and writer/marshal error branches
 //   - Config.Clone nil receiver + full deep-copy of every composite field
-//   - NewSchemaWithConfig optional (pointer) field handling
+//   - NewSchema optional (pointer) field handling
 // ============================================================================
 
 // errMarshaler always fails JSON marshaling — drives the FastMarshalToString
@@ -693,27 +712,8 @@ type errMarshaler struct{}
 
 func (errMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("marshal boom") }
 
-// alwaysErrWriter is an io.Writer that always fails.
-type alwaysErrWriter struct{}
-
-func (alwaysErrWriter) Write(p []byte) (int, error) { return 0, errors.New("write boom") }
-
-// failAfterNWriter succeeds until the limit-th Write call (inclusive), then fails. Used to reach
-// the JSONLWriter.Write trailing-newline error branch: the data write succeeds but the following
-// newline write fails.
-type failAfterNWriter struct {
-	calls int
-	limit int
-	buf   bytes.Buffer
-}
-
-func (f *failAfterNWriter) Write(p []byte) (int, error) {
-	f.calls++
-	if f.calls >= f.limit {
-		return 0, errors.New("write boom")
-	}
-	return f.buf.Write(p)
-}
+// The per-file failing-writer types were consolidated into the shared failWriter
+// (test_helpers_test.go, FIX-001).
 
 // TestJSONLWriter_NilReceiver_Boundary exercises every nil-receiver guard in the JSONLWriter API.
 // Write/WriteAll/WriteRaw must error; Err/Stats must return their zero values.
@@ -756,7 +756,7 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 	})
 
 	t.Run("writer error on data write", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.Write(map[string]any{"a": 1}); err == nil {
 			t.Error("expected write error")
 		}
@@ -770,14 +770,14 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 		// on its first Write fails the whole line — the old "data succeeded, newline failed"
 		// half-line state no longer exists. (The pre-m10 form used limit:2 to fail the second
 		// of two writes.)
-		w := NewJSONLWriter(&failAfterNWriter{limit: 1})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.Write(map[string]any{"a": 1}); err == nil {
 			t.Error("expected newline-write error")
 		}
 	})
 
 	t.Run("WriteRaw writer error then cached error", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.WriteRaw([]byte(`{"a":1}`)); err == nil {
 			t.Error("expected write error")
 		}
@@ -788,7 +788,7 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 	})
 
 	t.Run("WriteAll surfaces first Write failure", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.WriteAll([]any{
 			map[string]any{"a": 1},
 			map[string]any{"b": 2},
@@ -802,16 +802,8 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 // Config.Clone — nil receiver and full deep-copy independence.
 // ----------------------------------------------------------------------------
 
-// cloneTestEncoder/Validator/Hook are no-op implementations used only to populate Config
-// composite fields so Clone's deep-copy branches run.
-type cloneTestEncoder struct{}
-
-func (cloneTestEncoder) Encode(reflect.Value) (string, error) { return "null", nil }
-
-type cloneTestValidator struct{}
-
-func (cloneTestValidator) Validate(string) error { return nil }
-
+// cloneTestHook is a no-op implementation used only to populate a Config composite field
+// so Clone's deep-copy branch runs.
 type cloneTestHook struct{}
 
 func (cloneTestHook) Before(HookContext) error { return nil }
@@ -832,10 +824,6 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 
 	t.Run("composite fields are independently copied", func(t *testing.T) {
 		cfg := DefaultConfig()
-		cfg.CustomTypeEncoders = map[reflect.Type]TypeEncoder{
-			reflect.TypeOf(0): cloneTestEncoder{},
-		}
-		cfg.CustomValidators = []Validator{cloneTestValidator{}}
 		cfg.AdditionalDangerousPatterns = []DangerousPattern{
 			{Pattern: "evil", Name: "n", Level: PatternLevelCritical},
 		}
@@ -845,16 +833,6 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 		clone := cfg.Clone()
 
 		// Mutate the clone in every composite field; the original must be unaffected.
-		clone.CustomTypeEncoders[reflect.TypeOf("")] = cloneTestEncoder{}
-		if _, ok := cfg.CustomTypeEncoders[reflect.TypeOf("")]; ok {
-			t.Error("CustomTypeEncoders must be deep-copied, not shared")
-		}
-
-		clone.CustomValidators = append(clone.CustomValidators, cloneTestValidator{})
-		if len(cfg.CustomValidators) != 1 {
-			t.Error("CustomValidators must be deep-copied, not shared")
-		}
-
 		clone.AdditionalDangerousPatterns[0].Pattern = "changed"
 		if cfg.AdditionalDangerousPatterns[0].Pattern != "evil" {
 			t.Error("AdditionalDangerousPatterns elements must be independent copies")
@@ -873,17 +851,17 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// NewSchemaWithConfig — optional (pointer) fields populate value + has-flag.
+// NewSchema — optional (pointer) fields populate value + has-flag.
 // ----------------------------------------------------------------------------
 
-// TestNewSchemaWithConfig_OptionalFields_Boundary drives every `if cfg.X != nil`
-// branch in NewSchemaWithConfig so the optional-field setters run.
-func TestNewSchemaWithConfig_OptionalFields_Boundary(t *testing.T) {
+// TestNewSchema_OptionalFields_Boundary drives every `if cfg.X != nil`
+// branch in NewSchema so the optional-field setters run.
+func TestNewSchema_OptionalFields_Boundary(t *testing.T) {
 	intPtr := func(v int) *int { return &v }
 	floatPtr := func(v float64) *float64 { return &v }
 	boolPtr := func(v bool) *bool { return &v }
 
-	s := NewSchemaWithConfig(SchemaConfig{
+	s := NewSchema(SchemaConfig{
 		MinLength:        intPtr(1),
 		MaxLength:        intPtr(10),
 		Minimum:          floatPtr(0),
@@ -942,14 +920,14 @@ func TestNewSchemaWithConfig_OptionalFields_Boundary(t *testing.T) {
 			{"nil defaults to true", SchemaConfig{AdditionalProperties: nil}, true},
 		}
 		for _, c := range cases {
-			if got := NewSchemaWithConfig(c.cfg).AdditionalProperties; got != c.want {
+			if got := NewSchema(c.cfg).AdditionalProperties; got != c.want {
 				t.Errorf("%s: AdditionalProperties = %v, want %v", c.name, got, c.want)
 			}
 		}
 	})
 
 	t.Run("Type and Properties populate", func(t *testing.T) {
-		s := NewSchemaWithConfig(SchemaConfig{
+		s := NewSchema(SchemaConfig{
 			Type:       "object",
 			Properties: map[string]*Schema{"name": {Type: "string"}},
 		})
@@ -1002,8 +980,7 @@ func TestErrorTypes_NilReceiver_Boundary(t *testing.T) {
 func TestNilReceiverHelpers_Boundary(t *testing.T) {
 	t.Run("Config nil receivers are safe", func(t *testing.T) {
 		var c *Config
-		c.AddHook(cloneTestHook{})           // must not panic
-		c.AddValidator(cloneTestValidator{}) // must not panic
+		c.AddHook(cloneTestHook{}) // must not panic
 		c.AddDangerousPattern(DangerousPattern{Pattern: "x", Name: "n", Level: PatternLevelCritical})
 	})
 
@@ -1973,7 +1950,7 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 		if err != nil {
 			t.Fatalf("validateAndCacheKey: %v", err)
 		}
-		p.setCachedResultInternal(key, "not-a-bool")
+		p.setCachedResultInternal(key, "not-a-bool", 0)
 		valid, err := p.Valid(`{"a":1}`)
 		if err != nil || !valid {
 			t.Fatalf("Valid after eviction = %v, %v", valid, err)
@@ -2280,7 +2257,7 @@ func TestFormat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("validateAndCacheKey(%s): %v", op, err)
 			}
-			p.setCachedResultInternal(key, 12345)
+			p.setCachedResultInternal(key, 12345, 0)
 		}
 		if _, err := p.Prettify(doc); err != nil {
 			t.Fatalf("Prettify: %v", err)
@@ -2528,4 +2505,12 @@ func TestNewJSONLLineValidator_Arms(t *testing.T) {
 	if v.cache.Load() != disabledValidationCache {
 		t.Error("validation cache not disabled")
 	}
+}
+
+// validateFilePathStandalone exercises the no-Processor validation path
+// (validatePathCommon) directly. Production code validates through Processor methods; this
+// form is the test harness for the shared core.
+func validateFilePathStandalone(filePath string) error {
+	_, _, err := validatePathCommon(filePath)
+	return err
 }

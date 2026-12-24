@@ -2,6 +2,7 @@ package json
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cybergodev/json/internal"
@@ -31,18 +32,76 @@ func (p *Processor) validateInput(jsonString string) error {
 }
 
 // additionalPatternsEqual reports whether two AdditionalDangerousPatterns slices carry the same
-// patterns: nil and empty compare equal, otherwise element-wise == (order-sensitive), mirroring
-// the value semantics of api.go's configFieldList entry.
+// patterns: nil and empty compare equal, otherwise element-wise == (order-sensitive). The value
+// semantics api.go's configFieldList entry applies — that entry calls this helper so the two
+// surfaces cannot drift.
 func additionalPatternsEqual(a, b []DangerousPattern) bool {
-	if len(a) != len(b) {
-		return false
+	return slices.Equal(a, b)
+}
+
+// allowedDirsEqual reports whether two AllowedFileDirs slices carry the same entries: nil and
+// empty compare equal, otherwise element-wise == (order-sensitive). api.go's configFieldList
+// entry calls this helper so the comparison surface stays single.
+func allowedDirsEqual(a, b []string) bool {
+	return slices.Equal(a, b)
+}
+
+// validatorSpec carries the config fields that shape a securityValidator (maxPathLength is a
+// package const on both sides — not carried). Single source for the three hand-synced call
+// sites: New's baked validator, buildTransientValidator, and securityFieldsMatch's equality
+// verdict — adding a validator-shaping config field touches this struct and nothing else.
+type validatorSpec struct {
+	maxJSONSize             int64
+	maxNestingDepthSecurity int
+	fullSecurityScan        bool
+	disableDefaultPatterns  bool
+	detectDuplicateKeys     bool
+	maxObjectKeys           int
+	maxArrayElements        int
+	additionalPatterns      []DangerousPattern
+}
+
+// validatorSpecFromConfig extracts the validator-shaping fields from a configuration. Both
+// compared configs are post-Validate() clamped copies at every call site, so the comparison
+// reads clamped values with no staleness window.
+func validatorSpecFromConfig(cfg *Config) validatorSpec {
+	return validatorSpec{
+		maxJSONSize:             cfg.MaxJSONSize,
+		maxNestingDepthSecurity: cfg.MaxNestingDepthSecurity,
+		fullSecurityScan:        cfg.FullSecurityScan,
+		disableDefaultPatterns:  cfg.DisableDefaultPatterns,
+		detectDuplicateKeys:     cfg.DetectDuplicateKeys,
+		maxObjectKeys:           cfg.MaxObjectKeys,
+		maxArrayElements:        cfg.MaxArrayElements,
+		additionalPatterns:      cfg.AdditionalDangerousPatterns,
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+}
+
+// equal reports whether two specs produce identical validators.
+func (s validatorSpec) equal(other validatorSpec) bool {
+	return s.maxJSONSize == other.maxJSONSize &&
+		s.maxNestingDepthSecurity == other.maxNestingDepthSecurity &&
+		s.fullSecurityScan == other.fullSecurityScan &&
+		s.disableDefaultPatterns == other.disableDefaultPatterns &&
+		s.detectDuplicateKeys == other.detectDuplicateKeys &&
+		s.maxObjectKeys == other.maxObjectKeys &&
+		s.maxArrayElements == other.maxArrayElements &&
+		additionalPatternsEqual(s.additionalPatterns, other.additionalPatterns)
+}
+
+// newValidator builds the securityValidator the spec describes.
+func (s validatorSpec) newValidator() *securityValidator {
+	return newSecurityValidator(
+		s.maxJSONSize,
+		maxPathLength,
+		s.maxNestingDepthSecurity,
+		s.fullSecurityScan,
+		s.disableDefaultPatterns,
+		s.detectDuplicateKeys,
+		toInternalPatterns(s.additionalPatterns),
+		s.maxObjectKeys,
+		s.maxArrayElements,
+	)
 }
 
 // securityFieldsMatch reports whether cfg's validator-shaping fields equal the processor's baked
@@ -51,14 +110,7 @@ func additionalPatternsEqual(a, b []DangerousPattern) bool {
 // Options are post-Validate() clamped copies at every call site (prepareOperation validates
 // after prepareOptions), so the comparison reads clamped values with no staleness window.
 func (p *Processor) securityFieldsMatch(cfg *Config) bool {
-	return cfg.MaxJSONSize == p.config.MaxJSONSize &&
-		cfg.MaxNestingDepthSecurity == p.config.MaxNestingDepthSecurity &&
-		cfg.FullSecurityScan == p.config.FullSecurityScan &&
-		cfg.DisableDefaultPatterns == p.config.DisableDefaultPatterns &&
-		cfg.DetectDuplicateKeys == p.config.DetectDuplicateKeys &&
-		cfg.MaxObjectKeys == p.config.MaxObjectKeys &&
-		cfg.MaxArrayElements == p.config.MaxArrayElements &&
-		additionalPatternsEqual(cfg.AdditionalDangerousPatterns, p.config.AdditionalDangerousPatterns)
+	return validatorSpecFromConfig(cfg).equal(validatorSpecFromConfig(&p.config))
 }
 
 // validateInputForOptions validates jsonStr against the effective security limits: per-call
@@ -173,17 +225,7 @@ func validateCustomParserPath(path string, maxLen int) error {
 // + entry on first success, ~14KB per cfg'd call, pinning large inputs until GC).
 // newJSONLLineValidator is the deliberately different-caps variant of this shape.
 func buildTransientValidator(options *Config) *securityValidator {
-	sv := newSecurityValidator(
-		options.MaxJSONSize,
-		maxPathLength,
-		options.MaxNestingDepthSecurity,
-		options.FullSecurityScan,
-		options.DisableDefaultPatterns,
-		options.DetectDuplicateKeys,
-		toInternalPatterns(options.AdditionalDangerousPatterns),
-		options.MaxObjectKeys,
-		options.MaxArrayElements,
-	)
+	sv := validatorSpecFromConfig(options).newValidator()
 	sv.disableValidationCache()
 	return sv
 }

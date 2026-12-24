@@ -28,13 +28,13 @@ Pass `SkipValidation: true` in a `Config` for stdlib-exact behavior on trusted i
 
 ### Streaming / JSONL Divergences (D-003)
 
-The JSONL streaming engines (`StreamJSONL` / `StreamJSONLParallel` / `StreamJSONLChunked` / `StreamJSONLFile`, `StreamLinesInto`, the deprecated `NDJSONProcessor`, and `StreamJSONLFileSegmented`) treat each line as a stream element, not a document:
+The JSONL streaming engines (`StreamJSONL` / `StreamJSONLParallel` / `StreamJSONLChunked` / `StreamJSONLFile`, `StreamLinesInto`, and `StreamJSONLFileSegmented`) treat each line as a stream element, not a document:
 
 - Always enforced per line: syntax parse, nesting-depth cap (`MaxNestingDepthSecurity`), line-size cap (`JSONLMaxLineSize`), and the cumulative memory budget (`JSONLMaxMemory`, per segment for `StreamJSONLFileSegmented`).
 - NOT applied by default: the dangerous-pattern and strict UTF-8 scans from D-002. Invalid UTF-8 inside a line is silently replaced with U+FFFD by the standard library decoder, exactly like `encoding/json`.
 - Opt-in: set `Config.JSONLLineSecurityScan = true` to strict-UTF-8 check (failure: `ErrInvalidJSON`) and pattern-scan (failure: `ErrSecurityViolation`) every non-skipped line, honoring `DisableDefaultPatterns` / `AdditionalDangerousPatterns` / `FullSecurityScan`. `SkipValidation: true` wins over the opt-in. Under `JSONLContinueOnErr` scan failures downgrade to skips, matching the depth gate.
 - `StreamJSONLFileSegmented` applies the `JSONLMaxMemory` budget PER SEGMENT, not to the whole file — that is its purpose (files larger than the limit); a single line longer than the budget still fails with `ErrSizeLimit`, matching the serial engine. `JSONLMaxMemory` is validated to [10MB, 1TiB]; only values <= 0 or above 1TiB are clamped.
-- Neither file-stream entry (`StreamJSONLFile` nor `StreamJSONLFileSegmented`) applies the document APIs' whole-file `MaxJSONSize` gate — the input bound for file streaming is `JSONLMaxMemory` alone (the deprecated `NDJSONProcessor.ProcessFile` never applied the size gate either).
+- Neither file-stream entry (`StreamJSONLFile` nor `StreamJSONLFileSegmented`) applies the document APIs' whole-file `MaxJSONSize` gate — the input bound for file streaming is `JSONLMaxMemory` alone.
 
 ### Path-Operation Differences (GEN-001)
 
@@ -130,13 +130,10 @@ In addition to standard library errors, the library provides:
 | `ErrSecurityViolation` | Potentially dangerous content detected |
 | `ErrProcessorClosed` | Operation on closed processor |
 | `ErrConcurrencyLimit` | Concurrent operation count exceeds limit |
-| `ErrOperationTimeout` | Operation exceeded timeout duration *(deprecated — not currently returned by any operation; reserved for future use)* |
 | `ErrInvalidJSON` | Input is not valid JSON |
 | `ErrInvalidPath` | Path has an invalid format |
 | `ErrPathNotFound` | Requested path does not exist |
 | `ErrTypeMismatch` | Value does not match the target type |
-| `ErrUnsupportedPath` | Path operation is not supported *(deprecated — not currently returned by any operation; unsupported segments surface as `ErrInvalidPath` or `ErrTypeMismatch`)* |
-| `ErrResourceExhausted` | System resources exhausted *(deprecated — not currently returned by any operation; reserved for future use)* |
 
 ## Fully Compatible Interfaces
 
@@ -240,7 +237,7 @@ We guarantee:
 
 1. **Map Key Ordering**: Our library may serialize map keys in a different order than `encoding/json`. This is compliant with JSON specification and doesn't affect functionality.
 
-2. **Whitespace Handling**: Minor differences in whitespace formatting may occur, but the JSON structure remains identical.
+2. **Whitespace Handling**: `Compact` and `Indent` are byte-identical with `encoding/json`, including the top-level boundary (leading whitespace dropped, trailing whitespace after the root value preserved — e.g. a file's final newline survives re-indenting). Marshal routes are byte-parity on the library's differential test matrix.
 
 3. **Number Precision**: Our library includes number handling that may preserve precision differently in edge cases.
 

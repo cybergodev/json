@@ -122,34 +122,10 @@ func TestD002_ExtractThenSliceDelete_HonorsStep(t *testing.T) {
 	}
 }
 
-// M5: convertToUint64 must accept stdjson.Number values in (MaxInt64, MaxUint64].
-func TestD002_ConvertToUint64_LargeJSONNumber(t *testing.T) {
-	cases := []string{
-		"9223372036854775808",  // MaxInt64 + 1
-		"18446744073709551615", // MaxUint64
-	}
-	for _, s := range cases {
-		v, ok := convertToUint64(stdjson.Number(s))
-		if !ok {
-			t.Fatalf("M5: convertToUint64(%s) rejected a valid uint64 (pre-fix behavior)", s)
-		}
-		if got, want := v, mustParseUint64(s); got != want {
-			t.Fatalf("M5: convertToUint64(%s) = %d, want %d", s, got, want)
-		}
-	}
-	// Negative still rejected.
-	if _, ok := convertToUint64(stdjson.Number("-1")); ok {
-		t.Fatalf("M5: negative stdjson.Number must not convert to uint64")
-	}
-}
-
-func mustParseUint64(s string) uint64 {
-	var u uint64
-	for _, c := range s {
-		u = u*10 + uint64(c-'0')
-	}
-	return u
-}
+// TestD002_ConvertToUint64_LargeJSONNumber pinned the M5 fix (convertToUint64 accepts
+// stdjson.Number in (MaxInt64, MaxUint64]). Its MaxUint64 and negative rows were cross-pinned
+// by types_test.go TestConvertToUint64; the unique MaxInt64+1 boundary row folded into
+// TestD002Round10_NumberConversions (FIX-001).
 
 // M8: Marshal must reject NaN/Inf (invalid JSON) instead of emitting "NaN"/"+Inf".
 func TestD002_Marshal_RejectsNaNAndInf(t *testing.T) {
@@ -327,8 +303,8 @@ func TestD002R2_EncodingCompat(t *testing.T) {
 		cfg.EscapeHTML = false
 		var nilSlice []int
 		var nilMap map[string]int
-		gotS, _ := EncodeWithConfig(nilSlice, cfg)
-		gotM, _ := EncodeWithConfig(nilMap, cfg)
+		gotS, _ := Encode(nilSlice, cfg)
+		gotM, _ := Encode(nilMap, cfg)
 		wantS, _ := stdjson.Marshal(nilSlice)
 		wantM, _ := stdjson.Marshal(nilMap)
 		if gotS != string(wantS) {
@@ -502,7 +478,7 @@ func TestD002R2_F6_EmbeddedStruct(t *testing.T) {
 		Y int `json:"y"`
 	}
 	p := Plain{Inner2: Inner2{X: 1}, Y: 2}
-	got, _ := EncodeWithConfig(p, cfg)
+	got, _ := Encode(p, cfg)
 	want, _ := stdjson.Marshal(p)
 	if got != string(want) {
 		t.Fatalf("F6 plain: got %s want %s", got, want)
@@ -517,7 +493,7 @@ func TestD002R2_F6_EmbeddedStruct(t *testing.T) {
 		Y           int `json:"y"`
 	}
 	w := WithTag{TaggedInner: TaggedInner{M: 5}, Y: 2}
-	got2, _ := EncodeWithConfig(w, cfg)
+	got2, _ := Encode(w, cfg)
 	want2, _ := stdjson.Marshal(w)
 	if got2 != string(want2) {
 		t.Fatalf("F6 tagged: got %s want %s", got2, want2)
@@ -531,7 +507,7 @@ func TestD002R2_F6_EmbeddedStruct(t *testing.T) {
 		InnerOE
 		Y int `json:"y"`
 	}
-	got3, _ := EncodeWithConfig(WithOE{InnerOE: InnerOE{}, Y: 1}, cfg)
+	got3, _ := Encode(WithOE{InnerOE: InnerOE{}, Y: 1}, cfg)
 	if strings.Contains(got3, "z") {
 		t.Fatalf("F6 omitempty on promoted field not honored: %s", got3)
 	}
@@ -541,7 +517,7 @@ func TestD002R2_F6_EmbeddedStruct(t *testing.T) {
 		*Inner2
 		Y int `json:"y"`
 	}
-	got4, _ := EncodeWithConfig(WithPtr{Inner2: &Inner2{X: 7}, Y: 2}, cfg)
+	got4, _ := Encode(WithPtr{Inner2: &Inner2{X: 7}, Y: 2}, cfg)
 	want4, _ := stdjson.Marshal(WithPtr{Inner2: &Inner2{X: 7}, Y: 2})
 	if got4 != string(want4) {
 		t.Fatalf("F6 ptr embed: got %s want %s", got4, want4)
@@ -559,7 +535,7 @@ func TestD002R2_F7_StringTag(t *testing.T) {
 	s := S{Count: 42, Rate: 1.5, Active: true, Name: "hi", Named: 7}
 	cfg := DefaultConfig()
 	cfg.EscapeHTML = false
-	got, err := EncodeWithConfig(s, cfg)
+	got, err := Encode(s, cfg)
 	if err != nil {
 		t.Fatalf("err: %v", err)
 	}
@@ -583,7 +559,7 @@ type d002R2Wrapper struct {
 func TestD002R2_F8_PtrReceiverMarshaler(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.EscapeHTML = false
-	got, err := EncodeWithConfig(&d002R2Wrapper{Data: d002R2PtrMarshaler{42}}, cfg)
+	got, err := Encode(&d002R2Wrapper{Data: d002R2PtrMarshaler{42}}, cfg)
 	if err != nil {
 		t.Fatalf("err: %v", err)
 	}
@@ -771,9 +747,26 @@ func TestD002Round6_GetMapValueOrderDeterministic(t *testing.T) {
 	}
 	defer p.Close()
 
+	// The wildcard stability row below also pins WHAT the stable order is (the former
+	// standalone TestD002Round6_GetWildcardOrderIsSortedKeys folded in here, FIX-001):
+	// ascending key order, not merely self-consistent.
 	runStable(t, "wildcard on object", 300, func() (any, error) {
 		return p.Get(d002r6MultiKeyObject, "*")
 	})
+	wv, err := p.Get(d002r6MultiKeyObject, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := wv.([]any); !ok || len(got) != 12 {
+		t.Fatalf("wildcard result type/length = %T/%d, want []any/12", wv, len(got))
+	} else {
+		for i, val := range got {
+			want := float64(i + 1) // k01..k12 hold 1..12, so sorted order is 1,2,...,12
+			if val != want {
+				t.Fatalf("wildcard result[%d] = %v, want %v (ascending key order)", i, val, want)
+			}
+		}
+	}
 	runStable(t, "[*] on object", 300, func() (any, error) {
 		return p.Get(d002r6MultiKeyObject, "[*]")
 	})
@@ -783,34 +776,6 @@ func TestD002Round6_GetMapValueOrderDeterministic(t *testing.T) {
 	runStable(t, "slice distributed over map values", 300, func() (any, error) {
 		return p.Get(d002r6ArraysPerKey, "[0:2]")
 	})
-}
-
-// TestD002Round6_GetWildcardOrderIsSortedKeys verifies the stabilized order is ascending key
-// order, not merely self-consistent.
-func TestD002Round6_GetWildcardOrderIsSortedKeys(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	v, err := p.Get(d002r6MultiKeyObject, "*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := v.([]any)
-	if !ok {
-		t.Fatalf("wildcard result type = %T, want []any", v)
-	}
-	if len(got) != 12 {
-		t.Fatalf("wildcard result length = %d, want 12", len(got))
-	}
-	for i, val := range got {
-		want := float64(i + 1) // k01..k12 hold 1..12, so sorted order is 1,2,...,12
-		if val != want {
-			t.Fatalf("wildcard result[%d] = %v, want %v (ascending key order)", i, val, want)
-		}
-	}
 }
 
 // TestD002Round6_ForEachOrderDeterministic covers the Foreach* family: callback
@@ -1214,12 +1179,12 @@ func TestD002Round7_NumberNoCfgRoundTrip(t *testing.T) {
 	// stays 1.10); the custom encoder, which has config context, normalizes
 	// when PreserveNumbers=false (stdjson.Number 1e3→1000, Number 1.10→1.1 — pinned
 	// by TestEncodeJSONNumber_NonPreserve for the stdlib type).
-	if s, err := p.EncodeWithConfig(Number("1.10"), DefaultConfig()); err != nil || s != `1.10` {
+	if s, err := p.Encode(Number("1.10"), DefaultConfig()); err != nil || s != `1.10` {
 		t.Errorf("fast-path literal = %s, %v; want 1.10", s, err)
 	}
 	sk := DefaultConfig()
 	sk.SortKeys = true // force the custom encoder
-	if s, err := p.EncodeWithConfig(Number("1.10"), sk); err != nil || s != `1.1` {
+	if s, err := p.Encode(Number("1.10"), sk); err != nil || s != `1.1` {
 		t.Errorf("custom-path normalization = %s, %v; want 1.1", s, err)
 	}
 }
@@ -1253,70 +1218,8 @@ func TestD002Round7_DecoderTokenPathSizeLimits(t *testing.T) {
 	}
 }
 
-// TestD002Round7_NDJSONHonorsJSONLCfg pins the NDJSONProcessor.ProcessReader
-// fix: the JSONL config knobs (skip comments/empty, per-line and total size
-// limits) are honored as they are by the StreamJSONL family. Previously
-// ProcessReader ignored all four, so the two JSONL entry points silently
-// enforced different rules.
-func TestD002Round7_NDJSONHonorsJSONLCfg(t *testing.T) {
-	// Comments skipped when JSONLSkipComments is set.
-	cfg := DefaultConfig()
-	cfg.JSONLSkipComments = true
-	np := NewNDJSONProcessor(cfg)
-	var lines []int
-	err := np.ProcessReader(strings.NewReader("# header\n{\"a\":1}\n"), func(n int, _ map[string]any) error {
-		lines = append(lines, n)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ProcessReader comments: %v", err)
-	}
-	if len(lines) != 1 || lines[0] != 2 {
-		t.Fatalf("comment skip: got lines %v, want [2] (comment on line 1 skipped, line numbers preserved)", lines)
-	}
-
-	// JSONLMaxMemory caps total processed bytes.
-	memCfg := DefaultConfig()
-	memCfg.JSONLMaxMemory = 20
-	npMem := NewNDJSONProcessor(memCfg)
-	err = npMem.ProcessReader(strings.NewReader("{\"aaaa\":1}\n{\"bbbb\":2}\n{\"cccc\":3}\n"), func(int, map[string]any) error {
-		return nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "memory limit") {
-		t.Fatalf("JSONLMaxMemory not enforced: got %v, want memory-limit error", err)
-	}
-
-	// JSONLMaxLineSize caps a single line (falls back to MaxJSONSize unset).
-	lineCfg := DefaultConfig()
-	lineCfg.JSONLMaxLineSize = 10
-	npLine := NewNDJSONProcessor(lineCfg)
-	var seen int
-	err = npLine.ProcessReader(strings.NewReader("{\"aaaaaaaaaaaa\":1}\n"), func(int, map[string]any) error {
-		seen++
-		return nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "too long") {
-		t.Fatalf("JSONLMaxLineSize not enforced: got %v, want bufio.ErrTooLong", err)
-	}
-	if seen != 0 {
-		t.Fatalf("oversized line should not reach the callback")
-	}
-
-	// Backward compatibility: with no knobs set, a >1MB line still parses
-	// (legacy MaxJSONSize default), and empty lines are still skipped.
-	npDefault := NewNDJSONProcessor()
-	count := 0
-	err = npDefault.ProcessReader(strings.NewReader("\n{\"a\":1}\n\n"), func(int, map[string]any) error {
-		count++
-		return nil
-	})
-	if err != nil || count != 1 {
-		t.Fatalf("default behavior changed: err=%v count=%d (want nil, 1)", err, count)
-	}
-}
-
 // TestD002Round7_PreserveNumbersRoundTrip pins the needsCustomEncodingOpts fix:
-// with PreserveNumbers set, EncodeWithConfig must route through the custom
+// with PreserveNumbers set, Encode must route through the custom
 // encoder so the library's Number type survives as a JSON number literal
 // (previously both fast paths used plain json.Marshal and emitted "1.10").
 func TestD002Round7_PreserveNumbersRoundTrip(t *testing.T) {
@@ -1332,9 +1235,9 @@ func TestD002Round7_PreserveNumbersRoundTrip(t *testing.T) {
 	if err := p.Parse(`{"a":1.10,"big":123456789012345678901234567890}`, &v, cfg); err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	out, err := p.EncodeWithConfig(v, cfg)
+	out, err := p.Encode(v, cfg)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig: %v", err)
+		t.Fatalf("Encode: %v", err)
 	}
 	want := `{"a":1.10,"big":123456789012345678901234567890}`
 	if out != want {
@@ -1359,7 +1262,7 @@ func TestD002Round7_CustomEncoderStdlibCompat(t *testing.T) {
 	opts.SortKeys = true
 
 	// (a) int-keyed map: encoding/json emits {"1":"one","2":"two"}.
-	out, err := p.EncodeWithConfig(map[int]string{2: "two", 1: "one"}, opts)
+	out, err := p.Encode(map[int]string{2: "two", 1: "one"}, opts)
 	if err != nil {
 		t.Fatalf("int-keyed map: %v", err)
 	}
@@ -1368,7 +1271,7 @@ func TestD002Round7_CustomEncoderStdlibCompat(t *testing.T) {
 	}
 
 	// (b) []byte: encoding/json emits a base64 string.
-	out, err = p.EncodeWithConfig(struct{ Data []byte }{[]byte("hi")}, opts)
+	out, err = p.Encode(struct{ Data []byte }{[]byte("hi")}, opts)
 	if err != nil {
 		t.Fatalf("[]byte struct: %v", err)
 	}
@@ -1381,12 +1284,12 @@ func TestD002Round7_CustomEncoderStdlibCompat(t *testing.T) {
 	esc := string([]byte{0x5c, 'u', '0', '0', '7', '8'}) // x
 	cc := DefaultConfig()
 	cc.CustomEscapes = map[rune]string{'x': esc}
-	outMap, err := p.EncodeWithConfig(map[string]any{"s": "axb"}, cc)
+	outMap, err := p.Encode(map[string]any{"s": "axb"}, cc)
 	if err != nil {
 		t.Fatalf("map CustomEscapes: %v", err)
 	}
 	want := `{"s":"a` + esc + `b"}`
-	outStruct, err := p.EncodeWithConfig(struct{ S string }{"axb"}, cc)
+	outStruct, err := p.Encode(struct{ S string }{"axb"}, cc)
 	if err != nil {
 		t.Fatalf("struct CustomEscapes: %v", err)
 	}
@@ -1400,7 +1303,7 @@ func TestD002Round7_CustomEncoderStdlibCompat(t *testing.T) {
 	// (c2) DisableEscaping on struct fields (previously stdlib < escaped).
 	dd := DefaultConfig()
 	dd.DisableEscaping = true
-	outStruct, err = p.EncodeWithConfig(struct{ S string }{"a<b"}, dd)
+	outStruct, err = p.Encode(struct{ S string }{"a<b"}, dd)
 	if err != nil {
 		t.Fatalf("struct DisableEscaping: %v", err)
 	}
@@ -1422,33 +1325,19 @@ func TestD002Round7_PrettyAllNullMap(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Pretty = true
 	cfg.IncludeNulls = false
-	out, err := p.EncodeWithConfig(map[string]any{"a": nil}, cfg)
+	out, err := p.Encode(map[string]any{"a": nil}, cfg)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig: %v", err)
+		t.Fatalf("Encode: %v", err)
 	}
 	if out != "{}" {
 		t.Fatalf("pretty all-null map = %q, want \"{}\"", out)
 	}
 }
 
-// TestD002Round7_MarshalRespectsSizeLimit pins the Marshal no-cfg fix: the fast path must enforce
-// the processor's MaxJSONSize like every other encode path (previously only the with-cfg form
-// rejected oversized output). The per-call-cfg replaces-the-baked-limit contract is pinned
-// separately by TestD002Round8_MarshalPerCallMaxJSONSize.
-func TestD002Round7_MarshalRespectsSizeLimit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 10
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	long := strings.Repeat("a", 50)
-	if _, err := p.Marshal(long); err == nil {
-		t.Fatal("Marshal without cfg: expected ErrSizeLimit for oversized output")
-	}
-}
+// TestD002Round7_MarshalRespectsSizeLimit (the no-cfg Marshal baked-limit pin) folded into
+// TestD002Round10_NoCfgBakedEncodeLimits as its Marshal arm — same defect class, same funnel
+// contract (FIX-001). The per-call-cfg replaces-the-baked-limit contract remains pinned by
+// TestD002Round8_MarshalPerCallMaxJSONSize.
 
 // TestD002Round7_SchemaPreserveNumbers pins the schema fixes: with PreserveNumbers on, numbers
 // must pass "number" type checks, honor minimum/maximum, and enum values must compare equal
@@ -1463,7 +1352,7 @@ func TestD002Round7_SchemaPreserveNumbers(t *testing.T) {
 			"n": {Type: "number", Minimum: 0, Maximum: 10},
 		},
 	}
-	// The has* flags are normally set by NewSchemaWithConfig (pointer-based
+	// The has* flags are normally set by NewSchema (pointer-based
 	// optional fields); set them directly as types_test.go does.
 	schema.Properties["n"].hasMinimum = true
 	schema.Properties["n"].hasMaximum = true
@@ -1546,52 +1435,14 @@ func TestD002Round7_DecoderUnpairedLowSurrogate(t *testing.T) {
 	}
 }
 
-// TestP001_EncodePathsEquivalence guards the P-001 single fast-path claim:
-// with default config, EncodeWithConfig (bytes fast path) and Marshal must
-// produce byte-identical, HTML-escaped output for the values FastEncoder
-// handles — including single-key maps, the forEachSortedEntry fast case.
-func TestP001_EncodePathsEquivalence(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
+// TestP001_EncodePathsEquivalence (the P-001 single-fast-path pin: default-cfg Encode
+// vs Marshal byte parity) was folded into TestA2EncoderEquivalence below — its 13-value corpus
+// is a strict subset of A2's, with the three typed-container shapes ported (FIX-001).
 
-	values := []any{
-		map[string]any{"name": "updated"},
-		map[string]any{"name": "test", "age": 30, "active": true},
-		map[string]any{"html": "<script>&amp;</script>"},
-		[]any{1, 2, 3, "x", true},
-		"a \"quoted\" <string>",
-		42,
-		3.14,
-		true,
-		nil,
-		map[string]int{"b": 2, "a": 1},
-		map[string]string{"z": "<z>", "a": "a"},
-		[]string{"<1>", "2"},
-	}
-
-	for _, v := range values {
-		enc, err1 := p.EncodeWithConfig(v)
-		mar, err2 := p.Marshal(v)
-		if (err1 != nil) != (err2 != nil) {
-			t.Errorf("value %#v: error mismatch: %v vs %v", v, err1, err2)
-			continue
-		}
-		if err1 != nil {
-			continue
-		}
-		if enc != string(mar) {
-			t.Errorf("value %#v:\n  EncodeWithConfig: %s\n  Marshal:          %s", v, enc, string(mar))
-		}
-	}
-}
-
-// TestA2EncoderEquivalence proves Marshal/MarshalIndent and EncodeWithConfig
+// TestA2EncoderEquivalence proves Marshal/MarshalIndent and Encode
 // produce identical bytes for the configurations the old MarshalToFile
 // pipeline used. MarshalToFile and SaveToFile now share one pipeline
-// (writeFileJSON → EncodeWithConfig), so this equivalence is what guarantees
+// (writeFileJSON → Encode), so this equivalence is what guarantees
 // the unification did not change output for previously-supported inputs —
 // and it guards against the two encoders drifting apart again.
 func TestA2EncoderEquivalence(t *testing.T) {
@@ -1615,10 +1466,16 @@ func TestA2EncoderEquivalence(t *testing.T) {
 	}
 	seven := 7
 	values := []any{
-		nil, true, 0, -1, 42, 1e21, math.Copysign(0, -1), 0.1, 1e-7, math.MaxInt64,
+		// int64() wrapper: an untyped MaxInt64 defaults to int in an any slot and
+		// overflows the compile on 32-bit GOARCH; int64 encodes identically.
+		nil, true, 0, -1, 42, 1e21, math.Copysign(0, -1), 0.1, 1e-7, int64(math.MaxInt64),
 		"", "plain", "<script>&</script>", ls, inv, "emoji:" + string(rune(0x1F600)),
 		[]any{}, map[string]any{}, []any(nil), map[string]any(nil),
 		[]int{1, 2, 3}, map[string]any{"a": 1, "b": []any{"x", "y"}},
+		// Typed-container shapes ported from the folded TestP001_EncodePathsEquivalence (FIX-001):
+		map[string]int{"b": 2, "a": 1},
+		map[string]string{"z": "<z>", "a": "a"},
+		[]string{"<1>", "2"},
 		map[string]any{"deep": map[string]any{"deeper": []any{map[string]any{"k": "<v>"}}}},
 		[]byte("binary<h>"),
 		stdjson.RawMessage(`{"raw":[1,2]}`),
@@ -1636,24 +1493,24 @@ func TestA2EncoderEquivalence(t *testing.T) {
 	prettyCfg := PrettyConfig()   // Pretty=true, Indent="  " — 旧 MarshalIndent 参数
 
 	for i, v := range values {
-		got, err1 := p.EncodeWithConfig(v, compactCfg)
+		got, err1 := p.Encode(v, compactCfg)
 		want, err2 := p.Marshal(v)
 		if (err1 == nil) != (err2 == nil) {
 			t.Errorf("compact[%d] err mismatch: %v vs %v", i, err1, err2)
 			continue
 		}
 		if err1 == nil && string(got) != string(want) {
-			t.Errorf("compact[%d]: EncodeWithConfig=%s Marshal=%s", i, got, want)
+			t.Errorf("compact[%d]: Encode=%s Marshal=%s", i, got, want)
 		}
 
-		gotP, err3 := p.EncodeWithConfig(v, prettyCfg)
+		gotP, err3 := p.Encode(v, prettyCfg)
 		wantP, err4 := p.MarshalIndent(v, "", "  ")
 		if (err3 == nil) != (err4 == nil) {
 			t.Errorf("pretty[%d] err mismatch: %v vs %v", i, err3, err4)
 			continue
 		}
 		if err3 == nil && string(gotP) != string(wantP) {
-			t.Errorf("pretty[%d]: EncodeWithConfig=%s | MarshalIndent=%s", i, gotP, wantP)
+			t.Errorf("pretty[%d]: Encode=%s | MarshalIndent=%s", i, gotP, wantP)
 		}
 	}
 }
@@ -1779,9 +1636,9 @@ func TestD002Round8_MarshalPerCallMaxJSONSize(t *testing.T) {
 	if _, err := p.Marshal(big, cfg); !errors.Is(err, ErrSizeLimit) {
 		t.Fatalf("M1 p.Marshal(big, cfg) err = %v, want ErrSizeLimit", err)
 	}
-	if _, err := p.Marshal(big, cfg); !errors.Is(err, ErrSizeLimit) {
-		t.Fatalf("M1 p.MarshalIndent path err = %v, want ErrSizeLimit", err)
-	}
+	// The MarshalIndent arm of this per-call-limit contract is pinned (with the ErrSizeLimit
+	// sentinel) by TestD002Round10_NoCfgBakedEncodeLimits — the former duplicate call here
+	// mislabeled itself as the MarshalIndent path while calling p.Marshal (FIX-001).
 
 	// No-cfg: the processor's baked limit (100MB default) applies — accepted.
 	if _, err := p.Marshal(big); err != nil {
@@ -1790,8 +1647,8 @@ func TestD002Round8_MarshalPerCallMaxJSONSize(t *testing.T) {
 }
 
 // TestD002Round8_JSONLMemLimitSentinel pins m2: the JSONL engines'
-// memory-limit errors carry the ErrSizeLimit sentinel (errors.Is), matching
-// NDJSONProcessor — previously bare fmt.Errorf on StreamJSONL /
+// memory-limit errors carry the ErrSizeLimit sentinel (errors.Is) —
+// previously bare fmt.Errorf on StreamJSONL /
 // StreamJSONLChunked / StreamLinesInto.
 func TestD002Round8_JSONLMemLimitSentinel(t *testing.T) {
 	p, err := New()
@@ -1823,24 +1680,43 @@ func TestD002Round8_JSONLMemLimitSentinel(t *testing.T) {
 	}
 }
 
-// TestD002Round8_MaxOperationsPerSecond pins M3 wiring: the rate limiter is reachable
-// via Config.MaxOperationsPerSecond — the second back-to-back op is rejected — while 0 (the
-// default) keeps it disabled.
+// TestD002Round8_MaxOperationsPerSecond pins the MaxOperationsPerSecond gate across the
+// governed funnels (table-merged with the former TestD002Round10_SetMultipleRateLimit twin,
+// FIX-001): the M3 wiring — the second back-to-back op is rejected — while 0 (the default)
+// keeps it disabled. The R10 row adds SetMultiple, the one governed mutation that previously
+// skipped the check.
 func TestD002Round8_MaxOperationsPerSecond(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxOperationsPerSecond = 1 // max 1 op/sec
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
 	doc := `{"a":1}`
-	if _, err := p.Get(doc, "a"); err != nil {
-		t.Fatalf("M3 first Get: %v", err)
+	tests := []struct {
+		name string
+		op   func(p *Processor) error
+	}{
+		{"Get_M3", func(p *Processor) error {
+			_, err := p.Get(doc, "a")
+			return err
+		}},
+		{"SetMultiple_R10", func(p *Processor) error {
+			_, err := p.SetMultiple(doc, map[string]any{"a": 2})
+			return err
+		}},
 	}
-	if _, err := p.Get(doc, "a"); err == nil {
-		t.Fatal("M3 second immediate Get = nil error, want rate-limit rejection")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MaxOperationsPerSecond = 1 // max 1 op/sec
+			p, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			if err := tt.op(p); err != nil {
+				t.Fatalf("%s first op: %v", tt.name, err)
+			}
+			if err := tt.op(p); err == nil {
+				t.Fatalf("%s second immediate op = nil error, want rate-limit rejection", tt.name)
+			}
+		})
 	}
 
 	// Default (0) disables the limiter entirely.
@@ -2077,19 +1953,6 @@ func TestD002Round9_JSONLPreserveNumbers(t *testing.T) {
 		t.Fatalf("m4 default StreamJSONL: %v", err)
 	}
 
-	// Deprecated NDJSONProcessor: same honoring via its baked config.
-	npPres := NewNDJSONProcessor(pres)
-	if err := npPres.ProcessReader(strings.NewReader(data), func(lineNum int, obj map[string]any) error {
-		if lineNum == 1 {
-			if n, ok := obj["big"].(Number); !ok || string(n) != want {
-				t.Fatalf("m4 NDJSON big = %T (%v), want Number %s", obj["big"], obj["big"], want)
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("m4 NDJSON: %v", err)
-	}
-
 	// StreamLinesInto with PreserveNumbers cfg: typed T=any sees Number.
 	results, err := StreamLinesInto[any](strings.NewReader(data), nil, pres)
 	if err != nil {
@@ -2196,6 +2059,13 @@ func TestD002Round10_NoCfgBakedEncodeLimits(t *testing.T) {
 		t.Fatalf("R10 CompareJSON no-cfg err = %v, want ErrSizeLimit (singleton dereference overrode baked cap)", err)
 	}
 
+	// The Marshal arm of the same baked-cap contract (the Round-7 M1 pin, folded from
+	// TestD002Round7_MarshalRespectsSizeLimit, FIX-001): the fast path must enforce the
+	// processor's MaxJSONSize like every other encode funnel.
+	if _, err := p.Marshal(big); !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("R10 Marshal no-cfg err = %v, want ErrSizeLimit", err)
+	}
+
 	// Control: a default processor (100MB baked) accepts the same payload.
 	def, err := New()
 	if err != nil {
@@ -2240,6 +2110,16 @@ func TestD002Round10_NumberConversions(t *testing.T) {
 	// refuses; GetInt falls back to its default).
 	if _, ok := convertToInt(Number("1.5")); ok {
 		t.Fatal("R10 convertToInt(Number(1.5)) = true, want false (mirror stdjson.Number)")
+	}
+
+	// stdjson.Number boundary rows folded from TestD002_ConvertToUint64_LargeJSONNumber (the
+	// D002-M5 pin, FIX-001): MaxInt64+1 must convert and negatives must not (the MaxUint64 and
+	// negative rows were already cross-pinned by types_test.go TestConvertToUint64).
+	if u, ok := convertToUint64(stdjson.Number("9223372036854775808")); !ok || u != 9223372036854775808 {
+		t.Fatalf("R10 convertToUint64(stdjson.Number MaxInt64+1) = %d,%v, want 9223372036854775808,true", u, ok)
+	}
+	if _, ok := convertToUint64(stdjson.Number("-1")); ok {
+		t.Fatal("R10 convertToUint64(stdjson.Number(-1)) = true, want false")
 	}
 
 	// Behavior level: IterableValue getters on a PreserveNumbers JSONL stream.
@@ -2341,25 +2221,9 @@ func TestD002Round10_JSONLParallelChunkedPreserveAndMemCap(t *testing.T) {
 	}
 }
 
-// TestD002Round10_SetMultipleRateLimit pins the R10 gate: SetMultiple now
-// honors MaxOperationsPerSecond like Get/Set/Delete (previously the one
-// governed mutation without the rate-limit check).
-func TestD002Round10_SetMultipleRateLimit(t *testing.T) {
-	rl := DefaultConfig()
-	rl.MaxOperationsPerSecond = 1
-	p, err := New(rl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	if _, err := p.SetMultiple(`{"a":1}`, map[string]any{"a": 2}); err != nil {
-		t.Fatalf("R10 first SetMultiple: %v", err)
-	}
-	if _, err := p.SetMultiple(`{"a":1}`, map[string]any{"a": 3}); err == nil {
-		t.Fatal("R10 second immediate SetMultiple = nil error, want rate-limit rejection")
-	}
-}
+// TestD002Round10_SetMultipleRateLimit (the R10 gate: SetMultiple honors MaxOperationsPerSecond
+// like Get/Set/Delete) folded into TestD002Round8_MaxOperationsPerSecond as its SetMultiple row
+// (FIX-001).
 
 // (The former SetFromParsedBakedCreatePaths coverage now lives in
 // audit_regression_test.go TestAD002_R5_SetFromParsedCreatePathsResolution.)
@@ -3477,7 +3341,6 @@ func TestPathEscapeBracketsWithinRealArrayUnchanged(t *testing.T) {
 	if err != nil || out != `{"users":{"alice":1,"bob":2}}` {
 		t.Fatalf("Set plain = %s err=%v", out, err)
 	}
-	_ = strings.TrimSpace
 }
 
 // TestPathEscapeAdditionalShapes pins the AD-002 recheck follow-ups.
@@ -3548,84 +3411,75 @@ func TestMutationContractGuards(t *testing.T) {
 	if err3 != nil || out3 != `{"a":{"b":[9,9]}}` {
 		t.Fatalf("Set a.b[*] existing = %s err=%v", out3, err3)
 	}
-	// Append + CreatePaths: unchanged.
-	out4, err4 := Set(`{}`, `x.y[+]`, 5, DefaultConfig())
-	if err4 != nil || out4 != `{"x":{"y":[5]}}` {
-		t.Fatalf("Set x.y[+] = %s err=%v", out4, err4)
-	}
+	// The append+CreatePaths control (Set("{}", "x.y[+]")) is pinned with its CreatePaths=false
+	// twin by TestAD002_P1_O1_AppendCreatePaths — removed here as the redundant duplicate
+	// of that pin (FIX-001).
 }
 
-// TestMutationOutputHTMLEscape pins the AD-002 behavior fix: mutation output
-// honors the effective EscapeHTML option with encode-funnel parity.
-func TestMutationOutputHTMLEscape(t *testing.T) {
-	bs := string(byte(92))
-	doc := `{"a":"` + bs + `u003cb` + bs + `u003e"}` // {"a":"<b>"}
-
-	p, err := New(DefaultConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	// Default (EscapeHTML=true): pre-escaped content stays escaped, matching Encode.
-	out, err := p.Set(doc, "c", 1)
-	if err != nil {
-		t.Fatalf("Set err=%v", err)
-	}
-	want := `{"a":"` + bs + `u003cb` + bs + `u003e","c":1}`
-	if out != want {
-		t.Fatalf("Set default = %s, want %s", out, want)
-	}
-
-	// New value containing HTML is escaped too.
-	out2, _ := p.Set(`{}`, "k", "<b>&", DefaultConfig())
-	want2 := `{"k":"` + bs + `u003cb` + bs + `u003e` + bs + `u0026"}`
-	if out2 != want2 {
-		t.Fatalf("Set new HTML value = %s, want %s", out2, want2)
+// TestMutationEscapeHTMLMatrix pins the mutation-output EscapeHTML contract across the whole
+// mutation family — table-merged from TestAD002_P0R2_C2_MutationHonorsBakedEscapeHTML (audit),
+// TestMutationOutputHTMLEscape and TestDeleteSimplePropertyFastPathHTMLEscape (FIX-001).
+// Every funnel (Set / SetMultiple / Delete main path / Delete simple-property fast path)
+// honors the effective EscapeHTML — the baked option or the per-call override: raw <>& when
+// false, \u00XX escapes when true. The delete fast path was hardcoded to escape (the one
+// mutation path the AD-002 escape contract missed — SP-001 alignment).
+func TestMutationEscapeHTMLMatrix(t *testing.T) {
+	newP := func(t *testing.T, mut func(*Config)) *Processor {
+		cfg := DefaultConfig()
+		if mut != nil {
+			mut(&cfg)
+		}
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
 	}
 
-	// Opt-out: raw output.
-	cfg := DefaultConfig()
-	cfg.EscapeHTML = false
-	out3, err3 := p.Set(doc, "c", 1, cfg)
-	if err3 != nil {
-		t.Fatalf("Set(EscapeHTML=false) err=%v", err3)
-	}
-	if out3 != `{"a":"<b>","c":1}` {
-		t.Fatalf("Set no-escape = %s, want raw <b>", out3)
-	}
+	pRaw := newP(t, func(c *Config) { c.EscapeHTML = false })
+	pEsc := newP(t, nil) // EscapeHTML=true (the default)
+	// Delete's simple-property fast path requires !EnableCache && no per-call cfg.
+	pFastRaw := newP(t, func(c *Config) { c.EnableCache = false; c.EscapeHTML = false })
+	pFastEsc := newP(t, func(c *Config) { c.EnableCache = false })
 
-	// Delete shares the contract (existing path so the mutation actually runs).
-	out4, err4 := p.Delete(`{"a":"<b>&","n":1}`, "n")
-	if err4 != nil {
-		t.Fatalf("Delete err=%v", err4)
-	}
-	want4 := `{"a":"` + bs + `u003cb` + bs + `u003e` + bs + `u0026"}`
-	if out4 != want4 {
-		t.Fatalf("Delete default = %s, want %s", out4, want4)
-	}
-}
+	rows := []struct {
+		name      string
+		op        func() (string, error)
+		wantSub   string // output must contain this (raw or \u-escaped literal as written)
+		wantExact string // optional exact-output pin (stronger than wantSub)
+	}{
+		// AD002 P0R2 C2 — the baked EscapeHTML option on the main paths.
+		{"c2_set_bakedRaw", func() (string, error) { return pRaw.Set(`{"k":"old"}`, "k", "x<b>&y") }, "x<b>&y", ""},
+		{"c2_set_bakedEsc", func() (string, error) { return pEsc.Set(`{"k":"old"}`, "k", "x<b>&y") }, `x\u003cb\u003e\u0026y`, ""},
+		{"c2_setmultiple_bakedRaw", func() (string, error) { return pRaw.SetMultiple(`{"k":"a<b>","m":2}`, map[string]any{"m": 3}) }, "a<b>", ""},
+		{"c2_deleteFast_bakedRaw", func() (string, error) { return pFastRaw.Delete(`{"keep":"a<b>","drop":1}`, "drop") }, "a<b>", ""},
+		{"c2_deleteMain_bakedRaw", func() (string, error) { return pRaw.Delete(`{"x":{"y":"a<b>","z":"c<d>"}}`, "x.y") }, "c<d>", ""},
+		{"c2_percallOverridesBaked", func() (string, error) { return pRaw.Set(`{"k":"old"}`, "k", "x<b>y", DefaultConfig()) }, `x\u003cb\u003ey`, ""},
 
-// TestDeleteSimplePropertyFastPathHTMLEscape pins the SP-001 contract alignment on Delete's
-// simple-property fast path (requires a cache-disabled processor to reach it): mutation output
-// honors EscapeHTML=true there too — it previously emitted raw <>&, the one mutation path
-// the AD-002 escape contract missed.
-func TestDeleteSimplePropertyFastPathHTMLEscape(t *testing.T) {
-	bs := string(byte(92))
-	cfg := DefaultConfig()
-	cfg.EnableCache = false // fast-path gate: !EnableCache && len(cfg)==0
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
+		// SP-001 / AD-002 behavior rows — default processor, exact pins.
+		{"set_defaultPreEscapedStaysEscaped", func() (string, error) { return pEsc.Set(`{"a":"\u003cb\u003e"}`, "c", 1) }, "", `{"a":"\u003cb\u003e","c":1}`},
+		{"set_defaultNewValueEscaped", func() (string, error) { return pEsc.Set(`{}`, "k", "<b>&") }, "", `{"k":"\u003cb\u003e\u0026"}`},
+		{"set_percallOptOut", func() (string, error) {
+			cfg := DefaultConfig()
+			cfg.EscapeHTML = false
+			return pEsc.Set(`{"a":"\u003cb\u003e"}`, "c", 1, cfg)
+		}, `<b>`, ""},
+		{"delete_defaultEscaped", func() (string, error) { return pEsc.Delete(`{"a":"<b>&","n":1}`, "n") }, "", `{"a":"\u003cb\u003e\u0026"}`},
+		{"delete_fastEscaped", func() (string, error) { return pFastEsc.Delete(`{"a":"<b>&","n":1}`, "n") }, "", `{"a":"\u003cb\u003e\u0026"}`},
 	}
-	defer p.Close()
-
-	out, err := p.Delete(`{"a":"<b>&","n":1}`, "n")
-	if err != nil {
-		t.Fatalf("Delete err=%v", err)
-	}
-	want := `{"a":"` + bs + `u003cb` + bs + `u003e` + bs + `u0026"}`
-	if out != want {
-		t.Fatalf("Delete fast path = %s, want escaped %s", out, want)
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			out, err := row.op()
+			if err != nil {
+				t.Fatalf("op error: %v", err)
+			}
+			if row.wantExact != "" && out != row.wantExact {
+				t.Fatalf("output = %s, want exact %s", out, row.wantExact)
+			}
+			if row.wantSub != "" && !strings.Contains(out, row.wantSub) {
+				t.Fatalf("output = %s, want it to contain %s", out, row.wantSub)
+			}
+		})
 	}
 }

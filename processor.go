@@ -110,8 +110,8 @@ func New(cfg ...Config) (*Processor, error) {
 	var config Config
 	if len(cfg) > 0 {
 		// CONCURRENCY: deep-copy the caller's config (Clone) so the processor never aliases
-		// caller-owned maps/slices (CustomEscapes, CustomTypeEncoders, CustomValidators,
-		// AllowedFileDirs) — a post-New caller-side mutation would otherwise race concurrent
+		// caller-owned maps/slices (CustomEscapes, AdditionalDangerousPatterns, AllowedFileDirs) —
+		// a post-New caller-side mutation would otherwise race concurrent
 		// reads, and Validate's in-place clamping would rewrite the caller's map.
 		// New is a cold path; Clone allocates only for non-nil reference fields.
 		config = *cfg[0].Clone()
@@ -125,19 +125,9 @@ func New(cfg ...Config) (*Processor, error) {
 	}
 
 	p := &Processor{
-		config: config,
-		cache:  internal.NewCacheManager(config.EnableCache, config.MaxCacheSize, config.CacheTTL),
-		securityValidator: newSecurityValidator(
-			config.MaxJSONSize,
-			maxPathLength,
-			config.MaxNestingDepthSecurity,
-			config.FullSecurityScan,
-			config.DisableDefaultPatterns,
-			config.DetectDuplicateKeys,
-			toInternalPatterns(config.AdditionalDangerousPatterns),
-			config.MaxObjectKeys,
-			config.MaxArrayElements,
-		),
+		config:            config,
+		cache:             internal.NewCacheManager(config.EnableCache, config.MaxCacheSize, config.CacheTTL),
+		securityValidator: validatorSpecFromConfig(&config).newValidator(),
 		metrics: &processorMetrics{
 			operationWindow:  int64(config.MaxOperationsPerSecond), // 0 = disabled
 			concurrencyLimit: int64(config.MaxConcurrency),
@@ -202,9 +192,6 @@ func releaseConfig(cfg *Config) {
 	// fields Indent/Prefix so their backing data is released too. Other value
 	// fields (bool, int, time.Duration) don't need clearing.
 	cfg.CustomEscapes = nil
-	cfg.CustomEncoder = nil
-	cfg.CustomTypeEncoders = nil
-	cfg.CustomValidators = nil
 	cfg.AdditionalDangerousPatterns = nil
 	cfg.AllowedFileDirs = nil
 	cfg.Hooks = nil
@@ -460,10 +447,14 @@ func (m *opMetrics) endOpMetrics(p *Processor, op, path string, failed bool) {
 // clamped to the caller's configured scan cap (they coincide at the default 200; a tightened
 // cap without this clamp let Set emit documents Get then rejects with ErrDepthLimit).
 func mutationResultString(data any, escapeHTML bool, maxDepth int) (string, error) {
+	// Both internal calls surface the fast encoder's NaN/±Inf marker directly (no funnel
+	// fallback) — map it to the documented library type, see unsupportedValueErrorFrom.
 	if escapeHTML {
-		return internal.FastMarshalToStringHTMLEscapedCapped(data, maxDepth)
+		s, err := internal.FastMarshalToStringHTMLEscapedCapped(data, maxDepth)
+		return s, unsupportedValueErrorFrom(err)
 	}
-	return internal.FastMarshalToStringCapped(data, maxDepth)
+	s, err := internal.FastMarshalToStringCapped(data, maxDepth)
+	return s, unsupportedValueErrorFrom(err)
 }
 
 // effectiveMutationEncodeDepth reports the scan-cap-derived encode depth for mutation results:
@@ -493,10 +484,13 @@ type sharedOpTail struct {
 }
 
 // beginSharedOpTail runs the post-options prologue shared by Get/GetMultiple/SetMultiple:
-// per-call CustomPathParser delegation check, operation count, metrics begin, and hooks
-// collection + executeBefore. Call it AFTER governance/rate-limiting/prepareOptions with
-// releaseConfig already deferred. Error paths increment the error counter and return
-// (nil, err) — the caller returns immediately without registering further defers.
+// per-call CustomPathParser delegation check, rate limiting, operation count, metrics
+// begin, and hooks collection + executeBefore. Call it AFTER governance and prepareOptions
+// with releaseConfig already deferred — rate limiting runs INSIDE, right after the
+// delegation check (a delegated op consumes neither this processor's rate window nor its
+// stats). Error paths increment the error counter EXCEPT the rate-limit rejection, which
+// is a governance rejection and stays uncounted (like ErrConcurrencyLimit); the caller
+// returns immediately without registering further defers.
 //
 // On success the caller registers, in order: the delegate return+Close when delegate is
 // non-nil (skipping the two defers below), then the metrics defer when metrics is non-nil,

@@ -579,18 +579,12 @@ func TestAD002_P1R2_SetGlobalProcessorSamePointer(t *testing.T) {
 }
 
 // Nil receivers stored in error/interfaces must stay printable and error-returning,
-// not panic (ValidationError.Error nil guard; NDJSONProcessor.ProcessReader nil guard).
+// not panic (ValidationError.Error nil guard).
 func TestAD002_P1R2_NilReceiverGuards(t *testing.T) {
 	var ve *ValidationError
 	var err error = ve
 	if got := err.Error(); got != "validation error: nil" {
 		t.Fatalf("nil ValidationError.Error() = %q", got)
-	}
-
-	var np *NDJSONProcessor
-	err = np.ProcessReader(strings.NewReader("{}"), func(int, map[string]any) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "nil NDJSONProcessor") {
-		t.Fatalf("nil ProcessReader must return an error, got %v", err)
 	}
 }
 
@@ -1207,28 +1201,39 @@ func TestAD002_P1_O2_ParallelBreakDoesNotSwallowErrors(t *testing.T) {
 	}
 }
 
-// O3: an unbounded explicit workers value no longer allocates O(workers)
-// memory up front (1e8 previously attempted a ~4.8GB channel buffer).
-func TestAD002_P1_O3_WorkersClamped(t *testing.T) {
+// O3/O4: StreamJSONLParallel workers resolution (table-merged from the former O3/O4 twins,
+// FIX-001). O3: an unbounded explicit workers value no longer allocates O(workers) memory
+// up front (1e8 previously attempted a ~4.8GB channel buffer). O4: Config.JSONLWorkers is
+// honored when the explicit workers argument is unset (previously a dead knob — validated
+// and hashed but never read).
+func TestAD002_P1_O3O4_WorkersResolution(t *testing.T) {
 	input := "{\"v\":1}\n{\"v\":2}\n"
-	err := StreamJSONLParallel(strings.NewReader(input), 1_000_000, func(_ int, _ *IterableValue) error {
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("huge workers value failed after clamping: %v", err)
+	tests := []struct {
+		name        string
+		workers     int
+		cfgJSONLWrk int
+	}{
+		{"O3_hugeWorkersClamped", 1_000_000, 0},
+		{"O4_cfgJSONLWorkersKnob", 0, 2},
 	}
-}
-
-// O4: Config.JSONLWorkers is honored when the explicit workers argument is unset (previously
-// a dead knob — validated and hashed but never read).
-func TestAD002_P1_O4_JSONLWorkersKnob(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.JSONLWorkers = 2
-	err := StreamJSONLParallel(strings.NewReader("{\"v\":1}\n"), 0, func(_ int, _ *IterableValue) error {
-		return nil
-	}, cfg)
-	if err != nil {
-		t.Fatalf("workers=0 with JSONLWorkers=2 failed: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			if tt.cfgJSONLWrk > 0 {
+				cfg := DefaultConfig()
+				cfg.JSONLWorkers = tt.cfgJSONLWrk
+				err = StreamJSONLParallel(strings.NewReader(input), tt.workers, func(_ int, _ *IterableValue) error {
+					return nil
+				}, cfg)
+			} else {
+				err = StreamJSONLParallel(strings.NewReader(input), tt.workers, func(_ int, _ *IterableValue) error {
+					return nil
+				})
+			}
+			if err != nil {
+				t.Fatalf("StreamJSONLParallel(workers=%d, JSONLWorkers=%d) failed: %v", tt.workers, tt.cfgJSONLWrk, err)
+			}
+		})
 	}
 }
 
@@ -1574,13 +1579,9 @@ func TestAD002_P3_IsEmptyOrZeroTypedContainers(t *testing.T) {
 	if isEmptyOrZero([]string{"x"}) {
 		t.Fatal("non-empty typed slice reported empty")
 	}
-	// Controls: JSON-native shapes unchanged.
-	if !isEmptyOrZero([]any{}) || !isEmptyOrZero(map[string]any{}) {
-		t.Fatal("JSON-native empty containers broke")
-	}
-	if isEmptyOrZero("x") || isEmptyOrZero(1) {
-		t.Fatal("scalar semantics changed")
-	}
+	// The JSON-native control rows (empty []any/map[string]any, scalar semantics) are pinned
+	// by types_test.go TestIsEmptyOrZero_Boundary — removed here as the redundant duplicate
+	// of those rows (FIX-001).
 }
 
 // P3-A: ArrayItemKey's encode-failure fallback uses pointer identity — two
@@ -2206,13 +2207,9 @@ func TestAD002_R6_IterableValueNumericDotPart(t *testing.T) {
 	if !got || !existsAny {
 		t.Fatal("IterableValue.Get/Exists must resolve numeric dot parts (items.0.id grammar)")
 	}
-
-	// Numeric MAP keys keep key semantics.
-	iv := getIterableValue(map[string]any{"0": "x"})
-	defer putIterableValue(iv)
-	if v := iv.Get("0"); v != "x" {
-		t.Fatalf("numeric map key lookup = %v, want x", v)
-	}
+	// The numeric MAP-key semantics control ({"0":"x"} resolves by key, "01" rejected) is
+	// pinned by TestAD002_P0_IterableValueArrayRootTypedAccessors — no duplicate block here
+	// (FIX-001).
 }
 
 // m4 (*json.Number): pointer-to-Number encodes as a raw literal on every path.
@@ -2285,6 +2282,55 @@ func TestAD002_R6_GetWithContextCancelNotCounted(t *testing.T) {
 	}
 	if after := p.GetStats().ErrorCount; after != before {
 		t.Fatalf("ErrorCount %d -> %d: pre-op cancel must not count as operation error", before, after)
+	}
+}
+
+// JSONL parity with Get's cancellation policy (m5 above): a cancelled stream surfaces ctx.Err()
+// but does NOT count as an operation error — otherwise a timeout-driven workload inflates
+// ErrorCount with phantom failures. A genuine mid-run failure (callback error) still counts.
+func TestAD002_R6_StreamJSONLParallelCancelNotCounted(t *testing.T) {
+	p, _ := New()
+	defer func() { _ = p.Close() }()
+
+	input := strings.Repeat("{\"a\":1}\n", 100)
+
+	// Pre-cancelled context: ctx.Err() surfaces, no error count.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := p.GetStats().ErrorCount
+	if err := p.StreamJSONLParallelWithContext(ctx, strings.NewReader(input), 2, func(_ int, _ *IterableValue) error {
+		return nil
+	}); err == nil {
+		t.Fatal("cancelled context must surface ctx.Err()")
+	}
+	if after := p.GetStats().ErrorCount; after != before {
+		t.Fatalf("ErrorCount %d -> %d: cancelled stream must not count as operation error", before, after)
+	}
+
+	// Mid-stream cancel (the timeout-shaped case): cancelling inside the callback must also
+	// leave the error count untouched.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	before = p.GetStats().ErrorCount
+	if err := p.StreamJSONLParallelWithContext(ctx2, strings.NewReader(input), 2, func(_ int, _ *IterableValue) error {
+		cancel2()
+		return nil
+	}); err == nil {
+		t.Fatal("mid-stream cancellation must surface ctx.Err()")
+	}
+	if after := p.GetStats().ErrorCount; after != before {
+		t.Fatalf("ErrorCount %d -> %d: mid-stream cancel must not count as operation error", before, after)
+	}
+
+	// Positive control: a real mid-run failure still counts.
+	before = p.GetStats().ErrorCount
+	if err := p.StreamJSONL(strings.NewReader(input), func(_ int, _ *IterableValue) error {
+		return errors.New("callback failure")
+	}); err == nil {
+		t.Fatal("callback error must surface")
+	}
+	if after := p.GetStats().ErrorCount; after != before+1 {
+		t.Fatalf("ErrorCount %d -> %d, want +1 for the callback failure", before, after)
 	}
 }
 
@@ -2362,55 +2408,59 @@ func TestAD002_R6_ValidationCacheGenerationStamp(t *testing.T) {
 //   - ShutdownGlobalProcessor: the sweep could miss processors stored concurrently with its Range
 //     (now re-swept once, bounded).
 
-// TestSSP002_ForEachWithContextNilCtx pins the nil-ctx normalization: the call
-// must complete like an untracked ForEach instead of panicking at the feed's
-// first ctx.Done() evaluation, and must not leak workers (the join defer keeps
+// TestSSP002_NilCtxForEach pins the nil-ctx normalization on both parallel-iterator engines
+// (table-merged from the former ForEach/ForEachBatch twins, FIX-001): each call must complete
+// like its untracked counterpart instead of panicking at the feed's first ctx.Done()
+// evaluation, must cover every item, and must not leak workers (the join defer keeps
 // close(jobs)/wg.Wait() on every exit path).
-func TestSSP002_ForEachWithContextNilCtx(t *testing.T) {
-	initial := countGoroutines()
+func TestSSP002_NilCtxForEach(t *testing.T) {
+	tests := []struct {
+		name string
+		n    int
+		run  func(it *ParallelIterator, calls *int32) error
+	}{
+		{"ForEachWithContext", 200, func(it *ParallelIterator, calls *int32) error {
+			//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
+			return it.ForEachWithContext(nil, func(idx int, val any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
+				atomic.AddInt32(calls, 1)
+				return nil
+			})
+		}},
+		{"ForEachBatchWithContext", 120, func(it *ParallelIterator, calls *int32) error {
+			//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
+			return it.ForEachBatchWithContext(nil, 10, func(batch int, items []any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
+				atomic.AddInt32(calls, int32(len(items)))
+				return nil
+			})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initial := countGoroutines()
 
-	data := make([]any, 200)
-	for i := range data {
-		data[i] = i
-	}
-	var calls int32
-	it := NewParallelIterator(data)
-	//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
-	if err := it.ForEachWithContext(nil, func(idx int, val any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
-		atomic.AddInt32(&calls, 1)
-		return nil
-	}); err != nil {
-		t.Fatalf("ForEachWithContext(nil, …) = %v, want nil", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != int32(len(data)) {
-		t.Fatalf("callback ran %d times, want %d", got, len(data))
-	}
-	it.Close()
+			data := make([]any, tt.n)
+			for i := range data {
+				data[i] = i
+			}
+			var calls int32
+			it := NewParallelIterator(data)
+			if tt.name == "ForEachBatchWithContext" {
+				defer it.Close()
+			}
+			if err := tt.run(it, &calls); err != nil {
+				t.Fatalf("%s(nil, …) = %v, want nil", tt.name, err)
+			}
+			if got := atomic.LoadInt32(&calls); got != int32(len(data)) {
+				t.Fatalf("callback covered %d items, want %d", got, len(data))
+			}
+			if tt.name == "ForEachWithContext" {
+				it.Close()
+			}
 
-	if got := countGoroutines(); got > initial+2 {
-		t.Fatalf("goroutines after nil-ctx ForEach: %d (initial %d) — worker leak", got, initial)
-	}
-}
-
-// TestSSP002_ForEachBatchWithContextNilCtx is the batch-engine twin of the nil-ctx pin
-// above (same shared forEachParallel skeleton).
-func TestSSP002_ForEachBatchWithContextNilCtx(t *testing.T) {
-	data := make([]any, 120)
-	for i := range data {
-		data[i] = i
-	}
-	var calls int32
-	it := NewParallelIterator(data)
-	defer it.Close()
-	//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
-	if err := it.ForEachBatchWithContext(nil, 10, func(batch int, items []any) error { //nolint:staticcheck // SA1012: nil ctx is the point — pins the SSP-002 normalization
-		atomic.AddInt32(&calls, int32(len(items)))
-		return nil
-	}); err != nil {
-		t.Fatalf("ForEachBatchWithContext(nil, …) = %v, want nil", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != int32(len(data)) {
-		t.Fatalf("batch callback covered %d items, want %d", got, len(data))
+			if got := countGoroutines(); got > initial+2 {
+				t.Fatalf("goroutines after nil-ctx %s: %d (initial %d) — worker leak", tt.name, got, initial)
+			}
+		})
 	}
 }
 
@@ -2599,8 +2649,8 @@ func TestSEC003_PanicThroughEncodeEntries(t *testing.T) {
 	if _, err := p.Encode(val, cfg); err == nil {
 		t.Fatal("Processor.Encode: expected error from panicking marshaler")
 	}
-	if _, err := p.EncodeWithConfig(val, cfg); err == nil {
-		t.Fatal("Processor.EncodeWithConfig: expected error from panicking marshaler")
+	if _, err := p.Encode(val, cfg); err == nil {
+		t.Fatal("Processor.Encode: expected error from panicking marshaler")
 	}
 	// The former package-Marshal arm was deleted in the FIX-001 dedupe: it is the
 	// panicJSONValue value-receiver row of TestSEC003_PanicMarshalerReceiverMatrix above.
@@ -2738,84 +2788,9 @@ func TestAD002_P0R2_C1_FixedSizeArrayCustomEncoderPath(t *testing.T) {
 	}
 }
 
-func TestAD002_P0R2_C2_MutationHonorsBakedEscapeHTML(t *testing.T) {
-	rawCfg := DefaultConfig()
-	rawCfg.EscapeHTML = false
-	pRaw, err := New(rawCfg)
-	if err != nil {
-		t.Fatalf("New(EscapeHTML=false): %v", err)
-	}
-	defer func() { _ = pRaw.Close() }()
-
-	pEsc, err := New() // EscapeHTML=true by default
-	if err != nil {
-		t.Fatalf("New(default): %v", err)
-	}
-	defer func() { _ = pEsc.Close() }()
-
-	// Set (main path): with EscapeHTML=false the output must be raw, matching Encode.
-	got, err := pRaw.Set(`{"k":"old"}`, "k", "x<b>&y")
-	if err != nil {
-		t.Fatalf("Set on EscapeHTML=false processor: %v", err)
-	}
-	if !strings.Contains(got, `x<b>&y`) {
-		t.Fatalf("Set output re-escaped HTML despite EscapeHTML=false: %q", got)
-	}
-	gotEsc, err := pEsc.Set(`{"k":"old"}`, "k", "x<b>&y")
-	if err != nil {
-		t.Fatalf("Set on default processor: %v", err)
-	}
-	if !strings.Contains(gotEsc, `x\u003cb\u003e\u0026y`) {
-		t.Fatalf("Set output lost HTML escaping on default processor: %q", gotEsc)
-	}
-
-	// SetMultiple (main path).
-	got, err = pRaw.SetMultiple(`{"k":"a<b>","m":2}`, map[string]any{"m": 3})
-	if err != nil {
-		t.Fatalf("SetMultiple on EscapeHTML=false processor: %v", err)
-	}
-	if !strings.Contains(got, `a<b>`) {
-		t.Fatalf("SetMultiple output re-escaped HTML despite EscapeHTML=false: %q", got)
-	}
-
-	// Delete fast path (simple property, no cache/cleanup): was hardcoded to escape.
-	fastCfg := DefaultConfig()
-	fastCfg.EnableCache = false
-	fastCfg.CleanupNulls = false
-	fastCfg.CompactArrays = false
-	fastCfg.EscapeHTML = false
-	pFast, err := New(fastCfg)
-	if err != nil {
-		t.Fatalf("New(delete fast-path cfg): %v", err)
-	}
-	defer func() { _ = pFast.Close() }()
-	got, err = pFast.Delete(`{"keep":"a<b>","drop":1}`, "drop")
-	if err != nil {
-		t.Fatalf("Delete fast path: %v", err)
-	}
-	if !strings.Contains(got, `a<b>`) {
-		t.Fatalf("Delete fast path re-escaped HTML despite EscapeHTML=false: %q", got)
-	}
-
-	// Delete main path.
-	got, err = pRaw.Delete(`{"x":{"y":"a<b>","z":"c<d>"}}`, "x.y")
-	if err != nil {
-		t.Fatalf("Delete main path on EscapeHTML=false processor: %v", err)
-	}
-	if !strings.Contains(got, `c<d>`) {
-		t.Fatalf("Delete main path re-escaped HTML despite EscapeHTML=false: %q", got)
-	}
-
-	// Control: a per-call cfg still fully overrides the baked value.
-	overCfg := DefaultConfig() // EscapeHTML=true
-	got, err = pRaw.Set(`{"k":"old"}`, "k", "x<b>y", overCfg)
-	if err != nil {
-		t.Fatalf("Set with overriding cfg: %v", err)
-	}
-	if !strings.Contains(got, `x\u003cb\u003ey`) {
-		t.Fatalf("per-call cfg EscapeHTML=true did not override baked false: %q", got)
-	}
-}
+// TestAD002_P0R2_C2_MutationHonorsBakedEscapeHTML folded into TestMutationEscapeHTMLMatrix
+// (regression_test.go) — its Set/SetMultiple/Delete-fast/Delete-main/per-call-override rows are
+// the matrix's c2_* rows, keeping the AD002-P0R2-C2 identity in the subtest names (FIX-001).
 
 func TestAD002_P0R2_C3_CompareJSONExactBigIntegers(t *testing.T) {
 	// Defect: every number folded through float64, so integers beyond the 2^53 mantissa
@@ -3051,12 +3026,6 @@ func TestAD002_P2_M6_OpenValidatedFileErrorShapes(t *testing.T) {
 	}
 	if jsonErr.Op != "load_from_file" {
 		t.Fatalf("LoadFromFile Op = %q, want load_from_file", jsonErr.Op)
-	}
-
-	// NDJSON family: *JsonsError with the ndjson_process Op.
-	np := NewNDJSONProcessor()
-	if err := np.ProcessFile(missing, func(_ int, _ map[string]any) error { return nil }); !errors.As(err, &jsonErr) || jsonErr.Op != "ndjson_process" {
-		t.Fatalf("NDJSON ProcessFile: want *JsonsError(ndjson_process), got %T (%v)", err, err)
 	}
 
 	// JSONL family: bare fmt.Errorf — NOT *JsonsError (documented divergence, P1).
@@ -3384,18 +3353,9 @@ func TestAD002_RE_WinDeviceStemFirstDotCut(t *testing.T) {
 	}
 }
 
-func TestAD002_RE_FlatExtractionStrongSemantics(t *testing.T) {
-	// Flat extraction flattens nested-array values ACROSS elements through the public API
-	// (coverage flagged when the dead extraction cluster was removed).
-	v, err := Get(`{"users":[{"tags":[1,2]},{"tags":[3]}]}`, "users{flat:tags}")
-	if err != nil {
-		t.Fatalf("Get users{flat:tags}: %v", err)
-	}
-	arr, ok := v.([]any)
-	if !ok || len(arr) != 3 || arr[0] != float64(1) || arr[2] != float64(3) {
-		t.Fatalf("flat extraction = %#v, want [1 2 3]", v)
-	}
-}
+// TestAD002_RE_FlatExtractionStrongSemantics folded into TestFlatExtractionGet
+// (operation_test.go) as its "AD002_RE: flatten across elements" row — same flatten-across-
+// elements behavior through the same public API (FIX-001).
 
 // C3-adjacent: splitPath (path.go) is white-box table-driven here because its two
 // production callers (operation_set.go / path.go render funnel) short-circuit
@@ -3961,26 +3921,6 @@ func TestR7_SaveFileSyncSmoke(t *testing.T) {
 	}
 }
 
-// FILE3: NDJSONProcessor.ProcessFile now enforces the processor's AllowedFileDirs (the
-// deprecated path previously ignored the allowlist entirely).
-func TestR7_NDJSONProcessFileHonorsAllowlist(t *testing.T) {
-	outsideFile := filepath.Join(t.TempDir(), "outside.jsonl")
-	if err := os.WriteFile(outsideFile, []byte("{\"a\":1}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := DefaultConfig()
-	cfg.AllowedFileDirs = []string{t.TempDir()} // a DIFFERENT directory
-	np := NewNDJSONProcessor(cfg)
-	err := np.ProcessFile(outsideFile, func(_ int, _ map[string]any) error { return nil })
-	if err == nil {
-		t.Fatal("ProcessFile must enforce AllowedFileDirs")
-	}
-	if !strings.Contains(err.Error(), "AllowedFileDirs") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 // --- AD-002 round-2 P0 ---
 
 // C1 (fast-path twin of CR1): with MaxDepth=0 the fast-path funnels gated the typed-root depth
@@ -4091,55 +4031,69 @@ func TestAD002_R2_C4_ChunkedBreakOnTrailingChunkStopsCleanly(t *testing.T) {
 // stream is fully successful and must return nil, not context.Canceled. The former
 // unconditional retErr = ctx.Err() failed exactly this shape. (Pre-cancelled contexts stay
 // pinned by TestJSONL_ContextCancel.)
-func TestAD002_R2_Followup_ParallelLateCancelReturnsNil(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatal(err)
+// Late-cancel follow-ups (AD-002 R2 review), table-merged from the former Parallel/Iterator
+// twins (FIX-001): each engine must return nil when the cancellation lands AFTER the last
+// callback completed — nothing was or can be dropped, so the run is fully successful. The
+// iterator engine had the same unconditional post-join ctx.Err() the JSONL engine did; with a
+// single element and a single worker the worker exits via channel close without another receive
+// and the feed exits via range exhaustion. Mid-run cancellations with real work loss stay pinned
+// by TestParallelIteratorContextContract.
+func TestAD002_R2_Followup_LateCancelReturnsNil(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func() error
+	}{
+		{"ParallelJSONL", func() error {
+			p, err := New()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = p.Close() }()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var processed int64
+			return func() error {
+				err := p.StreamJSONLParallelWithContext(ctx, strings.NewReader("{\"a\":1}\n"), 1,
+					func(_ int, _ *IterableValue) error {
+						atomic.AddInt64(&processed, 1)
+						cancel()
+						return nil
+					})
+				if err == nil && processed != 1 {
+					t.Errorf("ParallelJSONL processed = %d, want 1", processed)
+				}
+				return err
+			}()
+		}},
+		{"IteratorForEach", func() error {
+			it := NewParallelIterator([]any{1}, Config{MaxConcurrency: 1})
+			defer it.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var processed int32
+			return func() error {
+				err := it.ForEachWithContext(ctx, func(_ int, _ any) error {
+					atomic.AddInt32(&processed, 1)
+					cancel()
+					return nil
+				})
+				if err == nil && processed != 1 {
+					t.Errorf("IteratorForEach processed = %d, want 1", processed)
+				}
+				return err
+			}()
+		}},
 	}
-	defer func() { _ = p.Close() }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var processed int64
-	err = p.StreamJSONLParallelWithContext(ctx, strings.NewReader("{\"a\":1}\n"), 1,
-		func(_ int, _ *IterableValue) error {
-			atomic.AddInt64(&processed, 1)
-			cancel() // after the callback completed; no lines were or can be dropped
-			return nil
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.run(); err != nil {
+				t.Fatalf("fully-successful run must return nil despite the in-callback cancel: %v", err)
+			}
 		})
-	if err != nil {
-		t.Fatalf("fully-successful stream must return nil despite the in-callback cancel: %v", err)
-	}
-	if processed != 1 {
-		t.Fatalf("processed = %d, want 1", processed)
-	}
-}
-
-// Iterator follow-up (AD-002 R2 review): forEachParallel had the same unconditional post-join
-// ctx.Err() the JSONL engine did. With a single element and a single worker, a cancellation
-// inside the callback drops no work (the worker exits via channel close without another
-// receive; the feed exits via range exhaustion) — the run is fully successful and must return
-// nil, matching the documented "cancelled BEFORE completion" contract. Mid-run cancellations
-// with real work loss stay pinned by TestParallelIteratorContextContract.
-func TestAD002_R2_Followup_IteratorLateCancelReturnsNil(t *testing.T) {
-	it := NewParallelIterator([]any{1}, Config{MaxConcurrency: 1})
-	defer it.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var processed int32
-	err := it.ForEachWithContext(ctx, func(_ int, _ any) error {
-		atomic.AddInt32(&processed, 1)
-		cancel() // after the callback completed; nothing was or can be dropped
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("fully-successful run must return nil despite the in-callback cancel: %v", err)
-	}
-	if processed != 1 {
-		t.Fatalf("processed = %d, want 1", processed)
 	}
 }
 
@@ -4213,36 +4167,6 @@ func TestAD002_R2_M14_NewDecoderValidatesConfig(t *testing.T) {
 	var v4 any
 	if err := dec4.Decode(&v4); err != nil {
 		t.Fatalf("default decode failed: %v", err)
-	}
-}
-
-// M4: NDJSONProcessor.ProcessFile re-validated the resolved path WITHOUT the allowlist — the
-// one file entry point whose openValidatedFile callback skipped it, leaving a T0→T1 leaf-symlink
-// swap window. The allowlist now rides the same closure used for re-validation.
-func TestAD002_R2_M4_NDJSONRevalidationKeepsAllowlist(t *testing.T) {
-	allowed := t.TempDir()
-	np := NewNDJSONProcessor(Config{AllowedFileDirs: []string{allowed}})
-
-	outside := filepath.Join(t.TempDir(), "doc.jsonl")
-	if err := os.WriteFile(outside, []byte("{\"a\":1}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := np.ProcessFile(outside, func(_ int, _ map[string]any) error { return nil }); err == nil {
-		t.Fatal("outside file must be rejected")
-	}
-
-	// Control: a file inside the allowlist still processes.
-	inside := filepath.Join(allowed, "doc.jsonl")
-	if err := os.WriteFile(inside, []byte("{\"a\":1}\n{\"a\":2}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := np.ProcessFile(inside, func(_ int, obj map[string]any) error {
-		if obj["a"] == nil {
-			t.Fatalf("unexpected line content: %v", obj)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("inside file must process: %v", err)
 	}
 }
 
@@ -4400,22 +4324,41 @@ func TestAD002_R2_M7_ExtractSliceSemanticsPinned(t *testing.T) {
 	}
 }
 
-// M9: a map-container distributed index Get swallowed every sub-error and returned a silent
-// (nil, nil) when all sub-accesses failed — contradicting the same function's non-distributed
-// contract ("out of bounds is a missing path, not a silent (nil, nil)") and the Set/Delete
-// branches' error aggregation. Empty containers return a non-nil empty slice, matching the
-// []any distribution branch's shape.
+// M9, superseded by the AD-002 R3 family-unification decision (see changes.log): the original
+// M9 fix made the map-container distributed index Get surface combined sub-errors on all-fail,
+// citing the NON-distributed branch ("out of bounds is a missing path"). That made this arm the
+// only loud one in the distributed-Get family — wildcard [*], slice distribution, and property
+// distribution all skip per-element misses and return the empty collection with nil error
+// (pinned in operation_test's distributedGetOOBSkipsSetOOBErrors and recursive_test's
+// out-of-bounds-tail pin), and the wildcard tolerance is load-bearing for Delete's batch
+// pre-check. The family rule is now uniform: DISTRIBUTED reads are collection semantics
+// (all-fail → non-nil empty slice + nil error); SINGLE-path reads are point lookups
+// (missing → ErrPathNotFound); Set/Delete distribution keeps error aggregation (silent
+// writes are the silent-loss class; silent reads are not). The pre-M9 (nil, nil) shape is
+// also gone: both all-fail and empty-container return a non-nil empty slice.
 func TestAD002_R2_M9_DistributedIndexGetSurfacesSubErrors(t *testing.T) {
-	if _, err := Get(`{"a":5,"b":6}`, "[0]"); err == nil {
-		t.Fatal("distributed index over scalars must surface the combined errors, got (nil, nil)")
+	v, err := Get(`{"a":5,"b":6}`, "[0]")
+	if err != nil {
+		t.Fatalf("all-fail distributed index must follow the family collection contract, got err %v", err)
+	}
+	if v == nil {
+		t.Fatal("all-fail distributed index must return a non-nil empty slice, not nil (JSON-null ambiguity)")
+	}
+	if arr, ok := v.([]any); !ok || len(arr) != 0 {
+		t.Fatalf("all-fail distributed index = %#v, want an empty []any", v)
 	}
 
-	v, err := Get(`{"m":{}}`, "m[0]")
+	v, err = Get(`{"m":{}}`, "m[0]")
 	if err != nil {
 		t.Fatalf("empty-container distribution must not error: %v", err)
 	}
 	if v == nil {
 		t.Fatal("empty-container distribution must return a non-nil empty slice")
+	}
+
+	// The single-path sibling keeps the loud contract.
+	if _, err := Get(`{"a":[[1,2]]}`, "a[0][5]"); err == nil {
+		t.Fatal("single-path OOB index must still surface ErrPathNotFound")
 	}
 }
 
@@ -4580,7 +4523,6 @@ func TestAD002_R2_M18_FallbackConfigKeepsFloatPrecision(t *testing.T) {
 	cfg.EnableCache = false
 	cfg.CacheResults = false
 	cfg.EnableMetrics = false
-	cfg.EnableHealthCheck = false
 
 	p, err := New(cfg)
 	if err != nil {
@@ -4594,5 +4536,215 @@ func TestAD002_R2_M18_FallbackConfigKeepsFloatPrecision(t *testing.T) {
 	}
 	if !strings.Contains(out, "3.14") {
 		t.Fatalf("float truncated by fallback-config encode: %s", out)
+	}
+}
+
+// --------------------------------------------------------------------------- SEC-003 hardening
+// regression tests. Each test pins a nil-receiver / nil-field / nil-argument panic path on a
+// public entry point that had no recover frame in its own call chain, plus the control
+// behavior that must stay intact.
+// ---------------------------------------------------------------------------
+
+// SEC-003: zero-value error structs (nil Type / nil Err fields) crashed fmt/logging frames via
+// Type.String() / Err.Error(). Error() is committed non-panicking by
+// TestErrorTypes_NilReceiver_Boundary for nil receivers; the same convention covers nil fields
+// and typed-nil receivers passed through errors.Unwrap / SafeError.
+func TestSEC003_ErrorTypesNilFieldBoundary(t *testing.T) {
+	t.Run("nil Type field", func(t *testing.T) {
+		if got := (&UnmarshalTypeError{Value: "x"}).Error(); got == "" || !strings.Contains(got, "<nil>") {
+			t.Errorf("UnmarshalTypeError nil-Type Error() = %q", got)
+		}
+		if got := (&UnmarshalTypeError{Value: "x", Struct: "S", Field: "F"}).Error(); got == "" || !strings.Contains(got, "<nil>") {
+			t.Errorf("UnmarshalTypeError nil-Type struct-field Error() = %q", got)
+		}
+		if got := (&UnsupportedTypeError{}).Error(); got == "" || !strings.Contains(got, "<nil>") {
+			t.Errorf("UnsupportedTypeError nil-Type Error() = %q", got)
+		}
+		if got := (&MarshalerError{}).Error(); got == "" || !strings.Contains(got, "<nil>") {
+			t.Errorf("MarshalerError nil-field Error() = %q", got)
+		}
+		// Partially constructed: Type set, Err nil — must not panic either way.
+		if got := (&MarshalerError{Err: errors.New("boom")}).Error(); got == "" {
+			t.Error("MarshalerError nil-Type Error() returned empty string")
+		}
+		if got := (&MarshalerError{Type: reflect.TypeOf(0)}).Error(); got == "" {
+			t.Error("MarshalerError nil-Err Error() returned empty string")
+		}
+	})
+
+	t.Run("typed-nil Unwrap", func(t *testing.T) {
+		var ute *UnmarshalTypeError
+		var err error = ute
+		if got := errors.Unwrap(err); got != nil {
+			t.Errorf("UnmarshalTypeError typed-nil Unwrap = %v, want nil", got)
+		}
+		var me *MarshalerError
+		err = me
+		if got := errors.Unwrap(err); got != nil {
+			t.Errorf("MarshalerError typed-nil Unwrap = %v, want nil", got)
+		}
+		// Control: non-nil receivers still unwrap.
+		sentinel := errors.New("cause")
+		err = &UnmarshalTypeError{Err: sentinel}
+		if got := errors.Unwrap(err); got != sentinel {
+			t.Errorf("UnmarshalTypeError Unwrap lost cause: %v", got)
+		}
+	})
+
+	t.Run("typed-nil SafeError", func(t *testing.T) {
+		var jsErr *JsonsError
+		var err error = jsErr
+		if got := SafeError(err); got != "json: nil error" {
+			t.Errorf("SafeError(typed-nil *JsonsError) = %q, want %q", got, "json: nil error")
+		}
+		// Control: well-formed and plain errors unchanged.
+		if got := SafeError(errors.New("plain")); got != "plain" {
+			t.Errorf("SafeError(plain) = %q", got)
+		}
+		// CWE-209: a NON-sentinel cause never reaches SafeError output — a raw *fs.PathError
+		// or ad-hoc cause can embed resolved filesystem paths, so the static Message is the
+		// client-safe channel. Sentinel causes still pass through (ErrPathNotFound row in
+		// TestSafeError); wrapped-context causes degrade to the sentinel's own text.
+		if got := SafeError(newOperationError("op", "msg", errors.New("cause"))); got != "msg" {
+			t.Errorf("SafeError(JsonsError with non-sentinel Err) = %q, want the Message fallback", got)
+		}
+		if got := SafeError(newOperationError("op", "msg", fmt.Errorf("ctx: %w", ErrPathNotFound))); got != "path not found" {
+			t.Errorf("SafeError(JsonsError with wrapped sentinel Err) = %q, want the sentinel's own text", got)
+		}
+		if got := SafeError(nil); got != "" {
+			t.Errorf("SafeError(nil) = %q", got)
+		}
+	})
+}
+
+// SEC-003: the SetCreate/SetMultipleCreate/DeleteClean convenience wrappers derefed
+// p.config via mergeOptionsWithOverride before the delegate's guard engaged, so a nil
+// *Processor with no trailing Config crashed instead of returning ErrProcessorClosed
+// (the convention checkClosed documents for every other public method). A closed
+// processor returns the identical error class as before — the guard only moves the
+// rejection earlier.
+func TestSEC003_NilProcessorConvenienceWrappers(t *testing.T) {
+	var p *Processor
+	if _, err := p.SetCreate(`{"a":1}`, "a.b", 2); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("SetCreate on nil processor: err = %v, want ErrProcessorClosed", err)
+	}
+	if _, err := p.SetMultipleCreate(`{"a":1}`, map[string]any{"a.b": 2}); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("SetMultipleCreate on nil processor: err = %v, want ErrProcessorClosed", err)
+	}
+	if _, err := p.DeleteClean(`{"a":1}`, "a"); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("DeleteClean on nil processor: err = %v, want ErrProcessorClosed", err)
+	}
+
+	// Control: closed-processor parity — same ErrProcessorClosed the delegates returned.
+	cp, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.SetCreate(`{"a":1}`, "a.b", 2); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("SetCreate on closed processor: err = %v, want ErrProcessorClosed", err)
+	}
+	if _, err := cp.DeleteClean(`{"a":1}`, "a"); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("DeleteClean on closed processor: err = %v, want ErrProcessorClosed", err)
+	}
+
+	// Control: a live processor still applies the override (CreatePaths forced).
+	lp, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lp.Close() }()
+	out, err := lp.SetCreate(`{}`, "a.b", "x")
+	if err != nil {
+		t.Fatalf("SetCreate on live processor: %v", err)
+	}
+	if !strings.Contains(out, `"b":"x"`) {
+		t.Fatalf("SetCreate did not create intermediate paths: %s", out)
+	}
+}
+
+// SEC-003: GetWithContext evaluated ctx.Done() in its own frame with no recover above,
+// so a nil ctx crashed before the delegate's guard could engage. Nil ctx now degrades to
+// untracked behavior (the forEachParallel / streamJSONLParallelCore convention).
+func TestSEC003_GetWithContextNilContext(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	//lint:ignore SA1012 nil ctx is the point — pins the SSP-002 normalization
+	v, err := p.GetWithContext(nil, `{"a":1}`, "a") //nolint:staticcheck // SA1012: nil ctx is the point
+	if err != nil {
+		t.Fatalf("GetWithContext(nil ctx): %v", err)
+	}
+	if v != float64(1) {
+		t.Fatalf("GetWithContext(nil ctx) = %v, want 1", v)
+	}
+}
+
+// SEC-003: GetTypedWithProcessor's conversion tail (reflect.Set) ran in its own frame with
+// no recover, so a caller-named element/key type (e.g. []myStr from ["a","b"]) crashed with
+// "reflect.Set: value of type string is not assignable". The panic now degrades to the
+// default like the package-level withTypedGetter.
+func TestSEC003_GetTypedWithProcessorNamedElemType(t *testing.T) {
+	type sec003Named string
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	doc := `{"arr":["a","b"],"obj":{"k":"v"}}`
+
+	got := GetTypedWithProcessor[[]sec003Named](p, doc, "arr", []sec003Named{"fallback"})
+	if len(got) != 1 || got[0] != "fallback" {
+		t.Fatalf("named-elem slice conversion = %v, want default [fallback]", got)
+	}
+	if got := GetTypedWithProcessor[[]sec003Named](p, doc, "arr"); got != nil {
+		t.Fatalf("named-elem slice conversion (no default) = %v, want nil", got)
+	}
+	if got := GetTypedWithProcessor[map[sec003Named]any](p, doc, "obj"); got != nil {
+		t.Fatalf("named-key map conversion = %v, want nil", got)
+	}
+
+	// Controls: exact-type and builtin-element conversions still succeed.
+	if v := GetTypedWithProcessor[string](p, doc, "obj.k", "fb"); v != "v" {
+		t.Fatalf("string control = %q, want %q", v, "v")
+	}
+	arr := GetTypedWithProcessor[[]any](p, doc, "arr")
+	if len(arr) != 2 || arr[0] != "a" || arr[1] != "b" {
+		t.Fatalf("[]any control = %v, want [a b]", arr)
+	}
+}
+
+// SEC-003: p.CompactBuffer derefed a nil dst in its own frame while the package-level
+// json.Compact twin recovered the identical panic into an error — one exported form
+// crashed where the other returned an error. The guard now lives in CompactBuffer so
+// both forms return the error.
+func TestSEC003_CompactBufferNilDst(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if err := p.CompactBuffer(nil, []byte(`{"a": 1}`)); err == nil || !strings.Contains(err.Error(), "nil dst") {
+		t.Errorf("CompactBuffer(nil dst) err = %v, want nil-dst error", err)
+	}
+	// Package-level twin: same error through the withProcessorError path.
+	if err := Compact(nil, []byte(`{"a": 1}`)); err == nil || !strings.Contains(err.Error(), "nil dst") {
+		t.Errorf("Compact(nil dst) err = %v, want nil-dst error", err)
+	}
+
+	// Control: a real buffer still compacts.
+	var buf bytes.Buffer
+	if err := p.CompactBuffer(&buf, []byte(`{"a": 1}`)); err != nil {
+		t.Fatalf("CompactBuffer live: %v", err)
+	}
+	if buf.String() != `{"a":1}` {
+		t.Fatalf("CompactBuffer live = %q", buf.String())
 	}
 }

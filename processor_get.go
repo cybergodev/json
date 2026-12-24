@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 
 	"github.com/cybergodev/json/internal"
 )
@@ -71,9 +72,11 @@ func typeName(v any) string {
 // so caller mutation does not poison the cache (Config.CacheSharedResults opts into shared,
 // do-not-mutate results).
 //
-// JSON Pointer note: the "/" path reads the ROOT OBJECT's empty-key member per RFC 6901
-// ("use // for that" — Set/Delete instead treat "/" as the root itself and reject it).
-// The split is pinned for v1; aligning all operations is a v2 consideration.
+// JSON Pointer note: the "/" path reads the ROOT OBJECT's empty-key member per RFC 6901.
+// Set/Delete cannot address that member: "/" is treated as the root itself and rejected,
+// and "//" navigates INTO the empty-key member's own empty key (two segments) — there is
+// no mutation spelling for it. The split is pinned v1 behavior; aligning all operations
+// would be a breaking change and is out of scope for v1.
 //
 // Errors:
 //   - ErrInvalidJSON: jsonStr is not valid JSON
@@ -164,10 +167,12 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		m, isObj, parseErr := unmarshalRootObject(jsonStr)
 		if parseErr != nil {
 			p.incrementErrorCount()
+			// Same Message prefix as the recursive route's parseJSON wrap — one Message
+			// shape per failure class per method (mirrors Delete's fast-path fix).
 			return nil, &JsonsError{
 				Op:      "get",
 				Path:    path,
-				Message: parseErr.Error(),
+				Message: fmt.Sprintf("failed to parse JSON: %v", parseErr),
 				Err:     ErrInvalidJSON,
 			}
 		}
@@ -178,7 +183,17 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			// Counted like every other error exit — the recursive path
 			// below counts the same failure, so the fast path must too.
 			p.incrementErrorCount()
-			return nil, ErrPathNotFound
+			// Same error SHAPE as the recursive route's wrap below (Message = the sentinel's
+			// text, Err = the sentinel): one failure class, one shape on every route. The bare
+			// sentinel was the only unwrapped error return in the governed family, and
+			// errors.As(*JsonsError) consumers saw two shapes inside one method; errors.Is
+			// matches both through the wrap.
+			return nil, &JsonsError{
+				Op:      "get",
+				Path:    path,
+				Message: ErrPathNotFound.Error(),
+				Err:     ErrPathNotFound,
+			}
 		}
 		// Not an object — fall through to full recursive processor
 	}
@@ -216,7 +231,12 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		// immutable primitives pass through (~60% of Get results), CacheSharedResults
 		// opts into the do-not-mutate contract, everything else is deep-copied so a
 		// caller mutation cannot poison the caches.
-		return p.copyResultForCaller(cached, path)
+		copied, copyErr := p.copyResultForCaller(cached, path, "get")
+		if copyErr != nil {
+			p.incrementErrorCount()
+			return nil, copyErr
+		}
+		return copied, nil
 	}
 
 	// Record cache miss
@@ -242,10 +262,18 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			return nil, parseErr
 		}
 
-		// Cache parsed data for reuse - always cache if global cache is enabled
-		// PERFORMANCE: Use setCachedResultInternal to skip sensitive data check
-		// since this is trusted internal data from our parser
-		p.setCachedResultInternal(parseCacheKey, data)
+		// Cache parsed data for reuse — gated by the sensitive-data policy. The parse entry
+		// holds the ENTIRE decoded document (PANs, credentials, PII included) for the entry's
+		// TTL, so the result-cache rule ("don't cache potentially sensitive data") must reach
+		// it too: skipping the scan would make that policy inert for 100% of cached documents.
+		// Cost is one clean-tree walk per DISTINCT document (parse-cache misses only); a hit
+		// path — the hot path — pays nothing. A refused entry simply re-parses per Get.
+		// The len(jsonStr) floor charges the entry at least the source size — a decoded tree
+		// costs at least roughly the JSON bytes, so the admission gate's ceiling holds even
+		// when the document's bulk sits below the estimator's node budget.
+		if !p.containsSensitiveData(data) {
+			p.setCachedResultInternal(parseCacheKey, data, len(jsonStr))
+		}
 	}
 
 	// Use unified recursive processor for all paths (cached instance)
@@ -266,15 +294,24 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	// cache), and any mutation would poison every subsequent hit. Same defensive-copy policy
 	// as the hit path above (copyResultForCaller).
 	p.setCachedResult(cacheKey, result, options)
-	return p.copyResultForCaller(result, path)
+	copied, copyErr := p.copyResultForCaller(result, path, "get")
+	if copyErr != nil {
+		p.incrementErrorCount()
+		return nil, copyErr
+	}
+	return copied, nil
 }
 
-// copyResultForCaller returns the value a Get caller may safely hold: immutable JSON
-// primitives pass through (isImmutablePrimitive), CacheSharedResults opts into sharing the
-// cached reference (the do-not-mutate contract, see Config.CacheSharedResults), anything
+// copyResultForCaller returns the value a cache-consuming caller may safely hold: immutable
+// JSON primitives pass through (isImmutablePrimitive), CacheSharedResults opts into sharing
+// the cached reference (the do-not-mutate contract, see Config.CacheSharedResults), anything
 // else is deep-copied so a mutation cannot poison the result/parse caches. Shared by Get's
-// cache-hit and cache-miss paths — previously two hand-maintained mirrors.
-func (p *Processor) copyResultForCaller(value any, path string) (any, error) {
+// cache-hit and cache-miss paths and GetCompiled (op names the caller's operation in the
+// copy-failure error) — previously two hand-maintained mirrors. Counting NOTE: this helper
+// does NOT touch the error count — GetCompiled shares it and the parsed-document family is
+// count-free by contract (see GetFromParsed's governance exemption); Get's call sites count
+// their own copy failures.
+func (p *Processor) copyResultForCaller(value any, path, op string) (any, error) {
 	if isImmutablePrimitive(value) {
 		return value, nil
 	}
@@ -283,12 +320,14 @@ func (p *Processor) copyResultForCaller(value any, path string) (any, error) {
 	}
 	copied, copyErr := deepCopySubtree(value)
 	if copyErr != nil {
-		p.incrementErrorCount()
+		// ErrDepthLimit is the machine-readable class for the deep-copy limit — GetFromParsed's
+		// identical failure wraps the sentinel explicitly, so Get must too (one condition, one
+		// errors.Is classification on both layers; the detail stays in Message).
 		return nil, &JsonsError{
-			Op:      "get",
+			Op:      op,
 			Path:    path,
 			Message: fmt.Sprintf("cache copy failed: %v", copyErr),
-			Err:     copyErr,
+			Err:     ErrDepthLimit,
 		}
 	}
 	return copied, nil
@@ -307,6 +346,12 @@ func (p *Processor) copyResultForCaller(value any, path string) (any, error) {
 func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cfg ...Config) (any, error) {
 	if err := p.checkClosed(); err != nil {
 		return nil, err
+	}
+
+	// A nil ctx panics at every ctx.Done() evaluation below; normalize once at entry so
+	// GetWithContext(nil, …) degrades to untracked behavior (mirrors forEachParallel).
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	// Check for context cancellation before starting. Not counted as an operation error —
@@ -399,9 +444,12 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (parsed *ParsedJSON,
 			return nil, parseErr
 		}
 
-		// Cache parsed data - PERFORMANCE: Use internal method to skip sensitive check
-		if p.config.EnableCache {
-			p.setCachedResultInternal(parseCacheKey, data)
+		// Cache parsed data — sensitive-data gated like Get's parse entry above: the entry
+		// pins the whole decoded document in the process for the TTL, so PANs/credentials in
+		// it must not outlive the request. PreParse runs once per distinct document (cold),
+		// so the scan cost amortizes across the subsequent cache hits.
+		if p.config.EnableCache && !p.containsSensitiveData(data) {
+			p.setCachedResultInternal(parseCacheKey, data, len(jsonStr))
 		}
 	}
 
@@ -424,6 +472,11 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (parsed *ParsedJSON,
 // navigation reads no encoding/security options,
 // and the defensive-copy decision follows the processor's baked CacheSharedResults —
 // matching Get's use of the baked value for cache trees.
+//
+// GOVERNANCE EXEMPTION: this path skips the shared op tail (rate limit, operation count,
+// metrics samples, hooks) that Get applies — it registers only the Close-drain slot.
+// Loops that must respect MaxOperationsPerSecond or fire hooks should use Get; this family
+// trades governance for parse-free traversal.
 func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (result any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -455,6 +508,20 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	}
 	defer releaseConfig(options)
 
+	// Per-call CustomPathParser delegation: the path funnels validate with the per-call parser
+	// (hasCustomPathParser), but recursive navigation reads the PROCESSOR-level parser only
+	// (getCachedPathSegments). Without delegation a per-call parser would be validated leniently
+	// and then silently ignored — custom-syntax paths would surface as spurious ErrPathNotFound
+	// here, and as silent wrong-tree writes in SetFromParsed (CreatePaths plants a literal "$"
+	// key for "$.orders[0]"). Delegating to a one-shot processor with the parser baked honors
+	// Config's "ALL path-based operations" contract, mirroring Get/Set's tail.delegate pattern.
+	if dp, derr := p.delegateForPerCallParser(options); derr != nil {
+		return nil, derr
+	} else if dp != nil {
+		defer func() { _ = dp.Close() }() // best-effort cleanup of the temporary per-call-parser processor
+		return dp.GetFromParsed(parsed, path)
+	}
+
 	if err := p.validatePathForOptions(path, options); err != nil {
 		return nil, err
 	}
@@ -474,15 +541,20 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	// PERFORMANCE: Skip the copy when CacheSharedResults is enabled (caller has
 	// opted into the "do not mutate" contract — see Config.CacheSharedResults).
 	if !p.config.CacheSharedResults {
-		copied := safeCopyResult(result)
-		if copied == nil && result != nil {
-			// safeCopyResult maps a deep-copy depth failure (>200 levels) to nil; surfacing
-			// that as (nil, nil) would make a deep-but-real subtree indistinguishable from a
-			// JSON null / missing path. Fail closed with the depth-limit error instead.
+		copied, copyErr := safeCopyResult(result)
+		if copyErr != nil {
+			// Surfacing a copy failure as (nil, nil) would make a real subtree
+			// indistinguishable from a JSON null / missing path. Fail closed: Message
+			// carries the actual cause (depth limit OR an unmarshalable planted leaf),
+			// Err wraps ErrDepthLimit per the copyResultForCaller family contract —
+			// one errors.Is classification for deep-copy failures on every layer.
+			// No incrementErrorCount here: every other error path in this
+			// governance-exempt method is count-free (see the GOVERNANCE EXEMPTION
+			// note on GetFromParsed), so counting only this class would skew ErrorRate.
 			return nil, &JsonsError{
 				Op:      "get_from_parsed",
 				Path:    path,
-				Message: fmt.Sprintf("result exceeds the %d-level copy limit and cannot be returned safely", deepCopyMaxDepth),
+				Message: fmt.Sprintf("result copy failed: %v", copyErr),
 				Err:     ErrDepthLimit,
 			}
 		}
@@ -498,6 +570,12 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 
 // SetFromParsed modifies a pre-parsed JSON document at the specified path.
 // Returns a new ParsedJSON with the modified data (original is not modified).
+//
+// SEMANTIC NOTE: writing THROUGH a JSON null (an existing key whose value is null)
+// succeeds WITHOUT CreatePaths on this route — the recursive engine materializes the
+// container at the parent while reads still see null. Set's dot-notation route rejects
+// the same shape with a type error unless CreatePaths is set; pass CreatePaths to Set
+// for uniform write-through-null behavior.
 //
 // OPTIMIZED: Skips JSON parsing, works directly on parsed data.
 //
@@ -533,6 +611,17 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		return nil, err
 	}
 	defer releaseConfig(options)
+
+	// Per-call CustomPathParser delegation — see GetFromParsed: without it the per-call parser
+	// is validated leniently and then ignored by the baked-parser navigation, so a valid
+	// custom-syntax path silently mutates the WRONG tree (CreatePaths plants the raw path
+	// segments as literal keys).
+	if dp, derr := p.delegateForPerCallParser(options); derr != nil {
+		return nil, derr
+	} else if dp != nil {
+		defer func() { _ = dp.Close() }() // best-effort cleanup of the temporary per-call-parser processor
+		return dp.SetFromParsed(parsed, path, value)
+	}
 
 	if err := p.validatePathForOptions(path, options); err != nil {
 		return nil, err
@@ -581,7 +670,15 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	// Deep copy the data before modification
 	dataCopy, err := deepCopy(parsed.data)
 	if err != nil {
-		return nil, &JsonsError{Op: "set_from_parsed", Path: path, Err: err}
+		// Message carries the actual cause; a Message-less JsonsError would fall through
+		// SafeError to the raw operator text (path + internal chain leak). Err wraps
+		// ErrDepthLimit per the copyResultForCaller family contract (the Get twins pin it).
+		return nil, &JsonsError{
+			Op:      "set_from_parsed",
+			Path:    path,
+			Message: fmt.Sprintf("deep copy failed: %v", err),
+			Err:     ErrDepthLimit,
+		}
 	}
 
 	// opSet mutates dataCopy in place (the same contract Set relies on); the value returned
@@ -656,7 +753,7 @@ func (p *Processor) GetObject(jsonStr, path string, defaultValue ...map[string]a
 // Returns defaultValue if provided, otherwise the zero value of T when:
 // path not found, value is null, or type conversion fails.
 // A nil processor returns the default.
-func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, defaultValue ...T) T {
+func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, defaultValue ...T) (result T) {
 	if processor == nil {
 		var def T
 		if len(defaultValue) > 0 {
@@ -664,6 +761,21 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 		}
 		return def
 	}
+	// SAFETY: the conversion tail of getTypedWithDefault runs in THIS frame (Get's recover
+	// covers only its parse subtree), so a reflect.Set mismatch for a caller-named element
+	// type must degrade to the default like the package-level withTypedGetter, not crash.
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			result = zero
+			if len(defaultValue) > 0 {
+				result = defaultValue[0]
+			}
+			if err := recoverInternalPanic("GetTypedWithProcessor", r); err != nil {
+				fmt.Fprintf(os.Stderr, "json: warning: %v (degrading to default value)\n", err)
+			}
+		}
+	}()
 	return getTypedWithDefault(processor, jsonStr, path, defaultValue...)
 }
 
@@ -673,6 +785,10 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 // nil entry, succeeded paths hold their value, and err is non-nil (the first failure). A caller
 // that treats err != nil as "discard everything" loses the partial results; one that ignores
 // err must nil-check each entry. (AD-002 R2: previously undocumented.)
+//
+// ALIASING: the returned values alias the internally parsed tree (zero-copy) — mutating a
+// container result in place can change another entry sharing the same subtree (e.g. paths
+// "a" and "a.b"), unlike Get's deep-copied result. Treat entries as read-only.
 func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (results map[string]any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -696,6 +812,21 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 		return nil, err
 	}
 	defer releaseConfig(options)
+
+	// Batch size bound, matching SetMultiple/ProcessBatch: an unbounded path list is the
+	// same memory-exhaustion vector (each path pays a validation scan plus a full Get).
+	maxBatchSize := p.config.MaxBatchSize
+	if len(cfg) > 0 {
+		maxBatchSize = options.MaxBatchSize
+	}
+	if len(paths) > maxBatchSize {
+		p.incrementErrorCount()
+		return nil, &JsonsError{
+			Op:      "get_multiple",
+			Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", len(paths), maxBatchSize),
+			Err:     ErrSizeLimit,
+		}
+	}
 
 	// Validate input BEFORE the shared tail — Set/Delete's funnel order (see Get): invalid
 	// input is counted as an error but no longer fires hooks, counts an operation, or records
@@ -762,9 +893,20 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	for _, path := range paths {
 		// Resolve SkipValidation like SetMultiple's path loop (validatePathForOptions).
 		if pathErr := p.validatePathForOptions(path, options); pathErr != nil {
-			// Counted like every other error exit of this method.
-			p.incrementErrorCount()
-			return nil, pathErr
+			// PARTIAL-FAILURE CONTRACT: a path that fails validation is a failed path —
+			// record a nil entry, keep the first error, keep the succeeded paths (same
+			// accounting as a navigation failure below: one incrementErrorCount at the
+			// epilogue, not per failing path) instead of discarding the partial map.
+			results[path] = nil
+			if firstError == nil {
+				firstError = &JsonsError{
+					Op:      "get_multiple",
+					Path:    path,
+					Message: pathErr.Error(),
+					Err:     pathErr,
+				}
+			}
+			continue
 		}
 
 		// Use cached recursive processor

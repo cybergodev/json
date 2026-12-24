@@ -76,7 +76,9 @@ func nextSignificant(src []byte, i int) int {
 // byte exactly (values, key order, number literals, escapes) — the same
 // whitespace-only contract as encoding/json.Indent. Empty containers stay
 // inline ({} and []), a space follows each colon, and each nesting level adds
-// one indent after prefix. The caller MUST have validated src as JSON first.
+// one indent after prefix. Leading whitespace is dropped; whitespace after the
+// top-level value is copied verbatim (stdlib preserves a trailing file newline).
+// The caller MUST have validated src as JSON first.
 func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	depth := 0
 	inString := false
@@ -84,6 +86,9 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	// lineHasContent tracks whether anything was emitted since the last newline: a closing
 	// bracket only emits its own newline when the container had members.
 	lineHasContent := false
+	// rootBegun records that the top-level value's first significant byte was emitted:
+	// whitespace at depth 0 before it is leading (dropped), after it is trailing (copied).
+	rootBegun := false
 
 	writeNewline := func() {
 		dst = append(dst, '\n')
@@ -123,9 +128,18 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 		}
 		switch c {
 		case ' ', '\t', '\r', '\n':
-			// Insignificant whitespace: dropped (replaced by structural newlines).
+			// Insignificant whitespace: dropped (replaced by structural newlines) — except
+			// after the top-level value, where encoding/json.Indent preserves the remaining
+			// bytes verbatim (e.g. a file's trailing newline must survive re-indenting).
+			if rootBegun && depth == 0 {
+				dst = append(dst, src[i:]...)
+				return dst
+			}
 		case '"':
 			dst = append(dst, c)
+			if depth == 0 {
+				rootBegun = true
+			}
 			inString = true
 			lineHasContent = true
 		case '{', '[':
@@ -135,9 +149,15 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 				dst = append(dst, c, src[next])
 				i = next
 				lineHasContent = true
+				if depth == 0 {
+					rootBegun = true
+				}
 				continue
 			}
 			dst = append(dst, c)
+			if depth == 0 {
+				rootBegun = true
+			}
 			depth++
 			writeNewline()
 			lineHasContent = false
@@ -157,6 +177,9 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 			lineHasContent = true
 		default:
 			dst = append(dst, c)
+			if depth == 0 {
+				rootBegun = true
+			}
 			lineHasContent = true
 		}
 	}
@@ -344,8 +367,14 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 //   - ErrProcessorClosed: processor has been closed
 //   - ErrInvalidJSON: src is not valid JSON
 //   - ErrSizeLimit: src exceeds MaxJSONSize
+//   - nil dst buffer: dst must be non-nil
 //   - any error returned while writing to dst
 func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) error {
+	// SAFETY: a nil dst would panic at WriteString in this frame (Compact's recover cannot
+	// intercept it) — return the error here so json.Compact and p.CompactBuffer behave alike.
+	if dst == nil {
+		return newOperationError("compact_buffer", "nil dst buffer", nil)
+	}
 	// BytesToString aliases src READ-ONLY (Compact never mutates its input, and WriteString
 	// only copies from it), saving the full string(src) copy — the remaining copies are
 	// Compact's output buffer and the write into dst (AD-002 R2: was a full round trip).
@@ -377,12 +406,11 @@ func (p *Processor) CompactString(jsonStr string, cfg ...Config) (string, error)
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: src is not valid JSON
-//   - UnmarshalTypeError: a JSON value does not match the intermediate Go type
-//   - UnsupportedTypeError / UnsupportedValueError / MarshalerError: value cannot be encoded
+//   - ErrInvalidJSON: src is not valid JSON (the re-decode's syntax error)
+//   - ErrSecurityViolation: src violates the security validation limits
+//     (dangerous patterns, container size caps, ...)
 //   - ErrSizeLimit: input exceeds MaxJSONSize (the re-indented output is not
 //     size-checked and can exceed the limit for inputs near it)
-//   - ErrDepthLimit: encoding exceeds the maximum nesting depth
 //   - any error returned while writing to dst
 func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) (err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
@@ -449,6 +477,12 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 	}
 
+	// Same nil-dst contract as CompactBuffer: a nil dst would panic at WriteString in this
+	// frame (the recover nets cannot intercept it usefully) — return the error here so
+	// json.Indent and p.Indent behave alike instead of surfacing an internal-panic error.
+	if dst == nil {
+		return newOperationError("indent", "nil dst buffer", nil)
+	}
 	_, err = dst.Write(appendIndentJSON(make([]byte, 0, len(src)+len(src)/4), src, prefix, indent))
 	return err
 }
@@ -456,6 +490,8 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 // HTMLEscape appends to dst the JSON-encoded src with HTML-safe escaping.
 // Performs character-level escaping of <, >, &, U+2028, and U+2029 without re-encoding.
 // Compatible with encoding/json.HTMLEscape.
+// dst must be non-nil: a nil dst panics (encoding/json parity) rather than silently
+// skipping the escaping.
 //
 // Example:
 //

@@ -29,9 +29,6 @@ func TestJSONLConfigDefaults(t *testing.T) {
 	if config.JSONLMaxLineSize <= 0 {
 		t.Error("JSONLMaxLineSize should be positive")
 	}
-	if !config.JSONLSkipEmpty {
-		t.Error("JSONLSkipEmpty should be true by default")
-	}
 	if config.JSONLSkipComments {
 		t.Error("JSONLSkipComments should be false by default")
 	}
@@ -43,8 +40,8 @@ func TestJSONLConfigDefaults(t *testing.T) {
 func TestShouldSkipJSONLLineFromConfig(t *testing.T) {
 	// Whitespace-only lines are NOT decided here: skipJSONLLine (the only production caller)
 	// unconditionally skips them before this runs — a blank line can never decode as a JSONL
-	// record, so Config.JSONLSkipEmpty has no effect (see types.go). The blank-line contract
-	// is anchored on the production gate in TestSkipJSONLLineAlwaysSkipsBlanks below.
+	// record. The blank-line contract is anchored on the production gate in
+	// TestSkipJSONLLineAlwaysSkipsBlanks below.
 	tests := []struct {
 		name     string
 		line     []byte
@@ -93,15 +90,14 @@ func TestShouldSkipJSONLLineFromConfig(t *testing.T) {
 	}
 }
 
-// TestSkipJSONLLineAlwaysSkipsBlanks anchors the production gate: blank lines are skipped
-// regardless of Config.JSONLSkipEmpty (the field is deprecated — a blank line can never decode
-// as a JSONL record, so the engines must never deliver one).
+// TestSkipJSONLLineAlwaysSkipsBlanks anchors the production gate: blank lines are always
+// skipped — a blank line can never decode as a JSONL record, so the engines must never
+// deliver one.
 func TestSkipJSONLLineAlwaysSkipsBlanks(t *testing.T) {
-	cfgTrue := Config{JSONLSkipEmpty: true}
-	cfgFalse := Config{JSONLSkipEmpty: false}
+	cfg := Config{}
 	for _, line := range [][]byte{[]byte(""), []byte("   "), []byte("\t"), []byte(" \r\n")} {
-		if !skipJSONLLine(line, &cfgTrue) || !skipJSONLLine(line, &cfgFalse) {
-			t.Errorf("skipJSONLLine(%q) must always skip blank lines, both flag settings", line)
+		if !skipJSONLLine(line, &cfg) {
+			t.Errorf("skipJSONLLine(%q) must always skip blank lines", line)
 		}
 	}
 }
@@ -138,6 +134,19 @@ func TestProcessor_StreamJSONL(t *testing.T) {
 	}
 	if len(names) != 3 || names[0] != "Alice" || names[1] != "Bob" || names[2] != "Charlie" {
 		t.Errorf("Names mismatch: %v", names)
+	}
+}
+
+// TestStreamJSONL_CallbackPanicNet pins the serial engine's callback panic net (FIX-001
+// boundary): a panicking line callback surfaces as the "jsonl callback panicked" error instead
+// of crashing the process (the parallel engine's panic net is pinned by the lifecycle suite's
+// worker-panic tests).
+func TestStreamJSONL_CallbackPanicNet(t *testing.T) {
+	err := StreamJSONL(strings.NewReader("{\"a\":1}\n{\"a\":2}\n"), func(_ int, _ *IterableValue) error {
+		panic("boom in callback")
+	})
+	if err == nil || !strings.Contains(err.Error(), "jsonl callback panicked") {
+		t.Fatalf("err = %v, want the jsonl-callback-panicked error", err)
 	}
 }
 
@@ -1383,20 +1392,8 @@ func TestForeachFile_WrapperErrors(t *testing.T) {
 // / file.go stream wrappers) the happy-path tables skip.
 // ============================================================================
 
-// gapWriteFailsAfter counts writes and fails once the budget is exhausted.
-type gapWriteFailsAfter struct {
-	remaining int
-	wrote     *int
-}
-
-func (w *gapWriteFailsAfter) Write(p []byte) (int, error) {
-	*w.wrote++
-	if w.remaining <= 0 {
-		return 0, errors.New("gap injected write failure")
-	}
-	w.remaining--
-	return len(p), nil
-}
+// The gapWriteFailsAfter budget-failing writer was consolidated into the shared
+// failWriter (test_helpers_test.go, FIX-001).
 
 // TestJSONL_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
 // error and tolerance branches (json.go).
@@ -1635,7 +1632,7 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 		// json.go JSONLWriter.WriteRaw: nil underlying writer and write
 		// failure arms; successful raw writes gain a newline.
 		var count int
-		w := NewJSONLWriter(&gapWriteFailsAfter{remaining: 0, wrote: &count})
+		w := NewJSONLWriter(&failWriter{wrote: &count})
 		if err := w.WriteRaw([]byte("{\"a\":1}")); err == nil {
 			t.Fatal("expected write error")
 		}
@@ -1655,40 +1652,6 @@ func TestJSONL_ToJSONLArms(t *testing.T) {
 		}
 		if !strings.HasSuffix(sb.String(), "\n") {
 			t.Fatalf("output = %q, want trailing newline", sb.String())
-		}
-	})
-
-	t.Run("ndjsonProcessFileArms", func(t *testing.T) {
-		// file.go NDJSONProcessor.ProcessFile: nil receiver, parse errors, and callback errors
-		// on a real temp file.
-		var nilNP *NDJSONProcessor
-		if err := nilNP.ProcessFile("", func(int, map[string]any) error { return nil }); err == nil {
-			t.Fatal("expected nil-processor error")
-		}
-
-		np := NewNDJSONProcessor()
-		bad := filepath.Join(t.TempDir(), "bad.jsonl")
-		if err := os.WriteFile(bad, []byte("notjson\n"), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		if err := np.ProcessFile(bad, func(int, map[string]any) error { return nil }); err == nil {
-			t.Fatal("expected parse error")
-		}
-
-		good := filepath.Join(t.TempDir(), "good.jsonl")
-		if err := os.WriteFile(good, []byte("{\"a\":1}\n{\"a\":2}\n"), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		boom := errors.New("gap ndjson callback")
-		if err := np.ProcessFile(good, func(int, map[string]any) error { return boom }); !errors.Is(err, boom) {
-			t.Fatalf("err = %v, want boom", err)
-		}
-		seen := 0
-		if err := np.ProcessFile(good, func(int, map[string]any) error { seen++; return nil }); err != nil {
-			t.Fatalf("ProcessFile good: %v", err)
-		}
-		if seen != 2 {
-			t.Fatalf("saw %d lines, want 2", seen)
 		}
 	})
 
@@ -2304,20 +2267,6 @@ func TestStreamJSONL_FastLine_RetainedStrings(t *testing.T) {
 	}
 	if len(retained) != 1 || retained[0] != "first-é" {
 		t.Fatalf("retained = %#v, want [%q]", retained, "first-é")
-	}
-}
-
-// TestNDJSON_NonObjectErrorText pins the historical stdlib-derived error text: NDJSON non-object line keeps the historical stdlib-derived error text.
-func TestNDJSON_NonObjectErrorText(t *testing.T) {
-	p, _ := New()
-	defer p.Close()
-	nd := NewNDJSONProcessor(DefaultConfig())
-	err := nd.ProcessReader(strings.NewReader("[1,2]\n"), func(lineNum int, obj map[string]any) error { return nil })
-	if err == nil {
-		t.Fatal("expected error for non-object line")
-	}
-	if !strings.Contains(err.Error(), "cannot unmarshal array into Go value of type map[string]interface {}") {
-		t.Fatalf("error text drifted: %v", err)
 	}
 }
 
@@ -3001,4 +2950,203 @@ func TestAlignSegmentEnd(t *testing.T) {
 			t.Fatal("alignSegmentEnd over a closed file must propagate the ReadAt error")
 		}
 	})
+}
+
+// ============================================================================
+// SP-001 PARITY TESTS — PreserveNumbers fast paths
+// The fast parser (FastLineParser in preserving mode) and the map/slice
+// shortcut in decodePreservingTypedBytes must produce exactly what the
+// historical stdlib pipelines produce. Each test builds the reference output
+// through the RAW stdlib pipeline (not the production helpers, which now take
+// the fast path themselves) so the comparison stays honest.
+// ============================================================================
+
+// sp001StdlibPreserveDecode is the pre-SP-001 decodeToAnyBytes preserve body:
+// stdlib UseNumber decode + trailing-content rejection + stdlib→Number walk.
+func sp001StdlibPreserveDecode(t *testing.T, line []byte) (any, error) {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.UseNumber()
+	var result any
+	if err := decodeSingleValue(decoder, &result); err != nil {
+		return nil, err
+	}
+	return decoderPreserve.convertStdJSONNumbers(result), nil
+}
+
+// TestSP001_PreserveJSONLParity pins decodeLine's preserve fast path against
+// the raw stdlib pipeline: identical VALUES on every accepted line, identical
+// ERROR (errors.Is-able family) on every bail, for literals the float64 mode
+// treats differently (1e999, huge integers) and the documented bail shapes.
+func TestSP001_PreserveJSONLParity(t *testing.T) {
+	lines := []string{
+		`{"id":1,"name":"user-1","tags":["a","b"],"score":12.75,"active":true}`,
+		`{"a":1,"a":2}`,                 // duplicate keys: last wins, both paths
+		`{"big":1e999,"n":-0,"f":1.10}`, // range-overflow literal: UseNumber keeps it verbatim
+		`{"i":9223372036854775807,"neg":-9223372036854775808}`,
+		`{"huge":123456789012345678901234567890}`,
+		`[1,2,3]`, `[]`, `{}`, `"plain"`, `null`, `true`, `-0`, `12.75`,
+		`{"deep":{"deep":{"deep":{"deep":[1,{"x":"y"}]}}}}`,
+		`{"esc":"a\"b\\c\u0041\ud83d\ude00"}`,
+		// Bail shapes: both paths must agree on the verdict (error or value).
+		`{"trailing":1} junk`, `not json`, `{`, `[1,]`, `01`, `1.`, `-`,
+		"", `  `, `"unterminated`, `"\uZZZZ"`, "+1",
+	}
+	for _, s := range lines {
+		fast, fastErr := newJSONLDecoder(true).decodeLine([]byte(s))
+		want, wantErr := sp001StdlibPreserveDecode(t, []byte(s))
+		if (fastErr == nil) != (wantErr == nil) {
+			t.Fatalf("verdict divergence for %q: fast err=%v, stdlib err=%v", s, fastErr, wantErr)
+		}
+		if fastErr != nil {
+			// Both must reject; the family must agree (invalid-JSON class).
+			if !strings.Contains(fastErr.Error(), wantErr.Error()) && !strings.Contains(wantErr.Error(), fastErr.Error()) {
+				t.Fatalf("error text divergence for %q: fast %q vs stdlib %q", s, fastErr, wantErr)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(fast, want) {
+			t.Fatalf("value divergence for %q:\n fast   %#v\n stdlib %#v", s, fast, want)
+		}
+		// The production pipeline must hand out root Number leaves (not
+		// json.Number), preserving the literal byte-for-byte.
+		if s == `{"big":1e999,"n":-0,"f":1.10}` {
+			m, ok := fast.(map[string]any)
+			if !ok {
+				t.Fatalf("expected object, got %T", fast)
+			}
+			for k, wantLit := range map[string]string{"big": "1e999", "n": "-0", "f": "1.10"} {
+				num, ok := m[k].(Number)
+				if !ok {
+					t.Fatalf("leaf %q is %T, want Number", k, m[k])
+				}
+				if string(num) != wantLit {
+					t.Fatalf("literal drift for %q: got %q, want %q", k, string(num), wantLit)
+				}
+			}
+		}
+	}
+}
+
+// TestSP001_PreserveDocDecodeParity pins the whole-document fast path of
+// decodeToAnyBytes against the raw stdlib pipeline, including a document
+// deeper than the parser's 500-level bail cap (stdlib decides, as before).
+func TestSP001_PreserveDocDecodeParity(t *testing.T) {
+	docs := []string{
+		`{"id":1,"tags":["a","b"],"score":12.75,"active":true}`,
+		`[1,2,3]`, `12.75`, `"s"`, `true`, `null`, `-0`, `1e999`,
+		`{"dup":1,"dup":2}`,
+		`{"a":1} trailing`,
+		``, `  `,
+		`{bad`,
+	}
+	for _, s := range docs {
+		fast, fastErr := decoderPreserve.decodeToAnyBytes([]byte(s))
+		want, wantErr := sp001StdlibPreserveDecode(t, []byte(s))
+		if (fastErr == nil) != (wantErr == nil) {
+			t.Fatalf("verdict divergence for %q: fast err=%v, stdlib err=%v", s, fastErr, wantErr)
+		}
+		if fastErr != nil {
+			continue
+		}
+		if !reflect.DeepEqual(fast, want) {
+			t.Fatalf("value divergence for %q:\n fast   %#v\n stdlib %#v", s, fast, want)
+		}
+	}
+
+	// Beyond the 500-level parser cap: the fast parser must bail and the
+	// stdlib path must still decode the document (documented depth behaviors
+	// unchanged). Build depth 600 programmatically.
+	var sb strings.Builder
+	for i := 0; i < 600; i++ {
+		sb.WriteByte('[')
+	}
+	sb.WriteByte('1')
+	for i := 0; i < 600; i++ {
+		sb.WriteByte(']')
+	}
+	deep := sb.String()
+	got, err := decoderPreserve.decodeToAnyBytes([]byte(deep))
+	if err != nil {
+		t.Fatalf("deep document must still decode via stdlib fallback: %v", err)
+	}
+	if _, ok := got.([]any); !ok {
+		t.Fatalf("deep document decoded to %T", got)
+	}
+}
+
+// TestSP001_PreserveTypedShortcutParity pins decodePreservingTypedBytes'
+// map/slice shortcut against the historical encode→preservingUnmarshal round
+// trip: identical trees for map/slice targets, byte-identical errors for
+// shape mismatches, and intact behavior for struct targets (shortcut must not
+// fire there).
+func TestSP001_PreserveTypedShortcutParity(t *testing.T) {
+	line := []byte(`{"id":7,"name":"user-7","tags":["a","b"],"score":12.75,"big":123456789012345678901234567890}`)
+
+	var viaShortcut map[string]any
+	if err := decodePreservingTypedBytes(line, &viaShortcut, false); err != nil {
+		t.Fatalf("map target: %v", err)
+	}
+
+	// Reference: decode to any (raw stdlib reference), then encode + the
+	// preservingUnmarshal branches the historical path used.
+	ref, err := sp001StdlibPreserveDecode(t, line)
+	if err != nil {
+		t.Fatalf("reference decode: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	enc := newCustomEncoder(cfg)
+	encoded, err := enc.encode(ref)
+	if err != nil {
+		t.Fatalf("reference encode: %v", err)
+	}
+	var viaRoundTrip map[string]any
+	if err := preservingUnmarshal(stringToBytes(encoded), &viaRoundTrip, true, false); err != nil {
+		t.Fatalf("reference unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(viaShortcut, viaRoundTrip) {
+		t.Fatalf("map shortcut diverges:\n shortcut   %#v\n round-trip %#v", viaShortcut, viaRoundTrip)
+	}
+
+	// Slice target through the shortcut.
+	var sliceViaShortcut []any
+	if err := decodePreservingTypedBytes([]byte(`[1,2.5,"x",true,null]`), &sliceViaShortcut, false); err != nil {
+		t.Fatalf("slice target: %v", err)
+	}
+	if len(sliceViaShortcut) != 5 {
+		t.Fatalf("slice target: got %d elements", len(sliceViaShortcut))
+	}
+
+	// Shape mismatch (string for a map target): the historical path's exact
+	// error must survive.
+	var mismatch map[string]any
+	err = decodePreservingTypedBytes([]byte(`"just a string"`), &mismatch, false)
+	if err == nil {
+		t.Fatal("shape mismatch must error")
+	}
+	wantSubstr := "cannot unmarshal"
+	if !strings.Contains(err.Error(), wantSubstr) {
+		t.Fatalf("shape mismatch error text drift: %q", err)
+	}
+
+	// Struct targets keep the full path (shortcut must not fire).
+	type row struct {
+		ID    int     `json:"id"`
+		Score float64 `json:"score"`
+	}
+	var r row
+	if err := decodePreservingTypedBytes(line, &r, false); err != nil {
+		t.Fatalf("struct target: %v", err)
+	}
+	if r.ID != 7 || r.Score != 12.75 {
+		t.Fatalf("struct target decoded wrong: %+v", r)
+	}
+
+	// DisallowUnknown is meaningless for map targets (unknown keys ARE the
+	// data): the shortcut must not change that.
+	var strict map[string]any
+	if err := decodePreservingTypedBytes(line, &strict, true); err != nil {
+		t.Fatalf("strict map target: %v", err)
+	}
 }

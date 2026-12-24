@@ -22,7 +22,7 @@ import (
 // Topics covered:
 // - JSONLWriter for writing JSONL output
 // - ParseJSONL and ToJSONL conversion
-// - StreamJSONL as the NDJSONProcessor replacement (deprecated, D-005)
+// - StreamJSONL for NDJSON line streaming
 // - Processor JSONL streaming methods
 // - Package-level streaming: StreamJSONL, ForeachJSONL, StreamJSONLChunked,
 //   StreamJSONLFile, StreamJSONLParallel, StreamJSONLParallelWithContext,
@@ -46,7 +46,7 @@ func main() {
 	// 3. PROCESSOR JSONL METHODS
 	demonstrateProcessorJSONL()
 
-	// 4. NDJSON PROCESSING (StreamJSONL — NDJSONProcessor replacement)
+	// 4. NDJSON PROCESSING (StreamJSONL)
 	demonstrateNDJSONReplacement()
 
 	// 5. PACKAGE-LEVEL STREAMING
@@ -250,9 +250,9 @@ func demonstrateNDJSONReplacement() {
 	fmt.Println("\n4. NDJSON Processing (StreamJSONL)")
 	fmt.Println("----------------------------------")
 
-	// NDJSONProcessor is deprecated (D-005): it duplicated the StreamJSONL family
-	// with a map[string]any callback. A Processor plus StreamJSONL is the replacement — same
-	// limits, same JSONL config knobs, plus typed access through *json.IterableValue.
+	// StreamJSONL is the NDJSON line-streaming entry point — the same limits and
+	// JSONL config knobs as the other streaming engines, plus typed access through
+	// *json.IterableValue.
 	jsonlData := `{"type":"log","level":"info","msg":"started"}
 {"type":"log","level":"warn","msg":"slow query"}
 {"type":"log","level":"error","msg":"connection failed"}
@@ -265,8 +265,7 @@ func demonstrateNDJSONReplacement() {
 	}
 	defer processor.Close()
 
-	// StreamJSONL replaces NDJSONProcessor.ProcessReader; item.GetData()
-	// yields the decoded map when map[string]any access is preferred.
+	// item.GetData() yields the decoded map when map[string]any access is preferred.
 	err = processor.StreamJSONL(strings.NewReader(jsonlData), func(lineNum int, item *json.IterableValue) error {
 		fmt.Printf("   [%d] %-5s %s\n", lineNum, item.GetString("level"), item.GetString("msg"))
 		return nil

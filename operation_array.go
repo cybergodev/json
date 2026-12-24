@@ -87,12 +87,21 @@ func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (an
 			return nil, fmt.Errorf("array index %d out of bounds (length %d): mid-path extension is not supported; append with [+] instead", idx, len(v))
 		}
 		return v[idx], nil
+	case map[string]any:
+		// Digit-string key fallback (round-trip parity with Get's engine fallback): a map
+		// holding the numeric-string key is navigated INTO it, so "a[0].b" reaches
+		// {"a":{"0":{"b":1}}} the same way Get("a[0].b") does. Missing key keeps the
+		// distributed-navigation error below.
+		if child, exists := v[internal.IntToStringFast(index)]; exists {
+			return child, nil
+		}
+		return nil, fmt.Errorf("cannot access array index %d on type %T", index, current)
 	default:
 		return nil, fmt.Errorf("cannot access array index %d on type %T", index, current)
 	}
 }
 
-func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value any) error {
+func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value any, budget *int64) error {
 	if start < 0 || end > len(arr) || start >= end {
 		return fmt.Errorf("invalid slice range: [%d:%d] for array length %d", start, end, len(arr))
 	}
@@ -108,9 +117,22 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 		step = end - start
 	}
 
-	// Assign value to each position in the slice
+	// Assign value to each position in the slice. Slot independence: the first written
+	// slot stores the caller's value by reference, every later slot a budget-charged deep
+	// copy (fanOutSlotCopy) — a slice fill is a fan-out like the wildcard terminal. Copy
+	// failure fails fast (budget exhausted; every remaining slot repeats the error).
+	firstWrite := true
 	for i := start; i < end; i += step {
-		arr[i] = value
+		slot := value
+		if !firstWrite {
+			sv, serr := fanOutSlotCopy(value, budget)
+			if serr != nil {
+				return serr
+			}
+			slot = sv
+		}
+		firstWrite = false
+		arr[i] = slot
 	}
 
 	return nil
@@ -193,27 +215,32 @@ func (p *Processor) cleanupDeletedMarkersDepth(data any, depth int) any {
 	}
 }
 
-func (p *Processor) handleStructAccess(data any, fieldName string) any {
+// handleStructAccess resolves fieldName on a struct (direct, then case-insensitive) and
+// reports whether the FIELD exists — decoupled from the field's VALUE so a nil-valued field
+// (nil pointer/slice/interface) reads as exists-with-null instead of "not found". The old
+// nil-means-missing conflation made CreatePaths-style navigation silently REPLACE an existing
+// nil field with a new container.
+func (p *Processor) handleStructAccess(data any, fieldName string) (any, bool) {
 	if data == nil {
-		return nil
+		return nil, false
 	}
 
 	v := reflect.ValueOf(data)
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return nil
+			return nil, false
 		}
 		v = v.Elem()
 	}
 
 	if v.Kind() != reflect.Struct {
-		return nil
+		return nil, false
 	}
 
 	// Try direct field access first
 	field := v.FieldByName(fieldName)
 	if field.IsValid() && field.CanInterface() {
-		return field.Interface()
+		return field.Interface(), true
 	}
 
 	// Try case-insensitive field access
@@ -223,12 +250,12 @@ func (p *Processor) handleStructAccess(data any, fieldName string) any {
 		if strings.EqualFold(structField.Name, fieldName) {
 			field := v.Field(i)
 			if field.CanInterface() {
-				return field.Interface()
+				return field.Interface(), true
 			}
 		}
 	}
 
-	return nil
+	return nil, false
 }
 
 func (p *Processor) isComplexPath(path string) bool {

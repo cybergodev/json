@@ -13,6 +13,10 @@ import (
 // same `any` shape json.Unmarshal(line, &any) produces (float64 numbers,
 // string/bool/nil/map[string]any/[]any).
 //
+// ParseLineAnyPreserving runs the same scan in number-preserving mode: number
+// leaves become leaf(literal) — the verbatim bytes a UseNumber decoder keeps —
+// with the identical bail-on-any-doubt contract.
+//
 // PERFORMANCE: replaces the per-line reflective decode on the JSONL streaming
 // path, where profiling showed ~24 allocs/line dominated by stdlib decoder
 // machinery (reflect.unsafe_New at 35.6% of allocation objects on
@@ -65,6 +69,13 @@ type FastLineParser struct {
 	// scratch is the escape-decode workspace, reused across lines; its bytes
 	// are copied out via string(scratch) before any value escapes the parser.
 	scratch []byte
+	// numberLeaf, when non-nil, replaces the float64 number production: each
+	// grammar-valid number literal is handed to it and its result becomes the
+	// leaf value (number-preserved decode — the UseNumber contract keeps the
+	// literal bytes verbatim, so no float conversion or range check runs).
+	// Literal slices alias the input line; the leaf MUST copy anything it
+	// retains. Install via ParseLineAnyPreserving, never write directly.
+	numberLeaf func(lit []byte) any
 }
 
 // NewFastLineParser returns a parser with warmed-up containers.
@@ -90,6 +101,26 @@ func (p *FastLineParser) ParseLineAny(line []byte) (any, bool) {
 		return nil, false
 	}
 	return v, true
+}
+
+// ParseLineAnyPreserving decodes line as a single JSON value with number
+// preservation: every grammar-valid number literal becomes leaf(literal),
+// the exact value encoding/json's UseNumber decoder plus the package's
+// stdlib→Number conversion produces for the same line. ok=false keeps its
+// meaning unchanged — any doubt falls back to the stdlib path, which then
+// produces the verdict (and error text) callers have always seen.
+//
+// leaf receives each number literal as a slice aliasing the input line and
+// MUST copy anything it retains (JSONL scanner buffers are reused). leaf is
+// installed for this call only; the parser remains unsafe for concurrent use.
+func (p *FastLineParser) ParseLineAnyPreserving(line []byte, leaf func([]byte) any) (any, bool) {
+	if leaf == nil {
+		return nil, false
+	}
+	p.numberLeaf = leaf
+	v, ok := p.ParseLineAny(line)
+	p.numberLeaf = nil
+	return v, ok
 }
 
 // skipJSONLineWS advances past JSON whitespace (space, tab, newline, CR).
@@ -446,6 +477,14 @@ func (p *FastLineParser) parseFastLineNumber(line []byte, i int) (any, int, bool
 		}
 	}
 	num := line[start:i]
+	if p.numberLeaf != nil {
+		// Number-preserving mode: the literal is grammar-valid, which is ALL
+		// stdlib checks under UseNumber — the exact bytes are stored verbatim
+		// with no float conversion and no range check (1e999 stays a valid
+		// Number where the float64 path above would bail). The leaf copies;
+		// num aliases the input line.
+		return p.numberLeaf(num), i, true
+	}
 	if isInt {
 		digits := num
 		if neg {

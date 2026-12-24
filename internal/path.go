@@ -1279,6 +1279,13 @@ func indexTokenSegment(token string) (PathSegment, indexTokenStatus) {
 	if !ok {
 		return PathSegment{}, indexTokenOverflow
 	}
+	// NOTE (accepted limitation, audit R-a1): unlike bracket tokens (validateNumericIndex caps
+	// ±MaxArrayIndex), dot/Pointer canonical tokens keep NO magnitude bound. A bound here would
+	// reject near-MaxInt64 magnitude tokens at PARSE time, breaking documents keyed by large
+	// digit strings (e.g. unix-timestamp keys) that the opGet numeric-key map fallback resolves.
+	// The inconsistency is validator-vs-parser only (ValidatePath's bracket arm enforces the
+	// bound); the runtime outcome for an accepted huge token is a loud OOB/extension error on
+	// arrays and a normal key lookup on maps — never silent corruption.
 	var flags PathSegmentFlags
 	if index < 0 {
 		flags |= FlagIsNegative
@@ -1389,15 +1396,29 @@ func ValidatePath(path string) error {
 		if depth > MaxPathParseDepth {
 			return fmt.Errorf("path too deep: %d segments (max %d)", depth, MaxPathParseDepth)
 		}
+		// Agreement gate, same as the slow path below: even a simple-shaped path can carry a
+		// segment the parser rejects — a digit-only dot-segment parses as an ARRAY index token,
+		// and an overflow magnitude ("a.99999999999999999999") errors there while this scan
+		// accepts it. Delegating the verdict keeps ValidatePath-accepts ⇒ ParsePath-accepts
+		// holding BY CONSTRUCTION on the fast path too. Cost: one cache-hit lookup.
+		if _, err := ParsePath(path); err != nil {
+			return err
+		}
 		return nil
 	}
 
 	// SLOW PATH: Complex path with brackets, braces, etc.
-	// Single-pass validation for syntax only. depth starts at 1 for the first
-	// segment so the reported depth matches the real segment count (e.g.
-	// "a[0].b" has 3 segments), agreeing with both the simple-path counter
-	// and the parser.
+	// Single-pass validation for syntax only. The seed depth of 1 represents the leading
+	// property segment ("a[0].b" has 3 segments) — but a path that BEGINS with '[' or '/'
+	// has NO leading property: its first segment comes from the '[' / '/' increment itself,
+	// so seeding 1 there counted one phantom segment and falsely rejected a maximal-depth
+	// Pointer / bracket-leading path the parser accepts (effective limit was 99 for those
+	// shapes). Brace-leading extractions keep the seed: '{' does not increment depth, so the
+	// seed IS the extraction segment's count.
 	depth = 1
+	if pathLen > 0 && (path[0] == '[' || path[0] == '/') {
+		depth = 0
+	}
 	inBracket := false
 	bracketStart := 0
 	inBrace := false

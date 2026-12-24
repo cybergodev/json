@@ -71,6 +71,8 @@ func DeepMergeWithMode(base, override any, mode MergeMode) any {
 
 func deepMergeWithMode(base, override any, mode MergeMode, depth int, visited map[uintptr]bool) any {
 	if depth > MaxDeepMergeDepth {
+		// Defensive only: the cap is aligned with MaxNestingDepth, so validated input
+		// (bounded by MaxNestingDepthSecurity) can no longer reach this branch.
 		return override
 	}
 
@@ -558,9 +560,16 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 // and immediately re-encodes it, which the aliasing is safe for;
 // any future caller that mutates the result must deep-copy first.
 func CleanupNullValues(data any, compactArrays bool) any {
-	cleaned, _ := cleanupNullValuesCOW(data, compactArrays)
+	cleaned, _ := cleanupNullValuesCOW(data, compactArrays, 0)
 	return cleaned
 }
+
+// cleanupNullValuesMaxDepth bounds the COW walk's recursion (defense-in-depth parity with the
+// package's other data-driven walkers, all capped at 200). Production input is bounded by
+// Processor validation (MaxNestingDepthSecurity clamps at 200), so the cap can only fire for a
+// future caller handing CleanupNullValues an unvalidated or self-referential tree — walking
+// stops there (fail-open: deeper levels stay uncleaned) instead of exhausting the stack.
+const cleanupNullValuesMaxDepth = 200
 
 // cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed cleaning, cleanedData
 // == data and changed is false — untouched containers are returned as-is instead
@@ -571,12 +580,15 @@ func CleanupNullValues(data any, compactArrays bool) any {
 // every entry visited BEFORE the first divergence had cleanedValue == value
 // (else it would have been the divergence), so a plain copy of v is exactly
 // right for them, and entries after it are rewritten/deleted in place below.
-func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
+func cleanupNullValuesCOW(data any, compactArrays bool, depth int) (any, bool) {
+	if depth > cleanupNullValuesMaxDepth {
+		return data, false
+	}
 	switch v := data.(type) {
 	case map[string]any:
 		var result map[string]any // nil until the first divergence
 		for key, value := range v {
-			cleanedValue, childChanged := cleanupNullValuesCOW(value, compactArrays)
+			cleanedValue, childChanged := cleanupNullValuesCOW(value, compactArrays, depth+1)
 			drop := value == nil || cleanedValue == nil || IsNilOrEmpty(cleanedValue)
 			if !drop && !childChanged {
 				continue
@@ -600,7 +612,7 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 
 	case []any:
 		if compactArrays {
-			cleanedArr, changed := cleanupArrayCompactCOW(v, compactArrays)
+			cleanedArr, changed := cleanupArrayCompactCOW(v, compactArrays, depth)
 			if !changed {
 				// Return the ORIGINAL interface: re-boxing the unboxed slice
 				// header costs a 24B heap allocation per unchanged array.
@@ -610,7 +622,7 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 		}
 		var result []any
 		for i, item := range v {
-			cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
+			cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays, depth+1)
 			// !childChanged alone is the skip condition — the callee returns the input unchanged
 			// by construction when it reports no change. Non-compact mode keeps nulls by design,
 			// and cleanupNullValuesCOW(nil) reports (nil, false), so kept null slots do not force
@@ -641,10 +653,10 @@ func cleanupNullValuesCOW(data any, compactArrays bool) (any, bool) {
 // as the map case: earlier entries were all kept unchanged), then continues appending from there.
 // Returns a typed slice so the unchanged case never boxes a fresh interface header — the caller
 // returns the original `data` instead (see the boxing note above).
-func cleanupArrayCompactCOW(arr []any, compactArrays bool) ([]any, bool) {
+func cleanupArrayCompactCOW(arr []any, compactArrays bool, depth int) ([]any, bool) {
 	var result []any
 	for i, item := range arr {
-		cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays)
+		cleanedItem, childChanged := cleanupNullValuesCOW(item, compactArrays, depth+1)
 		keep := item != nil && cleanedItem != nil && !IsNilOrEmpty(cleanedItem)
 		if keep && !childChanged {
 			if result != nil {

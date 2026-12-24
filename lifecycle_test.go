@@ -11,6 +11,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1438,7 +1441,7 @@ func (e *testErr) Error() string { return e.msg }
 
 // TestGovernance_EncodeFunnelNoNestedAcquire locks in that governing the encode funnel
 // (encodeWithConfigToBytes) does NOT cause nested semaphore acquisition in limited-concurrency
-// mode. Marshal/MarshalIndent/EncodeWithConfig/EncodeStream/ EncodeBatch all funnel
+// mode. Marshal/MarshalIndent/Encode/EncodeStream/EncodeBatch all funnel
 // through exactly one governed call; none of them govern themselves. Under MaxConcurrency=1
 // a nested acquire would self-reject with ErrConcurrencyLimit, so a spurious failure here
 // is the canary for a nesting bug.
@@ -1459,10 +1462,10 @@ func TestGovernance_EncodeFunnelNoNestedAcquire(t *testing.T) {
 	if _, err := p.MarshalIndent(data, "", "  "); err != nil {
 		t.Fatalf("MarshalIndent under MaxConcurrency=1: %v", err)
 	}
-	if _, err := p.EncodeWithConfig(data); err != nil {
-		t.Fatalf("EncodeWithConfig under MaxConcurrency=1: %v", err)
+	if _, err := p.Encode(data); err != nil {
+		t.Fatalf("Encode under MaxConcurrency=1: %v", err)
 	}
-	// EncodeStream funnels through EncodeWithConfig -> encodeWithConfigToBytes.
+	// EncodeStream funnels through Encode -> encodeWithConfigToBytes.
 	if _, err := p.EncodeStream([]any{data, data, data}); err != nil {
 		t.Fatalf("EncodeStream under MaxConcurrency=1: %v", err)
 	}
@@ -1604,5 +1607,134 @@ func TestProcessorCloseDrainTimeout(t *testing.T) {
 	p.finishDeferredTeardown()
 	if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
 		t.Errorf("state after deferred teardown = %d, want processorStateClosed", got)
+	}
+}
+
+// ============================================================================
+// SSP-003 round-2 resource-hygiene pins (full resource-leak sweep). Each test pins
+// a termination/release guarantee verified by the sweep, using the shared
+// countGoroutines helper where the guarantee is goroutine-join discipline.
+// ============================================================================
+
+// TestSSP003_ForeachParallelCallbackPanicJoinsWorkers pins that a panicking ForEach
+// callback leaves zero worker goroutines behind: the per-worker recover converts the
+// panic to an error and the join defer runs wg.Wait on every exit path, including the
+// hasError early stop.
+func TestSSP003_ForeachParallelCallbackPanicJoinsWorkers(t *testing.T) {
+	data := make([]any, 5000)
+	for i := range data {
+		data[i] = i
+	}
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = 4
+	it := NewParallelIterator(data, cfg)
+	defer it.Close()
+
+	before := countGoroutines()
+	err := it.ForEach(func(_ int, _ any) error { panic("boom from ssp003") })
+	if err == nil {
+		t.Fatal("ForEach must surface the recovered callback panic as an error")
+	}
+	after := countGoroutines()
+	if after-before > 2 {
+		t.Fatalf("worker goroutines leaked after callback panic: started %d, ended %d", before, after)
+	}
+}
+
+// TestSSP003_StreamJSONLParallelMidStreamErrorJoinsWorkers pins that a user-callback
+// error mid-stream joins the feed and all workers before the error returns — the join
+// defer runs on the error path too, and close(jobs) precedes wg.Wait there.
+func TestSSP003_StreamJSONLParallelMidStreamErrorJoinsWorkers(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	var input strings.Builder
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&input, `{"n":%d}`+"\n", i)
+	}
+
+	before := countGoroutines()
+	// atomic: the callback runs concurrently on all workers — a plain counter races.
+	var calls atomic.Int64
+	err = p.StreamJSONLParallel(strings.NewReader(input.String()), 4, func(_ int, _ *IterableValue) error {
+		if calls.Add(1) == 10 {
+			return errors.New("stop here")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected the mid-stream callback error to surface")
+	}
+	after := countGoroutines()
+	if after-before > 2 {
+		t.Fatalf("feed/worker goroutines leaked after mid-stream error: started %d, ended %d", before, after)
+	}
+}
+
+// TestSSP003_StreamJSONLFileCallbackErrorReleasesFile pins that StreamJSONLFile's input
+// handle is released on a mid-stream callback error. On Windows an open handle blocks
+// the os.Remove below, so this doubles as the file-descriptor release check.
+func TestSSP003_StreamJSONLFileCallbackErrorReleasesFile(t *testing.T) {
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	path := filepath.Join(t.TempDir(), "ssp003.jsonl")
+	if err := os.WriteFile(path, []byte("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = p.StreamJSONLFile(path, func(_ int, _ *IterableValue) error {
+		return errors.New("boom")
+	})
+	if err == nil {
+		t.Fatal("expected the callback error to surface")
+	}
+	if rmErr := os.Remove(path); rmErr != nil {
+		t.Fatalf("input file handle not released after callback error: %v", rmErr)
+	}
+}
+
+// TestSSP003_SaveToFileTargetHeldOpenLeavesNoTempFiles pins the disk side of the atomic
+// write failure path: when the rename fails (Windows sharing violation — Go's os.Open
+// does not grant FILE_SHARE_DELETE), the retry loop exhausts, SaveToFile errors, and
+// the temp file must not survive.
+func TestSSP003_SaveToFileTargetHeldOpenLeavesNoTempFiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("sharing-violation rename failure is Windows-specific")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data.json")
+	if err := os.WriteFile(target, []byte(`{"old":true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := os.Open(target) // holds the target: the rename hits a sharing violation
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	err = p.SaveToFile(target, map[string]any{"new": true})
+	_ = blocker.Close()
+	if err == nil {
+		t.Fatal("expected sharing-violation rename failure while the target was held open")
+	}
+
+	leftovers, gerr := filepath.Glob(filepath.Join(dir, ".json-tmp-*"))
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temp files left behind after failed atomic write: %v", leftovers)
 	}
 }

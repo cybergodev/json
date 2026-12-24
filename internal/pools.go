@@ -155,3 +155,48 @@ func PutPathSegmentSlice(s *[]PathSegment) {
 		largePathPool.Put(s)
 	}
 }
+
+// ----------------------------------------------------------------------------
+// FAST LINE PARSER POOL - For whole-document number-preserving decodes
+// ----------------------------------------------------------------------------
+
+// fastLineParserCacheClearBound bounds the key cache a pooled FastLineParser may
+// retain between checkouts. JSONL streams keep their own long-lived parser (the
+// cache stays warm across lines); whole-document checkouts serve ONE value per
+// Get, so a cache grown past the bound by a previous wide document would pin
+// stale keys for the pool's lifetime — cleared on Put instead.
+const fastLineParserCacheClearBound = 256
+
+// fastLineParserPool pools FastLineParser instances for whole-document decode
+// callers (decodeToAnyBytes' preserve fast path): one parser struct + warmed
+// key map per checkout instead of per call. Parsers are single-goroutine
+// artifacts; each Get hands out an exclusive instance until Put.
+var fastLineParserPool = sync.Pool{
+	New: func() any {
+		return NewFastLineParser()
+	},
+}
+
+// GetFastLineParser retrieves a pooled parser for exclusive single-goroutine
+// use. The caller MUST PutFastLineParser it when done (defer is fine).
+func GetFastLineParser() *FastLineParser {
+	return fastLineParserPool.Get().(*FastLineParser)
+}
+
+// PutFastLineParser returns a parser to the pool. Parsers with an oversized
+// key cache are cleared first (see fastLineParserCacheClearBound). The
+// numberLeaf hook is cleared HERE rather than relying on ParseLineAnyPreserving's
+// post-call reset: a future caller pooling from a defer while a panic unwinds
+// through the preserving parse would otherwise leave the hook installed, and the
+// next checkout would inherit a stale hook targeting the previous caller's closure.
+func PutFastLineParser(p *FastLineParser) {
+	if p == nil {
+		return
+	}
+	if len(p.keyCache) > fastLineParserCacheClearBound {
+		clear(p.keyCache)
+	}
+	p.scratch = p.scratch[:0]
+	p.numberLeaf = nil
+	fastLineParserPool.Put(p)
+}

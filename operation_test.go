@@ -541,6 +541,40 @@ func TestDeleteComplexPaths(t *testing.T) {
 
 // --- SetMultiple / SetCreate ---
 
+// TestSetCreate_WildcardCreateRejected pins the engine's wildcard-create guard (FIX-001
+// boundary, recursive.go): creating a path whose MISSING intermediate ends in a wildcard must
+// error — the target container cannot be conjured for '*' (the walker twin arm is pinned by
+// TestSet_WalkerDispatches/propertyCreateWildcardContainer).
+func TestSetCreate_WildcardCreateRejected(t *testing.T) {
+	_, err := SetCreate(`{}`, "a.b[*]", 1)
+	if err == nil || !strings.Contains(err.Error(), "cannot create missing path for wildcard segment") {
+		t.Fatalf("SetCreate a.b[*] on missing b: err = %v, want the wildcard-create rejection", err)
+	}
+}
+
+// TestGet_SliceDistributedOverMapArrays pins slice-distribution over map members that are
+// THEMSELVES arrays (FIX-001 boundary; only scalar members were exercised before): each
+// member is sliced in ascending-key order and structure is preserved — {"a":[1,2],"b":[3,4]}
+// under o[0:1] yields [[1],[3]].
+func TestGet_SliceDistributedOverMapArrays(t *testing.T) {
+	got, err := Get(`{"o":{"a":[1,2],"b":[3,4]}}`, "o[0:1]")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	arr, ok := got.([]any)
+	if !ok || len(arr) != 2 {
+		t.Fatalf("result = %#v, want 2-element []any", got)
+	}
+	first, ok := arr[0].([]any)
+	if !ok || len(first) != 1 || first[0] != float64(1) {
+		t.Fatalf("first member = %#v, want [1]", arr[0])
+	}
+	second, ok := arr[1].([]any)
+	if !ok || len(second) != 1 || second[0] != float64(3) {
+		t.Fatalf("second member = %#v, want [3]", arr[1])
+	}
+}
+
 // --- SetCreatePaths ---
 
 func TestSetCreatePaths(t *testing.T) {
@@ -1311,6 +1345,9 @@ func TestFlatExtractionGet(t *testing.T) {
 	}{
 		{"flat extract from root array", `[{"tags":["a","b"]},{"tags":["c","d"]}]`, "{flat:tags}", `["a","b","c","d"]`},
 		{"flat extract with pre-navigation (uneven arrays)", `{"items":[{"tags":["a","b"]},{"tags":["c"]}]}`, "items{flat:tags}", `["a","b","c"]`},
+		// AD002_RE pin folded in (FIX-001): flattening spans ACROSS elements with nested-array
+		// values (numbers) through the public API.
+		{"AD002_RE: flatten across elements", `{"users":[{"tags":[1,2]},{"tags":[3]}]}`, "users{flat:tags}", `[1,2,3]`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2110,7 +2147,7 @@ func TestAssignValueToSlice(t *testing.T) {
 
 	t.Run("basic range", func(t *testing.T) {
 		arr := []any{0, 1, 2, 3, 4}
-		if err := p.assignValueToSlice(arr, 1, 4, 1, "x"); err != nil {
+		if err := p.assignValueToSlice(arr, 1, 4, 1, "x", nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		for i, want := range []any{0, "x", "x", "x", 4} {
@@ -2122,7 +2159,7 @@ func TestAssignValueToSlice(t *testing.T) {
 
 	t.Run("stepped", func(t *testing.T) {
 		arr := []any{0, 1, 2, 3, 4, 5}
-		if err := p.assignValueToSlice(arr, 0, 6, 2, "z"); err != nil {
+		if err := p.assignValueToSlice(arr, 0, 6, 2, "z", nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		for i, want := range []any{"z", 1, "z", 3, "z", 5} {
@@ -2133,25 +2170,25 @@ func TestAssignValueToSlice(t *testing.T) {
 	})
 
 	t.Run("invalid start>=end", func(t *testing.T) {
-		if err := p.assignValueToSlice([]any{0, 1, 2}, 2, 1, 1, "x"); err == nil {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 2, 1, 1, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("negative start", func(t *testing.T) {
-		if err := p.assignValueToSlice([]any{0, 1, 2}, -1, 2, 1, "x"); err == nil {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, -1, 2, 1, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("end > len", func(t *testing.T) {
-		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 10, 1, "x"); err == nil {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 10, 1, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("zero step", func(t *testing.T) {
-		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 2, 0, "x"); err == nil {
+		if err := p.assignValueToSlice([]any{0, 1, 2}, 0, 2, 0, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
@@ -2241,7 +2278,7 @@ func TestSetValueForArraySlice(t *testing.T) {
 	t.Run("basic slice set", func(t *testing.T) {
 		arr := []any{0, 1, 2, 3, 4}
 		seg := gapSliceSeg(1, 4, 1, true, true, false)
-		if err := p.setValueForArraySlice(arr, seg, "x", false); err != nil {
+		if err := p.setValueForArraySlice(arr, seg, "x", nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		for i, want := range []any{0, "x", "x", "x", 4} {
@@ -2254,7 +2291,7 @@ func TestSetValueForArraySlice(t *testing.T) {
 	t.Run("stepped slice set", func(t *testing.T) {
 		arr := []any{0, 1, 2, 3, 4, 5}
 		seg := gapSliceSeg(0, 6, 2, true, true, true)
-		if err := p.setValueForArraySlice(arr, seg, "z", false); err != nil {
+		if err := p.setValueForArraySlice(arr, seg, "z", nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		for i, want := range []any{"z", 1, "z", 3, "z", 5} {
@@ -2267,7 +2304,7 @@ func TestSetValueForArraySlice(t *testing.T) {
 	t.Run("end oob no create", func(t *testing.T) {
 		arr := []any{0, 1, 2}
 		seg := gapSliceSeg(0, 10, 1, true, true, false)
-		if err := p.setValueForArraySlice(arr, seg, "x", false); err == nil {
+		if err := p.setValueForArraySlice(arr, seg, "x", nil); err == nil {
 			t.Fatal("expected error for end > len")
 		}
 	})
@@ -2275,14 +2312,14 @@ func TestSetValueForArraySlice(t *testing.T) {
 	t.Run("end oob with create returns error", func(t *testing.T) {
 		arr := []any{0, 1, 2}
 		seg := gapSliceSeg(0, 10, 1, true, true, false)
-		if err := p.setValueForArraySlice(arr, seg, "x", true); err == nil {
+		if err := p.setValueForArraySlice(arr, seg, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("non-array", func(t *testing.T) {
 		seg := gapSliceSeg(0, 2, 1, true, true, false)
-		if err := p.setValueForArraySlice("str", seg, "x", false); err == nil {
+		if err := p.setValueForArraySlice("str", seg, "x", nil); err == nil {
 			t.Fatal("expected error")
 		}
 	})
@@ -2290,7 +2327,7 @@ func TestSetValueForArraySlice(t *testing.T) {
 	t.Run("invalid range", func(t *testing.T) {
 		arr := []any{0, 1, 2}
 		seg := gapSliceSeg(2, 1, 1, true, true, false)
-		if err := p.setValueForArraySlice(arr, seg, "x", false); err == nil {
+		if err := p.setValueForArraySlice(arr, seg, "x", nil); err == nil {
 			t.Fatal("expected error for start >= end")
 		}
 	})
@@ -2633,8 +2670,8 @@ func TestEngine_DistributedAndSlice_Branches(t *testing.T) {
 		assertJSONEqual(t, `[]`, mustMarshalForTest(t, got))
 
 		_, err = p.Set(`{"items":[[1],[2]]}`, "items[*][3]", 9)
-		if err == nil || !strings.Contains(err.Error(), "mid-path extension is not supported") {
-			t.Errorf("distributed OOB set err = %v, want the extension-required error", err)
+		if err == nil || !strings.Contains(err.Error(), "array extension beyond its current length is not supported") {
+			t.Errorf("distributed OOB set err = %v, want the trailing-extension rejection", err)
 		}
 	})
 
@@ -3177,7 +3214,7 @@ func TestSet_WalkerDispatches(t *testing.T) {
 		// operation_array.go assignValueToSlice: a step wider than the range
 		// writes only the start position.
 		arr := []any{0, 1, 2, 3}
-		if err := p.assignValueToSlice(arr, 1, 3, 10, "x"); err != nil {
+		if err := p.assignValueToSlice(arr, 1, 3, 10, "x", nil); err != nil {
 			t.Fatalf("assignValueToSlice: %v", err)
 		}
 		if arr[1] != "x" || arr[2] != 2 {
@@ -3333,6 +3370,16 @@ func TestSetMultiple_EdgeArms(t *testing.T) {
 			t.Fatalf("SetMultiple() error: %v", err)
 		}
 		assertJSONEqual(t, `{"a":{"b":42}}`, result)
+	})
+
+	t.Run("emptyUpdatesNoOp", func(t *testing.T) {
+		// Folded from core_test.go TestSetMultiple/empty-updates (FIX-001): an empty updates
+		// map is a successful no-op — the document passes through unchanged.
+		result, err := SetMultiple(`{"user":{"name":"Alice"}}`, map[string]any{})
+		if err != nil {
+			t.Fatalf("SetMultiple(empty) error: %v", err)
+		}
+		assertJSONEqual(t, `{"user":{"name":"Alice"}}`, result)
 	})
 
 	t.Run("rootPathRejected", func(t *testing.T) {

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -296,6 +297,54 @@ func FuzzPathValidateParseAgreement(f *testing.F) {
 		_, pErr := ParsePath(path)
 		if vErr == nil && pErr != nil {
 			t.Errorf("validator accepted but parser rejected %q: %v", path, pErr)
+		}
+	})
+}
+
+// FuzzFastLinePreserveParity pins the number-preserving variant's
+// one-directional stdlib contract (SP-001): every line the parser accepts must
+// decode to exactly what a UseNumber decoder produces — numbers kept as
+// verbatim literals, no float conversion, no range check (1e999 stays a valid
+// literal where the float64 mode above bails). The production leaf wraps the
+// same literal into the root package's Number type; this test uses
+// encoding/json.Number so DeepEqual compares against the stdlib reference
+// directly. Bails carry no constraint — callers fall back to the stdlib
+// preserve decode, whose verdict and error text are unchanged.
+func FuzzFastLinePreserveParity(f *testing.F) {
+	seeds := []string{
+		`{}`, `[]`, `null`, `true`, `false`, `0`, `-0`, `1`, `-1`,
+		`{"a":1,"b":[1,2,{"c":"d"}]}`,
+		`12.75`, `1e999`, `1e-999`, `9223372036854775807`, `-9223372036854775808`,
+		`12345678901234567890`, `1.10`, `1e3`, `2.5E+3`, `123456789012345678901234567890.5`,
+		`01`, `1.`, `1e`, `-`, `+1`, `  42  `, `{"a":1} x`, `{`, `[1,]`,
+		`{"score":12.75,"id":7,"tags":["a","b"],"active":true}`,
+		`{"a":1,"a":2}`,
+		`"plain"`, `"\ud800\udc00"`, `"\uZZZZ"`, `"unterminated`,
+		"\"\xff\xfe\"", "\"a\x01b\"",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, line []byte) {
+		got, ok := NewFastLineParser().ParseLineAnyPreserving(line, func(lit []byte) any {
+			return json.Number(string(lit))
+		})
+		if !ok {
+			return // bail: caller re-decodes with the stdlib preserve path
+		}
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		var want any
+		if err := dec.Decode(&want); err != nil {
+			t.Fatalf("parser accepted a line stdlib rejects: %q (stdlib: %v)", line, err)
+		}
+		// Trailing-content parity: the stdlib reference rejects it via the
+		// Token probe; the parser must therefore never have accepted.
+		if _, err := dec.Token(); err == nil {
+			t.Fatalf("parser accepted trailing content stdlib rejects: %q", line)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("preserve parity mismatch for %q:\n got %#v\nwant %#v", line, got, want)
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -646,4 +647,42 @@ func (hs *HealthStatus) getFailedChecks() []string {
 		}
 	}
 	return failed
+}
+
+// getSummary renders the collector's metrics as a multi-line summary string. Test-only: the
+// root package renders its own Stats; these tests pin the rendered fields.
+func (mc *MetricsCollector) getSummary() string {
+	metrics := mc.GetMetrics()
+
+	return fmt.Sprintf(`Metrics Summary:
+  Operations: %d total (%d successful, %d failed)
+  Cache: %d hits, %d misses (%.2f%% hit rate)
+  Performance: avg %v, max %v, min %v
+  Memory: %d bytes allocated, %d peak usage
+  Concurrency: %d active, %d max concurrent
+  Uptime: %v`,
+		metrics.TotalOperations,
+		metrics.SuccessfulOps,
+		metrics.FailedOps,
+		metrics.CacheHits,
+		metrics.CacheMisses,
+		getCacheHitRate(metrics.CacheHits, metrics.CacheMisses),
+		metrics.AvgProcessingTime,
+		metrics.MaxProcessingTime,
+		metrics.MinProcessingTime,
+		metrics.TotalMemoryAllocated,
+		metrics.PeakMemoryUsage,
+		metrics.ActiveConcurrentOps,
+		metrics.MaxConcurrentOps,
+		metrics.Uptime,
+	)
+}
+
+// getCacheHitRate calculates the cache hit rate as a percentage (moved with getSummary).
+func getCacheHitRate(hits, misses int64) float64 {
+	total := hits + misses
+	if total == 0 {
+		return 0.0
+	}
+	return float64(hits) / float64(total) * 100.0
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -172,9 +173,16 @@ func ParseIntFast(s string) (int, bool) {
 				// returning mid-loop would also accept garbage suffixes
 				// ("-9223372036854775808x") and longer overflows
 				// ("-92233720368547758080") as MinInt64.
-				const minInt64 int64 = -9223372036854775808
-				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
-					return int(minInt64), true
+				// PLATFORM: the gate compares untyped constants, so it compiles on 32-bit too —
+				// the former int64(int(minInt64)) expression was a CONSTANT conversion that is a
+				// compile ERROR wherever int is 32-bit. On 32-bit the branch is statically dead
+				// (MinInt64 does not fit int) and ParseIntFast's post-loop fits-in-int check
+				// rejects the token, same as before.
+				const intIs64Bit = math.MaxInt == math.MaxInt64
+				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && intIs64Bit {
+					const minInt64 int64 = -9223372036854775808
+					var m int64 = minInt64 // non-constant int64→int conversion: compiles on 32-bit
+					return int(m), true
 				}
 			}
 			return 0, false

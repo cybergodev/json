@@ -1013,10 +1013,26 @@ func isIntegerFloat(f float64) bool {
 	return f == float64(int64(f)) && f <= 9007199254740992
 }
 
+// UnsupportedFloatError reports a float64 value the fast encoder cannot represent
+// (NaN / ±Inf). The message mirrors encoding/json's UnsupportedValueError. The root
+// package maps it to its exported UnsupportedValueError at the encode boundaries that
+// bypass the full funnel — internal cannot construct the root type directly (import cycle).
+type UnsupportedFloatError struct {
+	// Float is the unrepresentable value.
+	Float float64
+	// Bits is the source float's width (32 or 64), kept for faithful re-formatting.
+	Bits int
+}
+
+// Error returns the same text encoding/json uses for unrepresentable floats.
+func (e *UnsupportedFloatError) Error() string {
+	return "json: unsupported value: " + strconv.FormatFloat(e.Float, 'g', -1, e.Bits)
+}
+
 // errUnsupportedFloat mirrors encoding/json's UnsupportedValueError message
 // for NaN/±Inf, which cannot be represented in JSON.
 func errUnsupportedFloat(f float64, bits int) error {
-	return fmt.Errorf("json: unsupported value: %s", strconv.FormatFloat(f, 'g', -1, bits))
+	return &UnsupportedFloatError{Float: f, Bits: bits}
 }
 
 // EncodeFloat encodes a floating point number.
@@ -1349,8 +1365,11 @@ func (e *FastEncoder) EncodeFloat32Slice(arr []float32) error {
 //
 // RFC3339 timestamps cannot represent years outside [0,9999];
 // encoding/json returns an error for those,
-// and this fast path rejects them with the same stdlib message,
-// rather than silently producing invalid JSON.
+// and this fast path rejects them with the same verdict rather than silently
+// producing invalid JSON. TOOLCHAIN NOTE: the message text below is the
+// classic-v1 wording; the active stdlib's jsonv2-backed encoder drops the
+// "Time.MarshalJSON:" prefix and reports *time.Time — verdict matches, text
+// is v1-stable (see the other TOOLCHAIN NOTEs in this file).
 func (e *FastEncoder) EncodeTime(t time.Time) error {
 	if y := t.Year(); y < 0 || y > 9999 {
 		return fmt.Errorf("json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]")
@@ -1650,7 +1669,3 @@ func FastMarshalToStringHTMLEscapedCapped(v any, maxDepth int) (result string, e
 
 	return string(e.buf), nil
 }
-
-// ============================================================================
-// ZERO-COPY STRING OPERATIONS
-// ============================================================================

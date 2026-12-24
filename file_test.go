@@ -16,7 +16,7 @@ import (
 // ============================================================================
 // FILE OPERATIONS TESTS
 // Tests for file.go: LoadFromFile, SaveToFile, MarshalToFile,
-// UnmarshalFromFile, NDJSONProcessor
+// UnmarshalFromFile
 // ============================================================================
 
 // TestLoadFromFile tests the LoadFromFile method
@@ -43,13 +43,8 @@ func TestLoadFromFile(t *testing.T) {
 		}
 	})
 
-	t.Run("NonExistentFile", func(t *testing.T) {
-		_, err := processor.LoadFromFile("/non/existent/file.json")
-		if err == nil {
-			t.Error("Expected error for non-existent file")
-		}
-	})
-
+	// The missing-file error shape (*JsonsError, Op load_from_file) is pinned by
+	// TestAD002_P2_M6_OpenValidatedFileErrorShapes; no duplicate row here (FIX-001).
 	t.Run("EmptyFilePath", func(t *testing.T) {
 		_, err := processor.LoadFromFile("")
 		if err == nil {
@@ -203,8 +198,8 @@ func TestSaveToWriter(t *testing.T) {
 // TestSEC003_LoadFromReaderSaveToWriterPanicNet pins the method-form recover nets on
 // LoadFromReader / SaveToWriter (file.go): a panic escaping the caller's io.Reader /
 // io.Writer surfaces as an errInternalPanic error — never crashes the caller. The
-// package-level wrappers and NDJSONProcessor.ProcessReader are netted separately
-// (TestSEC003_ReadPathPanicNet family); this covers the method forms.
+// package-level wrappers are netted separately (TestSEC003_ReadPathPanicNet family);
+// this covers the method forms.
 func TestSEC003_LoadFromReaderSaveToWriterPanicNet(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -324,126 +319,16 @@ func TestPackageFileAPI(t *testing.T) {
 }
 
 // TestDefaultConfigLargeFile tests that DefaultConfig has proper large file settings.
-// config-default guard; see also TestConfigValidation in core_test.go
+// config-default guard; see also TestConfiguration/TestConfigValidate_Clamps in core_test.go
 func TestDefaultConfigLargeFile(t *testing.T) {
 	config := DefaultConfig()
 
-	if config.ChunkSize <= 0 {
-		t.Error("ChunkSize should be positive")
-	}
 	if config.MaxMemory <= 0 {
 		t.Error("MaxMemory should be positive")
 	}
 	if config.BufferSize <= 0 {
 		t.Error("BufferSize should be positive")
 	}
-}
-
-// ============================================================================
-// NDJSON PROCESSOR TESTS
-// ============================================================================
-
-// TestNDJSONProcessor tests the NDJSONProcessor
-func TestNDJSONProcessor(t *testing.T) {
-	t.Run("ProcessFile", func(t *testing.T) {
-		tempDir := t.TempDir()
-		filePath := filepath.Join(tempDir, "test.ndjson")
-
-		// Create NDJSON file
-		content := `{"id":1,"name":"first"}
-{"id":2,"name":"second"}
-{"id":3,"name":"third"}
-`
-		if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-			t.Fatalf("Failed to write test file: %v", err)
-		}
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessFile(filePath, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessFile failed: %v", err)
-		}
-		if lines != 3 {
-			t.Errorf("Processed %d lines, want 3", lines)
-		}
-	})
-
-	t.Run("ProcessReader", func(t *testing.T) {
-		content := `{"id":1}
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2", lines)
-		}
-	})
-
-	t.Run("SkipInvalidLines", func(t *testing.T) {
-		content := `{"id":1}
-invalid json
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		cfg := DefaultConfig()
-		cfg.JSONLContinueOnErr = true
-		np := NewNDJSONProcessor(cfg)
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		// Should only process valid lines
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2 (skipping invalid)", lines)
-		}
-	})
-
-	t.Run("SkipEmptyLines", func(t *testing.T) {
-		content := `{"id":1}
-
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2 (skipping empty)", lines)
-		}
-	})
 }
 
 // ============================================================================
@@ -686,39 +571,19 @@ func TestForeachFileChunked(t *testing.T) {
 		}
 	})
 
-	// chunkSize <= 0 falls back to the default
-	// (folded from TestForeachFileChunked_DefaultChunkSize).
-	t.Run("DefaultChunkSize", func(t *testing.T) {
-		dir := t.TempDir()
-		path := dir + "/arr.json"
-		items := make([]string, 150)
-		for i := range items {
-			items[i] = fmt.Sprintf(`{"id": %d}`, i)
-		}
-		content := "[" + strings.Join(items, ",") + "]"
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatalf("WriteFile error: %v", err)
-		}
-
-		var totalItems int
-		err := processor.ForeachFileChunked(path, 0, func(chunk []*IterableValue) error {
-			totalItems += len(chunk)
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ForeachFileChunked error: %v", err)
-		}
-		if totalItems != 150 {
-			t.Errorf("totalItems = %d, want 150", totalItems)
-		}
-	})
+	// The chunkSize<=0 clamp contract (0/-1 accepted, positive passthrough) is pinned by
+	// TestForeachFile_WrapperErrors/nonPositiveChunkSizeClamped in jsonl_test.go; the former
+	// DefaultChunkSize subtest duplicated it (FIX-001).
 }
 
 // ============================================================================
 // Additional file coverage tests
 // ============================================================================
 
-// TestForeachFileNested tests the ForeachFileNested processor method
+// TestForeachFileNested pins the ForeachFileNested processor method against the recursive
+// visit contract: every container member in document order, object keys sorted, array
+// elements by index — {"users":[Alice,Bob]} visits the users array itself, then each
+// element and its scalar leaves, for exactly 7 visits.
 func TestForeachFileNested(t *testing.T) {
 	p, _ := New()
 	defer p.Close()
@@ -730,16 +595,23 @@ func TestForeachFileNested(t *testing.T) {
 		t.Fatalf("WriteFile error: %v", err)
 	}
 
-	var count int
+	var keys []string
 	err := p.ForeachFileNested(path, func(key any, item *IterableValue) error {
-		count++
+		keys = append(keys, fmt.Sprintf("%v", key))
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("ForeachFileNested error: %v", err)
 	}
-	if count == 0 {
-		t.Error("ForeachFileNested should iterate at least once")
+	want := []string{"users", "0", "age", "name", "1", "age", "name"}
+	if len(keys) != len(want) {
+		t.Fatalf("visits = %v (%d), want %v (%d)", keys, len(keys), want, len(want))
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("visits = %v, want %v (first divergence at %d: %q vs %q)",
+				keys, want, i, keys[i], want[i])
+		}
 	}
 }
 
@@ -779,12 +651,9 @@ func TestPackageLevel_SaveToFile(t *testing.T) {
 		}
 	})
 
-	t.Run("WriteError", func(t *testing.T) {
-		// Saving onto a directory path must surface the write error, not panic.
-		if err := SaveToFile(tempDir, map[string]any{"a": 1}); err == nil {
-			t.Error("SaveToFile to a directory path should fail")
-		}
-	})
+	// The write-error arm (save onto an existing directory) is pinned by
+	// TestFilePath_WriteValidation/existingDirectoryRejected below — the package wrapper
+	// delegates to the same validator, so no duplicate row here (FIX-001).
 }
 
 // TestForeachFilePackageFunctions covers the package-level ForeachFile family
@@ -796,7 +665,6 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 	if err := os.WriteFile(arrPath, []byte(`[{"n":1},{"n":2},{"n":3}]`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(dir, "missing.json")
 
 	t.Run("ForeachFile", func(t *testing.T) {
 		count := 0
@@ -809,9 +677,8 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 		if count != 3 {
 			t.Errorf("ForeachFile iterated %d items, want 3", count)
 		}
-		if err := ForeachFile(missing, func(key any, item *IterableValue) error { return nil }); err == nil {
-			t.Error("ForeachFile on missing file should fail")
-		}
+		// The missing-file error row is pinned by TestForeachFile_WrapperErrors/missingFile
+		// in jsonl_test.go (FIX-001 dedupe).
 	})
 
 	t.Run("ForeachFileWithPath", func(t *testing.T) {
@@ -847,15 +714,24 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 	})
 
 	t.Run("ForeachFileNested", func(t *testing.T) {
-		count := 0
+		// Array root [{"n":1},{"n":2},{"n":3}]: each element visit plus its scalar
+		// leaf visit — 6 visits in index order.
+		var keys []string
 		if err := ForeachFileNested(arrPath, func(key any, item *IterableValue) error {
-			count++
+			keys = append(keys, fmt.Sprintf("%v", key))
 			return nil
 		}); err != nil {
 			t.Fatalf("ForeachFileNested failed: %v", err)
 		}
-		if count == 0 {
-			t.Error("ForeachFileNested should iterate at least once")
+		want := []string{"0", "n", "1", "n", "2", "n"}
+		if len(keys) != len(want) {
+			t.Fatalf("visits = %v (%d), want %v (%d)", keys, len(keys), want, len(want))
+		}
+		for i := range want {
+			if keys[i] != want[i] {
+				t.Fatalf("visits = %v, want %v (first divergence at %d: %q vs %q)",
+					keys, want, i, keys[i], want[i])
+			}
 		}
 	})
 }
@@ -1015,6 +891,31 @@ func TestFilePath_SizeLimit(t *testing.T) {
 			t.Errorf("oversize symlink target: err = %v, want ErrSizeLimit", err)
 		}
 	})
+
+	t.Run("perCallCfgOverride", func(t *testing.T) {
+		// Folded from TestLoadFromFileSizeLimit (FIX-001): a per-call cfg tightens the read
+		// cap without baking it into the processor; the same file under the default limit loads.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		path := filepath.Join(t.TempDir(), "big.json")
+		content := `{"k":"` + strings.Repeat("a", 2048) + `"}`
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1024
+		if _, err := p.LoadFromFile(path, cfg); err == nil {
+			t.Fatal("read above the per-call MaxJSONSize must fail")
+		}
+		if _, err := p.LoadFromFile(path); err != nil {
+			t.Fatalf("same file under the default limit must load: %v", err)
+		}
+	})
 }
 
 // TestFilePath_WriteValidation pins the write-side validator (validateFilePathForWrite)
@@ -1054,12 +955,6 @@ func TestFilePath_WriteValidation(t *testing.T) {
 	})
 }
 
-// errWriter is an io.Writer that always fails, for pinning the write-error
-// paths of the file APIs.
-type errWriter struct{}
-
-func (errWriter) Write(p []byte) (int, error) { return 0, errors.New("injected write failure") }
-
 // TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs (FIX-001 gap fill).
 // Each subtest documents the current contract; these are disclosed behaviors,
 // not permanent guarantees.
@@ -1094,43 +989,10 @@ func TestFileOps_BoundaryBehaviors(t *testing.T) {
 		}
 	})
 
-	t.Run("ProcessFileNonexistent", func(t *testing.T) {
-		np := NewNDJSONProcessor()
-		missing := filepath.Join(t.TempDir(), "missing.ndjson")
-		if err := np.ProcessFile(missing, func(int, map[string]interface{}) error { return nil }); err == nil {
-			t.Error("ProcessFile on a nonexistent file must error")
-		}
-	})
-
-	t.Run("NDJSONCallbackErrorAborts", func(t *testing.T) {
-		// JSONLContinueOnErr=false (the default): a callback error aborts the stream
-		// and is returned verbatim; no further lines are processed.
-		cfg := DefaultConfig()
-		cfg.JSONLContinueOnErr = false
-		np := NewNDJSONProcessor(cfg)
-
-		abort := errors.New("callback abort")
-		lines := 0
-		err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n"),
-			func(lineNum int, obj map[string]interface{}) error {
-				lines++
-				if lineNum == 2 {
-					return abort
-				}
-				return nil
-			})
-		if !errors.Is(err, abort) {
-			t.Errorf("callback error = %v, want the injected error propagated", err)
-		}
-		if lines != 2 {
-			t.Errorf("processed %d lines, want 2 (aborted on line 2)", lines)
-		}
-	})
-
 	t.Run("SaveToWriterFailingWriter", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Pretty = false
-		if err := p.SaveToWriter(errWriter{}, map[string]any{"k": 1}, cfg); err == nil {
+		if err := p.SaveToWriter(&failWriter{}, map[string]any{"k": 1}, cfg); err == nil {
 			t.Error("SaveToWriter with a failing writer must error")
 		}
 	})
@@ -1231,32 +1093,6 @@ func TestSaveToWriterStringInput(t *testing.T) {
 	}
 }
 
-// TestLoadFromFileSizeLimit pins the read-side size cap wiring: a file larger than MaxJSONSize
-// must be rejected; the same file under the default limit loads fine.
-func TestLoadFromFileSizeLimit(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	path := filepath.Join(t.TempDir(), "big.json")
-	content := `{"k":"` + strings.Repeat("a", 2048) + `"}`
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 1024
-	if _, err := p.LoadFromFile(path, cfg); err == nil {
-		t.Fatal("read above MaxJSONSize must fail")
-	}
-
-	if _, err := p.LoadFromFile(path); err != nil {
-		t.Fatalf("same file under the default limit must load: %v", err)
-	}
-}
-
 // ============================================================================ GAP-005 coverage
 // batch: file API branches (file.go) the existing tables skip: read size limits, allowlist
 // enforcement, write failure arms, and the path-validation helpers.
@@ -1341,22 +1177,14 @@ func TestFileOps(t *testing.T) {
 	})
 }
 
-// TestNDJSONProcessor_LineSecurityScan pins the deprecated processor's arm
-// of the opt-in per-line security scan (F2).
-func TestNDJSONProcessor_LineSecurityScan(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.JSONLLineSecurityScan = true
-	np := NewNDJSONProcessor(cfg)
-	err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"x\":\"__proto__\"}\n"),
-		func(_ int, _ map[string]any) error { return nil })
-	if !errors.Is(err, ErrSecurityViolation) {
-		t.Fatalf("err = %v, want ErrSecurityViolation", err)
-	}
-}
-
-// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box):
-// a symlink FileInfo whose target cannot be statted skips the size check (no error),
-// one whose target IS statted adopts the target's size, and an over-max real file errors.
+// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box),
+// pinning its ACTUAL input contract: the only caller passes validatePathSymlinks's FileInfo,
+// which is non-nil ONLY for non-symlink leaves (symlink leaves and missing paths arrive as
+// nil) — so the validate-time size check never runs for reads through a leaf symlink, and the
+// read-time io.LimitReader in readValidatedFileOp enforces the cap there. The former symlink
+// subtests (unreachable-target skip, target-size adoption) drove os.Stat-fallback arms that no
+// production caller can reach; they were removed with that dead branch (AD-002 R3) in favor of
+// the caller-contract invariant pinned in the first subtest.
 func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 	const max = 8
 
@@ -1366,36 +1194,29 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 	}
 	defer func() { _ = proc.Close() }()
 
-	t.Run("unreachableSymlinkTargetSkipsCheck", func(t *testing.T) {
-		// ModeSymlink FileInfo for a path that does not exist: os.Stat fails and the
-		// size check is skipped rather than failing the validation.
-		info := fakeFileInfo{name: "link", size: 999, mode: os.ModeSymlink}
-		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing"), info, max); err != nil {
-			t.Fatalf("unreachable symlink target must skip the size check, got %v", err)
-		}
-		// Folded from TestFileOps/validatePathFileSizeArms (FIX-001): a nil FileInfo also
-		// skips both arms — the only unique arm of the former subtest (its size-bound case
-		// is dominated by oversizedRegularFileErrors below).
-		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, max); err != nil {
-			t.Fatalf("nil info must skip the size check, got %v", err)
-		}
-	})
-
-	t.Run("reachableSymlinkTargetAdoptsTargetSize", func(t *testing.T) {
+	t.Run("symlinkLeavesArriveAsNilInfo", func(t *testing.T) {
+		// The invariant that makes the size gate's input shape well-defined: for an existing
+		// leaf symlink and for a missing path, validatePathSymlinks returns nil FileInfo, and
+		// nil info skips the validate-time size check (no error, no Stat).
 		dir := t.TempDir()
 		target := filepath.Join(dir, "target.json")
 		if err := os.WriteFile(target, []byte("0123456789"), 0o600); err != nil { // 10 bytes > max
 			t.Fatal(err)
 		}
-		// On Windows the file itself statts back as a regular file, which is exactly
-		// the statted-info branch we want without needing symlink privileges.
-		info := fakeFileInfo{name: "link", size: 1, mode: os.ModeSymlink}
-		err := proc.validatePathFileSize(target, info, max)
-		if err == nil {
-			t.Fatal("symlink resolving to an over-max target must error")
+		link := filepath.Join(dir, "link.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
 		}
-		if !errors.Is(err, ErrSizeLimit) {
-			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		info, err := validatePathSymlinks(link)
+		if err != nil {
+			t.Fatalf("validatePathSymlinks(link): %v", err)
+		}
+		if info != nil {
+			t.Fatal("validatePathSymlinks must return nil FileInfo for a leaf symlink")
+		}
+		// Nil info (as production supplies it for a leaf symlink) skips the check entirely.
+		if err := proc.validatePathFileSize(link, nil, max); err != nil {
+			t.Fatalf("nil info must skip the size check, got %v", err)
 		}
 	})
 

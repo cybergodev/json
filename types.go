@@ -72,26 +72,9 @@ type Config struct {
 	// to DefaultMaxBatchSize during validation.
 	MaxBatchSize int `json:"max_batch_size"`
 
-	// MaxPathDepth has NO effect on any operation: path length
-	// and depth are enforced by fixed internal limits (MaxPathLength,
-	// MaxPathParseDepth), not by this field. The field survives only to keep
-	// the serialized Config shape stable; setting it changes nothing.
-	//
-	// Deprecated: dead setting — no code path consumes it. Will be removed
-	// in v2; do not set it in new code.
-	MaxPathDepth int `json:"max_path_depth"`
-
 	// MaxNestingDepthSecurity caps parse-time nesting depth. Zero (unset)
 	// resolves to DefaultMaxNestingDepth during validation.
 	MaxNestingDepthSecurity int `json:"max_nesting_depth"`
-
-	// MaxSecurityValidationSize has NO effect on any operation: the rolling-window scan covers
-	// 100% of documents of any size. The field survives only to keep the serialized
-	// Config shape stable.
-	//
-	// Deprecated: dead setting — no code path consumes it. Will be removed
-	// in v2; do not set it in new code.
-	MaxSecurityValidationSize int64 `json:"max_security_validation_size"`
 
 	// MaxObjectKeys caps object member count. Zero (unset) resolves
 	// to DefaultMaxObjectKeys during validation.
@@ -135,25 +118,15 @@ type Config struct {
 	// the cap. Clamped to [0, 1000000] by Validate.
 	MaxOperationsPerSecond int `json:"max_operations_per_second"`
 
-	// EnableValidation was intended to toggle input validation.
-	//
-	// Deprecated: EnableValidation is not consulted by any operation — validation runs unless
-	// SkipValidation is set. Setting it has no effect (it only participates in config cache
-	// keying). Retained for v1 compatibility.
-	EnableValidation bool `json:"enable_validation"`
-	// StrictMode was intended to enable stricter parsing rules.
-	//
-	// Deprecated: StrictMode is not consulted by any parser or operation —
-	// setting it has no effect (it only participates in config cache keying).
-	// Retained for v1 compatibility.
-	StrictMode bool `json:"strict_mode"`
-
 	// CreatePaths lets Set/SetMultiple create missing intermediate paths
 	// (DefaultConfig enables it; SetCreate forces it on).
 	CreatePaths bool `json:"create_paths"`
 
-	// CleanupNulls, when true, removes null placeholders left behind by deletion instead
-	// of keeping them (DeleteClean forces it on).
+	// CleanupNulls, when true, removes null placeholders left behind by deletion instead of
+	// keeping them (DeleteClean forces it on). SCOPE: the cleanup walks the WHOLE document,
+	// not just the deleted path — every null is dropped (including pre-existing ones), and
+	// empty strings "" and empty containers [] / {} are dropped as well. Values that must
+	// survive a Delete-with-CleanupNulls have to be non-empty.
 	CleanupNulls bool `json:"cleanup_nulls"`
 
 	// CompactArrays, when true, closes the gaps that deleted elements leave in arrays instead
@@ -164,11 +137,6 @@ type Config struct {
 	// pairs after one path fails; without it the first failure aborts.
 	ContinueOnError bool `json:"continue_on_error"`
 
-	// AllowComments was intended to permit // and # comments in JSON input.
-	//
-	// Deprecated: AllowComments is not consulted by any parser — setting it has no effect (it
-	// only participates in config cache keying). Retained for v1 compatibility.
-	AllowComments bool `json:"allow_comments"`
 	// PreserveNumbers keeps numeric literals instead of collapsing them to float64. The two parse
 	// funnels realize this differently — the Get/Set/Delete funnel (parseJSON) keeps the literal
 	// EXACTLY as the library's Number string type ("1.0", "1.50" round-trip verbatim),
@@ -177,19 +145,6 @@ type Config struct {
 	// the Number string). Numeric VALUES are identical across both funnels; only the Go type —
 	// and the literal text under re-encode — differs by entry point.
 	PreserveNumbers bool `json:"preserve_numbers"`
-	// ValidateInput was intended to toggle input validation.
-	//
-	// Deprecated: ValidateInput is not consulted by any operation — setting it
-	// has no effect (it only participates in config cache keying). Retained
-	// for v1 compatibility.
-	ValidateInput bool `json:"validate_input"`
-
-	// ValidateFilePath was intended to gate file-path security validation.
-	//
-	// Deprecated: ValidateFilePath is not consulted — path validation (platform blocklists plus
-	// Config.AllowedFileDirs) always applies to the file APIs. Setting it has no effect (it only
-	// participates in config cache keying). Retained for v1 compatibility.
-	ValidateFilePath bool `json:"validate_file_path"`
 
 	// SkipValidation turns off input validation (size/depth/UTF-8/content patterns) for trusted
 	// input, restoring encoding/json-lenient behavior. DetectDuplicateKeys still applies: it
@@ -221,16 +176,11 @@ type Config struct {
 	// SortKeys sorts object keys alphabetically in encoded output.
 	SortKeys bool `json:"sort_keys"`
 
-	// ValidateUTF8 was intended to reject input containing invalid UTF-8.
-	//
-	// Deprecated: ValidateUTF8 is not consulted — UTF-8 validation always
-	// runs as part of input validation (invalid UTF-8 is rejected unless
-	// SkipValidation is set). Setting it has no effect (it only participates
-	// in config cache keying). Retained for v1 compatibility.
-	ValidateUTF8 bool `json:"validate_utf8"`
-
 	// MaxDepth bounds nesting depth while encoding. 0 falls back to the package
-	// encoding cap (MaxNestingDepth, 200) — matching the fast encoder.
+	// encoding cap (MaxNestingDepth, 200) — matching the fast encoder. NOTE the round-trip
+	// asymmetry: the read gates accept up to MaxNestingDepthSecurity (200 by default), so
+	// with both at defaults a document nested 101-200 levels parses and validates but
+	// fails Marshal/Encode with ErrDepthLimit until MaxDepth is raised.
 	MaxDepth int `json:"max_depth"`
 
 	// DisallowUnknown makes decoding report an error when the input contains object keys with no
@@ -275,25 +225,13 @@ type Config struct {
 	// JSON — with a ConfigWarning per dropped entry.
 	CustomEscapes map[rune]string `json:"custom_escapes,omitempty"`
 
-	// EnableMetrics turns on operation metrics collection (latency/error/ concurrency samples
-	// surfaced via GetStats). It also feeds GetHealthStatus: with it false (the default),
-	// the metrics and error-rate health checks are reported as skipped (healthy) and the overall
+	// EnableMetrics turns on the internal MetricsCollector (latency/concurrency sampling
+	// surfaced via GetHealthStatus). OperationCount/ErrorCount increment unconditionally and
+	// are exposed via GetStats regardless of this flag. With it false (the default), the
+	// metrics and error-rate health checks are reported as skipped (healthy) and the overall
 	// verdict is driven by the memory check alone — a processor without metrics
 	// is not "unhealthy".
 	EnableMetrics bool `json:"enable_metrics"`
-	// EnableHealthCheck was intended to gate health checking.
-	//
-	// Deprecated: EnableHealthCheck is not consulted — GetHealthStatus/
-	// GetStats work regardless of this flag. Setting it has no effect (it only
-	// participates in config cache keying). Retained for v1 compatibility.
-	EnableHealthCheck bool `json:"enable_health_check"`
-
-	// ChunkSize was intended as the chunk size for chunked large-file processing.
-	//
-	// Deprecated: ChunkSize is not read by any code path — the streaming readers use BufferSize,
-	// and no chunked file reader exists. Setting it has no effect (it only participates in config
-	// cache keying). Retained for v1 compatibility.
-	ChunkSize int64 `json:"chunk_size"`
 
 	// MaxMemory is the maximum memory to use for large file processing.
 	// Default: 100MB (100 * 1024 * 1024 bytes)
@@ -321,20 +259,6 @@ type Config struct {
 	// never surface a stale or zero-length file. Each enabled save pays two fsyncs of latency.
 	SaveFileSync bool `json:"save_file_sync,omitempty"`
 
-	// SamplingEnabled was intended to toggle sampling for very large inputs.
-	//
-	// Deprecated: SamplingEnabled is not consulted — security scanning switches
-	// to rolling-window mode automatically above 4KB (see FullSecurityScan);
-	// this field never governed it. Setting it has no effect (it only
-	// participates in config cache keying). Retained for v1 compatibility.
-	SamplingEnabled bool `json:"sampling_enabled"`
-
-	// SampleSize was intended as the sample count for sampled security scans.
-	//
-	// Deprecated: SampleSize is not consulted by any code path (see SamplingEnabled). Setting it
-	// has no effect (it only participates in config cache keying). Retained for v1 compatibility.
-	SampleSize int `json:"sample_size"`
-
 	// ===== JSONL (JSON Lines) Configuration =====
 	// These settings control JSONL/NDJSON file processing
 
@@ -345,15 +269,6 @@ type Config struct {
 	// JSONLMaxLineSize is the maximum allowed line size for JSONL files.
 	// Default: 1MB (1024 * 1024 bytes)
 	JSONLMaxLineSize int `json:"jsonl_max_line_size"`
-
-	// JSONLSkipEmpty is retained for v1 config compatibility only: JSONL engines ALWAYS skip
-	// whitespace-only lines (such a line can never be a valid JSONL record, so delivering it
-	// would fail every decode). Setting it false does NOT change behavior — the field
-	// participates in the config cache key and nothing else. See Config.JSONLSkipComments
-	// for the knob that does work.
-	//
-	// Deprecated: no effect; blank lines are unconditionally skipped.
-	JSONLSkipEmpty bool `json:"jsonl_skip_empty"`
 
 	// JSONLSkipComments skips lines starting with # or //.
 	// Default: false
@@ -380,7 +295,7 @@ type Config struct {
 
 	// JSONLLineSecurityScan enables per-line security validation for the JSONL streaming engines
 	// (StreamJSONL / Parallel / Chunked, StreamJSONLFile and StreamJSONLFileSegmented,
-	// StreamLinesInto, and the deprecated NDJSONProcessor). Default false: streaming lines
+	// StreamLinesInto). Default false: streaming lines
 	// are stream elements, not documents — the size, memory, and nesting-depth gates always
 	// apply, but the dangerous-pattern and strict UTF-8 scans that document entry points run
 	// are opt-in here because they cost a full scan of every line (see docs/COMPATIBILITY.md
@@ -404,36 +319,11 @@ type Config struct {
 	// to) the built-in platform blocklists. Entries must be absolute (relative entries
 	// are resolved against the working directory by Validate, with a warning); matching
 	// is by path prefix on the cleaned path — a filesystem-root entry ("/" or "C:\") admits every
-	// path on that root. Default: empty (blocklist checks only). The deprecated NDJSONProcessor
-	// entry points are not allowlist-aware. A per-call Config with a non-empty list overrides
-	// the processor's list.
+	// path on that root. Default: empty (blocklist checks only). A per-call Config with a
+	// non-empty list overrides the processor's list.
 	AllowedFileDirs []string `json:"allowed_file_dirs,omitempty"`
 
 	// ===== Extension Points =====
-
-	// CustomEncoder was intended to replace the default encoder for all values.
-	//
-	// Deprecated: CustomEncoder is not wired into the encoding pipeline —
-	// setting it has no effect on output (it only participates in config
-	// cache keying and fast-path routing). Retained for v1 compatibility;
-	// the built-in encoder cannot be replaced.
-	CustomEncoder CustomEncoder
-
-	// CustomTypeEncoders was intended to provide encoding for specific types.
-	//
-	// Deprecated: CustomTypeEncoders is never consulted by the encoding
-	// pipeline — setting it has no effect on output. Retained for v1
-	// compatibility; use the built-in encoding (json.Marshaler /
-	// encoding.TextMarshaler on your types) instead.
-	CustomTypeEncoders map[reflect.Type]TypeEncoder
-
-	// CustomValidators was intended to run user validation before operations.
-	//
-	// Deprecated: CustomValidators are never executed by any public
-	// operation — setting them (or calling AddValidator) has no effect.
-	// Retained for v1 compatibility; use Config.AddHook with a Before hook
-	// for pre-operation checks.
-	CustomValidators []Validator
 
 	// AdditionalDangerousPatterns adds security patterns beyond defaults.
 	// These are checked in addition to built-in patterns.
@@ -448,6 +338,13 @@ type Config struct {
 	DisableDefaultPatterns bool
 
 	// Hooks provide before/after interception for operations.
+	//
+	// Configs carrying hooks are excluded from the config-processor cache
+	// (see getProcessorWithConfig): the cache key cannot distinguish two hook
+	// instances of the same type, so serving a cached processor would run one
+	// caller's hook chain on another caller's data. Hook-carrying configs
+	// therefore build a fresh processor per package-level call — prefer New(cfg)
+	// once for hot paths, exactly as with CustomPathParser.
 	Hooks []Hook
 
 	// CustomPathParser replaces the default path parser for ALL path-based operations
@@ -475,17 +372,6 @@ func (c *Config) AddHook(hook Hook) {
 		return
 	}
 	c.Hooks = append(c.Hooks, hook)
-}
-
-// AddValidator adds a custom validator to the configuration.
-//
-// Deprecated: validators are never executed by any public operation —
-// added validators have no effect. Use AddHook with a Before hook for pre-operation checks.
-func (c *Config) AddValidator(validator Validator) {
-	if c == nil {
-		return
-	}
-	c.CustomValidators = append(c.CustomValidators, validator)
 }
 
 // AddDangerousPattern adds a security pattern to the configuration.
@@ -732,9 +618,14 @@ type UnmarshalTypeError struct {
 }
 
 // Error returns a human-readable description of the type mismatch.
+// Safe on a nil receiver and on a nil Type field (user-constructed values).
 func (e *UnmarshalTypeError) Error() string {
 	if e == nil {
 		return "json: cannot unmarshal into nil target"
+	}
+	// SAFETY: e.Type.String() on a nil reflect.Type panics; guard like the nil receiver.
+	if e.Type == nil {
+		return "json: cannot unmarshal " + e.Value + " into Go value of type <nil>"
 	}
 	if e.Struct != "" || e.Field != "" {
 		return "json: cannot unmarshal " + e.Value + " into Go struct field " + e.Struct + "." + e.Field + " of type " + e.Type.String()
@@ -744,6 +635,9 @@ func (e *UnmarshalTypeError) Error() string {
 
 // Unwrap returns the underlying error, if any.
 func (e *UnmarshalTypeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Err
 }
 
@@ -754,9 +648,14 @@ type UnsupportedTypeError struct {
 }
 
 // Error returns a human-readable description of the unsupported type.
+// Safe on a nil receiver and on a nil Type field (user-constructed values).
 func (e *UnsupportedTypeError) Error() string {
 	if e == nil {
 		return "json: unsupported type: nil"
+	}
+	// SAFETY: e.Type.String() on a nil reflect.Type panics; guard like the nil receiver.
+	if e.Type == nil {
+		return "json: unsupported type: <nil>"
 	}
 	return "json: unsupported type: " + e.Type.String()
 }
@@ -787,32 +686,52 @@ type MarshalerError struct {
 }
 
 // Error returns a human-readable description of the marshaler failure.
+// Safe on a nil receiver and on nil Type/Err fields (user-constructed values).
 func (e *MarshalerError) Error() string {
 	if e == nil {
 		return "json: nil marshaler error"
+	}
+	// SAFETY: e.Type.String()/e.Err.Error() panic on nil fields; guard like the nil receiver.
+	typeStr := "<nil>"
+	if e.Type != nil {
+		typeStr = e.Type.String()
+	}
+	errStr := "<nil>"
+	if e.Err != nil {
+		errStr = e.Err.Error()
 	}
 	srcFunc := e.sourceFunc
 	if srcFunc == "" {
 		srcFunc = "MarshalJSON"
 	}
-	return "json: error calling " + srcFunc + " for type " + e.Type.String() + ": " + e.Err.Error()
+	return "json: error calling " + srcFunc + " for type " + typeStr + ": " + errStr
 }
 
 // Unwrap returns the error returned by the marshaler method.
-func (e *MarshalerError) Unwrap() error { return e.Err }
+func (e *MarshalerError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// deletedMarkerType is deliberately NON-zero-size: Go maps every heap-allocated zero-size
+// value to the same address (runtime.zerobase), so a &struct{}{} sentinel would compare
+// equal to any user *struct{} planted in a tree via Set/SetFromParsed and pointer identity
+// would silently fail.
+type deletedMarkerType struct{ _ [1]byte }
 
 // deletedMarker is a special sentinel value used to mark array elements
 // for deletion. It is compared by pointer identity (using ==).
 //
 // SECURITY: This is an unexported struct pointer to prevent external modification.
-// The zero-size struct{}{} is used because we only need unique pointer identity.
 //
 // Naming Convention: Uses camelCase (unexported) to prevent external packages from accessing
 // this internal implementation detail. The "Marker" suffix indicates this is a sentinel value
 // for marking items, not a data container.
 //
 // IMPORTANT: Do not reassign this variable. Use isDeletedMarker() for comparisons.
-var deletedMarker = &struct{}{} // deleted marker - empty struct for pointer identity
+var deletedMarker = &deletedMarkerType{} // deleted marker - unique pointer identity
 
 // isDeletedMarker checks if a value is the deleted marker sentinel.
 // This is the internal function for checking deleted markers.
@@ -899,8 +818,8 @@ type Schema struct {
 	// default (additionalProperties defaults to true there). A hand-written schema literal
 	// like &Schema{Type: "object"} therefore rejects every property; use DefaultSchema()
 	// or NewSchema() (which set this to true) for standard JSON Schema semantics, or set
-	// the field explicitly. Changing the zero-value semantics requires a *bool field —
-	// proposed for v2.
+	// the field explicitly. Changing the zero-value semantics would require a *bool field —
+	// a breaking change, not planned for v1.
 	AdditionalProperties bool `json:"additionalProperties,omitempty"`
 
 	// MinItems is the minimum number of items (for arrays).
@@ -1379,14 +1298,6 @@ func NewSchema(cfg SchemaConfig) *Schema {
 	}
 
 	return s
-}
-
-// NewSchemaWithConfig creates a new Schema with the provided configuration.
-//
-// Deprecated: NewSchemaWithConfig is functionally identical to NewSchema;
-// use NewSchema(cfg). It will not be removed within v1.
-func NewSchemaWithConfig(cfg SchemaConfig) *Schema {
-	return NewSchema(cfg)
 }
 
 // ============================================================================

@@ -103,13 +103,11 @@ func TestSecurityValidation(t *testing.T) {
 		t.Run("SecurityConfig", func(t *testing.T) {
 			config := SecurityConfig()
 			helper.AssertTrue(config.FullSecurityScan)
-			helper.AssertTrue(config.EnableValidation)
 		})
 
 		t.Run("DefaultConfig", func(t *testing.T) {
 			config := DefaultConfig()
 			helper.AssertEqual(DefaultMaxNestingDepth, config.MaxNestingDepthSecurity)
-			helper.AssertFalse(config.StrictMode)
 		})
 	})
 
@@ -879,16 +877,6 @@ func TestPanicProtectionCallbacks(t *testing.T) {
 				return nil
 			})
 			return err
-		}},
-		{name: "ProcessReader", run: func() error {
-			np := NewNDJSONProcessor()
-			data := "{\"id\":1}\n{\"id\":2}"
-			return np.ProcessReader(strings.NewReader(data), func(lineNum int, obj map[string]any) error {
-				if lineNum == 2 {
-					panic("boom from ProcessReader fn")
-				}
-				return nil
-			})
 		}},
 	}
 
@@ -2385,6 +2373,11 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 // cycle used by registry tests leaves defaults intact.
 func TestPatternRegistryLenAndRestore(t *testing.T) {
 	clearDangerousPatterns()
+	// TEST-ISOLATION: the defaults repopulated below must NOT survive this test — the global
+	// registry is read live by every later validation, and duplicated built-ins registered as
+	// "custom" patterns would switch them to the any-match (no word-boundary exemption) rule,
+	// breaking later benign-context pins (e.g. P004's "myonerrorx").
+	t.Cleanup(clearDangerousPatterns)
 	if got := globalPatternRegistry.size(); got != 0 {
 		t.Fatalf("after Clear: Len = %d, want 0", got)
 	}
@@ -2417,7 +2410,7 @@ func TestConfigAddDangerousPattern_Method(t *testing.T) {
 
 	// The former nilReceiverNoPanic subtest was deleted in the FIX-001 dedupe:
 	// boundary_test.go TestNilReceiverHelpers_Boundary pins the same nil-Config AddDangerousPattern
-	// guard alongside the nil AddHook/AddValidator arms.
+	// guard alongside the nil AddHook arm.
 
 	t.Run("rejectsGet", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -2472,37 +2465,6 @@ func TestConfigAddDangerousPattern_Method(t *testing.T) {
 			t.Errorf("default config must accept the document: %v", err)
 		}
 	})
-}
-
-// TestConfigAddValidator_InertByContract pins the documented deprecation
-// contract (types.go AddValidator): registered validators are never executed
-// by any public operation — a validator that rejects everything must not
-// change Get/Marshal results. CustomValidators participates only in config
-// hashing/identity (api.go), not in validation. If a validator engine is ever
-// added, update the deprecation note and this pin together.
-func TestConfigAddValidator_InertByContract(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.AddValidator(rejectAllValidator{})
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer p.Close()
-
-	if got, err := p.Get(`{"a":1}`, "a"); err != nil || got != float64(1) {
-		t.Errorf("Get = (%v, %v), want (1, nil) — validator must be inert", got, err)
-	}
-	b, err := p.Marshal(map[string]any{"k": 1})
-	if err != nil || string(b) != `{"k":1}` {
-		t.Errorf("Marshal = (%s, %v), want ({\"k\":1}, nil) — validator must be inert", b, err)
-	}
-}
-
-// rejectAllValidator always fails, proving AddValidator has no runtime effect.
-type rejectAllValidator struct{}
-
-func (rejectAllValidator) Validate(string) error {
-	return errors.New("reject-all validator must never run")
 }
 
 // ============================================================================
@@ -3379,7 +3341,7 @@ func TestInvalidateCachedResult(t *testing.T) {
 	defer p.Close()
 
 	seedKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "invalidate/me"}
-	p.setCachedResultInternal(seedKey, "v")
+	p.setCachedResultInternal(seedKey, "v", 0)
 	if v, ok := p.getCachedResult(seedKey); !ok || v != "v" {
 		t.Fatalf("seed failed: got (%v, %v)", v, ok)
 	}
@@ -3398,8 +3360,8 @@ func TestInvalidateCachedResult(t *testing.T) {
 	}
 	defer p2.Close()
 	disabledKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "k"}
-	p2.setCachedResultInternal(disabledKey, "v") // must be dropped
-	p2.invalidateCachedResult(disabledKey)       // must not panic
+	p2.setCachedResultInternal(disabledKey, "v", 0) // must be dropped
+	p2.invalidateCachedResult(disabledKey)          // must not panic
 	if _, ok := p2.getCachedResult(disabledKey); ok {
 		t.Error("disabled cache returned an entry")
 	}
@@ -4494,5 +4456,19 @@ func TestValidateJSONSecurity_DensityEscalation(t *testing.T) {
 				t.Errorf("validateJSONSecurity rejected clean high-density content: %v", err)
 			}
 		})
+	}
+}
+
+// noteValueStart is the pre-bounded form of the scan-stack child counter, kept here because
+// production code settled on noteValueStartBounded; the tests below pin its expectingChild
+// handshake in isolation.
+func noteValueStart(stack []containerFrame) {
+	if len(stack) == 0 {
+		return
+	}
+	top := &stack[len(stack)-1]
+	if top.expectingChild {
+		top.count++
+		top.expectingChild = false
 	}
 }

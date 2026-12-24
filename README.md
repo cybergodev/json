@@ -275,7 +275,6 @@ if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
 compact, _ := json.CompactString(jsonStr)
 
 // Encode is the canonical string-returning encoder
-// (EncodeWithConfig is a deprecated alias kept for compatibility)
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
@@ -375,7 +374,7 @@ cfg.MaxConcurrency = 50
 
 // Processing toggles
 cfg.CreatePaths = true  // Set creates missing intermediate paths (default)
-cfg.CleanupNulls = true // Delete removes leftover nulls (default false)
+cfg.CleanupNulls = true // Delete strips nulls document-wide — every null (pre-existing included) plus ""/[]/{} values (default false)
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -403,8 +402,7 @@ cfg.JSONLMaxMemory = 2 << 30           // cumulative byte budget per streaming
                                         // default 100MB [10MB, 1TiB]
 cfg.JSONLBufferSize = 128 * 1024       // scanner buffer; default 64KB [4KB, 1MB]
 
-// Line handling
-cfg.JSONLSkipEmpty = true              // deprecated: blank lines are ALWAYS skipped (field has no effect)
+// Line handling (blank lines are ALWAYS skipped — no knob needed)
 cfg.JSONLSkipComments = false          // skip '#' / '//' lines (default false)
 cfg.JSONLContinueOnErr = false         // skip bad lines instead of failing (default false)
 
@@ -476,15 +474,15 @@ fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
 ```
 
 > **Note** — multi-field extraction returns an *object* (`map[string]any`), so prefer
-> `Get` / `GetObject`. Calling `GetString` on it falls back to Go's default formatting:
-> `json.GetString(data, "address{city,zip}", "")` returns `"map[city:Metro City zip:12345]"`,
-> not a JSON string. A single field, `{city}`, is different — it returns the raw value
-> (`"Metro City"`), not a wrapped object.
+> `Get` / `GetObject`. `GetString` cannot convert containers — it returns the default
+> value (or `""`) instead, never a rendering of the map. A single field, `{city}`, is
+> different — it returns the raw value (`"Metro City"`), not a wrapped object.
 
 ### Iteration
 
 ```go
-// Basic iteration (error-returning form; the void Foreach is deprecated because it drops errors)
+// Basic iteration (error-returning form; the void Foreach drops errors by contract —
+// both forms are supported, prefer this one when errors matter)
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     fmt.Printf("Key: %v, Name: %s\n", key, name)
@@ -633,7 +631,7 @@ _ = writer.Write(record2)
 _ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
-// NDJSON file processing (StreamJSONLFile — NDJSONProcessor is deprecated)
+// NDJSON file processing
 proc, _ := json.New(json.DefaultConfig())
 defer proc.Close()
 err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableValue) error {

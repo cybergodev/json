@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"log/slog"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -491,42 +492,158 @@ func (cm *CacheManager) Get(key CacheKey) (any, bool) {
 
 // Set stores a value in the cache
 func (cm *CacheManager) Set(key CacheKey, value any) {
+	cm.SetWithFloor(key, value, 0)
+}
+
+// SetWithFloor stores a value with a minimum accounted size (floorBytes, negative treated as 0).
+// estimateSize is a bounded walk — subtrees beyond its node budget are charged only a flat
+// per-entry overhead, so a value whose bulk sits past the budget can be under-accounted by
+// orders of magnitude. Callers that know a hard lower bound (the parse cache knows the source
+// document's byte length, and a decoded tree costs at least roughly the JSON bytes) pass it
+// here so the admission gate's ceiling reflects the value's true scale.
+func (cm *CacheManager) SetWithFloor(key CacheKey, value any, floorBytes int) {
 	if !cm.cacheConfig.enableCache {
 		return
 	}
 
+	floorBytes = max(floorBytes, 0)
+	// entry.size is int32 — clamp so an extreme floor cannot wrap negative.
+	floorBytes = min(floorBytes, math.MaxInt32)
+
 	shard := cm.getShard(key)
 	now := time.Now().UnixNano()
-	entrySize := cm.estimateSize(value)
+	entrySize := max(cm.estimateSize(value), floorBytes)
+	entrySize64 := int64(entrySize)
 
 	shard.mu.Lock()
-	defer shard.mu.Unlock()
+	if cm.admitLocked(shard, key, value, now, entrySize, entrySize64) {
+		shard.mu.Unlock()
+		return
+	}
+	// STARVATION FALLBACK (2026-12-25 retro): admitLocked's reclamation is receiving-shard
+	// local — the count-LRU and watermark loops only free the receiving shard's entries, so
+	// a write landing on an empty shard could be refused FOREVER while older entries stay
+	// resident on holding shards (an LRU inversion: holding shards evict+admit and stay
+	// holding; empty shards never admit — probe: 50/60 distinct large documents refused on
+	// a saturated cache). Release our lock, drop a few globally-oldest entries across ALL
+	// shards (ONE shard lock at a time — never nested, so two concurrent fallbacks cannot
+	// form a hold-and-wait cycle), then re-attempt the store from fresh state. A second
+	// refusal stays final: reclaiming more on every write to a saturated cache would thrash
+	// the whole cache for one admission.
+	shard.mu.Unlock()
+	cm.reclaimGlobalOldest(maxGlobalReclaimVictims)
+	shard.mu.Lock()
+	cm.admitLocked(shard, key, value, now, entrySize, entrySize64)
+	shard.mu.Unlock()
+}
 
-	// Evict if needed. Probe the key FIRST — an in-place update does not grow shard.size,
-	// so evicting before the probe would drop one live entry (possibly the update target itself)
-	// on every update of a full shard. The memory watermark below still applies to updates:
-	// a growing value raises total usage.
-	if _, exists := shard.items[key]; !exists && int(shard.size) >= shard.maxSize {
+// maxGlobalReclaimVictims bounds the starvation fallback's global evictions per refused
+// write — the same bounded-tries shape the watermark loop uses for shard-local eviction.
+const maxGlobalReclaimVictims = 3
+
+// reclaimGlobalOldest drops up to maxVictims entries from the globally least-recently-used
+// tails across all shards. Each victim takes ONE shard lock at a time (scan the tails, then
+// evict the chosen shard's tail) — never nested — so concurrent callers cannot deadlock.
+// Called from the SetWithFloor starvation fallback with NO shard lock held.
+func (cm *CacheManager) reclaimGlobalOldest(maxVictims int) {
+	for range maxVictims {
+		var target *cacheShard
+		var oldestTS int64
+		for _, s := range cm.shards {
+			s.mu.Lock()
+			if s.lruTail != nil {
+				ts := s.lruTail.timestamp
+				if target == nil || ts < oldestTS {
+					target = s
+					oldestTS = ts
+				}
+			}
+			s.mu.Unlock()
+		}
+		if target == nil {
+			return
+		}
+		target.mu.Lock()
+		// The tail may have moved since the scan; whatever is the tail NOW is this shard's
+		// least-recently-used entry — evict it through the shared helper (which debits
+		// memoryUsage/entryCount exactly).
+		if target.lruTail != nil {
+			cm.evictLRU(target)
+		}
+		target.mu.Unlock()
+	}
+}
+
+// admitLocked performs the eviction + reservation + store tail of SetWithFloor under
+// shard.mu (held by the caller). Returns true when the entry is stored (insert or in-place
+// update), false when the admission gate refused it.
+func (cm *CacheManager) admitLocked(shard *cacheShard, key CacheKey, value any, now int64, entrySize int, entrySize64 int64) bool {
+	// Probe the key ONCE — an in-place update does not grow shard.size, so evicting before the
+	// probe would drop one live entry (possibly the update target itself) on every update of a
+	// full shard.
+	oldEntry, existed := shard.items[key]
+
+	// Evict if needed — only NEW keys grow the entry count.
+	if !existed && int(shard.size) >= shard.maxSize {
 		cm.evictLRU(shard)
 	}
 
-	// SECURITY: Check total memory usage to prevent unbounded growth
-	// Proactively evict if approaching memory limit (highWatermark is 80% of max)
-	currentMemory := atomic.LoadInt64(&cm.memoryUsage)
-	if currentMemory+int64(entrySize) > cm.highWatermark {
-		// Proactively evict to prevent memory exhaustion
-		for i := 0; i < 3 && atomic.LoadInt64(&cm.memoryUsage)+int64(entrySize) > cm.highWatermark; i++ {
-			cm.evictLRU(shard)
-		}
+	// SECURITY (admission gate): the entry-count LRU bound caps COUNT, not BYTES — without a
+	// byte gate, MaxCacheSize entries of near-MaxJSONSize values could accumulate
+	// ~MaxCacheSize × MaxJSONSize of resident memory (multi-GB at defaults), because the
+	// watermark eviction below only frees the RECEIVING shard's entries. The gate charges the
+	// write by the GROWTH it actually needs (`need`: full size for an insert, the delta over
+	// the replaced entry's still-held charge for an update) and rolls the reservation back
+	// when the ceiling would be exceeded: skipping a cache write is always safe (the next Get
+	// simply recomputes), matching the validation cache's "larger inputs revalidate" policy.
+	// The exact self-rollback keeps interleaved reservations from corrupting accounting;
+	// residual overshoot is bounded by concurrently in-flight reservations, not by entry count.
+	// Same-size and shrinking updates need NO headroom — they skip both the watermark eviction
+	// (which could evict the very entry being updated) and the ceiling check.
+	need := entrySize64
+	if existed {
+		need = entrySize64 - int64(oldEntry.size)
 	}
 
-	// Store entry - OPTIMIZED: Update existing entry in-place to avoid pool churn
-	if oldEntry, exists := shard.items[key]; exists {
-		// Apply the delta with an atomic Add and clamp via CAS (same shape as decMemoryUsage)
-		// so a concurrent insert's accounting Add is not erased.
-		atomic.AddInt64(&cm.memoryUsage, int64(entrySize)-int64(oldEntry.size))
+	if need > 0 {
+		// SECURITY: proactive eviction approaching the memory limit (highWatermark is 80% of
+		// max) — make headroom for `need`, not for the whole entry size on updates.
+		currentMemory := atomic.LoadInt64(&cm.memoryUsage)
+		if currentMemory+need > cm.highWatermark {
+			for i := 0; i < 3 && atomic.LoadInt64(&cm.memoryUsage)+need > cm.highWatermark; i++ {
+				cm.evictLRU(shard)
+			}
+		}
+		// The watermark loop may have evicted the update target — re-resolve before charging,
+		// so an in-place update can never land on a pooled (removed) entry.
+		if existed {
+			if e, still := shard.items[key]; still {
+				oldEntry = e // same size (we hold the shard lock), so `need` is unchanged
+			} else {
+				existed = false
+				need = entrySize64
+			}
+		}
+
+		if reserved := atomic.AddInt64(&cm.memoryUsage, need); reserved > cm.maxMemory {
+			atomic.AddInt64(&cm.memoryUsage, -need) // exact rollback of this reservation
+			// Drop the replaced entry only when the new value can never fit the ceiling even
+			// alone — otherwise the existing (still-paid-for, same-content) entry stays valid.
+			if existed && entrySize64 > cm.maxMemory {
+				cm.removeEntryLocked(shard, oldEntry, true)
+			}
+			return false
+		}
+	} else if need < 0 {
+		// Shrinking update: release the difference immediately (no ceiling concern).
+		atomic.AddInt64(&cm.memoryUsage, need)
 		cm.clampMemoryUsage()
-		// Update existing entry in-place to avoid pool churn and race conditions
+	}
+	// need == 0: the charge is already exactly right; nothing above could have moved the entry.
+
+	// Store entry - OPTIMIZED: Update existing entry in-place to avoid pool churn
+	if existed {
+		// Accounting is already applied via the need-based charge above — no dec/add here.
 		// Invariant: an in-place update does NOT touch byJSONHash —
 		// the key (and therefore the JSONHash bucket membership) is unchanged.
 		oldEntry.value = value
@@ -536,7 +653,8 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 		oldEntry.freq = 0 // Reset frequency for new entry
 		shard.moveToFront(oldEntry)
 	} else {
-		// Only allocate new entry for new keys
+		// Only allocate new entry for new keys. memoryUsage is NOT added here —
+		// the admission gate's reservation above already charged this entry.
 		entry := cm.entryPool.Get().(*lruEntry)
 		entry.key = key
 		entry.value = value
@@ -550,7 +668,6 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 		shard.indexAdd(entry)
 		shard.size++
 		atomic.AddInt64(&cm.entryCount, 1)
-		atomic.AddInt64(&cm.memoryUsage, int64(entrySize))
 	}
 
 	// Periodic cleanup - trigger if enough time has passed
@@ -571,7 +688,7 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 					if cm.closed.Load() {
 						cm.lifecycleMu.Unlock()
 						<-sem
-						return
+						return true
 					}
 					cm.wg.Add(1)
 					cm.lifecycleMu.Unlock()
@@ -604,6 +721,7 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 			}
 		}
 	}
+	return true
 }
 
 // Delete removes a value from the cache
@@ -740,54 +858,6 @@ func (cm *CacheManager) Clear() {
 	atomic.StoreInt64(&cm.hitCount, 0)
 	atomic.StoreInt64(&cm.missCount, 0)
 	atomic.StoreInt64(&cm.evictions, 0)
-}
-
-// cleanExpiredCache removes expired entries from all shards (with goroutine limit).
-// Currently test-only: the TTL cleanup is lazily driven by Get/Set; no production path calls this.
-func (cm *CacheManager) cleanExpiredCache() {
-	if cm.cacheConfig.cacheTTL <= 0 {
-		return
-	}
-
-	// Check if context is already cancelled
-	select {
-	case <-cm.ctx.Done():
-		return
-	default:
-	}
-
-	sem := getCleanupSem()
-	for _, shard := range cm.shards {
-		s := shard
-		select {
-		case <-cm.ctx.Done():
-			return // Stop spawning new goroutines if context is cancelled
-		case sem <- struct{}{}:
-			// Claim the slot under lifecycleMu — see the Set-path spawn above.
-			cm.lifecycleMu.Lock()
-			if cm.closed.Load() {
-				cm.lifecycleMu.Unlock()
-				<-sem
-				return
-			}
-			cm.wg.Add(1)
-			cm.lifecycleMu.Unlock()
-			go func() {
-				// SAFETY: see the periodic-cleanup goroutine above.
-				defer func() {
-					if r := recover(); r != nil {
-						slog.Error("cache cleanup panicked", slog.Any("panic", r))
-					}
-				}()
-				defer cm.wg.Done()
-				defer func() { <-sem }()
-				cm.cleanupShard(s)
-			}()
-		default:
-			// Skip this shard if semaphore is full
-			// This prevents unbounded goroutine growth
-		}
-	}
 }
 
 // CacheStats represents cache statistics
@@ -984,28 +1054,40 @@ func safeAdd(a, b, maxVal int64) (int64, bool) {
 // estimateSize estimates the memory size of a value more accurately
 // Uses int64 for intermediate calculations to prevent overflow
 //
-// Containers are descended with a BOUNDED recursive walk — up to estimateMaxDepth levels
-// and estimateNodeBudget nodes — so key strings and nested contents are accounted. Portions
-// beyond the depth/budget bounds fall back to the flat per-entry charge, so worst-case cost
-// is O(budget) per estimate while typical documents are accounted to within a small factor.
-// The ENTRY-COUNT LRU bound (MaxCacheSize) remains the hard memory limit; the watermark
-// is a soft secondary bound.
+// Containers are descended with a BOUNDED recursive walk — up to estimateNodeBudget visited
+// nodes — so key strings and nested contents are accounted at every depth. Portions past the
+// budget fall back to the flat per-entry charge, so worst-case cost is O(budget) per estimate;
+// callers holding a hard lower bound must pass it via SetWithFloor (a budget-exhausted tail
+// of large values is otherwise under-accounted). MEMORY: the estimate feeds the Set-path
+// admission gate — a write whose reservation would push the running estimate past maxMemory
+// is rolled back and skipped, so the ceiling holds regardless of entry count (the entry-count
+// LRU bound alone caps COUNT, not bytes); the watermark eviction is a soft secondary bound
+// that tries to keep usage below 80% first.
 func (cm *CacheManager) estimateSize(value any) int {
-	budget := estimateNodeBudget
-	return int(estimateValueSize(value, 0, &budget))
+	return EstimateValueBytes(value)
 }
 
-// Bounds for the recursive size estimate. maxDepth counts
-// container levels below the root value; nodeBudget caps total visited nodes
-// so a hostile deep/wide tree cannot turn estimation into a full traversal.
+// EstimateValueBytes returns the bounded byte-size estimate used for cache admission
+// accounting: a bounded walk charges strings by length and containers by per-entry overhead,
+// capped at estimateNodeBudget visited nodes. Reused by the mutation engine to charge
+// fan-out deep copies against the create-path budget (charge unit: one element per 64
+// estimated bytes).
+func EstimateValueBytes(value any) int {
+	budget := estimateNodeBudget
+	return int(estimateValueSize(value, &budget))
+}
+
+// Bounds for the recursive size estimate. nodeBudget caps total visited nodes so a hostile
+// deep/wide tree cannot turn estimation into a full traversal; there is deliberately no depth
+// cutoff — a depth limit let bulk sitting below it (e.g. a 57MB payload 4 levels deep) escape
+// accounting entirely, defeating the admission gate.
 const (
-	estimateMaxDepth   = 4
 	estimateNodeBudget = 4096
 )
 
 // estimateValueSize is the recursive core of estimateSize. budget is decremented per visited
 // node; when it reaches zero, remaining siblings are charged only the flat per-entry overhead.
-func estimateValueSize(value any, depth int, budget *int) int64 {
+func estimateValueSize(value any, budget *int) int64 {
 	const maxEstimate int64 = 1 << 30 // 1GB max estimate to prevent overflow
 
 	switch v := value.(type) {
@@ -1033,12 +1115,8 @@ func estimateValueSize(value any, depth int, budget *int) int64 {
 			*budget--
 			visited++
 			entry := int64(64 + 16 + len(k))
-			if depth+1 < estimateMaxDepth {
-				entry += estimateValueSize(val, depth+1, budget)
-				if entry > maxEstimate {
-					entry = maxEstimate
-				}
-			}
+			entry += estimateValueSize(val, budget)
+			entry = min(entry, maxEstimate)
 			if result, ok := safeAdd(total, entry, maxEstimate); ok {
 				total = result
 			} else {
@@ -1067,12 +1145,8 @@ func estimateValueSize(value any, depth int, budget *int) int64 {
 			*budget--
 			visited++
 			entry := int64(16)
-			if depth+1 < estimateMaxDepth {
-				entry += estimateValueSize(elem, depth+1, budget)
-				if entry > maxEstimate {
-					entry = maxEstimate
-				}
-			}
+			entry += estimateValueSize(elem, budget)
+			entry = min(entry, maxEstimate)
 			if result, ok := safeAdd(total, entry, maxEstimate); ok {
 				total = result
 			} else {

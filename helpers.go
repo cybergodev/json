@@ -131,12 +131,24 @@ func convertToInt(value any) (int, bool) {
 		if i, err := v.Int64(); err == nil && i >= int64(minInt) && i <= int64(maxInt) {
 			return int(i), true
 		}
+		// Int64() rejects exponent/decimal spellings ("1e2", "1.0") that denote
+		// integral values the default (float64) funnel converts — retry through
+		// this converter's own float64 rule (which owns the exact-integer +
+		// int-sized bounds logic) so typed reads don't depend on the parse
+		// funnel. Out-of-float64-range literals (±Inf + ErrRange) fail here
+		// and take the default.
+		if f, err := v.Float64(); err == nil {
+			return convertToInt(f)
+		}
 	case Number:
 		// The library's Number (PreserveNumbers parsing and the JSONL engines)
 		// must convert like json.Number — without this case preserved numbers
 		// would not convert at all.
 		if i, err := v.Int64(); err == nil && i >= int64(minInt) && i <= int64(maxInt) {
 			return int(i), true
+		}
+		if f, err := v.Float64(); err == nil {
+			return convertToInt(f)
 		}
 	}
 	return 0, false
@@ -186,10 +198,19 @@ func convertToInt64(value any) (int64, bool) {
 		if i, err := v.Int64(); err == nil {
 			return i, true
 		}
+		// Retry through the float64 rule for exponent/decimal spellings of integral
+		// values ("1e2", "1.0") — see convertToInt's json.Number case. ±Inf range
+		// failures fail the bounds and take the default.
+		if f, err := v.Float64(); err == nil {
+			return convertToInt64(f)
+		}
 	case Number:
 		// Mirror the json.Number case (see convertToInt).
 		if i, err := v.Int64(); err == nil {
 			return i, true
+		}
+		if f, err := v.Float64(); err == nil {
+			return convertToInt64(f)
 		}
 	}
 	return 0, false
@@ -252,6 +273,13 @@ func convertToUint64(value any) (uint64, bool) {
 		if u, err := strconv.ParseUint(string(v), 10, 64); err == nil {
 			return u, true
 		}
+		// Retry through the float64 rule for exponent/decimal spellings of integral
+		// values ("1e2", "1.0") — see convertToInt's json.Number case. Precision loss
+		// above 2^53 is bounded by the round-trip check; pure digit strings already
+		// took the exact ParseUint path above.
+		if f, err := v.Float64(); err == nil {
+			return convertToUint64(f)
+		}
 	case Number:
 		// Mirror the json.Number case (see convertToInt).
 		if i, err := v.Int64(); err == nil && i >= 0 {
@@ -259,6 +287,9 @@ func convertToUint64(value any) (uint64, bool) {
 		}
 		if u, err := strconv.ParseUint(string(v), 10, 64); err == nil {
 			return u, true
+		}
+		if f, err := v.Float64(); err == nil {
+			return convertToUint64(f)
 		}
 	}
 	return 0, false
@@ -495,9 +526,17 @@ func convertValueWithDepth(value any, target any, depth int) (any, bool) {
 		if value == nil {
 			return nil, false
 		}
-		// Single implementation shared with IterableValue (order matters:
-		// json.Number before fmt.Stringer).
-		return convertToString(value), true
+		// SECURITY/CONSISTENCY: container values must FAIL the conversion (so the documented
+		// "conversion failed → defaultValue" applies) instead of succeeding with a fmt
+		// rendering ("map[a:1]", "[a b]") — a schema-drifted container silently landing as
+		// its fmt text is data corruption in payment/medical records. Scalars only;
+		// IterableValue readers call convertToString directly and keep their own contract.
+		if isStringConvertibleScalar(value) {
+			// Single implementation shared with IterableValue (order matters:
+			// json.Number before fmt.Stringer).
+			return convertToString(value), true
+		}
+		return nil, false
 	case reflect.Int:
 		if i, ok := convertToInt(value); ok {
 			return i, true
@@ -600,6 +639,27 @@ func convertToString(value any) string {
 	}
 }
 
+// isStringConvertibleScalar reports whether value is a scalar whose string conversion is
+// meaningful — convertToString's explicit type set plus the numeric kinds its fmt fallback
+// covered. Containers (maps, slices, non-Stringer structs) are excluded so a string-typed
+// conversion fails and the caller's documented default applies.
+func isStringConvertibleScalar(value any) bool {
+	switch value.(type) {
+	case string, []byte, json.Number, Number, bool:
+		return true
+	}
+	if _, ok := value.(fmt.Stringer); ok {
+		return true
+	}
+	switch reflect.TypeOf(value).Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
 // isValidJSON quickly checks if a string is valid JSON without a Processor.
 // For detailed error information, use Processor.Valid() instead.
 func isValidJSON(jsonStr string) bool {
@@ -670,6 +730,22 @@ func containerIsMap(v any) bool {
 		return m != nil
 	case map[any]any:
 		return m != nil
+	}
+	return false
+}
+
+// isNullJSONContainer reports whether v is null-as-a-container: untyped nil, a typed-nil
+// map, or a typed-nil slice — the shapes the deep-copy family preserves verbatim and the
+// mutation engine must materialize (or reject) instead of assigning into.
+func isNullJSONContainer(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch c := v.(type) {
+	case map[string]any:
+		return c == nil
+	case []any:
+		return c == nil
 	}
 	return false
 }
@@ -885,6 +961,12 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 // hand copy; the two tracks previously drifted (see isImmutablePrimitive's drift note),
 // so both now share one implementation.
 func deepCopyMapWithDepth(m map[string]any, depth int) (map[string]any, error) {
+	// A typed-nil map is JSON null (see containerIsMap): copying it as untyped nil
+	// keeps that equivalence — make() below would rewrite the planted null into an
+	// empty container on read-back.
+	if m == nil {
+		return nil, nil
+	}
 	result := make(map[string]any, len(m))
 	for key, val := range m {
 		copied, err := deepCopySubtreeWithDepth(val, depth+1)
@@ -910,6 +992,10 @@ func sortedMapKeys(m map[string]any) []string {
 // SECURITY: Pass depth to recursive calls for stack overflow protection.
 // Elements route through deepCopySubtreeWithDepth — see deepCopyMapWithDepth's note.
 func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
+	// A typed-nil slice is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	if s == nil {
+		return nil, nil
+	}
 	result := make([]any, len(s))
 	for i, val := range s {
 		copied, err := deepCopySubtreeWithDepth(val, depth+1)
@@ -944,19 +1030,14 @@ func isImmutablePrimitive(v any) bool {
 }
 
 // safeCopyResult returns a safe copy of result for JSON primitives or a deep copy for containers.
-// Prevents callers from corrupting cached data.
-func safeCopyResult(result any) any {
+// Prevents callers from corrupting cached data. Copy failures (depth limit, unmarshalable
+// planted leaves) propagate so callers can classify them — collapsing every failure to nil
+// misattributed marshal errors to the depth limit.
+func safeCopyResult(result any) (any, error) {
 	if isImmutablePrimitive(result) {
-		return result
+		return result, nil
 	}
-	copied, err := deepCopySubtree(result)
-	if err != nil {
-		// deepCopySubtree only fails past the depth limit (>200), i.e. on pathological input.
-		// Returning the original would hand the caller a mutable reference into cached parse data
-		// and corrupt the cache for subsequent readers; return nil instead.
-		return nil
-	}
-	return copied
+	return deepCopySubtree(result)
 }
 
 func deepCopySubtree(data any) (any, error) {
@@ -1009,6 +1090,10 @@ func deepCopyJSONMapWithDepth(m map[string]any, depth int) (map[string]any, erro
 	if depth > deepCopyMaxDepth {
 		return nil, fmt.Errorf("deep copy depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
 	}
+	// A typed-nil map is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	if m == nil {
+		return nil, nil
+	}
 	result := make(map[string]any, len(m))
 	for k, v := range m {
 		// Inline leaf-value handling to avoid deepCopyJSONValueWithDepth call overhead
@@ -1050,6 +1135,10 @@ func deepCopyJSONMapWithDepth(m map[string]any, depth int) (map[string]any, erro
 func deepCopyJSONSliceWithDepth(s []any, depth int) ([]any, error) {
 	if depth > deepCopyMaxDepth {
 		return nil, fmt.Errorf("deep copy depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
+	}
+	// A typed-nil slice is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	if s == nil {
+		return nil, nil
 	}
 	result := make([]any, len(s))
 	for i, v := range s {
@@ -1111,7 +1200,10 @@ func CompareJSON(json1, json2 string, cfg ...Config) (bool, error) {
 			return json.Marshal(v)
 		})
 	}
-	p, err := getProcessorWithConfig(cfg[0])
+	// Route through processorForCfg — its cfg branch is exactly the former direct
+	// getProcessorWithConfig call, and the function carries the family's panic net
+	// (every other package-level entry degrades to an error instead of crashing).
+	p, err := processorForCfg(cfg...)
 	if err != nil {
 		return false, err
 	}
@@ -1307,10 +1399,13 @@ func (p *Processor) MergeJSON(json1, json2 string, cfg ...Config) (result string
 		return "", fmt.Errorf("second argument: %w", err)
 	}
 
-	// No-cfg: the processor's baked configuration applies (doc contract).
+	// No-cfg: the processor's baked configuration applies (doc contract). The epilogue encodes
+	// with NO cfg — re-passing p.config as an explicit cfg would route it through the encode
+	// surfaces' caller-cfg validation and heal a zero-value processor's degenerate state
+	// (SEC-003 pins that state as an error) instead of a healthy no-op.
 	if len(cfg) == 0 {
 		return mergeJSONWithMode(json1, json2, p.config.MergeMode, func(v any) (string, error) {
-			return p.Encode(v, p.config)
+			return p.Encode(v)
 		})
 	}
 	return mergeJSONWithMode(json1, json2, options.MergeMode, func(v any) (string, error) {
@@ -1638,7 +1733,9 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 		return "", fmt.Errorf("number conversion failed: %w", convErr)
 	}
 	if options == &defaultConfigSingleton {
-		return p.Encode(converted, p.config)
+		// No-cfg sentinel: encode with NO cfg — re-passing p.config as an explicit cfg would
+		// route it through caller-cfg validation and heal a zero-value processor (SEC-003).
+		return p.Encode(converted)
 	}
 	return p.Encode(converted, *options)
 }

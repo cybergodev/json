@@ -1,6 +1,7 @@
 package json
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1302,6 +1303,28 @@ func TestParallelIteratorForEachBatch(t *testing.T) {
 		}
 		if totalItems != 10 {
 			t.Errorf("expected 10 total items, got %d", totalItems)
+		}
+	})
+
+	// Non-positive batch size falls back to the internal default (100) instead of
+	// deadlocking or panicking (FIX-001 boundary).
+	t.Run("NonPositiveBatchSizeFallsBack", func(t *testing.T) {
+		iter := NewParallelIterator([]any{1, 2, 3})
+		defer iter.Close()
+
+		calls := 0
+		err := iter.ForEachBatchWithContext(context.Background(), 0, func(_ int, items []any) error {
+			calls++
+			if len(items) == 0 {
+				t.Error("empty batch delivered")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ForEachBatchWithContext(batchSize=0): %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("3 items under the 100-item fallback = %d batches, want 1", calls)
 		}
 	})
 }

@@ -42,7 +42,6 @@ func newFallbackProcessor() *Processor {
 	fallbackCfg.EnableCache = false
 	fallbackCfg.CacheResults = false
 	fallbackCfg.EnableMetrics = false
-	fallbackCfg.EnableHealthCheck = false
 	p, err := New(fallbackCfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "json: warning: failed to create fallback processor: %v\n", err)
@@ -215,8 +214,7 @@ func ShutdownGlobalProcessor() {
 // Uses the unified Config struct with JSONL* fields.
 // Whitespace-only lines are NOT handled here — skipJSONLLine (the production
 // caller) always skips them before this runs, because a blank line can never
-// decode as a JSONL record. Config.JSONLSkipEmpty therefore has no effect
-// anywhere; only the comment knob below is live.
+// decode as a JSONL record. Only the comment knob below is live.
 func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 	// Skip comments if configured
 	if cfg.JSONLSkipComments && len(line) > 0 {
@@ -316,7 +314,7 @@ func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func
 	}
 
 	// Shared JSONL scanner limits — same fallbacks and off-by-one-free token
-	// cap as the StreamJSONL family and NDJSONProcessor.
+	// cap as the StreamJSONL family.
 	bufSize, maxToken := jsonlScanLimits(opts)
 
 	scanner := bufio.NewScanner(reader)
@@ -503,11 +501,14 @@ func (w *JSONLWriter) Write(data any) (err error) {
 		return w.err
 	}
 
-	// Encode into the pooled encoder's own buffer and write
-	// that slice directly. The wire slice stays encoder-owned until Write
-	// returns; the release order below honors every pool contract (no buffer
-	// returns to its pool before this call is finished with it).
+	// Encode into the pooled encoder's own buffer and write that slice directly. Both pool
+	// returns are DEFERRED (not inline): a panicking user writer must not strand the encoder
+	// or the escaped buffer out of their pools (the panic lands in the recover net above,
+	// which cannot run inline releases). The wire slice stays encoder-owned until Write
+	// returns — the defers fire only after this call is finished with every buffer,
+	// honoring the same pool contract the previous inline release order provided.
 	e := internal.GetEncoder()
+	defer internal.PutEncoder(e)
 	// Fused HTML escape — see fastEncodeSimpleToBytes: with escapeHTML on, the encoder emits HTML
 	// bytes in their six-character hex escape form in the same pass, and only
 	// a RawMessage-carrying session (HTMLFixupNeeded) still needs the post-pass.
@@ -515,16 +516,18 @@ func (w *JSONLWriter) Write(data any) (err error) {
 		e.SetHTMLEscape(true)
 	}
 	if err := e.EncodeValue(data); err != nil {
-		internal.PutEncoder(e)
+		// Map the fast encoder's NaN/±Inf marker to the documented library type —
+		// see unsupportedValueErrorFrom (errors.As parity across encode routes).
+		err = unsupportedValueErrorFrom(err)
 		w.err = err
 		return err
 	}
-	// Bytes returns the live buffer slice (zero-copy); it stays valid until PutEncoder
-	// below, and Write completes before that.
+	// Bytes returns the live buffer slice (zero-copy); it stays valid until the deferred
+	// PutEncoder runs, and Write completes before that.
 	wire := e.Bytes()
-	var escaped []byte
 	if w.escapeHTML && e.HTMLFixupNeeded() {
-		escaped = internal.HTMLEscapeBytes(wire)
+		escaped := internal.HTMLEscapeBytes(wire)
+		defer internal.PutHTMLEscapeBytes(escaped) // registered only when created
 		wire = escaped
 	}
 	wire = append(wire, '\n')
@@ -532,10 +535,6 @@ func (w *JSONLWriter) Write(data any) (err error) {
 	// Write encoded JSON + newline as ONE Write call: the two
 	// writes doubled the syscalls on unbuffered writers (e.g. a bare os.File).
 	n, err := w.writer.Write(wire)
-	if escaped != nil {
-		internal.PutHTMLEscapeBytes(escaped)
-	}
-	internal.PutEncoder(e)
 	if err != nil {
 		w.err = err
 		return err
@@ -828,7 +827,10 @@ func ToJSONLString(data []any, cfg ...Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(result), nil
+	// PERFORMANCE: zero-copy BytesToString (not string(result)) — result is a
+	// freshly built buffer this function never writes to again, so sharing the
+	// backing array is safe (the same funnel guarantee Encode relies on).
+	return internal.BytesToString(result), nil
 }
 
 // ToJSONLString converts a slice of values to a JSONL format string using this processor.
@@ -840,5 +842,7 @@ func (p *Processor) ToJSONLString(data []any, cfg ...Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(result), nil
+	// PERFORMANCE: zero-copy BytesToString — freshly built, never written again
+	// (see the package-level ToJSONLString).
+	return internal.BytesToString(result), nil
 }

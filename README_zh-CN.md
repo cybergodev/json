@@ -271,7 +271,7 @@ if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
 // 或使用 string-in/string-out 形式（直接压缩 JSON 字符串）
 compact, _ := json.CompactString(jsonStr)
 
-// Encode 是规范的字符串编码函数（EncodeWithConfig 是保留兼容的已废弃别名）
+// Encode 是规范的字符串编码函数
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
@@ -398,8 +398,7 @@ cfg.JSONLMaxMemory = 2 << 30           // 单次流式调用的累积字节预�
                                         // 默认 100MB [10MB, 1TiB]
 cfg.JSONLBufferSize = 128 * 1024       // 扫描器缓冲；默认 64KB [4KB, 1MB]
 
-// 行处理
-cfg.JSONLSkipEmpty = true              // 已废弃：纯空白行恒被跳过（该字段无效果）
+// 行处理（纯空白行恒被跳过，无需配置）
 cfg.JSONLSkipComments = false          // 跳过 '#' / '//' 行（默认关）
 cfg.JSONLContinueOnErr = false         // 坏行跳过而非失败（默认关）
 
@@ -470,15 +469,15 @@ fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
 ```
 
 > **注意** —— 多字段提取返回的是*对象*（`map[string]any`），因此请优先使用
-> `Get` / `GetObject`。对其调用 `GetString` 会回退到 Go 的默认格式化：
-> `json.GetString(data, "address{city,zip}", "")` 返回 `"map[city:Metro City zip:12345]"`，
-> 而非 JSON 字符串。单字段 `{city}` 则不同 —— 它返回原始值（`"Metro City"`），
-> 而非包装后的对象。
+> `Get` / `GetObject`。`GetString` 无法转换容器 —— 它返回默认值（或 `""`），
+> 绝不会返回映射的格式化渲染。单字段 `{city}` 则不同 —— 它返回原始值
+> （`"Metro City"`），而非包装后的对象。
 
 ### 数据迭代
 
 ```go
-// 基础迭代（返回 error 的形式；void 的 Foreach 已废弃，因其丢弃错误）
+// 基础迭代（返回 error 的形式；void 的 Foreach 按契约丢弃错误——两种形式均受支持，
+// 需要错误时优先使用此形式）
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     fmt.Printf("键: %v, 名称: %s\n", key, name)
@@ -625,7 +624,7 @@ _ = writer.Write(record2)
 _ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
-// NDJSON 文件处理（StreamJSONLFile —— NDJSONProcessor 已废弃）
+// NDJSON 文件处理（StreamJSONLFile）
 proc, _ := json.New(json.DefaultConfig())
 defer proc.Close()
 err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableValue) error {

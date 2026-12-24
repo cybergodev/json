@@ -191,3 +191,7 @@ func truncateString(s string, maxLen int) string {
 	}
 	return s[:maxLen-3] + "..."
 }
+
+// sanitizeQuoteKeepLen is the maximum quoted-span length sanitizeError keeps
+// verbatim; longer spans are masked whole.
+const sanitizeQuoteKeepLen = 8

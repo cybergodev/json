@@ -1815,11 +1815,18 @@ func TestRecursiveProcessor_ExtractThenSlice(t *testing.T) {
 // handleArraySliceSegmentUnified defensive branches.
 func TestRecursiveProcessor_ArrayIndex_Boundary(t *testing.T) {
 	t.Run("index_on_map_no_panic", func(t *testing.T) {
-		// Array index access on a non-array (object) must not panic; it surfaces
-		// as a not-found result (nil and/or error) rather than crashing.
+		// Array index access over a map of scalars must not panic. Per the distributed-Get
+		// family contract (collection semantics — see the map-index arm's comment and the
+		// superseded M9 pin in audit_regression_test), an all-fail distribution returns a
+		// non-nil empty slice with nil error; the old (nil, nil) shape was ambiguous with a
+		// real JSON null.
 		v, err := Get(`{"a":1}`, "[0]")
-		if err == nil && v != nil {
-			t.Errorf("expected nil-or-error for array index on object, got (%v, %v)", v, err)
+		if err != nil {
+			t.Fatalf("all-fail distribution must follow the family collection contract, got err %v", err)
+		}
+		arr, ok := v.([]any)
+		if !ok || len(arr) != 0 {
+			t.Errorf("expected an empty []any for array index over scalar map values, got %#v", v)
 		}
 	})
 	// The former oob_index_extends_with_createPaths subtest was deleted in the FIX-001

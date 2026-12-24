@@ -25,8 +25,8 @@ type ParallelIterator struct {
 // NewParallelIterator creates a new parallel iterator.
 // The optional cfg parameter allows customization using the unified Config pattern.
 // The worker count is cfg.MaxConcurrency;
-// a non-positive value resolves to DefaultMaxConcurrency,
-// matching Config.Validate's library-wide rule for MaxConcurrency.
+// a non-positive value resolves to DefaultMaxConcurrency and values above 200
+// clamp to 200, matching Config.Validate's library-wide rules for MaxConcurrency.
 //
 // Example:
 //
@@ -50,6 +50,11 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 		// Same fallback rule as Config.Validate: non-positive MaxConcurrency
 		// means "use the default", never a hardcoded 4.
 		workers = DefaultMaxConcurrency
+	} else if workers > maxConcurrencyCeiling {
+		// Same ceiling rule as Config.Validate. This constructor takes cfg raw (no
+		// Validate), so without the clamp a caller-supplied MaxConcurrency of, say,
+		// 1_000_000 on a large array would spawn that many goroutines.
+		workers = maxConcurrencyCeiling
 	}
 	if workers > len(data) {
 		workers = len(data)

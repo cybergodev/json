@@ -104,12 +104,13 @@ err := json.Unmarshal(jsonBytes, &result)
 func MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error)
 ```
 
-Encodes a Go value to formatted JSON with indentation.
+Encodes a Go value to formatted JSON with indentation. Like `encoding/json.MarshalIndent`, the output is always HTML-escaped — a supplied `cfg.EscapeHTML = false` is overridden on this path (use `Encode` for caller-controlled escaping).
 
 **Parameters:**
 - `v` - Any Go value to encode
 - `prefix` - Prefix for each line
 - `indent` - Indentation string
+- `cfg` - Optional configuration
 
 **Example:**
 ```go
@@ -249,6 +250,21 @@ Retrieves a value from JSON at the specified path.
 **Returns:**
 - `any` - The value at the path
 - `error` - Path or parsing error
+
+**Missing-path semantics — single-path vs distributed reads:**
+
+| Read shape | Missing/OOB behavior |
+|------------|----------------------|
+| Single path (`users[0].name`, `a[0][5]`, missing property `k[0]`) | `ErrPathNotFound` |
+| Distributed over `[*]` (`items[*].b`, `items[*][5]`) | Skipped per element; all-fail → empty `[]any` + nil error |
+| Distributed over a slice (`rows[0:2][5]`, `a[0:2].x`) | Same collection semantics; per-row misses may surface as `null` placeholders |
+| Distributed over map values (`[0]` on `{"k1":5,"k2":6}`) | Same collection semantics: all-fail → empty `[]any` + nil error |
+
+Distributed reads are **collection** reads: the data that matched is the result, an empty
+result is a valid outcome (check `len`), and per-element misses never fail the call — this
+tolerance is load-bearing for the batch operations' pre-checks. Partial hits keep the matched
+elements (`items[*].b` over `{"items":[{"b":1},{"a":2}]}` → `[1]`). Set/Delete distribution
+does NOT share this tolerance: a mutation that lands nowhere is an error.
 
 **Example:**
 ```go
@@ -556,7 +572,7 @@ Deletes a value from JSON at the specified path.
 **Parameters:**
 - `jsonStr` - JSON string
 - `path` - Path expression
-- `cfg` - Optional configuration (use `CleanupNulls: true` to remove null values)
+- `cfg` - Optional configuration (use `CleanupNulls: true` to remove null values; note the cleanup is document-wide — every null (pre-existing included) plus ""/[]/{} values are removed)
 
 **Example:**
 ```go
@@ -576,7 +592,7 @@ result, err = json.Delete(data, "user.temp", cfg)
 func DeleteClean(jsonStr, path string, cfg ...Config) (string, error)
 ```
 
-Deletes a value from JSON and removes null values. Equivalent to calling `Delete` with `CleanupNulls: true` **and** `CompactArrays: true` (cleans up null placeholders and empty array slots).
+Deletes a value from JSON and removes null values. Equivalent to calling `Delete` with `CleanupNulls: true` **and** `CompactArrays: true` (cleans up null placeholders and empty array slots; the cleanup is document-wide — see the `Delete` note above).
 
 **Example:**
 ```go
@@ -617,26 +633,6 @@ Converts any Go value to pretty-printed JSON string.
 **Example:**
 ```go
 result, err := json.EncodePretty(data)
-```
-
----
-
-### EncodeWithConfig
-
-```go
-func EncodeWithConfig(value any, cfg ...Config) (string, error)
-```
-
-Converts any Go value to JSON string with custom configuration.
-
-> **Deprecated:** functionally identical to `Encode` — the name predates `Encode`
-> accepting an optional trailing `Config`. Use `Encode(value, cfg)`. Kept for the
-> lifetime of v1; will not be removed.
-
-**Example:**
-```go
-cfg := json.PrettyConfig()
-result, err := json.EncodeWithConfig(data, cfg) // → prefer json.Encode(data, cfg)
 ```
 
 ---
@@ -887,9 +883,10 @@ func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Confi
 
 Iterates over JSON arrays or objects (read-only).
 
-> **Deprecated:** `Foreach` drops errors — an invalid document or a closed
-> processor silently skips the callback entirely (D-005 decision D2). Use
-> `ForeachWithError`, which returns the error. Kept for the lifetime of v1.
+> **Note:** `Foreach` is the void convenience form — an invalid document or a
+> closed processor silently skips the callback. `ForeachWithError` is the
+> error-returning counterpart with identical traversal; prefer it when failures
+> must be visible. Both forms are supported.
 
 **Example:**
 ```go
@@ -921,8 +918,9 @@ func ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ..
 
 Recursively iterates through all nested levels.
 
-> **Deprecated:** drops errors the same way `Foreach` does (D-005 decision D2).
-> Use `ForeachNestedWithError`. Kept for the lifetime of v1.
+> **Note:** drops errors the same way `Foreach` does — `ForeachNestedWithError`
+> is the error-returning counterpart with identical traversal. Both forms are
+> supported.
 
 ---
 
@@ -1670,38 +1668,27 @@ Returns the default configuration with balanced settings.
 | Setting | Value |
 |---------|-------|
 | MaxJSONSize | 100MB |
-| MaxPathDepth | 50 |
 | MaxNestingDepthSecurity | 200 |
-| MaxSecurityValidationSize | 10MB |
 | MaxObjectKeys | 100,000 |
 | MaxArrayElements | 100,000 |
 | MaxConcurrency | 50 |
 | MaxBatchSize | 2,000 |
 | MaxCacheSize | 128 |
 | ParallelThreshold | 10 |
-| EnableValidation | true (deprecated — no effect) |
 | EnableCache | true |
 | CacheResults | true |
 | CacheTTL | 5 minutes |
-| StrictMode | false (deprecated — no effect) |
-| ValidateInput | true (deprecated — no effect) |
-| ValidateFilePath | true (deprecated — no effect) |
 | CreatePaths | true |
 | IncludeNulls | true |
 | EscapeHTML | true |
-| ValidateUTF8 | true (deprecated — no effect) |
 | MaxDepth | 100 |
 | FloatPrecision | -1 (auto) |
 | FullSecurityScan | false |
 
-> **Legacy no-op fields:** `MaxPathDepth`, `MaxSecurityValidationSize`,
-> `EnableValidation`, `StrictMode`, `ValidateInput`, `ValidateFilePath`,
-> and `ValidateUTF8` are retained for v1 compatibility — the listed values
-> are the real field defaults, but the fields are no longer consulted.
-> Validation always runs unless `SkipValidation: true`; file-path checks and
-> UTF-8 validation always run as part of it; path depth/length use fixed
-> internal limits (5,000 characters / 100 segments). See
-> [MIGRATION.md §6.3](./MIGRATION.md).
+> **Behavior note:** Validation always runs unless `SkipValidation: true`;
+> file-path checks and UTF-8 validation always run as part of it; path
+> depth/length use fixed internal limits (5,000 characters / 100 segments).
+> See [MIGRATION.md §6.3](./MIGRATION.md).
 
 ---
 
@@ -1718,20 +1705,15 @@ Returns a configuration with enhanced security settings for untrusted input.
 |---------|-------|
 | MaxJSONSize | 10MB |
 | MaxNestingDepthSecurity | 30 |
-| MaxSecurityValidationSize | 10MB |
 | MaxObjectKeys | 5,000 |
 | MaxArrayElements | 5,000 |
 | MaxCacheSize | 256 |
 | CacheTTL | 3 minutes |
 | EnableCache | true |
-| EnableValidation | true |
 | FullSecurityScan | true |
-| StrictMode | true |
 
-> `MaxPathDepth` is deliberately **not** set by this preset: it is a legacy
-> no-op field (path length/depth are enforced by fixed internal limits —
-> 5,000 characters / 100 segments), so a preset value would only mislead
-> readers into thinking it tightens anything. See the Security Guide
+> Path length/depth are enforced by fixed internal limits (5,000 characters /
+> 100 segments) — no config knob tightens them. See the Security Guide
 > ([Path Depth Limits](./SECURITY.md#path-depth-limits)).
 
 ---
@@ -1753,7 +1735,6 @@ func (c *Config) Clone() *Config
 func (c *Config) Validate() error
 func (c *Config) ValidateWithWarnings() []ConfigWarning
 func (c *Config) AddHook(hook Hook)
-func (c *Config) AddValidator(validator Validator) // Deprecated: never executed; use AddHook
 func (c *Config) AddDangerousPattern(pattern DangerousPattern)
 ```
 
@@ -1763,7 +1744,6 @@ func (c *Config) AddDangerousPattern(pattern DangerousPattern)
 func DefaultSchema() *Schema
 func DefaultSchemaConfig() SchemaConfig
 func NewSchema(cfg SchemaConfig) *Schema
-// NewSchemaWithConfig(cfg) — deprecated alias of NewSchema (D-005); kept for v1
 ```
 
 ---
@@ -1828,10 +1808,8 @@ func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, er
 func (p *Processor) Marshal(value any, cfg ...Config) ([]byte, error)
 func (p *Processor) Unmarshal(data []byte, value any, cfg ...Config) error
 func (p *Processor) MarshalIndent(value any, prefix, indent string, cfg ...Config) ([]byte, error)
-// Encode is the canonical string-returning encoder (D-005 D1);
-// EncodeWithConfig is a deprecated alias kept for v1.
+// Encode is the canonical string-returning encoder (D-005 D1).
 func (p *Processor) Encode(value any, cfg ...Config) (string, error)
-func (p *Processor) EncodeWithConfig(value any, cfg ...Config) (string, error)
 func (p *Processor) EncodeBatch(pairs map[string]any, cfg ...Config) (string, error)
 func (p *Processor) EncodeFields(value any, fields []string, cfg ...Config) (string, error)
 func (p *Processor) EncodeStream(values any, cfg ...Config) (string, error)
@@ -1871,8 +1849,9 @@ func (p *Processor) GetStats() Stats
 func (p *Processor) GetHealthStatus() HealthStatus
 
 // Iteration
-// Deprecated (D-005 D2, error-dropping void forms): Foreach, ForeachNested —
-// use ForeachWithError / ForeachNestedWithError. Kept for the lifetime of v1.
+// Note (D-005 D2): Foreach / ForeachNested are the void convenience forms that drop
+// errors; ForeachWithError / ForeachNestedWithError are the error-returning
+// counterparts. Both forms are supported.
 func (p *Processor) Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config)
 func (p *Processor) ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue), cfg ...Config) error
 func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any) IteratorControl, cfg ...Config) error
@@ -1959,9 +1938,6 @@ var ErrDuplicateKey      = errors.New("duplicate object key")          // Return
 var ErrInvalidPath       = errors.New("invalid path format")
 var ErrProcessorClosed   = errors.New("processor is closed")
 var ErrConcurrencyLimit  = errors.New("concurrency limit exceeded")  // Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached. Increase MaxConcurrency in Config for high-concurrency scenarios.
-var ErrOperationTimeout  = errors.New("operation timeout")             // Deprecated: Reserved for future use; not currently returned by any operation.
-var ErrUnsupportedPath   = errors.New("unsupported path operation")    // Deprecated: not currently returned by any operation (D-002 audit); unsupported segments surface as ErrInvalidPath or ErrTypeMismatch. Reserved for future use.
-var ErrResourceExhausted = errors.New("system resources exhausted")    // Deprecated: Reserved for future use; not currently returned by any operation.
 ```
 
 ---
@@ -2187,25 +2163,6 @@ for iter.HasNext() {
 
 ---
 
-### NDJSONProcessor
-
-```go
-type NDJSONProcessor struct { /* unexported fields */ }
-
-func NewNDJSONProcessor(cfg ...Config) *NDJSONProcessor
-func (p *NDJSONProcessor) ProcessFile(filename string, fn func(lineNum int, obj map[string]any) error) error
-func (p *NDJSONProcessor) ProcessReader(reader io.Reader, fn func(lineNum int, obj map[string]any) error) error
-```
-
-A processor for NDJSON/JSONL files with line-by-line processing.
-
-> **Deprecated** (D-005): duplicates the `StreamJSONL` family with a
-> `map[string]any` callback. Use `Processor.StreamJSONL` / `StreamJSONLFile`
-> (same limits, same JSONL config knobs, `*IterableValue` callback with typed
-> access; `item.GetData()` yields the decoded map). Kept for the lifetime of v1.
-
----
-
 ### ParsedJSON
 
 ```go
@@ -2416,7 +2373,7 @@ type SchemaConfig struct {
 }
 ```
 
-Configuration for creating schemas with optional pointer-typed fields. Unlike `Schema`, numeric and boolean constraints use pointer types (`*int`, `*float64`, `*bool`) so that zero values are distinguishable from "not set". Use `DefaultSchemaConfig()` for defaults and `NewSchema(cfg)` to create (`NewSchemaWithConfig` is a deprecated alias, D-005).
+Configuration for creating schemas with optional pointer-typed fields. Unlike `Schema`, numeric and boolean constraints use pointer types (`*int`, `*float64`, `*bool`) so that zero values are distinguishable from "not set". Use `DefaultSchemaConfig()` for defaults and `NewSchema(cfg)` to create.
 
 ---
 
@@ -2526,32 +2483,10 @@ hooking, and path parsing. The live extension points are `Hooks` (registered
 via `Config.AddHook` / `Processor.AddHook`), `AdditionalDangerousPatterns`
 (via `Config.AddDangerousPattern`), and `CustomPathParser`.
 
-> **Deprecated (not wired):** `CustomEncoder`, `CustomTypeEncoders`
-> (`TypeEncoder`), and `CustomValidators` (`Validator`, `AddValidator`) are
-> never consulted by the encoding or operation pipelines — setting them has
-> no effect. They are retained only for v1 API compatibility. Use `Hook`
-> (`Before`) for pre-operation checks, and implement `json.Marshaler` /
-> `encoding.TextMarshaler` on your types for custom encoding.
+> For custom encoding, implement `json.Marshaler` / `encoding.TextMarshaler`
+> on your types. For pre-operation checks, use `Hook` (`Before`).
 
 ```go
-// CustomEncoder — Deprecated: not wired; never invoked by the encoding
-// pipeline. Retained for v1 compatibility.
-type CustomEncoder interface {
-    Encode(value any) (string, error)
-}
-
-// TypeEncoder — Deprecated: not wired; Config.CustomTypeEncoders is never
-// consulted. Retained for v1 compatibility.
-type TypeEncoder interface {
-    Encode(v reflect.Value) (string, error)
-}
-
-// Validator — Deprecated: not wired; validators registered via Config.CustomValidators /
-// AddValidator are never executed. Use Hook (Before) for pre-operation checks.
-type Validator interface {
-    Validate(jsonStr string) error
-}
-
 // PathParser parses a path string into segments.
 // Implement to provide custom path syntax support.
 type PathParser interface {

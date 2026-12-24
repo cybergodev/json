@@ -91,10 +91,17 @@ func newStreamDecoder(reader io.Reader, cfg ...Config) *json.Decoder {
 		config = DefaultConfig()
 	}
 
-	// Get buffer size from config, default to 32KB
+	// Get buffer size from config, default to 32KB. Clamp to Config.Validate's [4KB, 1MB]
+	// window — this entry bypasses Validate, so a hand-built Config{BufferSize: 1<<30}
+	// would otherwise allocate the full size up front in bufio.NewReaderSize.
 	bufSize := config.BufferSize
-	if bufSize <= 0 {
+	switch {
+	case bufSize <= 0:
 		bufSize = 32 * 1024
+	case bufSize > 1024*1024:
+		bufSize = 1024 * 1024
+	case bufSize < 4*1024:
+		bufSize = 4 * 1024
 	}
 
 	maxSize := streamMaxSize(cfg...)

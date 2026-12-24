@@ -625,7 +625,6 @@ func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
 		sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
 }
 
-// validateEssentialLimits is the validator-free form of the essential
 // checkSizeAndEmpty is the shared oversize/empty floor of the input validators — one
 // implementation keeps verdicts and error values identical across the essential, cached,
 // and keyed entry points (previously three hand-copied guards that could drift).
@@ -775,15 +774,19 @@ func (sv *securityValidator) validatePathInput(path string) error {
 }
 
 // normalizeJSONEscapes returns s with JSON \uXXXX escape sequences (including surrogate pairs)
-// decoded to their literal characters. Every other byte — including other backslash escapes
-// like \n or \" and malformed/truncated \u sequences — is copied verbatim. The result feeds
-// pattern scanning only and is never returned to callers or used as parsed data.
+// and \/ escapes decoded to their literal characters. Every other byte — including other
+// backslash escapes like \n or \" and malformed/truncated \u sequences — is copied verbatim.
+// \/ is decoded because it is the only short escape besides \uXXXX that maps a PRINTABLE
+// character to a different spelling: the parser decodes "a\/b" and "a/b" to one key (last-wins),
+// so a comparison or scan that keeps the raw spelling sees two objects where the caller sees one.
+// The result feeds pattern scanning and key comparison only and is never returned to callers or
+// used as parsed data.
 //
 // SECURITY: dangerous-pattern matching runs on the raw JSON text, but JSON permits any character
-// to be written as \uXXXX. Without normalization a payload like "<script>" or "__proto__"
-// contains none of the literal pattern bytes and evades every check, even though the decoded
-// value handed to the caller is dangerous. Notably the library's own encoder emits < for '<'
-// by default (EscapeHTML), so without this its own output would evade its own
+// to be written as \uXXXX (and '/' as \/). Without normalization a payload like "<script>" or
+// "__proto__" contains none of the literal pattern bytes and evades every check, even though the
+// decoded value handed to the caller is dangerous. Notably the library's own encoder emits < for
+// '<' by default (EscapeHTML), so without this its own output would evade its own
 // scanner on re-validation.
 func normalizeJSONEscapes(s string) string {
 	var b strings.Builder
@@ -820,6 +823,16 @@ func normalizeJSONEscapes(s string) string {
 		if next+1 < len(s) && s[next+1] == '\\' {
 			b.WriteByte(s[next])
 			b.WriteByte(s[next+1])
+			i = next + 2
+			continue
+		}
+		// An escaped slash (\/) is one literal slash — the only other short escape that maps
+		// a PRINTABLE character to a different spelling, so every consumer of the normalized
+		// view must see the decoded form: the parser decodes "a\/b" and "a/b" to the same key
+		// (last-wins), and a `/`-bearing pattern spelled "<\/script>" must match the scanner
+		// that sees "<\/script>" raw bytes.
+		if next+1 < len(s) && s[next+1] == '/' {
+			b.WriteByte('/')
 			i = next + 2
 			continue
 		}
@@ -879,11 +892,11 @@ func (sv *securityValidator) validateJSONSecurity(jsonStr string) error {
 		return newSecurityError("validate_json_security", "null byte injection detected")
 	}
 
-	// SECURITY: normalize \uXXXX escapes BEFORE the pattern gates and scans so escape-encoded
-	// payloads are inspected in their decoded form — otherwise they bypass the pattern check
-	// entirely (see normalizeJSONEscapes). The Contains gate keeps documents without \u escapes
-	// on a zero-cost path.
-	if strings.Contains(jsonStr, `\u`) {
+	// SECURITY: normalize \uXXXX and \/ escapes BEFORE the pattern gates and scans so
+	// escape-encoded payloads are inspected in their decoded form — otherwise they bypass the
+	// pattern check entirely (see normalizeJSONEscapes). The Contains gates keep documents
+	// without either escape on a zero-cost path.
+	if strings.Contains(jsonStr, `\u`) || strings.Contains(jsonStr, `\/`) {
 		jsonStr = normalizeJSONEscapes(jsonStr)
 	}
 
@@ -1031,7 +1044,7 @@ func (sv *securityValidator) checkCriticalPatterns(jsonStr string) error {
 // byte-exact parity with the read gate; normalization only decodes, so it can never remove a
 // match the raw scan would have caught.
 func guardMutationResultCritical(op, path, result string) error {
-	if strings.Contains(result, "\\u") {
+	if strings.Contains(result, "\\u") || strings.Contains(result, `\/`) {
 		result = normalizeJSONEscapes(result)
 	}
 	for _, cp := range criticalPatterns {
@@ -1294,25 +1307,28 @@ func (sv *securityValidator) scanWindowForPatterns(window string, globalPats []d
 // and remain in effect even when disableDefaultPatterns is set, because they
 // are explicitly opted in by the caller. Globally registered patterns are read
 // live so RegisterDangerousPattern takes effect for existing processors.
+//
+// SECURITY: caller-registered patterns block on ANY occurrence — no word-boundary
+// exemption. The exemption exists for the built-in KEYWORD patterns ("setTimeout(" inside
+// "mySetTimeout(" must not fire); a caller pattern like a PAN or SSN digit string preceded
+// by one padding character would be silently declined by the same check, defeating the
+// documented "blocks on any match regardless of level" contract (interfaces.go).
 func (sv *securityValidator) scanCustomPatterns(window string, globalPats []dangerousPattern) error {
-	if err := sv.scanPatternSlice(window, sv.additionalPatterns); err != nil {
+	if err := scanPatternSliceAnyMatch(window, sv.additionalPatterns); err != nil {
 		return err
 	}
 	// Global patterns arrive as the caller's snapshot (liveGlobalPatterns);
 	// nil means the registry was empty at snapshot time.
-	return sv.scanPatternSlice(window, globalPats)
+	return scanPatternSliceAnyMatch(window, globalPats)
 }
 
-// scanPatternSlice scans a window for the given patterns using the same
-// case-insensitive context check as the built-in pattern scan.
-// All occurrences context-checked — a benign word-internal
-// first hit must not shield a later standalone one.
-func (sv *securityValidator) scanPatternSlice(window string, patterns []dangerousPattern) error {
+// scanPatternSliceAnyMatch scans a window for the given caller-registered patterns,
+// blocking on the FIRST case-insensitive occurrence (no context exemption — see
+// scanCustomPatterns).
+func scanPatternSliceAnyMatch(window string, patterns []dangerousPattern) error {
 	for _, dp := range patterns {
-		if idx := fastIndexIgnoreCase(window, dp.pattern); idx != -1 {
-			if sv.indexInDangerousContext(window, dp.pattern, idx) >= 0 {
-				return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
-			}
+		if fastIndexIgnoreCase(window, dp.pattern) != -1 {
+			return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
 		}
 	}
 	return nil
@@ -1458,8 +1474,8 @@ func (sv *securityValidator) indexInDangerousContext(s, pattern string, from int
 }
 
 // validatePathSecurity validates JSON paths for security issues.
-// NOTE: For file path validation, see file.go:containsPathTraversal which provides
-// more comprehensive checks including recursive URL decoding and Unicode lookalikes.
+// NOTE: For file path validation, see file_path_security.go:containsPathTraversal which
+// provides more comprehensive checks including recursive URL decoding and Unicode lookalikes.
 // This function focuses on JSON path-specific security concerns.
 func (sv *securityValidator) validatePathSecurity(path string) error {
 	// NFC-fold canonically equivalent spellings so the byte-level checks below stay
@@ -1986,19 +2002,6 @@ type containerFrame struct {
 	// for array frames and when detection is off.
 	keyStart int
 	keySet   map[string]struct{}
-}
-
-// noteValueStart records a direct child in the innermost open container when it
-// is expecting one. It mutates the top frame of the stack in place.
-func noteValueStart(stack []containerFrame) {
-	if len(stack) == 0 {
-		return
-	}
-	top := &stack[len(stack)-1]
-	if top.expectingChild {
-		top.count++
-		top.expectingChild = false
-	}
 }
 
 // noteValueStartBounded is noteValueStart plus per-container breach marking: when the

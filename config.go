@@ -4,7 +4,6 @@ import (
 	"errors"
 	"maps"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 
@@ -29,16 +28,10 @@ const (
 	// Aliases internal.MaxNestingDepth so the two policies cannot silently diverge.
 	DefaultMaxNestingDepth = internal.MaxNestingDepth
 
-	// DefaultMaxPathDepth is the seed value for Config.MaxPathDepth (50).
-	//
-	// Deprecated: the config field it seeds is dead —
-	// path length/depth are enforced by fixed internal limits (MaxPathLength,
-	// MaxPathParseDepth), so adjusting Config.MaxPathDepth has no effect.
-	DefaultMaxPathDepth = 50
-
-	// DefaultMaxDepth is the default JSON encoding/decoding nesting depth (100).
-	// Used by Config.MaxDepth. Aligns with the internal path-parse depth cap
-	// (MaxPathParseDepth) so that path-derived allocations stay bounded.
+	// DefaultMaxDepth is the default ENCODING nesting depth (100); the decoding/validation
+	// cap is DefaultMaxNestingDepth (200) — see Config.MaxDepth's round-trip asymmetry
+	// note. Aligns with the internal path-parse depth cap (MaxPathParseDepth) so that
+	// path-derived allocations stay bounded.
 	DefaultMaxDepth = 100
 
 	// maxArrayExtension is the largest array length that Set/CreatePaths may
@@ -53,11 +46,11 @@ const (
 	// Adjust via Config.MaxConcurrency for high-throughput scenarios.
 	DefaultMaxConcurrency = 50
 
-	// DefaultMaxSecuritySize is the seed value for Config.MaxSecurityValidationSize (10MB).
-	//
-	// Deprecated: the config field it seeds is dead —
-	// the rolling window scan covers 100% of documents at any size.
-	DefaultMaxSecuritySize = 10 * 1024 * 1024
+	// maxConcurrencyCeiling is the upper clamp Validate applies to MaxConcurrency.
+	// Config-taking constructors that bypass Validate (e.g. NewParallelIterator)
+	// must apply the same clamp — an unclamped ceiling would let a large
+	// MaxConcurrency spawn unbounded goroutines.
+	maxConcurrencyCeiling = 200
 
 	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000).
 	// Objects with more keys will be rejected to prevent memory exhaustion.
@@ -110,15 +103,13 @@ func DefaultConfig() Config {
 
 		// Size Limits
 		MaxJSONSize:  DefaultMaxJSONSize,
-		MaxPathDepth: DefaultMaxPathDepth,
 		MaxBatchSize: DefaultMaxBatchSize,
 
 		// Security Limits
-		MaxNestingDepthSecurity:   DefaultMaxNestingDepth,
-		MaxSecurityValidationSize: DefaultMaxSecuritySize,
-		MaxObjectKeys:             DefaultMaxObjectKeys,
-		MaxArrayElements:          DefaultMaxArrayElements,
-		FullSecurityScan:          false,
+		MaxNestingDepthSecurity: DefaultMaxNestingDepth,
+		MaxObjectKeys:           DefaultMaxObjectKeys,
+		MaxArrayElements:        DefaultMaxArrayElements,
+		FullSecurityScan:        false,
 
 		// Concurrency
 		MaxConcurrency:         DefaultMaxConcurrency,
@@ -126,19 +117,14 @@ func DefaultConfig() Config {
 		MaxOperationsPerSecond: 0, // rate limit disabled by default
 
 		// Processing Options
-		EnableValidation: true,
-		StrictMode:       false,
-		CreatePaths:      true,
-		CleanupNulls:     false,
-		CompactArrays:    false,
-		ContinueOnError:  false,
+		CreatePaths:     true,
+		CleanupNulls:    false,
+		CompactArrays:   false,
+		ContinueOnError: false,
 
 		// Input/Output Options
-		AllowComments:    false,
-		PreserveNumbers:  false,
-		ValidateInput:    true,
-		ValidateFilePath: true,
-		SkipValidation:   false,
+		PreserveNumbers: false,
+		SkipValidation:  false,
 
 		// Encoding Options
 		Pretty:          false,
@@ -146,7 +132,6 @@ func DefaultConfig() Config {
 		Prefix:          "",
 		EscapeHTML:      true,
 		SortKeys:        false,
-		ValidateUTF8:    true,
 		MaxDepth:        DefaultMaxDepth,
 		DisallowUnknown: false,
 		FloatPrecision:  -1,
@@ -160,20 +145,15 @@ func DefaultConfig() Config {
 		CustomEscapes:   nil,
 
 		// Observability
-		EnableMetrics:     false,
-		EnableHealthCheck: false,
+		EnableMetrics: false,
 
 		// Large File Processing
-		ChunkSize:       1024 * 1024,       // 1MB chunks
-		MaxMemory:       100 * 1024 * 1024, // 100MB max
-		BufferSize:      64 * 1024,         // 64KB buffer
-		SamplingEnabled: true,
-		SampleSize:      1000,
+		MaxMemory:  100 * 1024 * 1024, // 100MB max
+		BufferSize: 64 * 1024,         // 64KB buffer
 
 		// JSONL (JSON Lines) Configuration
 		JSONLBufferSize:    64 * 1024,         // 64KB buffer
 		JSONLMaxLineSize:   1024 * 1024,       // 1MB max line
-		JSONLSkipEmpty:     true,              // Deprecated: no effect — blank lines are always skipped
 		JSONLSkipComments:  false,             // Don't skip comments by default
 		JSONLContinueOnErr: false,             // Stop on errors by default
 		JSONLWorkers:       4,                 // 4 parallel workers
@@ -205,10 +185,10 @@ func getConfigOrDefault(cfg ...Config) Config {
 // Performs a deep copy of reference types (maps, slices).
 // Returns a pointer to avoid unnecessary copying of the large Config struct.
 //
-// NOTE: Interface fields (CustomEncoder, CustomPathParser) are shallow-copied,
+// NOTE: Interface fields (CustomPathParser) are shallow-copied,
 // as they typically contain stateless or singleton implementations.
-// CustomTypeEncoders, CustomValidators, AdditionalDangerousPatterns, AllowedFileDirs,
-// and Hooks are deep-copied as they may be modified independently.
+// AdditionalDangerousPatterns, AllowedFileDirs, and Hooks are deep-copied
+// as they may be modified independently.
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil
@@ -219,18 +199,6 @@ func (c *Config) Clone() *Config {
 	if c.CustomEscapes != nil {
 		clone.CustomEscapes = make(map[rune]string, len(c.CustomEscapes))
 		maps.Copy(clone.CustomEscapes, c.CustomEscapes)
-	}
-
-	// Deep copy CustomTypeEncoders map
-	if c.CustomTypeEncoders != nil {
-		clone.CustomTypeEncoders = make(map[reflect.Type]TypeEncoder, len(c.CustomTypeEncoders))
-		maps.Copy(clone.CustomTypeEncoders, c.CustomTypeEncoders)
-	}
-
-	// Deep copy CustomValidators slice
-	if c.CustomValidators != nil {
-		clone.CustomValidators = make([]Validator, len(c.CustomValidators))
-		copy(clone.CustomValidators, c.CustomValidators)
 	}
 
 	// Deep copy AdditionalDangerousPatterns slice
@@ -308,9 +276,7 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 
 	// Size and depth limits. The five LIVE acceptance limits treat 0 (unset) as "use
 	// the default"; buffer knobs below keep the minimum-clamp (smaller is safer for resources).
-	// MaxPathDepth is a dead field — its clamp is retained only for v1 field stability.
 	checkDefault(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize", record)
-	checkClamp(&c.MaxPathDepth, 10, 200, "MaxPathDepth", record)
 	checkDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity", record)
 
 	// MaxConcurrency <= 0 means "use the default (50)", not the minimum (1). Zero is the struct
@@ -324,14 +290,14 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 			Reason:   "value was invalid, set to default",
 		})
 		c.MaxConcurrency = DefaultMaxConcurrency
-	} else if c.MaxConcurrency > 200 {
+	} else if c.MaxConcurrency > maxConcurrencyCeiling {
 		warnings = append(warnings, ConfigWarning{
 			Field:    "MaxConcurrency",
 			OldValue: c.MaxConcurrency,
-			NewValue: 200,
+			NewValue: maxConcurrencyCeiling,
 			Reason:   "value exceeded maximum",
 		})
-		c.MaxConcurrency = 200
+		c.MaxConcurrency = maxConcurrencyCeiling
 	}
 
 	checkClamp(&c.ParallelThreshold, 1, 50, "ParallelThreshold", record)
@@ -357,7 +323,6 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	// Security limits
 	checkDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, 100000, "MaxObjectKeys", record)
 	checkDefault(&c.MaxArrayElements, DefaultMaxArrayElements, 100000, "MaxArrayElements", record)
-	checkClamp(&c.MaxSecurityValidationSize, 1024*1024, 100*1024*1024, "MaxSecurityValidationSize", record)
 
 	// Cache settings SEMANTIC: MaxCacheSize uses a < 0 check because 0 is valid: EnableCache
 	// is the on/off switch, and with it on a zero MaxCacheSize keeps a minimal default-sized
@@ -421,10 +386,8 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 	checkDefault(&c.MaxBatchSize, DefaultMaxBatchSize, 10000, "MaxBatchSize", record)
 
 	// Large file processing limits
-	checkClamp(&c.ChunkSize, 64*1024, 100*1024*1024, "ChunkSize", record)
 	checkClamp(&c.MaxMemory, 10*1024*1024, 1024*1024*1024, "MaxMemory", record)
 	checkClamp(&c.BufferSize, 4*1024, 1024*1024, "BufferSize", record)
-	checkClamp(&c.SampleSize, 100, 10000, "SampleSize", record)
 
 	// JSONL configuration limits
 	checkClamp(&c.JSONLBufferSize, 4*1024, 1024*1024, "JSONLBufferSize", record)
@@ -645,17 +608,11 @@ func SecurityConfig() Config {
 	config := DefaultConfig()
 	// Security settings - conservative limits for untrusted input
 	config.MaxNestingDepthSecurity = 30
-	config.MaxSecurityValidationSize = 10 * 1024 * 1024 // 10MB — dead setting (see types.go); participates in the config cache key only
 	config.MaxObjectKeys = 5000
 	config.MaxArrayElements = 5000
 	config.MaxJSONSize = 10 * 1024 * 1024 // 10MB max payload
-	// MaxPathDepth is deliberately NOT set here: the field is dead
-	// (path length/depth are fixed internal limits), so a preset value would
-	// only mislead readers into thinking it tightens anything.
 	// Security features enabled
 	config.FullSecurityScan = true
-	config.StrictMode = true       // dead setting (see types.go); cache key only
-	config.EnableValidation = true // dead setting (see types.go); cache key only
 	// Performance settings
 	config.EnableCache = true
 	config.MaxCacheSize = 256

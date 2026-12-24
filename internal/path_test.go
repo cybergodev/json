@@ -872,6 +872,57 @@ func TestCompiledPath_Navigate_Boundary(t *testing.T) {
 			t.Fatalf("wildcard on array got %v", v)
 		}
 	})
+
+	// Non-terminal wildcard distribution over scalars (FIX-001 boundary, compiled_path.go
+	// isNavigationContainer): a tail starting with a property/slice/wildcard keeps a NIL SLOT
+	// for non-container elements (the recursive engine's positional-correspondence contract),
+	// skips elements whose tail navigation fails, and keeps successful nils.
+	t.Run("nonTerminalWildcard_scalarsKeepNilSlots", func(t *testing.T) {
+		cp := mustCompile("arr.*.n")
+		v, err := cp.Get(map[string]any{"arr": []any{1, "x", nil, map[string]any{"n": 5}}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 4 || got[0] != nil || got[1] != nil || got[2] != nil || got[3] != int64(5) && got[3] != float64(5) && got[3] != 5 {
+			t.Fatalf("distribution over scalars = %#v, want [nil nil nil 5]", v)
+		}
+	})
+	t.Run("nonTerminalWildcard_failedTailElementSkipped", func(t *testing.T) {
+		cp := mustCompile("arr.*.n")
+		v, err := cp.Get(map[string]any{"arr": []any{map[string]any{"n": 1}, map[string]any{"m": 2}}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 1 || got[0] != int64(1) && got[0] != float64(1) && got[0] != 1 {
+			t.Fatalf("failed-tail element = %#v, want [1] (m-element skipped)", v)
+		}
+	})
+	t.Run("nonTerminalWildcard_sliceTailOverScalars", func(t *testing.T) {
+		// A slice TAIL (`[0:1]`, the ArraySliceSegment type) is in the nil-slot set:
+		// non-container elements keep positional nils (FIX-001 boundary).
+		cp := mustCompile("arr[*][0:1]")
+		v, err := cp.Get(map[string]any{"arr": []any{1, "x"}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 2 || got[0] != nil || got[1] != nil {
+			t.Fatalf("slice tail over scalars = %#v, want [nil nil]", v)
+		}
+	})
+	t.Run("mapNumericKeyFallback", func(t *testing.T) {
+		// [0] over a map with a "0" key falls back to key semantics (FIX-001 boundary).
+		cp := mustCompile("[0]")
+		v, err := cp.Get(map[string]any{"0": "x"})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if v != "x" {
+			t.Fatalf("numeric-key fallback = %v, want x", v)
+		}
+	})
 }
 
 // --- CompilePath error branch (compiled_path.go) ---

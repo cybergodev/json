@@ -126,10 +126,11 @@ result, err := json.SetMultiple(data, updates, cfg)
 // Delete field
 result, err := json.Delete(data, "user.temp")
 
-// Delete and strip ALL null values from the resulting document
+// Delete and strip null/empty values from the resulting document
 // (note: plain Delete already removes the target cleanly; CleanupNulls
-// additionally removes every null in the document, including
-// pre-existing ones unrelated to the deleted path)
+// additionally removes EVERY null in the document (pre-existing included)
+// plus empty strings "" and empty containers [] / {}, including
+// values unrelated to the deleted path)
 cfg := json.DefaultConfig()
 cfg.CleanupNulls = true
 result, err = json.Delete(data, "user.temp", cfg)
@@ -142,8 +143,8 @@ result, err = json.Delete(data, "user.temp", cfg)
 ### Basic Iteration (Read-only)
 
 ```go
-// ForeachWithError is the recommended form (the void Foreach is deprecated —
-// it drops errors; "." iterates the root, matching Foreach's behavior)
+// ForeachWithError surfaces errors (the void Foreach drops them by contract —
+// both forms are supported; "." iterates the root, matching Foreach's behavior)
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     age := item.GetInt("age")
@@ -187,7 +188,7 @@ for _, path := range pathsToUpdate {
 
 ```go
 // Recursively iterate through all nested levels (ForeachNestedWithError —
-// the void ForeachNested is deprecated because it drops errors)
+// the void ForeachNested drops errors by contract; both forms are supported)
 err := json.ForeachNestedWithError(data, func(key any, item *json.IterableValue) error {
     fmt.Printf("Key: %v, Value: %v\n", key, item.Get(""))
     return nil
@@ -236,8 +237,8 @@ json.ForeachWithPath(data, basePath, func(key any, item *json.IterableValue) {
 
 | Function | Description | Use Case |
 |----------|-------------|----------|
-| `Foreach(data, callback)` | Basic iteration *(deprecated — drops errors; use `ForeachWithError`)* | Simple read-only traversal |
-| `ForeachNested(data, callback)` | Recursive iteration *(deprecated — drops errors; use `ForeachNestedWithError`)* | All nested levels |
+| `Foreach(data, callback)` | Basic iteration *(drops errors by contract; use `ForeachWithError` to surface them)* | Simple read-only traversal |
+| `ForeachNested(data, callback)` | Recursive iteration *(drops errors by contract; use `ForeachNestedWithError` to surface them)* | All nested levels |
 | `ForeachWithPath(data, path, callback)` | Path-specific iteration | Specific JSON subset |
 | `ForeachWithPathAndControl(data, path, callback)` | With flow control | Early termination |
 | `ForeachWithPathAndIterator(data, path, callback)` | With path tracking | Path-aware iteration |
@@ -371,10 +372,10 @@ config.EnableCache = true              // Already true by default; shown for cla
 config.MaxCacheSize = 256              // Default is 128; raise for read-heavy workloads
 config.CacheTTL = 10 * time.Minute     // Default is 5 minutes
 config.MaxJSONSize = 50 * 1024 * 1024  // Default is 100MB; tighten to your payload size
-// NOTE: MaxPathDepth is a legacy no-op field — path length/depth are enforced
-// by fixed internal limits (5,000 chars / 100 segments). Setting it has no effect.
+// NOTE: path length/depth are enforced by fixed internal limits
+// (5,000 chars / 100 segments) — no Config knob adjusts them.
 config.CreatePaths = true              // Already true by default; lets Set create missing keys
-config.CleanupNulls = true             // Default is false; when true, Delete output contains no nulls at all (every null in the document is removed, including pre-existing ones)
+config.CleanupNulls = true             // Default is false; when true, Delete output contains no nulls at all — every null (pre-existing included) plus ""/[]/{} values are removed document-wide
 processor, err := json.New(config)
 if err != nil {
     log.Fatal(err)

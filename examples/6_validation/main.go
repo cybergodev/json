@@ -81,12 +81,14 @@ func demonstrateFormatValidation() {
 
 	// ValidWithConfig is the error-returning variant: it reports WHY a document was rejected
 	// instead of just false. Here a syntactically valid document is declined because it exceeds
-	// a per-call size limit.
-	valid, err := json.ValidWithConfig(`{"user": "John"}`, json.SecurityConfig())
+	// a per-call size limit (SecurityConfig tightened to 10 bytes for the demo).
+	sizeCfg := json.SecurityConfig()
+	sizeCfg.MaxJSONSize = 10
+	valid, err := json.ValidWithConfig(`{"user": "John"}`, sizeCfg)
 	if err != nil {
-		fmt.Printf("   ValidWithConfig (SecurityConfig): rejected -> %v\n", err)
+		fmt.Printf("   ValidWithConfig (tightened size cap): rejected -> %v\n", err)
 	} else {
-		fmt.Printf("   ValidWithConfig (SecurityConfig): valid=%t\n", valid)
+		fmt.Printf("   ValidWithConfig (tightened size cap): valid=%t\n", valid)
 	}
 }
 
@@ -274,9 +276,7 @@ func demonstrateProcessorValidation() {
 	fmt.Println("\n5. Validation with Processor")
 	fmt.Println("------------------------------")
 
-	// Create processor with a tightened size limit (validation always runs;
-	// EnableValidation was removed here: deprecated and never consulted —
-	// D-002/R10)
+	// Create processor with a tightened size limit (validation always runs)
 	config := json.DefaultConfig()
 	config.MaxJSONSize = 1024 * 1024 // 1MB
 

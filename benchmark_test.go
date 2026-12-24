@@ -730,7 +730,7 @@ func BenchmarkSetMultiple_MultiKey(b *testing.B) {
 	}
 }
 
-// BenchmarkEncodeWithConfig_SimpleMap covers the encodeWithConfigToBytes fast
+// BenchmarkEncode_SimpleMap covers the encodeWithConfigToBytes fast
 // path (governance + config handling + FastEncoder single-pass bytes output).
 func BenchmarkEncode_SimpleMap(b *testing.B) {
 	processor, _ := New()
@@ -744,7 +744,7 @@ func BenchmarkEncode_SimpleMap(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = processor.EncodeWithConfig(data)
+		_, _ = processor.Encode(data)
 	}
 }
 
@@ -1513,5 +1513,31 @@ func BenchmarkJSONPointerEscape(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = internal.EscapeJSONPointer(input)
+	}
+}
+
+// BenchmarkGetCompiled_RepeatedAccess measures repeated GetCompiled on one fixed document
+// and one compiled path — the shape GetCompiled exists for. The parse-cache reuse gate
+// (2026-12-25) makes the second and later calls consult the shared parse cache instead of
+// re-validating and re-unmarshaling the document per call.
+func BenchmarkGetCompiled_RepeatedAccess(b *testing.B) {
+	p, err := New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("user.name")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cp.Release()
+
+	doc := `{"user":{"name":"Alice","age":30},"items":[1,2,3]}`
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.GetCompiled(doc, cp); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

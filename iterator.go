@@ -211,12 +211,13 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 	})
 }
 
-// Foreach iterates over JSON arrays or objects with simplified signature (for test compatibility).
+// Foreach iterates over JSON arrays or objects with simplified signature.
 // Accepts optional Config for consistency with Processor.Foreach.
 //
-// Deprecated: Foreach drops errors —
-// an invalid document or a closed processor silently skips the callback entirely.
-// Use ForeachWithError, which returns the error (its callback must return nil to continue):
+// Foreach is the void convenience form: an invalid document, a failed path resolution, or a
+// closed processor silently skips the callback entirely. ForeachWithError is the
+// error-returning counterpart — identical traversal, but setup failures surface as an error
+// and the callback controls iteration via its return value:
 //
 //	err := json.ForeachWithError(jsonStr, ".", func(key any, item *json.IterableValue) error {
 //	    // ...
@@ -227,8 +228,6 @@ func ForeachWithPathAndControl(jsonStr, path string, fn func(key any, value any)
 // iteration stops and Foreach returns normally with NO error —
 // indistinguishable from a completed run.
 // The WithError twins surface a panicking callback as an error instead.
-//
-// Foreach will not be removed within v1.
 func Foreach(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) {
 	// Delegate to the Processor method so the callback runs on a deep copy of the resolved value,
 	// preventing mutation callbacks from corrupting cached parse data. Void wrapper: processor
@@ -287,6 +286,24 @@ func foreachWithIterableValue(data any, fn func(key any, item *IterableValue)) {
 		fn(key, item)
 		return IteratorNormal
 	})
+}
+
+// foreachWithIterableValueChecked is the panic-surfacing variant of foreachWithIterableValue for
+// callers whose result depends on a COMPLETED walk (ForeachReturn): a panicking callback would
+// otherwise leave the working tree half-mutated and be re-encoded as a successful result. The
+// void variants keep the recover-and-log contract; this kernel converts the panic into an error.
+// A pooled IterableValue held during the panic is not returned (sync.Pool tolerates that).
+func foreachWithIterableValueChecked(data any, fn func(key any, item *IterableValue)) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("foreach callback panicked: %v", r)
+		}
+	}()
+	walkIterableElements(data, func(key any, item *IterableValue) IteratorControl {
+		fn(key, item)
+		return IteratorNormal
+	})
+	return nil
 }
 
 // ForeachWithPath iterates over JSON arrays or objects with simplified signature,
@@ -366,12 +383,16 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 // ForeachReturn is a variant that returns error (for compatibility with test expectations).
 // Accepts optional Config for consistency with Processor.ForeachReturn.
 //
+// PANIC BEHAVIOR: a panicking fn callback aborts the run with an error and the document is
+// not re-encoded (see Processor.ForeachReturn).
+//
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
 //   - errors from parsing the root (ErrInvalidJSON, ErrSizeLimit)
 //   - encode errors from re-marshaling the (possibly callback-mutated) value
 //     ("failed to marshal modified data"), and ErrSizeLimit from the output
 //     size gate on the re-encoded result
+//   - a panicking fn callback ("iteration callback panicked")
 func ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	// Delegate to the Processor method, which deep-copies the resolved value before iteration
 	// and re-marshals it afterwards, so callback mutations via IterableValue are reflected
@@ -415,14 +436,14 @@ func foreachOnValue(data any, fn func(key any, value any) IteratorControl) (err 
 // ForeachNested iterates over nested JSON structures.
 // Accepts optional Config for consistency with Processor.ForeachNested.
 //
-// DEPTH LIMIT: subtrees deeper than foreachNestedMaxDepth (200) are silently skipped —
-// the void variant reports no error; ForeachNestedWithError surfaces the limit
-// as an error instead.
+// DEPTH LIMIT: iteration STOPS at the first subtree deeper than foreachNestedMaxDepth
+// (200) — the walk aborts, so shallow siblings after it are not visited; the void variant
+// ends silently, ForeachNestedWithError surfaces the limit as an error. The branch is
+// defensive: library-resolved inputs are bounded by the parse-time nesting caps first.
 //
-// Deprecated: ForeachNested drops errors the same way Foreach does —
-// a failed parse or closed processor silently skips the callback.
-// Use ForeachNestedWithError, which returns the error (its callback must return nil to continue).
-// ForeachNested will not be removed within v1.
+// ForeachNested is the void convenience form that drops errors — a failed parse or a closed
+// processor silently skips the callback. ForeachNestedWithError is the error-returning
+// counterpart with identical traversal (its callback must return nil to continue).
 //
 // PANIC BEHAVIOR: a panicking fn callback is recovered and logged;
 // iteration stops and ForeachNested returns normally with NO error;
@@ -460,10 +481,13 @@ func foreachNestedOnValue(data any, fn func(key any, item *IterableValue)) {
 // sorted-key order), then RECURSES into each element before moving on — the nested-iteration
 // traversal shared by the void and error ForeachNested kernels, which previously hand-copied
 // the same 40-line body. visit returns (stop, err): stop=true halts the whole walk cleanly
-// (Break — clean stop, no error); a non-nil err propagates upstream. A pooled IterableValue
-// is taken per element and recycled after visit AND the recursion complete (putIterableValue
-// clears data — callers never pre-clear). Depth past foreachNestedMaxDepth returns
-// errNestedDepthLimit; the void kernel discards it (silent skip), the error kernel propagates.
+// (Break — clean stop, no error); a non-nil err — from visit or the recursion — aborts the
+// walk and propagates upstream. A pooled IterableValue is taken per element and recycled
+// after visit AND the recursion complete (putIterableValue clears data — callers never
+// pre-clear). Depth past foreachNestedMaxDepth aborts with an anonymous depth-limit error:
+// library-resolved inputs cannot reach it (parse-time nesting caps bind first), so the
+// check is defensive; the void kernel discards the error at the top level, the error
+// kernel propagates.
 func walkNestedIterableElements(data any, depth int, visit func(key any, item *IterableValue) (stop bool, err error)) error {
 	if depth > foreachNestedMaxDepth {
 		return fmt.Errorf("foreach nested depth limit exceeded: maximum depth is %d", foreachNestedMaxDepth)
@@ -473,7 +497,7 @@ func walkNestedIterableElements(data any, depth int, visit func(key any, item *I
 		for i, item := range v {
 			iv := getIterableValue(item)
 			stop, err := visit(i, iv)
-			if !stop {
+			if err == nil && !stop {
 				err = walkNestedIterableElements(item, depth+1, visit)
 			}
 			putIterableValue(iv)
@@ -487,7 +511,7 @@ func walkNestedIterableElements(data any, depth int, visit func(key any, item *I
 			val := v[key]
 			iv := getIterableValue(val)
 			stop, err := visit(key, iv)
-			if !stop {
+			if err == nil && !stop {
 				err = walkNestedIterableElements(val, depth+1, visit)
 			}
 			putIterableValue(iv)
@@ -651,7 +675,18 @@ func (it *BatchIterator) TotalBatches() int {
 	if it.batchSize <= 0 {
 		return 0
 	}
-	return (len(it.data) + it.batchSize - 1) / it.batchSize
+	n := len(it.data)
+	if n == 0 {
+		return 0
+	}
+	// Overflow-free ceiling division: the textbook (n + size - 1) / size wraps to a
+	// negative result when size is near MaxInt (NewBatchIterator takes cfg raw,
+	// without Validate's MaxBatchSize clamp), e.g. n=2, size=MaxInt -> -1.
+	q := n / it.batchSize
+	if n%it.batchSize != 0 {
+		q++
+	}
+	return q
 }
 
 // CurrentIndex returns the current position in the array

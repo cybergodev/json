@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// Benchmarks for the config-processor-cache handout path (SSP-002 residual window #1 fix).
-// Baseline must be captured BEFORE the lease change and re-run after it; the constraint is
-// performance degradation <= 5%.
+// Benchmarks for the config-processor-cache handout path (SSP-002 residual window #1 fix):
+// the lease change was gated on performance degradation <= 5%, measured through these
+// end-to-end handout benchmarks (the synthetic primitive-cost A/B was a one-shot estimate
+// and has been removed — FIX-001).
 
 // BenchmarkProcessorForCfgHandout measures the raw getProcessorWithConfig fast path
 // (cache hit, no operation). NOTE: after the lease change each iteration holds a lease
@@ -282,33 +283,6 @@ func TestConfigCacheLeaseNoSpuriousClosedStorm(t *testing.T) {
 	if sawSpuriousClosed.Load() {
 		t.Error("spurious ErrProcessorClosed observed under eviction storm (SSP-002 window #1 regression)")
 	}
-}
-
-// BenchmarkLeasePrimitiveCost isolates the exact operations the lease protocol adds to
-// a cfg-path handout + release: one uncontended RWMutex RLock/RUnlock and two atomic
-// counter ops (handout Add + release Add), against the bare-load loop the pre-lease
-// handout performed. Additive cost estimate for the <=5% regression constraint.
-func BenchmarkLeasePrimitiveCost(b *testing.B) {
-	var mu sync.RWMutex
-	var counter atomic.Int64
-	b.Run("BareLoad", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_, _ = configProcessorCache.Load(uint64(i))
-		}
-	})
-	b.Run("LoadPlusLease", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			mu.RLock()
-			if cached, ok := configProcessorCache.Load(uint64(i)); ok {
-				counter.Add(1)
-				_ = cached
-			}
-			mu.RUnlock()
-			counter.Add(-1)
-		}
-	})
 }
 
 // waitForClosed polls until p reports closed or the timeout elapses (async closes are
