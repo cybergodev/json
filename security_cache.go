@@ -18,81 +18,70 @@ import (
 // the cache separately from validator shutdown.
 // ============================================================================
 
-// validationCacheEntry holds a cache entry with access time for eviction. Entry existence
-// IS the success marker: store() runs only after a fully successful validation (rejections
-// are never cached), so no `validated` flag is needed.
+// validationCacheEntry holds a cache entry with access time for eviction. Entry existence IS the success marker:
+// store() runs only after a fully successful validation (rejections are never cached), so no `validated` flag is needed.
 type validationCacheEntry struct {
-	lastAccess int64  // Unix timestamp for LRU eviction
+	lastAccess int64  // insertion-order stamp (Unix seconds): eviction orders by INSERTION, not use — lookups never refresh it (the type doc below has the accurate contract)
 	input      string // exact validated input; compared on hit to defeat hash collisions
-	// generation snapshots globalPatternGeneration at validation time. The global pattern
-	// registry is scanned live, but a validation-cache HIT skips scanning entirely — so a pattern
-	// registered AFTER a document was cached would never see it. A generation mismatch converts
-	// the hit into a miss; the document is rescanned and re-cached.
+	// generation snapshots globalPatternGeneration at validation time. The global pattern registry is scanned live,
+	// but a validation-cache HIT skips scanning entirely — so a pattern registered AFTER a document was cached would never see it.
+	// A generation mismatch converts the hit into a miss; the document is rescanned and re-cached.
 	generation uint64
 }
 
-// validationKey is the map key for the validation cache. It is a fixed-size, comparable value
-// (length + one identity hash), so constructing it allocates nothing.
+// validationKey is the map key for the validation cache. It is a fixed-size, comparable value (length + one identity hash),
+// so constructing it allocates nothing.
 type validationKey struct {
 	length int
 	h1     uint64
 }
 
-// evictEntry is one validation-cache eviction candidate: the map key plus the entry's lastAccess
-// stamp, collected for age-order selection.
+// evictEntry is one validation-cache eviction candidate: the map key plus the entry's lastAccess stamp,
+// collected for age-order selection.
 type evictEntry struct {
 	key        validationKey
 	lastAccess int64
 }
 
 // validationCacheMaxInputSize caps the size of a SINGLE input retained in the validation cache.
-// Inputs above it are not cached; the cost is revalidation on every use. Deliberately 1/16
-// of validationCacheBytesBudget so one large document cannot evict the rest of the cache.
+// Inputs above it are not cached; the cost is revalidation on every use.
+// Deliberately 1/16 of validationCacheBytesBudget so one large document cannot evict the rest of the cache.
 //
-// validationCacheBytesBudget caps the TOTAL bytes pinned by cached inputs. The cache holds
-// each entry's exact input string as its collision defense, which pins that memory
-// for the entry's lifetime: with count-only eviction (securityCacheHighWatermark), 8,000 distinct
-// 1MB documents would pin ~8GB per Processor inside the security layer itself — a memory
-// amplification the layer exists to prevent. The byte budget bounds that total regardless
-// of input sizes; eviction frees oldest entries until it is respected.
+// validationCacheBytesBudget caps the TOTAL bytes pinned by cached inputs. The cache holds each entry's exact input string as its collision defense,
+// which pins that memory for the entry's lifetime: with count-only eviction (securityCacheHighWatermark),
+// 8,000 distinct 1MB documents would pin ~8GB per Processor inside the security layer itself —
+// a memory amplification the layer exists to prevent. The byte budget bounds that total regardless of input sizes;
+// eviction frees oldest entries until it is respected.
 //
-// The per-entry cap is large enough that mid-sized documents (hundreds of KB to a few MB) reuse
-// validation results; re-running the full security scan on EVERY operation otherwise dominates
-// CPU for repeated Get/Set on such inputs.
+// The per-entry cap is large enough that mid-sized documents (hundreds of KB to a few MB) reuse validation results;
+// re-running the full security scan on EVERY operation otherwise dominates CPU for repeated Get/Set on such inputs.
 const (
 	validationCacheMaxInputSize = 2 * 1024 * 1024
 	validationCacheBytesBudget  = 32 * 1024 * 1024
 )
 
-// validationCache caches successful validation results, keyed by document
-// length + identity hash, with exact-input collision defense, a pinned-bytes
-// budget, and oldest-first (FIFO-flavored) eviction — lookups do not refresh
-// lastAccess, so eviction orders by insertion, not use.
+// validationCache caches successful validation results, keyed by document length + identity hash,
+// with exact-input collision defense, a pinned-bytes budget, and oldest-first (FIFO-flavored) eviction —
+// lookups do not refresh lastAccess, so eviction orders by insertion, not use.
 //
-// NIL SAFETY: every method is safe on a nil *validationCache — lookup reports a miss
-// and store/disable are no-ops. A validator that never caches (or a fresh one before its first
-// qualifying store) therefore allocates nothing, and validator-level disabling collapses
-// into the nil state: disabled == nil, or disabled == disable() having been called.
+// NIL SAFETY: every method is safe on a nil *validationCache — lookup reports a miss and store/disable are no-ops.
+// A validator that never caches (or a fresh one before its first qualifying store) therefore allocates nothing,
+// and validator-level disabling collapses into the nil state: disabled == nil, or disabled == disable() having been called.
 type validationCache struct {
 	mu sync.RWMutex
-	// entries is created lazily on the first input that qualifies for caching
-	// nil means "not yet created" (distinct from disabled, below).
+	// entries is created lazily on the first input that qualifies for caching nil means "not yet created" (distinct from disabled,
+	// below).
 	entries map[validationKey]*validationCacheEntry
-	// evictBuf is the reusable candidate buffer for evictLRU. Only
-	// read/written while holding mu.
+	// evictBuf is the reusable candidate buffer for evictLRU. Only read/written while holding mu.
 	evictBuf []evictEntry
-	// cachedBytes is the sum of len(entry.input) across entries — the caller-string memory pinned
-	// by the collision-defense inputs. Guarded by mu (like the map) and bounded
-	// by validationCacheBytesBudget via evictLRU.
+	// cachedBytes is the sum of len(entry.input) across entries — the caller-string memory pinned by the collision-defense inputs.
+	// Guarded by mu (like the map) and bounded by validationCacheBytesBudget via evictLRU.
 	cachedBytes int
 	// disabled permanently stops the cache: set by disable() (validator Close).
-	// Distinguished from a merely not-yet-created (nil) map so lazy creation
-	// cannot resurrect caching after Close().
+	// Distinguished from a merely not-yet-created (nil) map so lazy creation cannot resurrect caching after Close().
 	//
-	// CONCURRENCY: atomic so validateJSONInput's lock-free fast-path read
-	// (security.go) cannot race disable()'s write — ungoverned operations
-	// (Unmarshal/Indent fast paths) may still be inside a validator that an
-	// evicted-cached-processor Close or ShutdownGlobalProcessor is tearing down.
+	// CONCURRENCY: atomic so validateJSONInput's lock-free fast-path read (security.go) cannot race disable()'s write —
+	// ungoverned operations (Unmarshal/Indent fast paths) may still be inside a validator that an evicted-cached-processor Close or ShutdownGlobalProcessor is tearing down.
 	disabled atomic.Bool
 }
 
@@ -108,9 +97,8 @@ func (vc *validationCache) disable() {
 	vc.cachedBytes = 0
 }
 
-// lookup reports whether jsonStr was previously validated successfully under cacheKey. The key
-// is computed (or shared from Get's prehash) by the caller. Access time is not updated
-// under the read lock; the eviction still works with occasional access-time updates during store.
+// lookup reports whether jsonStr was previously validated successfully under cacheKey. The key is computed (or shared from Get's prehash) by the caller.
+// Access time is not updated under the read lock; the eviction still works with occasional access-time updates during store.
 // Nil-cache safe (reports a miss).
 func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	if vc == nil {
@@ -125,7 +113,8 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	}
 	entry, cached := vc.entries[cacheKey]
 	// Do NOT update entry.lastAccess here with read lock
-	// The access time will be updated when the entry is re-validated or during eviction
+	// The access time is refreshed only on re-validation — NEVER on lookup and NEVER during
+	// eviction (eviction only reads it), so ordering is insertion-based, not LRU.
 	vc.mu.RUnlock()
 
 	if !cached {
@@ -148,19 +137,15 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	return entry.generation == globalPatternGeneration.Load()
 }
 
-// store marks a JSON string as successfully validated under cacheKey.
-// PERFORMANCE: accepts a pre-computed cache key to avoid double hash
-// computation for large JSON.
-// Uses age-ordered eviction at 80% capacity to prevent memory
-// spikes; stores the exact validated input so lookup can reject hash
-// collisions instead of trusting a non-cryptographic hash key as identity.
+// store marks a JSON string as successfully validated under cacheKey. PERFORMANCE: accepts a pre-computed cache key to avoid double hash computation for large JSON.
+// Uses age-ordered eviction at 80% capacity to prevent memory spikes;
+// stores the exact validated input so lookup can reject hash collisions instead of trusting a non-cryptographic hash key as identity.
 // Nil-cache safe (no-op) — transient one-shot validators never allocate.
 //
 // generation is the pattern-generation snapshot taken BEFORE the scan that produced this verdict.
-// Stamping a fresh globalPatternGeneration.Load() here reopens that hole: a registration landing
-// between the caller's post-scan check and this write (a window that spans this function's lock,
-// CAS, and eviction) would stamp the entry with a generation it was never scanned
-// under, permanently exempting the input from the new pattern.
+// Stamping a fresh globalPatternGeneration.Load() here reopens that hole:
+// a registration landing between the caller's post-scan check and this write (a window that spans this function's lock,
+// CAS, and eviction) would stamp the entry with a generation it was never scanned under, permanently exempting the input from the new pattern.
 func (vc *validationCache) store(cacheKey validationKey, jsonStr string, generation uint64) {
 	// MEMORY BOUND: see validationCacheMaxInputSize. Checked before taking the lock — oversized
 	// inputs never reach the map.
@@ -211,19 +196,16 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string, generat
 // evictLRU evicts the oldest entries (by lastAccess) to enforce the cache limits.
 //
 // One age-ordered pass serves both triggers:
-//   - entry count at securityCacheHighWatermark: remove the oldest 25% (batch removal reduces
-//     re-trigger thrashing — evicting one entry at a time would re-qualify
-//     on nearly every insert);
-//   - pinned bytes above validationCacheBytesBudget: keep removing the oldest until the budget
-//     is respected (stopping earlier would re-qualify on the next insert).
+//   - entry count at securityCacheHighWatermark: remove the oldest 25% (batch removal reduces re-trigger thrashing —
 //
-// The caller (store) must hold mu, so the reused vc.evictBuf is race-free. PERFORMANCE: buffer
-// reuse avoids a fresh ~128KB collect allocation on every qualifying insert past
-// the 8000-entry high watermark.
+// evicting one entry at a time would re-qualify on nearly every insert);
+//   - pinned bytes above validationCacheBytesBudget: keep removing the oldest until the budget is respected (stopping earlier would re-qualify on the next insert).
 //
-// incomingBytes is the size of the entry store is about to insert. Phase 2 stops only once pinned
-// bytes plus this incoming size respect validationCacheBytesBudget, so an insert that triggered
-// eviction by size cannot land above the budget.
+// The caller (store) must hold mu, so the reused vc.evictBuf is race-free. PERFORMANCE:
+// buffer reuse avoids a fresh ~128KB collect allocation on every qualifying insert past the 8000-entry high watermark.
+//
+// incomingBytes is the size of the entry store is about to insert. Phase 2 stops only once pinned bytes plus this incoming size respect validationCacheBytesBudget,
+// so an insert that triggered eviction by size cannot land above the budget.
 func (vc *validationCache) evictLRU(incomingBytes int) {
 	n := len(vc.entries)
 	if n == 0 {
@@ -260,17 +242,14 @@ func (vc *validationCache) evictLRU(incomingBytes int) {
 	vc.evictBuf = entries[:0]
 }
 
-// validationCacheKeyFor computes the validation-cache key for a JSON string. PERFORMANCE: uses
-// the process-local identity hash (runtime memhash, hardware accelerated — see
-// internal.HashStringIdentity) instead of a cryptographic hash. The cache is internal-only (not
-// exposed to callers), so a 64-bit non-cryptographic collision resistance is sufficient.
+// validationCacheKeyFor computes the validation-cache key for a JSON string. PERFORMANCE: uses the process-local identity hash (runtime memhash,
+// hardware accelerated — see internal.HashStringIdentity) instead of a cryptographic hash.
+// The cache is internal-only (not exposed to callers), so a 64-bit non-cryptographic collision resistance is sufficient.
 //
-// SECURITY: h1 is the same hash value Processor cache keys use
-// (internal.HashStringIdentity, see hashStringToUint64). A single hash is enough
-// here because a cache hit is NEVER trusted on the key alone —
-// validationCache.lookup compares the exact stored input before skipping
-// any security check, so a collision merely causes one redundant revalidation,
-// never a false "already validated".
+// SECURITY: h1 is the same hash value Processor cache keys use (internal.HashStringIdentity, see hashStringToUint64).
+// A single hash is enough here because a cache hit is NEVER trusted on the key alone —
+// validationCache.lookup compares the exact stored input before skipping any security check,
+// so a collision merely causes one redundant revalidation, never a false "already validated".
 func validationCacheKeyFor(jsonStr string) validationKey {
 	return validationKey{
 		length: len(jsonStr),

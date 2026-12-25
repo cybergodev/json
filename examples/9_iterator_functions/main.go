@@ -312,7 +312,7 @@ func demonstrateTransformation(data string) {
 
 	// Find the FIRST active developer and stop early with IteratorBreak.
 	// ForeachWithPathAndControl hands the callback a flow-control return value: IteratorBreak
-	// stops iteration entirely (unlike `break` , which would only exit an inner loop).
+	// stops iteration entirely (unlike `break`, which would only exit an inner loop).
 	// The callback receives the raw value (not an IterableValue), so we type-assert
 	// the user map directly.
 	fmt.Println("\n   Finding first active developer (early exit with IteratorBreak):")

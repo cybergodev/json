@@ -137,7 +137,7 @@ func TestProcessor_StreamJSONL(t *testing.T) {
 	}
 }
 
-// TestStreamJSONL_CallbackPanicNet pins the serial engine's callback panic net (FIX-001
+// TestStreamJSONL_CallbackPanicNet pins the serial engine's callback panic net (
 // boundary): a panicking line callback surfaces as the "jsonl callback panicked" error instead
 // of crashing the process (the parallel engine's panic net is pinned by the lifecycle suite's
 // worker-panic tests).
@@ -150,7 +150,7 @@ func TestStreamJSONL_CallbackPanicNet(t *testing.T) {
 	}
 }
 
-// TestProcessor_StreamJSONL_RejectsDeepNesting was removed in the FIX-001 consolidation:
+// TestProcessor_StreamJSONL_RejectsDeepNesting was removed:
 // TestProcessor_StreamJSONL_NestingLimit below is the configurable superset of the same
 // per-line nesting guard.
 
@@ -418,7 +418,7 @@ func TestProcessor_FirstJSONL(t *testing.T) {
 // ============================================================================ JSONL WRITER TESTS
 // ============================================================================ The former
 // TestNewJSONLWriter (nil-check only) and TestJSONLWriter_Err (Err() nil after a successful write
-// — the error path was never reached) were removed in the FIX-001 consolidation: constructor
+// — the error path was never reached) were removed: constructor
 // and error-surface coverage lives in TestJSONLWriter_Write/WriteAll/WriteRaw/Stats
 // below and in TestJSONLWriter_NilReceiver_Boundary
 // / TestJSONLWriter_WriteErrors_Boundary (boundary_test.go).
@@ -794,11 +794,11 @@ func TestStreamJSONL_IterableValueMethods(t *testing.T) {
 	}
 }
 
-// TestProcessor_FirstJSONL_NotFound was removed in the FIX-001 consolidation: the "FirstJSONL not
+// TestProcessor_FirstJSONL_NotFound was removed: the "FirstJSONL not
 // found" row of TestPackageLevel_JSONLDelegation below covers the no-match path.
 
 // TestProcessor_JSONLEdgeCases tests edge cases for JSONL methods. The "malformed JSON returns
-// error" subtest was removed in the FIX-001 consolidation: TestProcessor_StreamJSONL_InvalidLine
+// error" subtest was removed: TestProcessor_StreamJSONL_InvalidLine
 // below pins the same parse-error path plus the line-number annotation.
 func TestProcessor_JSONLEdgeCases(t *testing.T) {
 	processor, err := New()
@@ -1059,7 +1059,7 @@ func TestPackageLevel_StreamJSONLFile(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// FIX-001: StreamJSONL security-limit coverage (processor_streamjsonl.go).
+// StreamJSONL security-limit coverage (processor_streamjsonl.go).
 // ---------------------------------------------------------------------------
 
 // TestProcessor_StreamJSONL_NestingLimit verifies the per-line nesting guard
@@ -1140,7 +1140,7 @@ func TestStreamJSONLParallelWithContext_Cancel(t *testing.T) {
 }
 
 // ============================================================================
-// Decoder streaming (folded from production_readiness_test.go in the FIX-001 consolidation)
+// Decoder streaming (folded from production_readiness_test.go)
 // ============================================================================
 // TestDecoderStreamingSizeLimit covers the Decoder byte-size limit (new feature).
 func TestDecoderStreamingSizeLimit(t *testing.T) {
@@ -1185,7 +1185,7 @@ func TestDecoderStreamingSizeLimit(t *testing.T) {
 }
 
 // ============================================================================
-// Stream size-limit boundaries (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Stream size-limit boundaries (folded from coverage_gaps_test.go)
 // ============================================================================
 // flakyReader returns (0, nil) up to flakeCount times before delegating,
 // exercising the sizeLimitedReader probe retry loop (io.Reader contract
@@ -1207,7 +1207,7 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
-// smallStreamCfg / collectStream moved to test_helpers_test.go (FIX-001 shared hub; also used by iterator_test.go).
+// smallStreamCfg / collectStream moved to test_helpers_test.go (shared hub; also used by iterator_test.go).
 
 func TestStreamIteratorSizeLimitBoundaries(t *testing.T) {
 	const doc = `[1,2,3,4,5]` // 15 bytes
@@ -1273,7 +1273,7 @@ func TestStreamObjectIterator_NextBranches(t *testing.T) {
 		// Disclosed: encoding/json's decoder rejects non-string member names at the Token level
 		// ("object member name must be a string"), so the iterator's own non-string-key branch
 		// (iterator_stream.go) is unreachable through the public constructor — reported
-		// as suspected dead code in the FIX-001 report.
+		// as suspected dead code in the report.
 		it := NewStreamObjectIterator(strings.NewReader(`{{}:1}`))
 		if it.Next() {
 			t.Fatal("Next on a non-string key must return false")
@@ -1393,7 +1393,7 @@ func TestForeachFile_WrapperErrors(t *testing.T) {
 // ============================================================================
 
 // The gapWriteFailsAfter budget-failing writer was consolidated into the shared
-// failWriter (test_helpers_test.go, FIX-001).
+// failWriter (test_helpers_test.go).
 
 // TestJSONL_StreamLineArms pins StreamLinesInto / StreamLinesIntoWithProcessor
 // error and tolerance branches (json.go).
@@ -1768,7 +1768,7 @@ func TestJSONL_ScanLimitDefaults(t *testing.T) {
 	})
 }
 
-// TestDecodeJSONLLineBytes_PreserveParity pins byte/string decode-path parity after JSONL-001
+// TestDecodeJSONLLineBytes_PreserveParity pins byte/string decode-path parity after the JSONL audit
 // F5a: the bytes variants must reproduce the string variants' results exactly, including Number
 // literal preservation and trailing-content rejection.
 func TestDecodeJSONLLineBytes_PreserveParity(t *testing.T) {
@@ -2020,7 +2020,7 @@ func TestJSONL_LineSecurityScan(t *testing.T) {
 }
 
 // TestJSONLConfig_JSONLMaxMemoryClamp pins the [10MB, 1TiB] clamp range:
-// only values <= 0 or above 1TiB are adjusted (JSONL-001 F1).
+// only values <= 0 or above 1TiB are adjusted.
 func TestJSONLConfig_JSONLMaxMemoryClamp(t *testing.T) {
 	over := Config{JSONLMaxMemory: 1 << 50}
 	if err := over.Validate(); err != nil {
@@ -2271,7 +2271,7 @@ func TestStreamJSONL_FastLine_RetainedStrings(t *testing.T) {
 }
 
 // ============================================================================
-// SEGMENTED JSONL STREAMING (JSONL-001 F1) — merged from jsonl_segmented_test.go.
+// SEGMENTED JSONL STREAMING — merged from jsonl_segmented_test.go.
 // The tiny per-call JSONLMaxMemory values below stay effective through
 // resolveJSONLOptions (checkInt64Clamp only adjusts values <= 0 or above the max);
 // with the JSONLMaxLineSize floor at 1024 they push the engine into its degenerate
@@ -2953,7 +2953,7 @@ func TestAlignSegmentEnd(t *testing.T) {
 }
 
 // ============================================================================
-// SP-001 PARITY TESTS — PreserveNumbers fast paths
+// fast-line PARITY TESTS — PreserveNumbers fast paths
 // The fast parser (FastLineParser in preserving mode) and the map/slice
 // shortcut in decodePreservingTypedBytes must produce exactly what the
 // historical stdlib pipelines produce. Each test builds the reference output
@@ -2961,7 +2961,7 @@ func TestAlignSegmentEnd(t *testing.T) {
 // the fast path themselves) so the comparison stays honest.
 // ============================================================================
 
-// sp001StdlibPreserveDecode is the pre-SP-001 decodeToAnyBytes preserve body:
+// sp001StdlibPreserveDecode is the pre-fast-line decodeToAnyBytes preserve body:
 // stdlib UseNumber decode + trailing-content rejection + stdlib→Number walk.
 func sp001StdlibPreserveDecode(t *testing.T, line []byte) (any, error) {
 	t.Helper()
@@ -2974,11 +2974,11 @@ func sp001StdlibPreserveDecode(t *testing.T, line []byte) (any, error) {
 	return decoderPreserve.convertStdJSONNumbers(result), nil
 }
 
-// TestSP001_PreserveJSONLParity pins decodeLine's preserve fast path against
+// TestPreserveJSONLParity pins decodeLine's preserve fast path against
 // the raw stdlib pipeline: identical VALUES on every accepted line, identical
 // ERROR (errors.Is-able family) on every bail, for literals the float64 mode
 // treats differently (1e999, huge integers) and the documented bail shapes.
-func TestSP001_PreserveJSONLParity(t *testing.T) {
+func TestPreserveJSONLParity(t *testing.T) {
 	lines := []string{
 		`{"id":1,"name":"user-1","tags":["a","b"],"score":12.75,"active":true}`,
 		`{"a":1,"a":2}`,                 // duplicate keys: last wins, both paths
@@ -3028,10 +3028,10 @@ func TestSP001_PreserveJSONLParity(t *testing.T) {
 	}
 }
 
-// TestSP001_PreserveDocDecodeParity pins the whole-document fast path of
+// TestPreserveDocDecodeParity pins the whole-document fast path of
 // decodeToAnyBytes against the raw stdlib pipeline, including a document
 // deeper than the parser's 500-level bail cap (stdlib decides, as before).
-func TestSP001_PreserveDocDecodeParity(t *testing.T) {
+func TestPreserveDocDecodeParity(t *testing.T) {
 	docs := []string{
 		`{"id":1,"tags":["a","b"],"score":12.75,"active":true}`,
 		`[1,2,3]`, `12.75`, `"s"`, `true`, `null`, `-0`, `1e999`,
@@ -3075,12 +3075,12 @@ func TestSP001_PreserveDocDecodeParity(t *testing.T) {
 	}
 }
 
-// TestSP001_PreserveTypedShortcutParity pins decodePreservingTypedBytes'
+// TestPreserveTypedShortcutParity pins decodePreservingTypedBytes'
 // map/slice shortcut against the historical encode→preservingUnmarshal round
 // trip: identical trees for map/slice targets, byte-identical errors for
 // shape mismatches, and intact behavior for struct targets (shortcut must not
 // fire there).
-func TestSP001_PreserveTypedShortcutParity(t *testing.T) {
+func TestPreserveTypedShortcutParity(t *testing.T) {
 	line := []byte(`{"id":7,"name":"user-7","tags":["a","b"],"score":12.75,"big":123456789012345678901234567890}`)
 
 	var viaShortcut map[string]any

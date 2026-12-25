@@ -77,7 +77,7 @@ func TestMarshalJSON(t *testing.T) {
 			contains: `"hello"`,
 		},
 		{
-			// FIX-001 boundary: NaN has no JSON encoding — the funnel must error, not emit "NaN".
+			// boundary: NaN has no JSON encoding — the funnel must error, not emit "NaN".
 			name:    "NaN rejected",
 			value:   math.NaN(),
 			wantErr: true,
@@ -99,14 +99,14 @@ func TestMarshalJSON(t *testing.T) {
 }
 
 // panicMarshaler panics inside MarshalJSON — the MarshalStdSafe family is the recover net for
-// exactly this failure mode (moved here from fast_encoder_test.go, FIX-001, where it was dead
+// exactly this failure mode (moved here from fast_encoder_test.go, , where it was dead
 // after the boomLiteral tests took over the package-level panic nets).
 type panicMarshaler struct{}
 
 func (panicMarshaler) MarshalJSON() ([]byte, error) { panic("boom: MarshalJSON") }
 
 // TestMarshalStdSafe_PanicNetAndError pins the two failure arms of the safe-marshal family
-// (FIX-001 boundary): a panicking user marshaler surfaces as the panic-net error, and an
+// (boundary): a panicking user marshaler surfaces as the panic-net error, and an
 // unencodable value surfaces as stdlib's error — never a process crash.
 func TestMarshalStdSafe_PanicNetAndError(t *testing.T) {
 	_, err := MarshalStdSafe(panicMarshaler{})

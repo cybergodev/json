@@ -36,7 +36,7 @@ func TestJSONPointerSet(t *testing.T) {
 		{name: "tilde slash escaping ~1 becomes slash", jsonStr: `{}`, path: "/a~1b", value: "val", cfg: Config{CreatePaths: true}, wantJSON: `{"a/b":"val"}`},
 		{name: "tilde escaping ~0 becomes tilde", jsonStr: `{}`, path: "/m~0n", value: "val", cfg: Config{CreatePaths: true}, wantJSON: `{"m~n":"val"}`},
 		{name: "array index via pointer", jsonStr: `{"a":[10,20,30]}`, path: "/a/1", value: 99, wantJSON: `{"a":[10,99,30]}`},
-		// From the former TestOperationSetJSONPointerComplex (FIX-001 merge):
+		// From the former TestOperationSetJSONPointerComplex (merge):
 		// ~1 and ~0 escapes combined in a single key.
 		{name: "tilde escapes combined ~1 and ~0", jsonStr: `{}`, path: "/path~1to~0value", value: "x", cfg: Config{CreatePaths: true}, wantJSON: `{"path/to~value":"x"}`},
 	}
@@ -107,7 +107,7 @@ func TestNavigateJSONPointer(t *testing.T) {
 	}{
 		{"simple", `{"a":{"b":1}}`, "/a/b", float64(1)},
 		{"array index", `{"a":[10,20,30]}`, "/a/1", float64(20)},
-		// The tilde-escape rows were folded into TestJSONPointer_EdgesViaGet (FIX-001 dedupe).
+		// The tilde-escape rows were folded into TestJSONPointer_EdgesViaGet (dedupe).
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -194,7 +194,7 @@ func TestNegativeArrayIndex(t *testing.T) {
 		}
 	})
 	// Negative-index Delete and Set rows live in TestDeleteArrayElement and TestArraySliceSet
-	// respectively (FIX-001 dedupe).
+	// respectively (dedupe).
 }
 
 // --- Array slice operations [start:end:step] ---
@@ -204,7 +204,7 @@ func TestArraySliceGet(t *testing.T) {
 		name string
 		json string
 		path string
-		want string // exact result JSON (was len-only; exact pins added in FIX-001)
+		want string // exact result JSON (was len-only; exact pins added in )
 	}{
 		{"basic slice", `{"items":[0,1,2,3,4]}`, "items[1:3]", `[1,2]`},
 		{"slice with step", `{"items":[0,1,2,3,4]}`, "items[::2]", `[0,2,4]`},
@@ -233,7 +233,7 @@ func TestArraySliceGet(t *testing.T) {
 	}
 }
 
-// TestArraySliceSet is the merged slice-Set table (FIX-001): folds the former TestArraySliceSet,
+// TestArraySliceSet is the merged slice-Set table : folds the former TestArraySliceSet,
 // TestOperationAssignValueToSlice, TestOperationSetArraySliceNegative,
 // TestOperationSetSliceEdgeCases, and TestArraySetSliceEdgeCases, with their duplicate rows
 // (step-slice and negative-range pairs) deduped. The final row is the single surviving
@@ -258,7 +258,7 @@ func TestArraySliceSet(t *testing.T) {
 		{"set slice with step 3", `{"a":[0,1,2,3,4,5,6,7,8,9]}`, "a[::3]", -1, `{"a":[-1,1,2,-1,4,5,-1,7,8,-1]}`},
 		{"set slice from beginning", `{"a":[10,20,30,40]}`, "a[:2]", 0, `{"a":[0,0,30,40]}`},
 		{"set slice to end", `{"a":[10,20,30,40]}`, "a[2:]", 0, `{"a":[10,20,0,0]}`},
-		// Folded from core_test.go TestArraySliceSetOperations (FIX-001), tightened from a
+		// Folded from core_test.go TestArraySliceSetOperations , tightened from a
 		// len-only assertion to the exact result — which revealed the disclosed behavior:
 		// an ARRAY value is written wholesale into EVERY sliced slot (it is not
 		// distributed element-wise).
@@ -288,7 +288,7 @@ func TestArraySliceDelete(t *testing.T) {
 		{"delete via complex slice", `{"a":[1,2,3,4,5]}`, "a[1:3]", `{"a":[1,4,5]}`},
 		{"delete slice with object elements", `{"items":[{"v":1},{"v":2},{"v":3},{"v":4}]}`, "items[1:3]", `{"items":[{"v":1},{"v":4}]}`},
 		{"delete nested slice", `{"items":[{"x":1},{"x":2},{"x":3}]}`, "items[0:2]", `{"items":[{"x":3}]}`},
-		// Rows folded from core_test.go TestRecursiveArraySliceDelete (FIX-001): the step and
+		// Rows folded from core_test.go TestRecursiveArraySliceDelete : the step and
 		// delete-all shapes were unique; its "delete slice range" row duplicated the row above.
 		{"delete slice with step", `{"arr":[1,2,3,4,5]}`, "arr[0:5:2]", `{"arr":[2,4]}`},
 		{"delete all elements via slice", `{"arr":[1,2,3]}`, "arr[0:3]", `{"arr":[]}`},
@@ -306,7 +306,7 @@ func TestArraySliceDelete(t *testing.T) {
 
 // --- Array element delete / index set (merged) ---
 
-// TestDeleteArrayElement is the merged index-op table (FIX-001): folds the former
+// TestDeleteArrayElement is the merged index-op table : folds the former
 // TestDeleteArrayElement, TestSetArrayIndex, and TestOperationDeleteComplexArrayNavigation.
 // The negative-index delete row is the single survivor (was duplicated 3x); the negative-index
 // Set survivor lives in TestArraySliceSet.
@@ -353,7 +353,7 @@ func TestDeleteArrayElement(t *testing.T) {
 
 // --- Array extension (CreatePaths) ---
 
-// TestSetArrayExtension is the merged array-extension table (FIX-001): folds the former
+// TestSetArrayExtension is the merged array-extension table : folds the former
 // TestSetArrayExtension, TestOperationSetArrayIndexExtension, TestOperationArrayExtensionAndSet,
 // and the extension rows of TestOperationCreatePathsDeep. The slice-extension row absorbed
 // from TestSetArrayExtension_Coverage (deleted by the coverage_test owner) pins slice
@@ -377,7 +377,7 @@ func TestSetArrayExtension(t *testing.T) {
 		// Absorbed from TestSetArrayExtension_Coverage: slice set auto-extends
 		// to the slice end when CreatePaths is on (the package default).
 		{name: "slice set auto extends", jsonStr: `{"arr":[1,2]}`, path: "arr[0:5]", value: 9, wantJSON: `{"arr":[9,9,9,9,9]}`},
-		// Folded from TestSet_ArrayIndex_Boundary (FIX-001): start past len extends
+		// Folded from TestSet_ArrayIndex_Boundary : start past len extends
 		// through the slice end.
 		{name: "slice set auto extends with start past len", jsonStr: `{"a":[1,2]}`, path: "a[5:10]", value: 9, wantJSON: `{"a":[1,2,null,null,null,9,9,9,9,9]}`},
 		{name: "SetCreate extends array", jsonStr: `{"a":[1,2]}`, path: "a[5]", value: "x", useSetCreate: true, wantJSON: `{"a":[1,2,null,null,null,"x"]}`},
@@ -405,7 +405,7 @@ func TestSetArrayExtension(t *testing.T) {
 
 // --- Extraction operations ---
 
-// TestExtractGet is the table-driven extraction-Get suite (FIX-001). The former len-only
+// TestExtractGet is the table-driven extraction-Get suite . The former len-only
 // "multi-field extraction" row was deleted — the exact key-set assertion
 // lives in TestOperationMultiFieldExtraction.
 func TestExtractGet(t *testing.T) {
@@ -425,7 +425,7 @@ func TestExtractGet(t *testing.T) {
 		// Formerly asserted only "at least 1" — tightened to the exact result.
 		{"post-extraction array access", `[{"tags":["a","b","c"]},{"tags":["d","e"]}]`, "{tags}[0]", 3, `["a","b","c"]`},
 		// Rows folded from TestOperationDistributedGet / TestOperationPostExtractionArrayAccess
-		// (FIX-001): dot-syntax extract-then-post-op and the pre-navigation + root-array shapes.
+		// : dot-syntax extract-then-post-op and the pre-navigation + root-array shapes.
 		{"extract then slice (dot syntax)", `{"items":[{"tags":[10,20,30,40]},{"tags":[50,60,70,80]}]}`, "items.{tags}[0:2]", 2, `[[10,20,30,40],[50,60,70,80]]`},
 		{"extract with pre-navigation", `{"nested":{"list":[{"vals":[100,200]},{"vals":[300,400]}]}}`, "nested.list.{vals}[1]", 2, `[300,400]`},
 		{"extract then slice on root array", `[{"nums":[10,20,30,40]},{"nums":[50,60,70,80]}]`, "{nums}[1:3]", 1, `[[50,60,70,80]]`},
@@ -482,7 +482,7 @@ func TestExtractDelete(t *testing.T) {
 	})
 }
 
-// TestExtractSet was deleted in the FIX-001 dedupe: its root-array extract-set row is superseded
+// TestExtractSet was deleted: its root-array extract-set row is superseded
 // by TestOperationSetForExtract "set extracted field on root array" (sibling fields preserved),
 // its nested items{name} rows by TestExtractSetOperations, and its len-only flat-extract subtest
 // by TestOperationSetArrayExtractFlat, which pins the full contract.
@@ -541,7 +541,7 @@ func TestDeleteComplexPaths(t *testing.T) {
 
 // --- SetMultiple / SetCreate ---
 
-// TestSetCreate_WildcardCreateRejected pins the engine's wildcard-create guard (FIX-001
+// TestSetCreate_WildcardCreateRejected pins the engine's wildcard-create guard (
 // boundary, recursive.go): creating a path whose MISSING intermediate ends in a wildcard must
 // error — the target container cannot be conjured for '*' (the walker twin arm is pinned by
 // TestSet_WalkerDispatches/propertyCreateWildcardContainer).
@@ -552,26 +552,16 @@ func TestSetCreate_WildcardCreateRejected(t *testing.T) {
 	}
 }
 
-// TestGet_SliceDistributedOverMapArrays pins slice-distribution over map members that are
-// THEMSELVES arrays (FIX-001 boundary; only scalar members were exercised before): each
-// member is sliced in ascending-key order and structure is preserved — {"a":[1,2],"b":[3,4]}
-// under o[0:1] yields [[1],[3]].
+// TestGet_SliceDistributedOverMapArrays pins the Athe JSONL divergence rules convergence verdict: a slice over
+// an OBJECT member no longer distributes across the map's array members — the compiled
+// engine's "cannot slice non-array" type error is the single verdict on both engines.
 func TestGet_SliceDistributedOverMapArrays(t *testing.T) {
 	got, err := Get(`{"o":{"a":[1,2],"b":[3,4]}}`, "o[0:1]")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
+	if !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("Get o[0:1] = %v, err=%v; want ErrTypeMismatch", got, err)
 	}
-	arr, ok := got.([]any)
-	if !ok || len(arr) != 2 {
-		t.Fatalf("result = %#v, want 2-element []any", got)
-	}
-	first, ok := arr[0].([]any)
-	if !ok || len(first) != 1 || first[0] != float64(1) {
-		t.Fatalf("first member = %#v, want [1]", arr[0])
-	}
-	second, ok := arr[1].([]any)
-	if !ok || len(second) != 1 || second[0] != float64(3) {
-		t.Fatalf("second member = %#v, want [3]", arr[1])
+	if got != nil {
+		t.Fatalf("result = %#v, want nil", got)
 	}
 }
 
@@ -742,7 +732,7 @@ func TestOperationErrors(t *testing.T) {
 			wantErr          bool
 		}{
 			{"invalid json", `{invalid}`, "a", 1, true},
-			{"empty path replaces root (GEN-001)", `{"a":1}`, "", 1, false},
+			{"empty path replaces root", `{"a":1}`, "", 1, false},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -870,7 +860,7 @@ func TestDecoderDepthLimit(t *testing.T) {
 // ============================================================================
 // Helpers
 // ============================================================================
-// assertJSONEqual moved to test_helpers_test.go in the FIX-001 consolidation
+// assertJSONEqual moved to test_helpers_test.go
 // (shared with encoding_test.go).
 
 // ============================================================================
@@ -960,7 +950,7 @@ func TestOperationDeleteArrayElementComplex(t *testing.T) {
 			"data.items[1]",
 			`{"data":{"items":[{"id":1},{"id":3}]}}`,
 		},
-		// The 2D-array delete row lives in TestOperationMatrixAccess (FIX-001 dedupe).
+		// The 2D-array delete row lives in TestOperationMatrixAccess (dedupe).
 		{
 			"delete with extraction removes field",
 			`{"items":[{"field":"a","extra":1},{"field":"b","extra":2}]}`,
@@ -986,9 +976,9 @@ func TestOperationDeleteArrayElementComplex(t *testing.T) {
 }
 
 // --- getValueWithDistributedOperation, extractIndividualArrays,
-//     applySingleArrayOperation, applySingleArraySlice ---
+// applySingleArrayOperation, applySingleArraySlice ---
 // TestOperationDistributedGet and TestOperationPostExtractionArrayAccess were folded into
-// TestExtractGet (FIX-001): their unique rows (dot-syntax extract-then-slice, pre-navigation,
+// TestExtractGet : their unique rows (dot-syntax extract-then-slice, pre-navigation,
 // root-array extract-then-slice) moved there as exact rows; the remaining pins were strict
 // subsets of the existing brace/dot rows.
 
@@ -997,7 +987,7 @@ func TestOperationDeleteArrayElementComplex(t *testing.T) {
 
 // --- setValueForExtract, setValueForArrayExtract, setValueForArrayExtractFlat ---
 // TestOperationSetForExtract, TestOperationSetArrayExtract, TestOperationNavigateToExtraction
-// and TestExtractSetOperations were folded into TestExtractSetMatrix (FIX-001): one writer
+// and TestExtractSetOperations were folded into TestExtractSetMatrix : one writer
 // family (setValueForExtract + extract navigation), one exact-output table.
 
 // TestExtractSetMatrix pins extract-set writing across the syntax variants
@@ -1089,7 +1079,7 @@ func TestExtractSetMatrix(t *testing.T) {
 // arrays: the whole value is written to the named field of EVERY element —
 // an array value replaces the field wholesale (not element-wise), a scalar
 // replaces it directly, and a missing field is created (CreatePaths default).
-// These behaviors were previously logged but never asserted (FIX-001).
+// These behaviors were previously logged but never asserted .
 func TestOperationSetArrayExtractFlat(t *testing.T) {
 	t.Run("flat extract set with array value", func(t *testing.T) {
 		json := `[{"tags":["a","b"]},{"tags":["c","d"]}]`
@@ -1157,10 +1147,10 @@ func TestOperationSetValueAtPathDispatch(t *testing.T) {
 	})
 
 	// The items.{name} extract-set dispatch row lives
-	// in TestExtractSetOperations (FIX-001 dedupe).
+	// in TestExtractSetOperations (dedupe).
 
 	t.Run("set root replaces document", func(t *testing.T) {
-		// GEN-001: empty and dot paths replace the whole document.
+		// empty and dot paths replace the whole document.
 		// The "/" pointer-style twin of this row lives in TestJSONPointerSet.
 		result, err := Set(`{"a":1}`, "", 42)
 		if err != nil {
@@ -1240,7 +1230,7 @@ func TestOperationInternalErrors(t *testing.T) {
 		{"delete from non-array index", "delete", `{"a":"not_array"}`, "a[0]", nil, nil},
 		{"set on non-object property", "set", `{"a":42}`, "a.b", "val", nil},
 		{"set array index on non-array", "set", `{"a":"string"}`, "a[0]", "val", nil},
-		// GEN-001 P0-4: out-of-bounds is a missing path (errors.go contract),
+		// out-of-bounds is a missing path (errors.go contract),
 		// not a silent nil indistinguishable from a legitimate JSON null.
 		{"get from out-of-bounds index returns ErrPathNotFound", "get", `{"a":[1,2]}`, "a[10]", nil, ErrPathNotFound},
 		{"delete extraction on non-array non-object", "delete", `{"a":42}`, "a.{field}", nil, nil},
@@ -1274,7 +1264,7 @@ func TestOperationInternalErrors(t *testing.T) {
 }
 
 // --- Delete with complex extract + array combinations ---
-// TestOperationDeleteExtractArrayCombo was deleted in the FIX-001 dedupe: its subtests were
+// TestOperationDeleteExtractArrayCombo was deleted: its subtests were
 // strict duplicates of TestExtractDelete's rows (sibling survival pinned by the root-array row,
 // nested-meta deletion by the items.{meta}.x row).
 
@@ -1327,14 +1317,14 @@ func TestOperationMultiFieldExtraction(t *testing.T) {
 		}
 	})
 
-	// The single-object variant (len-only) was deleted in the FIX-001 dedupe —
+	// The single-object variant (len-only) was deleted —
 	// core_test.go TestMultiFieldExtraction pins the same branch with exact values
 	// and field-exclusion checks.
 }
 
 // --- Flat extraction Get operations ---
 // TestOperationFlatExtractionGet and TestFlatExtraction were folded into one exact-value
-// table (FIX-001); the former len-only assertions are superseded.
+// table ; the former len-only assertions are superseded.
 
 func TestFlatExtractionGet(t *testing.T) {
 	tests := []struct {
@@ -1345,7 +1335,7 @@ func TestFlatExtractionGet(t *testing.T) {
 	}{
 		{"flat extract from root array", `[{"tags":["a","b"]},{"tags":["c","d"]}]`, "{flat:tags}", `["a","b","c","d"]`},
 		{"flat extract with pre-navigation (uneven arrays)", `{"items":[{"tags":["a","b"]},{"tags":["c"]}]}`, "items{flat:tags}", `["a","b","c"]`},
-		// AD002_RE pin folded in (FIX-001): flattening spans ACROSS elements with nested-array
+		// AD002_RE pin folded in : flattening spans ACROSS elements with nested-array
 		// values (numbers) through the public API.
 		{"AD002_RE: flatten across elements", `{"users":[{"tags":[1,2]},{"tags":[3]}]}`, "users{flat:tags}", `[1,2,3]`},
 	}
@@ -1365,7 +1355,7 @@ func TestFlatExtractionGet(t *testing.T) {
 }
 
 // --- DeleteClean API ---
-// TestOperationDeleteClean was folded into TestProcessorDeleteClean (FIX-001): its unique
+// TestOperationDeleteClean was folded into TestProcessorDeleteClean : its unique
 // nested-property row joined the table; its array-compact row duplicated DeleteArrayElementCompactsArray.
 
 // --- mustParseArray helper ---
@@ -1396,7 +1386,7 @@ func TestDistributedGetOperations(t *testing.T) {
 			jsonStr: `{"items": [{"name": "a", "tags": ["x", "y"]},{"name": "b", "tags": ["z"]}]}`,
 			name:    "extract tags from all items", path: "items{tags}", want: `[["x","y"],["z"]]`,
 		},
-		// Folded from TestDistributedOperationArrayPostProcess (FIX-001), tightened
+		// Folded from TestDistributedOperationArrayPostProcess , tightened
 		// from a len-only assertion to the exact result.
 		{
 			jsonStr: `{"matrix": [{"row": [1, 2, 3]},{"row": [4, 5, 6]}]}`,
@@ -1466,13 +1456,13 @@ func TestDeleteIntermediateArrayIndex(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// FIX-001: operation boundary & error-path coverage
+// operation boundary & error-path coverage
 // ---------------------------------------------------------------------------
 
 // TestSet_ArrayIndex_Boundary covers the parse-time "reasonable range" guard that rejects
 // pathologically large indices and the pointer-route extension size guard (operation_set.go
 // extendArrayAndSetValue + path index validation). The auto-extension pins live in
-// TestSetArrayExtension (FIX-001 dedupe).
+// TestSetArrayExtension (dedupe).
 func TestSet_ArrayIndex_Boundary(t *testing.T) {
 	t.Run("index beyond reasonable range is rejected", func(t *testing.T) {
 		_, err := Set(`{"a":[]}`, "a[1000001]", 1, Config{CreatePaths: true})
@@ -1496,13 +1486,13 @@ func TestSet_ArrayIndex_Boundary(t *testing.T) {
 	})
 }
 
-// TestDistributedExtractViaGet was deleted in the FIX-001 dedupe —
+// TestDistributedExtractViaGet was deleted —
 // TestOperationDistributedGet pins the same extract-then-index/slice semantics
 // with exact value assertions.
 
 // TestJSONPointer_EdgesViaGet covers JSON Pointer edge cases through the public Get API: tilde
 // escapes (~0 -> ~, ~1 -> /), the "-" past-end token, and out-of-bounds indices. The legacy
-// navigateJSONPointer was removed in D-002; the recursive engine owns pointer navigation now.
+// navigateJSONPointer was removed; the recursive engine owns pointer navigation now.
 // Note the engine's not-found semantics for pointers: "-" and out-of-bounds indices resolve
 // to nil values without error (the legacy navigator returned ErrPathNotFound — a divergence
 // absorbed when the chain was removed).
@@ -1525,15 +1515,19 @@ func TestJSONPointer_EdgesViaGet(t *testing.T) {
 			t.Errorf("Get(/a~0b) = %v, err=%v; want 2", got, err)
 		}
 	})
-	t.Run("dash past-end distributes as nils", func(t *testing.T) {
+	t.Run("dash past-end is a literal-key miss (broadcast removed)", func(t *testing.T) {
+		// engine parity: the dash lands as a property access over the array and fails with
+		// the compiled engine's type mismatch.
 		got, err := p.Get(`{"a":[1,2]}`, "/a/-")
-		arr, ok := got.([]any)
-		if err != nil || !ok || len(arr) != 2 || arr[0] != nil || arr[1] != nil {
-			t.Errorf("Get(/a/-) = %v (%T), err=%v; want [nil nil]", got, got, err)
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Errorf("Get(/a/-) = %v (%T), err=%v; want ErrTypeMismatch", got, got, err)
+		}
+		if got != nil {
+			t.Errorf("Get(/a/-) = %v, want nil", got)
 		}
 	})
 	t.Run("out-of-bounds index is ErrPathNotFound", func(t *testing.T) {
-		// GEN-001 P0-4: aligned with the dot-path and compiled-path behavior.
+		// aligned with the dot-path and compiled-path behavior.
 		got, err := p.Get(`{"a":[1,2]}`, "/a/9")
 		if !errors.Is(err, ErrPathNotFound) {
 			t.Errorf("Get(/a/9) err = %v, want ErrPathNotFound", err)
@@ -1942,7 +1936,7 @@ func TestOperationSet_ArrayExtractFlat_Boundary(t *testing.T) {
 
 // ============================================================================
 // SetCreate / SetMultipleCreate / DeleteClean tables (folded from processor_create_test.go
-// in the FIX-001 consolidation)
+//)
 // ============================================================================
 // ============================================================================
 // TestProcessorSetCreate
@@ -1955,7 +1949,7 @@ func TestProcessorSetCreate(t *testing.T) {
 	}
 	defer p.Close()
 
-	// Table-driven (FIX-001) from the former subtests of the same names. The former
+	// Table-driven  from the former subtests of the same names. The former
 	// EmptyPathReplacesDocument subtest was deleted — the root-replace contract is pinned
 	// in TestOperationSetValueAtPathDispatch. Every row asserts the exact result JSON
 	// (assertJSONEqual), which subsumes the former substring + manual map-walk checks.
@@ -2013,7 +2007,7 @@ func TestProcessorSetMultipleCreate(t *testing.T) {
 	}
 	defer p.Close()
 
-	// Table-driven (FIX-001) from the former subtests of the same names; every
+	// Table-driven  from the former subtests of the same names; every
 	// row asserts the exact result JSON.
 	tests := []struct {
 		name     string
@@ -2066,7 +2060,7 @@ func TestProcessorDeleteClean(t *testing.T) {
 	}
 	defer p.Close()
 
-	// Table-driven (FIX-001) from the former subtests of the same names. Exact
+	// Table-driven  from the former subtests of the same names. Exact
 	// result JSON subsumes the former "no 'null' in output" substring checks
 	// (a null-free compact result is the only way to match the want JSON).
 	tests := []struct {
@@ -2080,7 +2074,7 @@ func TestProcessorDeleteClean(t *testing.T) {
 		{name: "DeleteKeyNoNullGaps", jsonStr: `{"a":1,"b":2,"c":3}`, path: "b", wantJSON: `{"a":1,"c":3}`},
 		{name: "DeleteArrayElementCompactsArray", jsonStr: `{"arr":[1,2,3]}`, path: "arr[1]", wantJSON: `{"arr":[1,3]}`},
 		{name: "NonExistentPathReturnsError", jsonStr: `{"a":1}`, path: "nonexistent", wantErr: true},
-		// Folded from TestOperationDeleteClean (FIX-001): nested-property delete leaves siblings.
+		// Folded from TestOperationDeleteClean : nested-property delete leaves siblings.
 		{name: "DeleteNestedPropertyLeavesSibling", jsonStr: `{"a":{"b":1,"c":2}}`, path: "a.b", wantJSON: `{"a":{"c":2}}`},
 		{name: "DeleteNestedKeyCleansUp", jsonStr: `{"user":{"name":"Alice","email":"alice@example.com","temp":null}}`, path: "user.temp", wantJSON: `{"user":{"name":"Alice","email":"alice@example.com"}}`},
 		{name: "DeleteFromEmptyObject", jsonStr: `{}`, path: "a", wantErr: true},
@@ -2136,7 +2130,7 @@ func TestProcessorDeleteClean(t *testing.T) {
 }
 
 // ============================================================================
-// Array-engine coverage (folded from production_readiness_test.go in the FIX-001 consolidation)
+// Array-engine coverage (folded from production_readiness_test.go)
 // ============================================================================
 func TestAssignValueToSlice(t *testing.T) {
 	p, err := New()
@@ -2253,7 +2247,7 @@ func TestSetValueForArrayIndex(t *testing.T) {
 	})
 
 	t.Run("oob with create returns error", func(t *testing.T) {
-		// D-002: arrayExtensionSignal was removed (unreachable from Set);
+		// arrayExtensionSignal was removed (unreachable from Set);
 		// out-of-bounds is now a plain error on every path.
 		if err := p.setValueForArrayIndex([]any{0, 1, 2}, 5, "x", true); err == nil {
 			t.Fatal("expected error")
@@ -2334,22 +2328,22 @@ func TestSetValueForArraySlice(t *testing.T) {
 }
 
 // TestHandleArrayExtensionAndSet_Coverage was removed with the arrayExtensionSignal machinery
-// (D-002): the dispatch was unreachable — Set intercepts createPaths index/slice
+//: the dispatch was unreachable — Set intercepts createPaths index/slice
 // finals via setValueForArrayIndexWithExtension.
 
-// (The former newArraySliceSegment helper was folded into gapSliceSeg in the FIX-001 dedupe.)
+// (The former newArraySliceSegment helper was folded into gapSliceSeg.)
 
 // ============================================================================
-// ENGINE NAVIGATION BRANCHES (FIX-001 gap fill)
+// ENGINE NAVIGATION BRANCHES
 // ============================================================================
 
 // TestEngine_Navigation_Branches pins the set/delete engine branches the happy-path tables skip,
 // via the public API. Disclosed behaviors pinned here (current contract, not
 // a permanent guarantee):
-//   - mid-chain array extension is rejected ("append with [+] instead")
-//   - extract-set on a missing key CREATES the key inside matched elements
-//   - extract-then-slice on a non-array extracted value silently skips
-//   - wildcard spread works on objects, not just arrays
+// - mid-chain array extension is rejected ("append with [+] instead")
+// - extract-set on a missing key CREATES the key inside matched elements
+// - extract-then-slice on a non-array extracted value silently skips
+// - wildcard spread works on objects, not just arrays
 func TestEngine_Navigation_Branches(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -2713,13 +2707,15 @@ func TestEngine_DistributedAndSlice_Branches(t *testing.T) {
 		}
 		assertJSONEqual(t, `[1,2,3]`, mustMarshalForTest(t, got))
 
-		// Disclosed current behavior (not a permanent guarantee): slicing an object yields [null]
-		// instead of a type error.
+		// slicing an object reports the compiled engine's type error
+		// (the former "[null]" tolerance is gone — one verdict on both engines).
 		got, err = p.Get(`{"o":{"x":1}}`, "o[0:2]")
-		if err != nil {
-			t.Fatalf("slice on object: %v", err)
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("slice on object: got %v, err=%v; want ErrTypeMismatch", got, err)
 		}
-		assertJSONEqual(t, `[null]`, mustMarshalForTest(t, got))
+		if got != nil {
+			t.Fatalf("slice on object: result = %v, want nil", got)
+		}
 	})
 }
 
@@ -3048,7 +3044,7 @@ func TestSet_JSONPointerEdges(t *testing.T) {
 			wantErr: "invalid array index for JSON Pointer"},
 		{name: "pointerNavThroughScalar", doc: `{"a":"s"}`, path: "/a/b/c", value: 9,
 			wantErr: "cannot navigate through"},
-		// AD-002 P0-R2 (M1): negative pointer indices now resolve from the end on Set,
+		// negative pointer indices now resolve from the end on Set,
 		// matching Get/Delete ("/a/-1" was previously rejected on Set alone).
 		{name: "pointerFinalNegativeIndex", doc: `{"a":[1,2]}`, path: "/a/-1", value: 9,
 			wantJSON: `{"a":[1,9]}`},
@@ -3373,7 +3369,7 @@ func TestSetMultiple_EdgeArms(t *testing.T) {
 	})
 
 	t.Run("emptyUpdatesNoOp", func(t *testing.T) {
-		// Folded from core_test.go TestSetMultiple/empty-updates (FIX-001): an empty updates
+		// Folded from core_test.go TestSetMultiple/empty-updates : an empty updates
 		// map is a successful no-op — the document passes through unchanged.
 		result, err := SetMultiple(`{"user":{"name":"Alice"}}`, map[string]any{})
 		if err != nil {

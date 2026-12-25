@@ -62,7 +62,7 @@ func FuzzGetSetRoundTrip(f *testing.F) {
 		}
 		// The planted-value invariant is asserted only for simple property paths (the early
 		// return below makes the collection-returning shapes unreachable from this check).
-		// The broader shapes have disclosed asymmetries (FIX-001 report): (a) wildcard segments
+		// The broader shapes have disclosed asymmetries (report): (a) wildcard segments
 		// over non-array containers can report success while creating an empty container and
 		// dropping the value; (b) "/" is root replacement on Set but (nil, nil) on Get over the
 		// replaced scalar root; (c) a numeric JSON-Pointer key written via Set

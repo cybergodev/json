@@ -149,7 +149,7 @@ func TestCacheManager(t *testing.T) {
 
 	// "MultipleValues" (dup of TestCacheManager_VariousTypes), "Sharding" (real spread assertion
 	// lives in TestR6_CacheShardSpreadAcrossPaths) and "NilConfig" (re-run of DisabledCache
-	// under a misleading name) were deleted in the FIX-001 cleanup. The former TestCacheEntry
+	// under a misleading name) were deleted in the cleanup. The former TestCacheEntry
 	// "AccessTracking" was covered by the "CacheHit" subtest above and TestCacheManager_GetStats.
 }
 
@@ -180,7 +180,7 @@ func TestCacheManager_ZeroMaxSize(t *testing.T) {
 // TestCacheManager_PostClose pins the post-Close contract (cache.go:308-319): Close only stops
 // background cleanup — the cache config stays enabled, so entries survive and Set/Get keep
 // working; Set's periodic-cleanup spawn must take the closed-flag suppression path instead
-// of wg.Add-ing after Wait (the AD-002 M1 fix — a missed suppression would panic the second Close
+// of wg.Add-ing after Wait (the earlier WaitGroup fix — a missed suppression would panic the second Close
 // with WaitGroup misuse).
 func TestCacheManager_PostClose(t *testing.T) {
 	cm := NewCacheManager(true, 10, time.Minute) // TTL > 0 arms the spawn path
@@ -192,7 +192,7 @@ func TestCacheManager_PostClose(t *testing.T) {
 	// Reset lastCleanup on every shard so the next Set's CAS on ANY shard
 	// reaches the spawn decision point deterministically.
 	for _, shard := range cm.shards {
-		atomic.StoreInt64(&shard.lastCleanup, 0)
+		shard.lastCleanup.Store(0)
 	}
 
 	postKey := testKey("post-close")
@@ -591,11 +591,11 @@ func TestNextPowerOf2(t *testing.T) {
 	}
 }
 
-// --- SP-001-R2 JSON-hash secondary-index invariant (consolidated from sp001r2_cache_test.go) ---
+// --- fast-line-R2 JSON-hash secondary-index invariant (consolidated from sp001r2_cache_test.go) ---
 
 // checkJSONHashIndexInvariant asserts, under each shard's read lock, that items and byJSONHash
 // describe the exact same live entry set in both directions. It is the machine guard
-// for the SP-001r2 secondary-index invariant documented on cacheShard.byJSONHash: a missed index
+// for the fast-liner2 secondary-index invariant documented on cacheShard.byJSONHash: a missed index
 // update surfaces here either as a dangling pooled entry (reverse check) or a stale live entry
 // the mutation invalidation would miss (forward check).
 //
@@ -764,7 +764,7 @@ func TestJSONHashIndexInvariantConcurrent(t *testing.T) {
 	assertJSONHashIndexInvariant(t, cm)
 }
 
-// --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
+// --- earlier audit round regression (consolidated from an earlier audit round test file) ---
 
 // R6 (M2): same-document entries with different paths must spread across shards (the canonical
 // Get(sameDoc, manyPaths) workload).
@@ -782,15 +782,15 @@ func TestR6_CacheShardSpreadAcrossPaths(t *testing.T) {
 	}
 }
 
-// --- SSP-002 concurrency-safety regression (consolidated from ssp002_test.go) ---
+// --- the retirement protocol concurrency-safety regression (consolidated from ssp002_test.go) ---
 
-// TestSSP002_ClearVsSetCounterInvariant pins the Clear lost-update fix: Clear previously
+// TestSSClearVsSetCounterInvariant pins the Clear lost-update fix: Clear previously
 // Store(0)'d entryCount/memoryUsage AFTER releasing every shard lock, erasing a concurrent Set's
 // Add — entryCount could read 0 while entries existed, silently disabling
 // the mutation-invalidation fast path (the EntryCount()==0 gate in the root package). Clear now
 // decrements under each shard's lock, so at quiesce the counter must equal the sum of live shard
 // entries exactly. The churn races Set against Clear the way the original interleaving requires.
-func TestSSP002_ClearVsSetCounterInvariant(t *testing.T) {
+func TestClearVsSetCounterInvariant(t *testing.T) {
 	cm := NewCacheManager(true, 1000, 0)
 	defer cm.Close()
 
@@ -999,7 +999,7 @@ func TestDeleteByJSONHash_ConcurrentSurvival(t *testing.T) {
 }
 
 // ============================================================================
-// GEN-001: bounded-recursive cache size estimator. The flat estimator undercounted
+// bounded-recursive cache size estimator. The flat estimator undercounted
 // tree values by 2-3 orders of magnitude, leaving the memory high-watermark unable
 // to bind; the recursive core must account nested content while staying bounded
 // on deep/wide inputs. (merged from estimate_size_test.go)
@@ -1063,7 +1063,7 @@ func TestEstimateSizeBudgetBounded(t *testing.T) {
 	}
 }
 
-// TestCacheManager_LRUMoveIntervalArms pins the LRU promotion machinery (FIX-001 boundary,
+// TestCacheManager_LRUMoveIntervalArms pins the LRU promotion machinery (boundary,
 // cache.go Get): hit counts landing on the move interval (hits%64==1, e.g. 65/129/257...) must
 // re-promote the entry via moveToFront, and a saturated freq (255) must be capped without
 // overflow. The Set-initialised hit count (1) means a plain Get starts at hits=2 — misses the
@@ -1095,7 +1095,7 @@ func TestCacheManager_LRUMoveIntervalArms(t *testing.T) {
 }
 
 // TestCacheManager_MaintenanceGuards pins the cleanExpiredCache/EntryCount/clampMemoryUsage
-// guard arms (FIX-001 boundary): a disabled cache skips the sweep, a cancelled context stops
+// guard arms (boundary): a disabled cache skips the sweep, a cancelled context stops
 // it immediately, a disabled cache reports zero entries, and a corrupted negative memory usage
 // is clamped back to zero.
 func TestCacheManager_MaintenanceGuards(t *testing.T) {
@@ -1172,4 +1172,76 @@ func (cm *CacheManager) cleanExpiredCache() {
 			// Skip this shard if the semaphore is full — no unbounded goroutine growth.
 		}
 	}
+}
+
+// The admission gate is the byte-side SECURITY bound (the count LRU caps entries, not
+// bytes): an entry that cannot fit the ceiling is refused with an exact reservation
+// rollback, a flood never pushes memoryUsage past the ceiling, a caller-known floor is
+// charged when the estimate undershoots, and eviction keeps making progress after a
+// refusal (no permanent starvation). A string of N bytes estimates at 16+N.
+func TestCacheAdmissionGate(t *testing.T) {
+	newSmallCM := func() *CacheManager {
+		cm := NewCacheManager(true, 64, 0)
+		cm.maxMemory = 4096
+		cm.highWatermark = 4096 * CacheHighWatermarkPercent / 100
+		return cm
+	}
+
+	t.Run("OversizeEntryRefusedWithExactRollback", func(t *testing.T) {
+		cm := newSmallCM()
+		defer cm.Close()
+
+		before := atomic.LoadInt64(&cm.memoryUsage)
+		cm.SetWithFloor(testKey("huge"), strings.Repeat("x", 8192), 8192)
+		if _, found := cm.Get(testKey("huge")); found {
+			t.Error("an entry larger than the ceiling must be refused")
+		}
+		if after := atomic.LoadInt64(&cm.memoryUsage); after != before {
+			t.Errorf("refused admission must roll back exactly: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("FloodStaysUnderCeiling", func(t *testing.T) {
+		cm := newSmallCM()
+		defer cm.Close()
+
+		for i := range 200 {
+			cm.SetWithFloor(testKey("flood"+strconv.Itoa(i)), strings.Repeat("y", 512), 512)
+		}
+		if mem := atomic.LoadInt64(&cm.memoryUsage); mem > cm.maxMemory {
+			t.Errorf("flood pushed memoryUsage %d past the ceiling %d", mem, cm.maxMemory)
+		}
+	})
+
+	t.Run("FloorChargedWhenEstimateUndershoots", func(t *testing.T) {
+		cm := newSmallCM()
+		defer cm.Close()
+
+		// "tiny" estimates at 20 bytes; the 2048-byte floor is what the gate must charge.
+		cm.SetWithFloor(testKey("floored"), "tiny", 2048)
+		if _, found := cm.Get(testKey("floored")); !found {
+			t.Fatal("an entry within the ceiling must be admitted")
+		}
+		if mem := atomic.LoadInt64(&cm.memoryUsage); mem < 2048 {
+			t.Errorf("floor charge missing from accounting: memoryUsage=%d, want >= 2048", mem)
+		}
+	})
+
+	t.Run("EvictionMakesProgressAfterRefusal", func(t *testing.T) {
+		cm := newSmallCM()
+		defer cm.Close()
+
+		// Saturate the ceiling, then attempt an entry that can never fit (4112 > 4096):
+		// the starvation fallback reclaims globally even on refusal.
+		for i := range 200 {
+			cm.SetWithFloor(testKey("sat"+strconv.Itoa(i)), strings.Repeat("z", 512), 512)
+		}
+		cm.SetWithFloor(testKey("giant"), strings.Repeat("g", 4096), 4096)
+
+		// A small entry must still be admissible afterwards — the cache cannot wedge.
+		cm.SetWithFloor(testKey("small"), "s", 0)
+		if _, found := cm.Get(testKey("small")); !found {
+			t.Error("a small entry after a refused write must be admissible (no starvation)")
+		}
+	})
 }

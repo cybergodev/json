@@ -1,7 +1,7 @@
 package json
 
 // Processor lifecycle internals: active-op draining, deferred teardown, hook snapshotting
-// and logger wiring. Created in the FIX-001 consolidation (section from coverage_gaps_test.go;
+// and logger wiring. Created (section from coverage_gaps_test.go;
 // concurrency_test.go and resource_leak_test.go fold in next).
 
 import (
@@ -25,7 +25,7 @@ import (
 )
 
 // ============================================================================
-// Lifecycle internals (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Lifecycle internals (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // Processor lifecycle gaps (processor_lifecycle.go)
@@ -77,7 +77,7 @@ func TestFinishDeferredTeardownOnceGuard(t *testing.T) {
 
 // TestSnapshotHooksLifecycle covers snapshotHooks across the nil-receiver, no-hooks, hooked,
 // and post-Close states, hooksForOptions merging of per-call cfg.Hooks with installed hooks,
-// and — folded from TestHooksClearedOnClose (FIX-001 consolidation) — the Close-time contract
+// and — folded from TestHooksClearedOnClose (consolidation) — the Close-time contract
 // that nils the hooks slice so hook closure references become collectable.
 func TestSnapshotHooksLifecycle(t *testing.T) {
 	var nilP *Processor
@@ -118,7 +118,7 @@ func TestSnapshotHooksLifecycle(t *testing.T) {
 	if got := len(p.hooksForOptions(nil)); got != closureHooks {
 		t.Errorf("hooksForOptions(nil) len = %d, want %d", got, closureHooks)
 	}
-	// Per-call hooks are appended after processor hooks (D-002 semantics).
+	// Per-call hooks are appended after processor hooks.
 	perCall := &Config{Hooks: []Hook{&HookFunc{}}}
 	merged := p.hooksForOptions(perCall)
 	if len(merged) != closureHooks+1 {
@@ -167,7 +167,7 @@ func TestSetLoggerWiring(t *testing.T) {
 }
 
 // ============================================================================
-// P-002 churn / GEN-001 pool tests (folded from concurrency_test.go in the FIX-001 consolidation)
+// P-002 churn / the re-gate contract pool tests (folded from concurrency_test.go)
 // ============================================================================
 // P-002 concurrency-audit regression tests.
 //
@@ -179,12 +179,12 @@ func TestSetLoggerWiring(t *testing.T) {
 // that read a pre-registration snapshot could overwrite a newer invalidation with a stale,
 // smaller length. Until the next registry event, the overlap was too small
 // for a globally-registered long pattern, reopening the window-boundary straddle gap fixed
-// in D-002 round 6.
+// in hardening round 6.
 //
 // The fix serializes both sides through the registry RWMutex: Add/Remove/Clear invalidate
 // while holding the write lock, and recompute reads + stores under the read lock.
 
-// TestP002_RecomputeSerializedWithRegistryWrites deterministically verifies the fix mechanism:
+// TestRecomputeSerializedWithRegistryWrites deterministically verifies the fix mechanism:
 // recomputeMaxPatternLen must acquire the registry read lock, so while a writer holds
 // globalPatternRegistry.mu (exactly what add does during RegisterDangerousPattern), a concurrent
 // recompute cannot run to completion and publish a result computed from a snapshot taken
@@ -192,7 +192,7 @@ func TestSetLoggerWiring(t *testing.T) {
 //
 // The pre-fix recompute took no lock, completed immediately, and failed this test —
 // which is precisely the interleaving that let a stale length overwrite a fresh invalidation.
-func TestP002_RecomputeSerializedWithRegistryWrites(t *testing.T) {
+func TestRecomputeSerializedWithRegistryWrites(t *testing.T) {
 	const patLen = 200
 	longPattern := DangerousPattern{
 		Pattern: "p002_serialize" + strings.Repeat("x", patLen),
@@ -237,11 +237,11 @@ func TestP002_RecomputeSerializedWithRegistryWrites(t *testing.T) {
 	}
 }
 
-// TestP002_PatternLenCacheConcurrentChurn exercises the invalidation/recompute pair
+// TestPatternLenCacheConcurrentChurn exercises the invalidation/recompute pair
 // under concurrent load. The race detector (run with -race) validates the lock discipline;
 // the post-churn assertion pins the observable contract: once registration activity has settled,
 // the cached length must cover the registered pattern.
-func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
+func TestPatternLenCacheConcurrentChurn(t *testing.T) {
 	const patLen = 150
 	pattern := DangerousPattern{
 		Pattern: "p002_churn" + strings.Repeat("y", patLen),
@@ -302,7 +302,7 @@ func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
 // only pin contracts that must hold under any interleaving.
 // -----------------------------------------------------------------------------
 
-// TestP002_ConfigProcessorCacheChurn drives getProcessorWithConfig across MORE
+// TestConfigProcessorCacheChurn drives getProcessorWithConfig across MORE
 // distinct configs than the cache limit (64), so concurrent calls interleave
 // LoadOrStore insertion, stale-entry CompareAndSwap/CompareAndDelete,
 // maybeEvictConfigCache, and asyncCloseProcessor of evicted instances.
@@ -311,7 +311,7 @@ func TestP002_PatternLenCacheConcurrentChurn(t *testing.T) {
 // (eviction protects only the caller's own key — see maybeEvictConfigCache);
 // ErrProcessorClosed on the functional probe is therefore tolerated and simply
 // proves eviction ran.
-func TestP002_ConfigProcessorCacheChurn(t *testing.T) {
+func TestConfigProcessorCacheChurn(t *testing.T) {
 	const distinctConfigs = 80 // > configProcessorCacheLimit (64) to force eviction
 	const callsPerGoroutine = 20
 
@@ -344,12 +344,12 @@ func TestP002_ConfigProcessorCacheChurn(t *testing.T) {
 	wg.Wait()
 }
 
-// TestP002_GlobalProcessorLifecycleChurn races package-level operations
+// TestGlobalProcessorLifecycleChurn races package-level operations
 // against SetGlobalProcessor and ShutdownGlobalProcessor. Individual calls may
 // fail transiently (ErrProcessorClosed / ErrConcurrencyLimit / nil-processor
 // fallback) — that is the documented churn behavior; the assertions are: no
 // panic, and package-level calls recover once churn settles.
-func TestP002_GlobalProcessorLifecycleChurn(t *testing.T) {
+func TestGlobalProcessorLifecycleChurn(t *testing.T) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 
@@ -390,12 +390,12 @@ func TestP002_GlobalProcessorLifecycleChurn(t *testing.T) {
 	}
 }
 
-// TestP002_ValidateCacheCloseChurn hammers a single processor's validation
+// TestValidateCacheCloseChurn hammers a single processor's validation
 // cache (lookup read path, store lazy creation, LRU eviction) while Close()
 // runs concurrently: securityValidator.Close() calls validationCache.disable()
 // under the write lock against in-flight validations, and Processor.Close
 // drains governed ops under the same churn.
-func TestP002_ValidateCacheCloseChurn(t *testing.T) {
+func TestValidateCacheCloseChurn(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
 		t.Fatalf("New(DefaultConfig()): %v", err)
@@ -426,7 +426,7 @@ func TestP002_ValidateCacheCloseChurn(t *testing.T) {
 }
 
 // stays race-clean under -race.
-func TestP002_PreParseSharedTreeContract(t *testing.T) {
+func TestPreParseSharedTreeContract(t *testing.T) {
 	const src = `{"user":{"name":"Alice","roles":["a","b"]},"n":1}`
 
 	p, err := New()
@@ -513,14 +513,14 @@ func TestP002_PreParseSharedTreeContract(t *testing.T) {
 	}
 }
 
-// TestP002_JSONLParallelEarlyReturnsJoinWorkers guards the defer-based close(jobs)+wg.Wait()
+// TestJSONLParallelEarlyReturnsJoinWorkers guards the defer-based close(jobs)+wg.Wait()
 // restructure in StreamJSONLParallelWithContext (P-002 MEDIUM): every early-return path (memory
 // limit, nesting error, parse error) must close the jobs channel and join the workers. Pre-fix,
 // a panic in the feed loop skipped close(jobs) and leaked every worker permanently; the explicit
 // close+wait pairs were also a double-close hazard waiting to happen on any future refactor.
 // A regression hangs (workers never joined → blocked send) or panics (double close), failing
 // the test either way.
-func TestP002_JSONLParallelEarlyReturnsJoinWorkers(t *testing.T) {
+func TestJSONLParallelEarlyReturnsJoinWorkers(t *testing.T) {
 	p, err := New()
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -558,7 +558,7 @@ func TestP002_JSONLParallelEarlyReturnsJoinWorkers(t *testing.T) {
 	}
 }
 
-// TestGEN001_IterableValuePoolConcurrentRelease is a regression test for the GEN-001 P0-1 audit
+// TestGEN001_IterableValuePoolConcurrentRelease is a regression test for the re-gate P0-1 audit
 // finding: a callback calling Release() Put the value back to the shared pool, another
 // goroutine's Get() re-initialized it, and the original iteration loop's putIterableValue
 // then nulled the foreign data and Put the same pointer a second time — one object handed to two
@@ -655,14 +655,14 @@ func TestGEN001Review_SkipValidationZeroCacheKeyInert(t *testing.T) {
 
 // ============================================================================
 // Resource-leak / goroutine-cleanup / governance tests (folded from resource_leak_test.go
-// in the FIX-001 consolidation)
+//)
 // ============================================================================
 // ============================================================================
 // RESOURCE LEAK VERIFICATION TESTS These tests verify that resources (goroutines, channels,
 // memory) are properly cleaned up and not leaked.
 // ============================================================================
 
-// countGoroutines moved to test_helpers_test.go (FIX-001 shared hub; also used by audit_regression_test.go).
+// countGoroutines moved to test_helpers_test.go (shared hub; also used by audit_regression_test.go).
 
 // ============================================================================
 // PROCESSOR CLOSE TESTS
@@ -928,7 +928,7 @@ func TestProcessorCloseCompletes(t *testing.T) {
 // (the former TestParallelIteratorForEachWithContextCancellation,
 // TestParallelIteratorForEachBatchWithContextCancellation,
 // TestSemaphoreAcquireRespectsContext and TestBatchSemaphoreAcquireRespectsContext
-// — FIX-001 consolidation): item|batch × manual-cancel|deadline skeletons.
+// — consolidation): item|batch × manual-cancel|deadline skeletons.
 // Shared skeleton drives the right method; per-row checks keep the specifics
 // (error identity, elapsed bound, partial progress).
 func TestParallelIteratorContextContract(t *testing.T) {
@@ -948,7 +948,7 @@ func TestParallelIteratorContextContract(t *testing.T) {
 			// Cancellation must stop item processing and surface context.Canceled:
 			// forEachParallel adjudicates cancellation after the join (post-join priority: ctx >
 			// Close > recorded error), so the exact error is guaranteed — hence Errorf, not Logf
-			// (FIX-001 item 11).
+			// (item 11).
 			name: "ForEachWithContext/cancel", dataLen: 100, workers: 4,
 			workPerItem: 50 * time.Millisecond, cancel: true, cancelAfter: 30 * time.Millisecond,
 			check: func(t *testing.T, err error, processed int32, _ time.Duration, _ error) {
@@ -1100,12 +1100,12 @@ func TestParallelIteratorClose(t *testing.T) {
 	}
 }
 
-// TestParallelIteratorMidFlightCloseJoinsWorkers_SSP003 pins the mid-flight Close
-// contract (SSP-003 resource-leak audit): a Close landing while ForEach is running
+// TestParallelIteratorMidFlightCloseJoinsWorkers_SS pins the mid-flight Close
+// contract: a Close landing while ForEach is running
 // ends the run with nil (Close wins over recorded errors — forEachParallel's join
 // defer), never deadlocks, and strands no worker goroutines (goroutine-delta assertion;
 // the in-flight ForEach joins its own workers via wg.Wait before returning).
-func TestParallelIteratorMidFlightCloseJoinsWorkers_SSP003(t *testing.T) {
+func TestParallelIteratorMidFlightCloseJoinsWorkers(t *testing.T) {
 	data := make([]any, 20000)
 	for i := range data {
 		data[i] = i
@@ -1157,11 +1157,11 @@ func TestParallelIteratorMidFlightCloseJoinsWorkers_SSP003(t *testing.T) {
 	}
 }
 
-// TestCacheCleanupGoroutinesJoinedOnClose_SSP003 pins the CacheManager lifecycle
-// protocol (SSP-003 audit): each shard's first TTL write spawns a cleanup goroutine
+// TestCacheCleanupGoroutinesJoinedOnClose_SS pins the CacheManager lifecycle
+// protocol: each shard's first TTL write spawns a cleanup goroutine
 // (maxConcurrentCleanups semaphore path), and Close must join every spawn via the
 // lifecycleMu/closed/WaitGroup handshake — no cleanup goroutine survives Close.
-func TestCacheCleanupGoroutinesJoinedOnClose_SSP003(t *testing.T) {
+func TestCacheCleanupGoroutinesJoinedOnClose(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1193,11 +1193,11 @@ func TestCacheCleanupGoroutinesJoinedOnClose_SSP003(t *testing.T) {
 // ============================================================================ FIX VERIFICATION
 // TESTS (2026-04-11 resource leak audit)
 // ============================================================================ The former
-// TestStaleProcessorCloseHasTimeout was removed in the FIX-001 consolidation: its eviction-churn
+// TestStaleProcessorCloseHasTimeout was removed: its eviction-churn
 // goroutine-delta assertion is subsumed by TestEvictionGoroutinesBounded below (5 eviction
 // rounds, same tolerance).
 
-// The former root TestClearStructEncoderCache was removed in the FIX-001 consolidation:
+// The former root TestClearStructEncoderCache was removed:
 // internal/fast_encoder_test.go owns the same-name test for the global struct-encoder cache (with
 
 // testClosureHook is a test hook that captures a reference to external data. (Its consumer,
@@ -1213,7 +1213,7 @@ func (h *testClosureHook) After(ctx HookContext, result any, err error) (any, er
 }
 
 // TestEvictionGoroutinesBounded was folded into TestGoroutineLeakHygiene
-// (row "EvictionGoroutinesBounded") in the FIX-001 consolidation.
+// (row "EvictionGoroutinesBounded").
 
 // ============================================================================
 // FIX VERIFICATION TESTS (2026-04-12 resource leak audit — round 2)
@@ -1222,7 +1222,7 @@ func (h *testClosureHook) After(ctx HookContext, result any, err error) (any, er
 // TestSemaphoreAcquireRespectsContext and TestBatchSemaphoreAcquireRespectsContext
 // (fix C-3 regressions) were folded into TestParallelIteratorContextContract
 // (rows "ForEachWithContext/deadline" and "ForEachBatchWithContext/deadline")
-// in the FIX-001 consolidation.
+//.
 
 // TestStreamJSONLParallelWithContextCancellation verifies that StreamJSONLParallelWithContext
 // properly cancels workers and scanner.
@@ -1260,7 +1260,7 @@ func TestStreamJSONLParallelWithContextCancellation(t *testing.T) {
 
 	// The deadline always expires mid-run (100 lines × 20ms feed ≫ the 150ms timeout) and
 	// the engine's post-join adjudication returns ctx.Err() verbatim when no worker or
-	// scanner error preempts it — this check CAN fail (FIX-001 item 11: was a
+	// scanner error preempts it — this check CAN fail (item 11: was a
 	// cannot-fail `err != nil && ctx.Err() != nil` t.Logf).
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("StreamJSONLParallelWithContext err = %v, want context.DeadlineExceeded", err)
@@ -1349,7 +1349,7 @@ func TestConcurrentCacheSafety(t *testing.T) {
 			concurrency: 20,
 			iterations:  50,
 			workload: func(_, _ int) error {
-				// D-002: exercises the real path-segment cache via ParsePath
+				// exercises the real path-segment cache via ParsePath
 				// (the old body used the removed GlobalPathIntern directly).
 				for _, path := range []string{"simple", "nested.path", "array[0].item"} {
 					if _, err := internal.ParsePath(path); err != nil {
@@ -1611,16 +1611,16 @@ func TestProcessorCloseDrainTimeout(t *testing.T) {
 }
 
 // ============================================================================
-// SSP-003 round-2 resource-hygiene pins (full resource-leak sweep). Each test pins
+// the resource-leak audit round-2 resource-hygiene pins (full resource-leak sweep). Each test pins
 // a termination/release guarantee verified by the sweep, using the shared
 // countGoroutines helper where the guarantee is goroutine-join discipline.
 // ============================================================================
 
-// TestSSP003_ForeachParallelCallbackPanicJoinsWorkers pins that a panicking ForEach
+// TestSSForeachParallelCallbackPanicJoinsWorkers pins that a panicking ForEach
 // callback leaves zero worker goroutines behind: the per-worker recover converts the
 // panic to an error and the join defer runs wg.Wait on every exit path, including the
 // hasError early stop.
-func TestSSP003_ForeachParallelCallbackPanicJoinsWorkers(t *testing.T) {
+func TestForeachParallelCallbackPanicJoinsWorkers(t *testing.T) {
 	data := make([]any, 5000)
 	for i := range data {
 		data[i] = i
@@ -1641,10 +1641,10 @@ func TestSSP003_ForeachParallelCallbackPanicJoinsWorkers(t *testing.T) {
 	}
 }
 
-// TestSSP003_StreamJSONLParallelMidStreamErrorJoinsWorkers pins that a user-callback
+// TestSSStreamJSONLParallelMidStreamErrorJoinsWorkers pins that a user-callback
 // error mid-stream joins the feed and all workers before the error returns — the join
 // defer runs on the error path too, and close(jobs) precedes wg.Wait there.
-func TestSSP003_StreamJSONLParallelMidStreamErrorJoinsWorkers(t *testing.T) {
+func TestStreamJSONLParallelMidStreamErrorJoinsWorkers(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -1674,10 +1674,10 @@ func TestSSP003_StreamJSONLParallelMidStreamErrorJoinsWorkers(t *testing.T) {
 	}
 }
 
-// TestSSP003_StreamJSONLFileCallbackErrorReleasesFile pins that StreamJSONLFile's input
+// TestSSStreamJSONLFileCallbackErrorReleasesFile pins that StreamJSONLFile's input
 // handle is released on a mid-stream callback error. On Windows an open handle blocks
 // the os.Remove below, so this doubles as the file-descriptor release check.
-func TestSSP003_StreamJSONLFileCallbackErrorReleasesFile(t *testing.T) {
+func TestStreamJSONLFileCallbackErrorReleasesFile(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -1700,11 +1700,11 @@ func TestSSP003_StreamJSONLFileCallbackErrorReleasesFile(t *testing.T) {
 	}
 }
 
-// TestSSP003_SaveToFileTargetHeldOpenLeavesNoTempFiles pins the disk side of the atomic
+// TestSSSaveToFileTargetHeldOpenLeavesNoTempFiles pins the disk side of the atomic
 // write failure path: when the rename fails (Windows sharing violation — Go's os.Open
 // does not grant FILE_SHARE_DELETE), the retry loop exhausts, SaveToFile errors, and
 // the temp file must not survive.
-func TestSSP003_SaveToFileTargetHeldOpenLeavesNoTempFiles(t *testing.T) {
+func TestSaveToFileTargetHeldOpenLeavesNoTempFiles(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("sharing-violation rename failure is Windows-specific")
 	}

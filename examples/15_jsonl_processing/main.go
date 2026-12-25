@@ -25,11 +25,11 @@ import (
 // - StreamJSONL for NDJSON line streaming
 // - Processor JSONL streaming methods
 // - Package-level streaming: StreamJSONL, ForeachJSONL, StreamJSONLChunked,
-//   StreamJSONLFile, StreamJSONLParallel, StreamJSONLParallelWithContext,
-//   StreamJSONLFileSegmented / StreamJSONLParallelFileSegmented (memory-bounded
-//   segments for files of any size), StreamLinesInto[T] (+ its Processor form
-//   StreamLinesIntoWithProcessor[T]), and the JSONL mirror family (FilterJSONL,
-//   MapJSONL, ReduceJSONL, FirstJSONL, CollectJSONL)
+// StreamJSONLFile, StreamJSONLParallel, StreamJSONLParallelWithContext,
+// StreamJSONLFileSegmented / StreamJSONLParallelFileSegmented (memory-bounded
+// segments for files of any size), StreamLinesInto[T] (+ its Processor form
+// StreamLinesIntoWithProcessor[T]), and the JSONL mirror family (FilterJSONL,
+// MapJSONL, ReduceJSONL, FirstJSONL, CollectJSONL)
 //
 // Run: go run -tags=example ./examples/15_jsonl_processing
 

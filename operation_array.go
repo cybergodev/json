@@ -8,8 +8,7 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// normalizeNegativeIndex converts a negative array index to a positive one.
-// Returns an error if the resulting index is out of bounds.
+// normalizeNegativeIndex converts a negative array index to a positive one. Returns an error if the resulting index is out of bounds.
 func normalizeNegativeIndex(index, length int) (int, error) {
 	if index < 0 {
 		index = length + index
@@ -20,10 +19,10 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 	return index, nil
 }
 
-// resolveParentArrayIndex normalizes a segment's raw index against the parent array it will
-// be written back into. The three container write-back sites in operation_set.go (append /
-// extend-index / extend-slice) all funnel through this single helper, which also carries the RAW
-// index in the error (reporting only the normalized value would read as "pass -5, got -2").
+// resolveParentArrayIndex normalizes a segment's raw index against the parent array it will be written back into.
+// The three container write-back sites in operation_set.go (append / extend-index / extend-slice) all funnel through this single helper,
+// which also carries the RAW index in the error (reporting only the normalized value would read as "pass -5,
+// got -2").
 func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	idx, err := normalizeNegativeIndex(raw, parentLen)
 	if err != nil {
@@ -32,10 +31,9 @@ func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	return idx, nil
 }
 
-// normalizeNegativeIndexAllowExtend converts a negative array index to a positive one.
-// Unlike normalizeNegativeIndex, it allows index >= length (for array extension scenarios).
-// The error carries the RAW index alongside the normalized value — a user
-// passing -5 gets an error about -5, not just the converted "-2".
+// normalizeNegativeIndexAllowExtend converts a negative array index to a positive one. Unlike normalizeNegativeIndex,
+// it allows index >= length (for array extension scenarios). The error carries the RAW index alongside the normalized value —
+// a user passing -5 gets an error about -5, not just the converted "-2".
 func normalizeNegativeIndexAllowExtend(index, length int) (int, error) {
 	raw := index
 	if index < 0 {
@@ -69,9 +67,8 @@ func (p *Processor) isArrayIndex(segment string) bool {
 	return ok && internal.IsCanonicalIndexToken(segment)
 }
 
-// navigateToArrayIndexWithNegative resolves one array-index segment during path traversal. It
-// rejects mid-path extension unconditionally (no parent write-back exists
-// in a navigation helper).
+// navigateToArrayIndexWithNegative resolves one array-index segment during path traversal.
+// It rejects mid-path extension unconditionally (no parent write-back exists in a navigation helper).
 func (p *Processor) navigateToArrayIndexWithNegative(current any, index int) (any, error) {
 	switch v := current.(type) {
 	case []any:
@@ -142,10 +139,9 @@ func (p *Processor) cleanupNullValuesWithReconstruction(data any, compactArrays 
 	return internal.CleanupNullValues(data, compactArrays)
 }
 
-// containsDeletedMarker reports whether the tree holds any deletedMarker,
-// via an allocation-free, depth-capped walk. It gates cleanupDeletedMarkers
-// (which rebuilds every container it visits), so marker cleanup costs one
-// read-only pass and zero allocations when no array element was deleted.
+// containsDeletedMarker reports whether the tree holds any deletedMarker, via an allocation-free,
+// depth-capped walk. It gates cleanupDeletedMarkers (which rebuilds every container it visits),
+// so marker cleanup costs one read-only pass and zero allocations when no array element was deleted.
 func containsDeletedMarker(data any) bool {
 	return containsDeletedMarkerDepth(data, 0)
 }
@@ -171,11 +167,10 @@ func containsDeletedMarkerDepth(data any, depth int) bool {
 	return false
 }
 
-// cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders. DEPTH-BOUND like
-// its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth): beyond the cap the subtree is
-// returned unchanged — the probe reports "no markers" there too, so both walks share the same
-// bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both
-// (AD-002 R2: the rebuild previously recursed unbounded, a pure defense-in-depth gap).
+// cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders. DEPTH-BOUND like its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth):
+// beyond the cap the subtree is returned unchanged — the probe reports "no markers" there too,
+// so both walks share the same bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both (
+// the rebuild previously recursed unbounded, a pure defense-in-depth gap).
 func (p *Processor) cleanupDeletedMarkers(data any) any {
 	return p.cleanupDeletedMarkersDepth(data, 0)
 }
@@ -215,11 +210,9 @@ func (p *Processor) cleanupDeletedMarkersDepth(data any, depth int) any {
 	}
 }
 
-// handleStructAccess resolves fieldName on a struct (direct, then case-insensitive) and
-// reports whether the FIELD exists — decoupled from the field's VALUE so a nil-valued field
-// (nil pointer/slice/interface) reads as exists-with-null instead of "not found". The old
-// nil-means-missing conflation made CreatePaths-style navigation silently REPLACE an existing
-// nil field with a new container.
+// handleStructAccess resolves fieldName on a struct (direct, then case-insensitive) and reports whether the FIELD exists —
+// decoupled from the field's VALUE so a nil-valued field (nil pointer/slice/interface) reads as exists-with-null instead of "not found".
+// The old nil-means-missing conflation made CreatePaths-style navigation silently REPLACE an existing nil field with a new container.
 func (p *Processor) handleStructAccess(data any, fieldName string) (any, bool) {
 	if data == nil {
 		return nil, false

@@ -13,7 +13,7 @@ import (
 
 // TestNewHealthChecker merges the former TestNewHealthChecker_{DefaultConfig, CustomConfig,
 // NilMetrics, PartialConfig, BoundaryValues} into one constructor table. Invalid thresholds
-// are silently replaced by the defaults (AD-002 P3, disclosed on NewHealthChecker):
+// are silently replaced by the defaults:
 // MaxMemoryBytes <= 0 and MaxErrorRatePercent outside (0, 100] both fall back.
 func TestNewHealthChecker(t *testing.T) {
 	mb := func(m uint64) uint64 { return m * 1024 * 1024 } // MiB
@@ -426,7 +426,7 @@ func TestHealthStatus_GetFailedChecks_AllFailed(t *testing.T) {
 
 // TestHealthCheck_Integration: compact smoke test — a realistic workload must
 // come back healthy with all three checks present and no failures. (The
-// former t.Logf summary dump was dropped in the FIX-001 cleanup; deeper
+// former t.Logf summary dump was dropped in the cleanup; deeper
 // per-check behavior is covered by the dedicated check tests above.)
 func TestHealthCheck_Integration(t *testing.T) {
 	metrics := NewMetricsCollector()
@@ -508,7 +508,7 @@ func TestHealthCheck_Integration_FailingSystem(t *testing.T) {
 // ============================================================================ Edge Cases TESTS
 // ============================================================================
 // TestCheckErrorRates_{AllFailures,AllSuccesses} were merged into the TestCheckErrorRates
-// threshold table (FIX-001).
+// threshold table .
 
 func TestHealthStatus_Timestamp(t *testing.T) {
 	before := time.Now()
@@ -522,7 +522,7 @@ func TestHealthStatus_Timestamp(t *testing.T) {
 	}
 }
 
-// TestNewHealthChecker_BoundaryValues was merged into TestNewHealthChecker (FIX-001).
+// TestNewHealthChecker_BoundaryValues was merged into TestNewHealthChecker .
 
 // ============================================================================
 // Concurrent TESTS
@@ -604,7 +604,7 @@ func BenchmarkGetFailedChecks(b *testing.B) {
 	}
 }
 
-// getSummary / getFailedChecks moved here from health.go (AD-002 P2): they are test-only
+// getSummary / getFailedChecks moved here from health.go: they are test-only
 // helpers — the root package converts internal.HealthStatus to its own type — so they live
 // beside their only callers instead of in production code.
 func (hs *HealthStatus) getSummary() string {

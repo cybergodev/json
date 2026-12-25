@@ -21,7 +21,7 @@ import (
 //
 //	processor, err := json.New()
 //	if err != nil {
-//	    return err
+//	 return err
 //	}
 //	defer processor.Close()
 func (p *Processor) Close() (err error) {
@@ -163,17 +163,17 @@ func (p *Processor) IsClosed() bool {
 //
 //	type LoggingHook struct{}
 //	func (h *LoggingHook) Before(ctx json.HookContext) error {
-//	    log.Printf("before %s", ctx.Operation)
-//	    return nil
+//	 log.Printf("before %s", ctx.Operation)
+//	 return nil
 //	}
 //	func (h *LoggingHook) After(ctx json.HookContext, result any, err error) (any, error) {
-//	    log.Printf("after %s", ctx.Operation)
-//	    return result, err
+//	 log.Printf("after %s", ctx.Operation)
+//	 return result, err
 //	}
 //
 //	processor, err := json.New()
 //	if err != nil {
-//	    return err
+//	 return err
 //	}
 //	defer processor.Close()
 //	processor.AddHook(&LoggingHook{})
@@ -238,7 +238,7 @@ func (p *Processor) delegateForPerCallParser(options *Config) (*Processor, error
 	if options == nil || options.CustomPathParser == nil || p.config.CustomPathParser != nil {
 		return nil, nil
 	}
-	// New deep-copies options itself (SSP-002), so no Clone here — a manual one would
+	// New deep-copies options itself, so no Clone here — a manual one would
 	// duplicate the cold-path copy.
 	q, err := New(*options)
 	if err != nil {

@@ -19,18 +19,15 @@ type MetricsCollector struct {
 	minProcessingTime    int64
 	totalMemoryAllocated int64
 	peakMemoryUsage      int64
-	// cumulativeMemoryUsage tracks total memory allocated (never decreases).
-	// Exposed as CurrentMemoryUsage in the Metrics struct for API compatibility.
+	// cumulativeMemoryUsage tracks total memory allocated (never decreases). Exposed as CurrentMemoryUsage in the Metrics struct for API compatibility.
 	cumulativeMemoryUsage int64
 	activeConcurrentOps   int64
 	maxConcurrentOps      int64
 	errorsByType          sync.Map
 	startTime             time.Time
-	// errorsMu protects errorsByType during Reset to prevent data race
-	// Uses RWMutex so RecordError (RLock) and Reset (Lock) are properly synchronized
+	// errorsMu protects errorsByType during Reset to prevent data race Uses RWMutex so RecordError (RLock) and Reset (Lock) are properly synchronized
 	errorsMu sync.RWMutex
-	// Cached runtime memory stats to avoid STW on every GetMetrics call.
-	// Refreshed lazily in maybeRefreshMemStats with a minimum interval.
+	// Cached runtime memory stats to avoid STW on every GetMetrics call. Refreshed lazily in maybeRefreshMemStats with a minimum interval.
 	lastMemStats   atomic.Int64 // unix nano of last refresh
 	cachedMemStats atomic.Pointer[runtime.MemStats]
 }
@@ -44,8 +41,7 @@ func NewMetricsCollector() *MetricsCollector {
 	}
 }
 
-// memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls.
-// This avoids frequent STW pauses while still providing reasonably fresh data.
+// memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls. This avoids frequent STW pauses while still providing reasonably fresh data.
 const memStatsRefreshInterval = int64(5 * time.Second)
 
 // RecordOperation records a completed operation
@@ -79,9 +75,8 @@ func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool
 	mc.maybeRefreshMemStats()
 }
 
-// maybeRefreshMemStats refreshes the cached runtime.MemStats if enough time has
-// elapsed since the last refresh. Uses CAS to ensure only one goroutine performs
-// the refresh, avoiding duplicate STW pauses.
+// maybeRefreshMemStats refreshes the cached runtime.MemStats if enough time has elapsed since the last refresh.
+// Uses CAS to ensure only one goroutine performs the refresh, avoiding duplicate STW pauses.
 func (mc *MetricsCollector) maybeRefreshMemStats() {
 	now := time.Now().UnixNano()
 	last := mc.lastMemStats.Load()
@@ -126,8 +121,10 @@ func (mc *MetricsCollector) EndConcurrentOperation() {
 	atomic.AddInt64(&mc.activeConcurrentOps, -1)
 }
 
-// RecordError records an error by type.
-// Uses RLock to synchronize with Reset() which replaces the entire map.
+// RecordError records an error by type. Uses RLock to synchronize with Reset() which replaces the entire map.
+// Currently TEST-ONLY: no production path calls a recording variant (see processor_logging.go's
+// disclosure), so Metrics.ErrorsByType is empty in production; wire incrementErrorCount here if
+// that ever changes.
 func (mc *MetricsCollector) RecordError(errorType string) {
 	mc.errorsMu.RLock()
 	defer mc.errorsMu.RUnlock()
@@ -209,22 +206,21 @@ func (mc *MetricsCollector) Reset() {
 	// a cumulative total. Resetting it to 0 while operations are still running would push
 	// the counter negative on every subsequent EndConcurrentOperation.
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
-	// Drop the cached runtime.MemStats snapshot and its refresh timestamp under errorsMu,
-	// paired with maybeRefreshMemStats's publish-side re-check: a refresh whose
-	// ReadMemStats was in flight during this Reset re-checks the timestamp under the same
-	// lock and drops its pre-Reset snapshot instead of republishing it. GetMetrics
-	// otherwise keeps reporting the pre-Reset process memory indefinitely — the refresh
-	// is driven by RecordOperation's interval check, so with no post-Reset operations
-	// the stale snapshot is never replaced. Storing 0 lets the next maybeRefreshMemStats
-	// CAS succeed immediately.
+	// Drop the cached runtime.MemStats snapshot and its refresh timestamp, replace
+	// errorsByType and startTime — all in ONE critical section (two adjacent Lock
+	// windows let a concurrent GetMetrics observe the new startTime with the old
+	// errorsByType). The memstats drop pairs with maybeRefreshMemStats's publish-side
+	// re-check: a refresh whose ReadMemStats was in flight during this Reset re-checks the
+	// timestamp under the same lock and drops its pre-Reset snapshot instead of republishing
+	// it. GetMetrics otherwise keeps reporting the pre-Reset process memory indefinitely —
+	// the refresh is driven by RecordOperation's interval check, so with no post-Reset
+	// operations the stale snapshot is never replaced. Storing 0 lets the next
+	// maybeRefreshMemStats CAS succeed immediately. GetMetrics() reads errorsByType and
+	// startTime under errorsMu.RLock(), so the writes must occur under the matching Lock to
+	// avoid a torn read of the multi-word time.Time (DATA RACE).
 	mc.errorsMu.Lock()
 	mc.lastMemStats.Store(0)
 	mc.cachedMemStats.Store(nil)
-	mc.errorsMu.Unlock()
-	// Replace errorsByType and startTime atomically. GetMetrics() reads
-	// both under errorsMu.RLock(), so the writes must occur under the matching Lock to avoid
-	// a torn read of the multi-word time.Time (DATA RACE).
-	mc.errorsMu.Lock()
 	mc.errorsByType = sync.Map{}
 	mc.startTime = time.Now()
 	mc.errorsMu.Unlock()
@@ -272,8 +268,8 @@ type Metrics struct {
 	ErrorsByType map[string]int64 `json:"errors_by_type"`
 }
 
-// minProcessingTimeToDuration converts the stored min value to time.Duration.
-// Returns 0 if no operations have been recorded yet (sentinel: -1).
+// minProcessingTimeToDuration converts the stored min value to time.Duration. Returns 0 if no operations have been recorded yet (sentinel:
+// -1).
 func minProcessingTimeToDuration(val int64) time.Duration {
 	if val < 0 {
 		return 0
@@ -291,8 +287,7 @@ func updateMax(target *int64, value int64) {
 	}
 }
 
-// updateMin atomically updates target to value if value is smaller.
-// Handles sentinel value -1 (meaning "not yet recorded") by always updating.
+// updateMin atomically updates target to value if value is smaller. Handles sentinel value -1 (meaning "not yet recorded") by always updating.
 func updateMin(target *int64, value int64) {
 	for {
 		current := atomic.LoadInt64(target)

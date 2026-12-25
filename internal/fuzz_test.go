@@ -302,7 +302,7 @@ func FuzzPathValidateParseAgreement(f *testing.F) {
 }
 
 // FuzzFastLinePreserveParity pins the number-preserving variant's
-// one-directional stdlib contract (SP-001): every line the parser accepts must
+// one-directional stdlib contract: every line the parser accepts must
 // decode to exactly what a UseNumber decoder produces — numbers kept as
 // verbatim literals, no float conversion, no range check (1e999 stays a valid
 // literal where the float64 mode above bails). The production leaf wraps the

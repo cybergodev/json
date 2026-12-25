@@ -79,6 +79,8 @@ users := json.GetTyped[[]User](data, "users", []User{})
 ```go
 paths := []string{"user.name", "user.age", "user.email"}
 results, err := json.GetMultiple(data, paths)
+// Note: if ANY path is missing, err is non-nil (ErrPathNotFound) but the map
+// still contains the values for the paths that succeeded.
 
 // Access results
 name := results["user.name"]
@@ -96,10 +98,11 @@ age := results["user.age"]
 result, err := json.Set(data, "user.name", "Alice")
 
 // Auto-create paths using Config (CreatePaths is already true by default;
-// SetCreate/SetMultipleCreate are the explicit no-Config forms)
+// SetCreate/SetMultipleCreate are convenience variants that force it on —
+// they still accept an optional Config)
 cfg := json.DefaultConfig()
 cfg.CreatePaths = true
-result, err := json.Set(data, "user.profile.city", "NYC", cfg)
+result, err = json.Set(data, "user.profile.city", "NYC", cfg)
 ```
 
 ### Batch Setting
@@ -115,7 +118,7 @@ result, err := json.SetMultiple(data, updates)
 // Batch setting with auto-create paths
 cfg := json.DefaultConfig()
 cfg.CreatePaths = true
-result, err := json.SetMultiple(data, updates, cfg)
+result, err = json.SetMultiple(data, updates, cfg)
 ```
 
 ---
@@ -198,7 +201,9 @@ err := json.ForeachNestedWithError(data, func(key any, item *json.IterableValue)
 ### Iteration with Flow Control
 
 ```go
-// For early termination, use file-based iteration with IterableValue.Break()
+// For early termination, return item.Break() from any error-returning callback —
+// memory-based (ForeachWithError / ForeachNestedWithError), file-based, and JSONL
+// streams all support clean stopping
 processor, err := json.New()
 if err != nil {
     log.Fatal(err)
@@ -266,8 +271,12 @@ json.ForeachWithPath(data, basePath, func(key any, item *json.IterableValue) {
 | `[-n]`         | Negative index  | `users[-1]`          | Last user           |
 | `[start:end]`  | Array slice     | `users[1:3]`         | Users at index 1-2  |
 | `[::step]`     | Step slice      | `numbers[::2]`       | Every other element |
+| `*` / `[*]`    | Wildcard        | `users[*].name`      | All user names      |
 | `{field}`      | Batch extract   | `users{name}`        | All user names      |
+| `{f1,f2}`      | Multi-field extract | `users{id,name}` | Array of `{id, name}` maps |
 | `{flat:field}` | Flatten extract | `users{flat:skills}` | All skills (flat)   |
+
+Also supported: JSON Pointer style (`/user/name`), escaped literals (`user\.name`), and `[+]` append segments on `Set` (see the API Reference for details). **Not supported:** recursive descent (`..` is rejected as a path-traversal attempt) and quoted keys (`user["name"]` — use `user.name`).
 
 ### Path Examples
 
@@ -311,15 +320,17 @@ data, err := json.LoadFromFile("config.json")
 // Load from Reader (package-level function, no processor needed)
 file, _ := os.Open("data.json")
 defer file.Close()
-data, err := json.LoadFromReader(file)
+data, err = json.LoadFromReader(file) // note: reads the reader to EOF — readers are single-use
 
-// Or via Processor
+// Or via Processor (open a FRESH reader — the one above is already drained)
+file2, _ := os.Open("data.json")
+defer file2.Close()
 processor, err := json.New()
 if err != nil {
     log.Fatal(err)
 }
 defer processor.Close()
-data, err = processor.LoadFromReader(file)
+data, err = processor.LoadFromReader(file2)
 ```
 
 ### Write Files
@@ -331,11 +342,11 @@ cfg.Pretty = true
 err := json.SaveToFile("output.json", data, cfg)
 
 // Save to file (compact format)
-err := json.SaveToFile("output.json", data, json.DefaultConfig())
+err = json.SaveToFile("output.json", data, json.DefaultConfig())
 
 // Save to Writer (package-level function, no processor needed)
 var buffer bytes.Buffer
-cfg := json.DefaultConfig()
+cfg = json.DefaultConfig()
 cfg.Pretty = true
 err = json.SaveToWriter(&buffer, data, cfg)
 
@@ -390,7 +401,7 @@ err = json.Parse(untrustedInput, &result, secureCfg)
 // For operation-specific settings (without creating processor)
 cfg := json.DefaultConfig()
 cfg.CreatePaths = true
-result, err := json.Set(data, "new.nested.path", "value", cfg)
+updated, err := json.Set(data, "new.nested.path", "value", cfg)
 ```
 
 ### Common Configuration Patterns
@@ -402,20 +413,20 @@ cfg.CreatePaths = true
 result, err := json.Set(data, "new.path", value, cfg)
 
 // Pattern 2: Delete and strip all nulls from the document
-cfg := json.DefaultConfig()
+cfg = json.DefaultConfig()
 cfg.CleanupNulls = true
-result, err := json.Delete(data, "path", cfg)
+result, err = json.Delete(data, "path", cfg)
 
 // Pattern 3: Pretty output for encoding
-cfg := json.DefaultConfig()
+cfg = json.DefaultConfig()
 cfg.Pretty = true
 cfg.Indent = "  "
-result, err := json.Encode(data, cfg)
+result, err = json.Encode(data, cfg)
 
 // Pattern 4: Compact output (no nulls)
-cfg := json.DefaultConfig()
+cfg = json.DefaultConfig()
 cfg.IncludeNulls = false
-result, err := json.Encode(data, cfg)
+result, err = json.Encode(data, cfg)
 ```
 
 ### Performance Monitoring
@@ -498,7 +509,7 @@ if err != nil {
 name := result.(string)
 
 // 2. Use default values (recommended: GetTyped[T])
-name := json.GetTyped[string](data, "user.name", "Anonymous")
+name = json.GetTyped[string](data, "user.name", "Anonymous")
 age := json.GetTyped[int](data, "user.age", 0)
 
 // 3. Type checking
@@ -513,11 +524,11 @@ if errors.As(err, &jsonsErr) {
 }
 
 // 5. Type-safe result handling (construct manually with Value and Exists)
-result := json.Result[string]{Value: "hello", Exists: true}
-if result.Ok() {
-    fmt.Println(result.Value)
+res := json.Result[string]{Value: "hello", Exists: true}
+if res.Ok() {
+    fmt.Println(res.Value)
 }
-value := result.UnwrapOr("default")
+value := res.UnwrapOr("default")
 ```
 
 ### Set Operations Safety Guarantee
@@ -530,7 +541,7 @@ if err == nil {
 }
 
 // Failure: Returns original data (data never corrupted)
-result, err := json.Set(data, "invalid[path", "value")
+result, err = json.Set(data, "invalid[path", "value")
 if err != nil {
     // result still contains valid original data
 }
@@ -611,6 +622,9 @@ err = json.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum i
 // Untrusted streams: opt in to per-line pattern + UTF-8 scanning (default off)
 cfg := json.DefaultConfig()
 cfg.JSONLLineSecurityScan = true
+err = json.StreamJSONL(reader, func(lineNum int, item *json.IterableValue) error {
+    return nil
+}, cfg)
 
 // Write JSONL output (wrap *os.File targets in bufio.Writer to batch syscalls)
 writer := json.NewJSONLWriter(outputWriter)

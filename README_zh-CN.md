@@ -58,7 +58,7 @@
 - **路径操作** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
 - **类型安全** - `GetTyped[T]` 泛型、带默认值的类型化获取器、`AccessResult` 类型转换
 - **流式处理** - 文件迭代、流式迭代器、JSONL/NDJSON 处理、并行 worker
-- **可配置** - 70+ 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
+- **可配置** - 56 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
 - **可观测** - 线程安全的处理器，附带统计、健康检查与缓存预热
 
 ---
@@ -639,7 +639,7 @@ err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.I
 })
 
 // 不受信任的 JSONL 源：显式开启逐行危险模式 + UTF-8 扫描。
-// （见 docs/COMPATIBILITY.md D-003；文档入口默认扫描，流式行默认不扫）
+// （见 docs/COMPATIBILITY.md 的 Streaming / JSONL Divergences 一节；文档入口默认扫描，流式行默认不扫）
 secCfg := json.DefaultConfig()
 secCfg.JSONLLineSecurityScan = true
 
@@ -911,7 +911,7 @@ import "encoding/json"
 import "github.com/cybergodev/json"
 ```
 
-所有标准函数完全兼容：
+所有标准函数签名一致（多一个可选的末尾 `Config` 参数）：
 - `json.Marshal()` / `json.Unmarshal()`
 - `json.MarshalIndent()`
 - `json.NewEncoder()` / `json.NewDecoder()`
@@ -922,7 +922,7 @@ import "github.com/cybergodev/json"
 
 **注意**：`RawMessage` 目前未重新导出。如需使用，请直接使用 `encoding/json.RawMessage`。
 
-**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（与标准库行为完全一致）或 `DisableDefaultPatterns: true`（保留大小/深度限制，仅关闭内容模式）。
+**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（跳过内容/UTF-8/路径扫描——尺寸与深度的底线限制仍然生效）或 `DisableDefaultPatterns: true`（保留大小/深度限制，仅关闭内容模式）。
 
 详见 [兼容性指南](docs/COMPATIBILITY.md)。
 

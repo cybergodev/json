@@ -47,14 +47,11 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 	return p.deleteValueDotNotation(data, path)
 }
 
-// isPreciseComplexPath reports whether a complex path targets a precise location
-// (property/index only) rather than a batch/container operation. Paths containing
-// wildcard (*), extraction ({}), or slice (:) carry batch semantics where missing
-// targets are tolerated; precise paths require an existence pre-check to preserve
-// the "delete missing path → error" public contract.
-// Slice syntax only lives inside an unclosed [...]: a colon in a key name
-// ("ns:key[0]") is a literal property character and must keep the precise
-// contract, not silently downgrade a missing-path delete to a no-op success.
+// isPreciseComplexPath reports whether a complex path targets a precise location (property/index only) rather than a batch/container operation.
+// Paths containing wildcard (*), extraction ({}), or slice (:) carry batch semantics where missing targets are tolerated;
+// precise paths require an existence pre-check to preserve the "delete missing path → error" public contract.
+// Slice syntax only lives inside an unclosed [...]: a colon in a key name ("ns:key[0]") is a literal property character and must keep the precise contract,
+// not silently downgrade a missing-path delete to a no-op success.
 func (p *Processor) isPreciseComplexPath(path string) bool {
 	bracketDepth := 0
 	for i := 0; i < len(path); i++ {
@@ -83,10 +80,8 @@ func (p *Processor) isPreciseComplexPath(path string) bool {
 	return true
 }
 
-// navigateToParent navigates through data to the parent container of the final segment.
-// Returns the parent container and the final segment key/index.
-// Shared by deleteValueDotNotation and deleteValueJSONPointer to avoid duplicating
-// the map[string]any/map[any]any/[]any switch logic.
+// navigateToParent navigates through data to the parent container of the final segment. Returns the parent container and the final segment key/index.
+// Shared by deleteValueDotNotation and deleteValueJSONPointer to avoid duplicating the map[string]any/map[any]any/[]any switch logic.
 func (p *Processor) navigateToParent(data any, segments []string) (any, string, error) {
 	if len(segments) == 0 {
 		return nil, "", fmt.Errorf("empty path")
@@ -113,12 +108,13 @@ func (p *Processor) navigateToParent(data any, segments []string) (any, string, 
 			if index, ok := internal.ParseAndValidateArrayIndex(segment, len(v)); ok && internal.IsCanonicalIndexToken(segment) {
 				current = v[index]
 			} else {
-				// Get distributes property reads across array
-				// elements ("g.a"); this walker only accepts numeric indexes —
-				// say so instead of reporting the property as a bad index.
-				// IsCanonicalIndexToken puts non-canonical digit tokens ("01") in
-				// the same class: they are object keys, not element addresses.
-				return nil, "", fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", segment)
+				// Get no longer broadcasts property reads across array
+				// elements ("g.a" is a type error since engine convergence);
+				// this walker only accepts numeric indexes — say so instead of
+				// reporting the property as a bad index. IsCanonicalIndexToken
+				// puts non-canonical digit tokens ("01") in the same class: they
+				// are object keys, not element addresses.
+				return nil, "", fmt.Errorf("invalid array index: %s (property broadcast over array elements was removed; use explicit element paths like g[0].a or g[*].a)", segment)
 			}
 		default:
 			return nil, "", fmt.Errorf("cannot navigate through %T at segment %s", current, segment)
@@ -146,12 +142,12 @@ func (p *Processor) deleteValueJSONPointer(data any, path string) error {
 		return fmt.Errorf("cannot delete root")
 	}
 
-	// Split and unescape JSON Pointer segments upfront
-	segments := strings.Split(path[1:], "/")
-	for i := range segments {
-		if strings.Contains(segments[i], "~") {
-			segments[i] = internal.UnescapeJSONPointer(segments[i])
-		}
+	// Canonical tokenizer (see internal.SplitJSONPointer): the same parseJSONPointer Get uses,
+	// so overflow digit tokens and the depth cap carry identical verdicts on both layers.
+	// Tokens arrive unescaped ("~0"/"~1" already decoded).
+	segments, err := internal.SplitJSONPointer(path)
+	if err != nil {
+		return err
 	}
 
 	parent, finalSegment, err := p.navigateToParent(data, segments)
@@ -172,9 +168,9 @@ func (p *Processor) deletePropertyValue(current any, property string) error {
 		if _, ok := internal.ParseArrayIndex(property); ok && internal.IsCanonicalIndexToken(property) {
 			return p.deleteArrayElement(current, property)
 		}
-		// Get distributes property reads across array
-		// elements; this walker only accepts numeric indexes — say so.
-		return fmt.Errorf("invalid array index: %s (Get distributes property reads across array elements; for deletes use explicit element paths like g[0].a or g[*].a)", property)
+		// Get no longer broadcasts property reads across array
+		// elements (engine convergence); this walker only accepts numeric indexes — say so.
+		return fmt.Errorf("invalid array index: %s (property broadcast over array elements was removed; use explicit element paths like g[0].a or g[*].a)", property)
 	default:
 		return p.deletePropertyFromContainer(current, property)
 	}

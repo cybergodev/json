@@ -141,7 +141,7 @@ func TestDeepMerge_Arrays(t *testing.T) {
 	}
 }
 
-// TestDeepMix_MixedTypes (len==3-only, typo'd name) was deleted in the FIX-001 cleanup:
+// TestDeepMix_MixedTypes (len==3-only, typo'd name) was deleted in the cleanup:
 // TestDeepMerge_Arrays and the DeepMergeWithMode union table below pin the exact
 // deduplicated array content.
 
@@ -274,7 +274,7 @@ func TestFormatNumberForDedup(t *testing.T) {
 // ============================================================================
 
 // TestIsSlicePath was deleted together with the dead IsSlicePath production
-// function in the FIX-001 cleanup (zero non-test callers repo-wide).
+// function in the cleanup (zero non-test callers repo-wide).
 
 // ============================================================================
 // TryConvertToArray TESTS
@@ -585,8 +585,8 @@ func BenchmarkDeepMergeWithMode(b *testing.B) {
 	}
 }
 
-// --- SP-001-R2 audit benchmark (consolidated from sp001r2_bench_test.go) ---
-// SP-001 round 2 benchmarks: merge paths where ArrayItemKey JSON-encodes
+// --- fast-line R2 audit benchmark (consolidated from sp001r2_bench_test.go) ---
+// merge paths where ArrayItemKey JSON-encodes
 // every container element to build dedup keys (C1), CleanupNullValues rebuild
 // cost on unchanged vs changed trees (C2), and the wide-map encode steady
 // state of SortedEntries (B1/B2).
@@ -682,7 +682,7 @@ func TestCleanupNullValues(t *testing.T) {
 	})
 }
 
-// --- SP-001-R2 / AD-002-R6 audit regressions (consolidated from sp001r2_merge_test.go,
+// --- fast-line-R2 / a prior audit round regressions (consolidated from sp001r2_merge_test.go,
 // sp001r2_ab_test.go and sp001r2_bench_test.go) ---
 
 // TestCleanupNullValuesUnchangedTree pins the C2 unchanged fast path: a tree
@@ -767,7 +767,7 @@ func TestCleanupNullValuesDirtyTrees(t *testing.T) {
 	})
 }
 
-// TestCleanupNullValuesUnchangedZeroAlloc pins the SP-001r2 boxing fix: an unchanged subtree must
+// TestCleanupNullValuesUnchangedZeroAlloc pins the fast-line R2 boxing fix: an unchanged subtree must
 // return the ORIGINAL interface — re-boxing the unboxed []any slice header cost a 24B heap
 // allocation per unchanged array (measured 200 allocs/op on a 200-key clean tree before the fix).
 func TestCleanupNullValuesUnchangedZeroAlloc(t *testing.T) {
@@ -792,7 +792,7 @@ func TestCleanupNullValuesUnchangedZeroAlloc(t *testing.T) {
 // benchmarkSinkAny prevents dead-code elimination.
 var benchmarkSinkAny any
 
-// cleanupNullValuesLegacy mirrors the pre-SP-001r2 rebuild-always shape.
+// cleanupNullValuesLegacy mirrors the pre-fast-liner2 rebuild-always shape.
 func cleanupNullValuesLegacy(data any, compactArrays bool) any {
 	switch v := data.(type) {
 	case map[string]any:
@@ -881,7 +881,7 @@ func BenchmarkCleanupNullValues_AB(b *testing.B) {
 	})
 }
 
-// BenchmarkCleanupNullValues_{NoChange,Dirty} were deleted in the FIX-001
+// BenchmarkCleanupNullValues_{NoChange,Dirty} were deleted in the
 // cleanup: BenchmarkCleanupNullValues_AB above covers both clean and dirty
 // trees with the legacy comparison.
 
@@ -1063,7 +1063,7 @@ func TestIsSpaceAndDigit(t *testing.T) {
 
 // TestDeepMerge_NonObjectOverride covers the one DeepMerge branch not
 // already pinned by TestDeepMerge_Objects in helpers_test.go (the two
-// duplicated subtests were removed in the FIX-001 test cleanup).
+// duplicated subtests were removed in the test cleanup).
 func TestDeepMerge_NonObjectOverride(t *testing.T) {
 	t.Run("override non-object with object", func(t *testing.T) {
 		base := map[string]any{"a": 1}
@@ -1125,7 +1125,7 @@ func TestSafeArithmetic(t *testing.T) {
 	}
 }
 
-// AD-002 P2: registered raw-number holders (the root package's Number) dedupe NUMERICALLY
+// registered raw-number holders (the root package's Number) dedupe NUMERICALLY
 // like float64 in ArrayItemKey — a union over [1, 1.0] collapses equal values regardless of
 // literal spelling instead of splitting them into distinct "other:" text keys.
 func TestArrayItemKey_NumberDedupAlignment(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 )
 
 // Escape-sequence literals shared by every emitter in the library — html_escape's post-passes,
-// the fast encoder's fused escape, and the root package's custom encoder. One source keeps the
-// byte-level sequences identical across encoders instead of hand-maintained copies.
+// the fast encoder's fused escape, and the root package's custom encoder.
+// One source keeps the byte-level sequences identical across encoders instead of hand-maintained copies.
 const (
 	EscLT          = "\\u003c"
 	EscGT          = "\\u003e"
@@ -17,9 +17,9 @@ const (
 	EscReplacement = "\\ufffd"
 )
 
-// needsHTMLEscapeTable is a pre-computed lookup table for bytes that need HTML escaping. Index
-// is the byte value. Set for '<' (0x3C), '>' (0x3E), '&' (0x26), and 0xE2 (U+2028/U+2029 prefix).
-// PERFORMANCE: Replaces 24 per-byte comparisons with a single table lookup per byte.
+// needsHTMLEscapeTable is a pre-computed lookup table for bytes that need HTML escaping. Index is the byte value.
+// Set for '<' (0x3C), '>' (0x3E), '&' (0x26), and 0xE2 (U+2028/U+2029 prefix). PERFORMANCE:
+// Replaces 24 per-byte comparisons with a single table lookup per byte.
 var needsHTMLEscapeTable [256]bool
 
 func init() {
@@ -29,21 +29,16 @@ func init() {
 	needsHTMLEscapeTable[0xE2] = true // start of U+2028/U+2029 UTF-8 sequence
 }
 
-// HTMLEscapeTo writes HTML-escaped JSON to the destination buffer.
-// Byte-level, like encoding/json.HTMLEscape:
-// ranging over the string would decode invalid UTF-8 bytes to U+FFFD,
-// and re-encode them as EF BF BD, silently rewriting bytes that are not part of any escape rule.
-// Delegates to HTMLEscapeBytesTo over a zero-copy view —
-// the escape loop only READS the slice, per StringToBytes' contract —
-// so the byte-level semantics live in exactly one implementation.
+// HTMLEscapeTo writes HTML-escaped JSON to the destination buffer. Byte-level, like encoding/json.HTMLEscape:
+// ranging over the string would decode invalid UTF-8 bytes to U+FFFD, and re-encode them as EF BF BD,
+// silently rewriting bytes that are not part of any escape rule. Delegates to HTMLEscapeBytesTo over a zero-copy view —
+// the escape loop only READS the slice, per StringToBytes' contract — so the byte-level semantics live in exactly one implementation.
 func HTMLEscapeTo(dst *bytes.Buffer, s string) {
 	HTMLEscapeBytesTo(dst, StringToBytes(s))
 }
 
-// HTMLEscapeBytesTo writes HTML-escaped data to the destination buffer.
-// It is the byte-level implementation behind both entry points.
-// String callers go through HTMLEscapeTo;
-// the JSONL batch encoder appends per-item encodings straight into the shared output buffer,
+// HTMLEscapeBytesTo writes HTML-escaped data to the destination buffer. It is the byte-level implementation behind both entry points.
+// String callers go through HTMLEscapeTo; the JSONL batch encoder appends per-item encodings straight into the shared output buffer,
 // with no intermediate string or pooled-slice copy.
 func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 	n := len(data)
@@ -74,8 +69,7 @@ func HTMLEscapeBytesTo(dst *bytes.Buffer, data []byte) {
 	}
 }
 
-// NeedsHTMLEscapeBytes checks if a byte slice needs HTML escaping.
-// PERFORMANCE: Uses lookup table for single table-access per byte instead of 24 comparisons.
+// NeedsHTMLEscapeBytes checks if a byte slice needs HTML escaping. PERFORMANCE: Uses lookup table for single table-access per byte instead of 24 comparisons.
 // The table checks for '<', '>', '&', and 0xE2 (start of U+2028/U+2029).
 func NeedsHTMLEscapeBytes(data []byte) bool {
 	n := len(data)
@@ -109,14 +103,11 @@ var htmlEscapeBytesPool = sync.Pool{
 	},
 }
 
-// HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result.
-// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as \u00XX. PERFORMANCE:
-// works directly on byte slices to avoid string conversion.
+// HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result. HTMLEscapeBytes returns data with <,
+// >, &, U+2028 and U+2029 escaped as \u00XX. PERFORMANCE: works directly on byte slices to avoid string conversion.
 //
-// CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call on clean data.
-// Without a pre-check, clean data still produces correct (content-equal) output,
-// just through a wasted copy.
-// The result is always a freshly allocated buffer (or the input itself when empty),
+// CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call on clean data. Without a pre-check,
+// clean data still produces correct (content-equal) output, just through a wasted copy. The result is always a freshly allocated buffer (or the input itself when empty),
 // so it is always safe to pass to PutHTMLEscapeBytes.
 func HTMLEscapeBytes(data []byte) []byte {
 	n := len(data)
@@ -174,11 +165,9 @@ func HTMLEscapeBytes(data []byte) []byte {
 	return escaped
 }
 
-// PutHTMLEscapeBytes returns a byte slice obtained from HTMLEscapeBytes to the pool.
-// Call this after using the result if you don't need it anymore.
+// PutHTMLEscapeBytes returns a byte slice obtained from HTMLEscapeBytes to the pool. Call this after using the result if you don't need it anymore.
 //
-// CONTRACT: pass only slices HTMLEscapeBytes returned.
-// Every non-empty result is a freshly allocated buffer and safe to pool;
+// CONTRACT: pass only slices HTMLEscapeBytes returned. Every non-empty result is a freshly allocated buffer and safe to pool;
 // do not pass caller-owned slices that never went through HTMLEscapeBytes.
 func PutHTMLEscapeBytes(b []byte) {
 	// len == 0 rejects the empty-input alias — HTMLEscapeBytes returns the caller's own slice

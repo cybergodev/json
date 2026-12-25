@@ -4,15 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/cybergodev/json/internal"
 )
 
-// appendCompactJSON copies src to dst with insignificant whitespace elided. String literals
-// (including their escapes) are copied byte-for-byte, so key order, number literals ("1e3",
-// "1.10", >2^53 integers), and existing escape sequences are preserved exactly — matching
-// encoding/json.Compact, which is a pure whitespace filter. The caller MUST have validated src
-// as JSON first; this function makes no syntactic judgments of its own.
+// appendCompactJSON copies src to dst with insignificant whitespace elided. String literals (including their escapes) are copied byte-for-byte,
+// so key order, number literals ("1e3", "1.10", >2^53 integers), and existing escape sequences are preserved exactly —
+// matching encoding/json.Compact, which is a pure whitespace filter. The caller MUST have validated src as JSON first;
+// this function makes no syntactic judgments of its own.
 func appendCompactJSON(dst, src []byte) []byte {
 	inString := false
 	escaped := false
@@ -59,8 +59,7 @@ func appendCompactJSON(dst, src []byte) []byte {
 	return dst
 }
 
-// nextSignificant returns the index of the next non-whitespace byte at or after i, or -1
-// when the remainder is all whitespace.
+// nextSignificant returns the index of the next non-whitespace byte at or after i, or -1 when the remainder is all whitespace.
 func nextSignificant(src []byte, i int) int {
 	for ; i < len(src); i++ {
 		switch src[i] {
@@ -72,12 +71,10 @@ func nextSignificant(src []byte, i int) int {
 	return -1
 }
 
-// appendIndentJSON copies src to dst re-indented, preserving every non-space
-// byte exactly (values, key order, number literals, escapes) — the same
-// whitespace-only contract as encoding/json.Indent. Empty containers stay
-// inline ({} and []), a space follows each colon, and each nesting level adds
-// one indent after prefix. Leading whitespace is dropped; whitespace after the
-// top-level value is copied verbatim (stdlib preserves a trailing file newline).
+// appendIndentJSON copies src to dst re-indented, preserving every non-space byte exactly (values, key order,
+// number literals, escapes) — the same whitespace-only contract as encoding/json.Indent.
+// Empty containers stay inline ({} and []), a space follows each colon, and each nesting level adds one indent after prefix.
+// Leading whitespace is dropped; whitespace after the top-level value is copied verbatim (stdlib preserves a trailing file newline).
 // The caller MUST have validated src as JSON first.
 func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	depth := 0
@@ -186,32 +183,39 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	return dst
 }
 
-// Prettify formats a JSON string with indentation,
-// defaulting to 2 spaces and configurable via Config.Indent and Config.Prefix.
+// Prettify formats a JSON string with indentation, defaulting to 2 spaces and configurable via Config.Indent and Config.Prefix.
+// The re-indented OUTPUT is not size-checked and can exceed MaxJSONSize for inputs near the limit (same disclosure as Indent:
+// each newline gains the indent width's bytes).
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: jsonStr is not valid JSON
-//   - ErrSizeLimit: JSON exceeds MaxJSONSize
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: jsonStr is not valid JSON
+// - ErrSizeLimit: JSON exceeds MaxJSONSize
 //
 // Example:
 //
 //	pretty, err := processor.Prettify(`{"name":"Alice","age":30}`)
 //	// pretty:
 //	// {
-//	//   "name": "Alice",
-//	//   "age": 30
+//	// "name": "Alice",
+//	// "age": 30
 //	// }
-func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err error) {
+//
+// runStringFormatOp is the shared governance/cache/syntax-gate scaffolding of Prettify and
+// Compact (the ~35-line prologue was hand-copied; only the final format pass
+// differs): recover net (recoverLabel), one governed op, prepared options, validate+key in one
+// scan, cache lookup with type-mismatch eviction, the stdlib-scan fast gate with the
+// decoder-identical error surface, then format → cache store → return.
+func (p *Processor) runStringFormatOp(opTag, recoverLabel, jsonStr string, cfg []Config, format func(jsonStr string, options *Config) string) (result string, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
 		if r := recover(); r != nil {
 			result = ""
-			err = recoverInternalPanic("Prettify", r)
+			err = recoverInternalPanic(recoverLabel, r)
 		}
 	}()
 
-	// Governance: Prettify reads/writes the result cache and the validator.
+	// Governance: these ops read/write the result cache and the validator.
 	// Standalone op (decoder-only body): no governed callee.
 	if err := p.beginGovernedOp(); err != nil {
 		return "", err
@@ -226,7 +230,7 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 
 	// Validate input and build the cache key in one step (one FNV scan
 	// of the document instead of two — validation self-hash + key build).
-	cacheKey, err := p.validateAndCacheKey("pretty", jsonStr, options)
+	cacheKey, err := p.validateAndCacheKey(opTag, jsonStr, options)
 	if err != nil {
 		return "", err
 	}
@@ -246,26 +250,16 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 	// outcome is kept.
 	if !json.Valid(internal.StringToBytes(jsonStr)) {
 		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
-		if _, err := decoder.decodeToAny(jsonStr); err != nil {
+		if _, derr := decoder.decodeToAny(jsonStr); derr != nil {
 			return "", &JsonsError{
-				Op:      "pretty",
-				Message: fmt.Sprintf("failed to parse JSON: %v", err),
+				Op:      opTag,
+				Message: fmt.Sprintf("failed to parse JSON: %v", derr),
 				Err:     ErrInvalidJSON,
 			}
 		}
 	}
 
-	// Reformat with a byte-preserving pass: only whitespace changes,
-	// so key order, number literals (including >2^53 integers), and existing
-	// escapes survive exactly as written.
-	indent := options.Indent
-	if indent == "" {
-		indent = "  "
-	}
-	// PERFORMANCE: BytesToString zero-copy — buf is freshly built here and never
-	// written again, so the full-size string clone (and its memmove) is unnecessary.
-	buf := make([]byte, 0, len(jsonStr)+len(jsonStr)/4)
-	result = internal.BytesToString(appendIndentJSON(buf, internal.StringToBytes(jsonStr), options.Prefix, indent))
+	result = format(jsonStr, options)
 
 	// Cache result if enabled
 	p.setCachedResult(cacheKey, result, options)
@@ -273,90 +267,51 @@ func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err 
 	return result, nil
 }
 
-// Compact removes insignificant whitespace from a JSON string,
-// returning a single-line result for minimal transmission or storage size.
-// This is the string-in/string-out form
-// (json.CompactString ↔ Compact); see CompactBuffer for the encoding/json-compatible buffer form.
+func (p *Processor) Prettify(jsonStr string, cfg ...Config) (result string, err error) {
+	return p.runStringFormatOp("pretty", "Prettify", jsonStr, cfg, func(s string, options *Config) string {
+		// Reformat with a byte-preserving pass: only whitespace changes,
+		// so key order, number literals (including >2^53 integers), and existing
+		// escapes survive exactly as written.
+		indent := options.Indent
+		if indent == "" {
+			indent = "  "
+		}
+		// PERFORMANCE: BytesToString zero-copy — buf is freshly built here and never
+		// written again, so the full-size string clone (and its memmove) is unnecessary.
+		buf := make([]byte, 0, len(s)+len(s)/4)
+		return internal.BytesToString(appendIndentJSON(buf, internal.StringToBytes(s), options.Prefix, indent))
+	})
+}
+
+// Compact removes insignificant whitespace from a JSON string, returning a single-line result for minimal transmission or storage size.
+// This is the string-in/string-out form (json.CompactString ↔ Compact); see CompactBuffer for the encoding/json-compatible buffer form.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: jsonStr is not valid JSON
-//   - ErrSizeLimit: JSON exceeds MaxJSONSize
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: jsonStr is not valid JSON
+// - ErrSizeLimit: JSON exceeds MaxJSONSize
 //
 // Example:
 //
 //	compact, err := processor.Compact(`{
-//	    "name": "Alice",
-//	    "age": 30
+//	 "name": "Alice",
+//	 "age": 30
 //	}`)
 //	// Output: {"name":"Alice","age":30}
 func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err error) {
-	// SAFETY: see Get — internal panics surface as an error, not a crash.
-	defer func() {
-		if r := recover(); r != nil {
-			result = ""
-			err = recoverInternalPanic("Compact", r)
-		}
-	}()
-
-	// Governance: see Prettify (same cache/validator profile;
-	// CompactString/CompactBuffer route through here).
-	if err := p.beginGovernedOp(); err != nil {
-		return "", err
-	}
-	defer p.endGovernedOp()
-
-	options, err := p.prepareOptions(cfg...)
-	if err != nil {
-		return "", err
-	}
-	defer releaseConfig(options)
-
-	// Validate input and build the cache key in one step (one FNV scan
-	// of the document instead of two — validation self-hash + key build).
-	cacheKey, err := p.validateAndCacheKey("compact", jsonStr, options)
-	if err != nil {
-		return "", err
-	}
-
-	// Check cache first
-	if cached, ok := p.getCachedResult(cacheKey); ok {
-		if val, typeOk := cached.(string); typeOk {
-			return val, nil
-		}
-		// Cache type mismatch - evict corrupted entry
-		p.invalidateCachedResult(cacheKey)
-	}
-
-	// Syntax-check gate (identical error surface): see Prettify — the allocation-free scan gates
-	// the fast path; the decoder re-runs only to produce the identical error on failure.
-	if !json.Valid(internal.StringToBytes(jsonStr)) {
-		decoder := newNumberPreservingDecoder(options.PreserveNumbers)
-		if _, err := decoder.decodeToAny(jsonStr); err != nil {
-			return "", &JsonsError{
-				Op:      "compact",
-				Message: fmt.Sprintf("failed to parse JSON: %v", err),
-				Err:     ErrInvalidJSON,
-			}
-		}
-	}
-
-	// Elide insignificant whitespace with a byte-preserving pass: key order, number literals
-	// ("1e3", "1.10", >2^53 integers), and existing escapes are kept exactly,
-	// matching encoding/json.Compact.
-	// PERFORMANCE: zero-copy BytesToString; compact output never exceeds the input
-	// (whitespace is only dropped), so cap=len makes buffer regrowth impossible.
-	result = internal.BytesToString(appendCompactJSON(make([]byte, 0, len(jsonStr)), internal.StringToBytes(jsonStr)))
-
-	// Cache result if enabled
-	p.setCachedResult(cacheKey, result, options)
-
-	return result, nil
+	return p.runStringFormatOp("compact", "Compact", jsonStr, cfg, func(s string, _ *Config) string {
+		// Elide insignificant whitespace with a byte-preserving pass: key order, number literals
+		// ("1e3", "1.10", >2^53 integers), and existing escapes are kept exactly,
+		// matching encoding/json.Compact.
+		// PERFORMANCE: zero-copy BytesToString; compact output never exceeds the input
+		// (whitespace is only dropped), so cap=len makes buffer regrowth impossible.
+		return internal.BytesToString(appendCompactJSON(make([]byte, 0, len(s)), internal.StringToBytes(s)))
+	})
 }
 
 // CompactBuffer appends to dst the JSON-encoded src with insignificant space characters elided.
-// Compatible with encoding/json.Compact with optional Config support.
-// This is the buffer-based counterpart to Compact, matching the encoding/json.Compact signature.
+// Compatible with encoding/json.Compact with optional Config support. This is the buffer-based counterpart to Compact,
+// matching the encoding/json.Compact signature.
 //
 // Example:
 //
@@ -364,11 +319,11 @@ func (p *Processor) Compact(jsonStr string, cfg ...Config) (result string, err e
 //	err := processor.CompactBuffer(&buf, []byte(`{"name": "Alice"}`))
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: src is not valid JSON
-//   - ErrSizeLimit: src exceeds MaxJSONSize
-//   - nil dst buffer: dst must be non-nil
-//   - any error returned while writing to dst
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: src is not valid JSON
+// - ErrSizeLimit: src exceeds MaxJSONSize
+// - nil dst buffer: dst must be non-nil
+// - any error returned while writing to dst
 func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) error {
 	// SAFETY: a nil dst would panic at WriteString in this frame (Compact's recover cannot
 	// intercept it) — return the error here so json.Compact and p.CompactBuffer behave alike.
@@ -377,7 +332,7 @@ func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) 
 	}
 	// BytesToString aliases src READ-ONLY (Compact never mutates its input, and WriteString
 	// only copies from it), saving the full string(src) copy — the remaining copies are
-	// Compact's output buffer and the write into dst (AD-002 R2: was a full round trip).
+	// Compact's output buffer and the write into dst.
 	compacted, err := p.Compact(internal.BytesToString(src), cfg...)
 	if err != nil {
 		return err
@@ -386,31 +341,63 @@ func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) 
 	return err
 }
 
-// CompactString removes insignificant whitespace from a JSON string,
-// and returns the compacted result.
-// It is the same-named Processor mirror of the package-level json.CompactString
-// (json.CompactString(s, cfg) ↔ p.CompactString(s, cfg)).
+// CompactString removes insignificant whitespace from a JSON string, and returns the compacted result.
+// It is the same-named Processor mirror of the package-level json.CompactString (json.CompactString(s,
+// cfg) ↔ p.CompactString(s, cfg)).
 //
 // Errors: see Compact.
 func (p *Processor) CompactString(jsonStr string, cfg ...Config) (string, error) {
 	return p.Compact(jsonStr, cfg...)
 }
 
-// Indent appends to dst an indented form of the JSON-encoded src.
-// Compatible with encoding/json.Indent with optional Config support.
+// indentPoolCapBound bounds the intermediate workspace the indent buffer pool retains between calls:
+// buffers grown past it (docs above ~200KB) are dropped at Put and the next call regrows fresh,
+// so one huge document cannot pin its output-sized buffer in the pool. Prettify/Compact cannot share this pool —
+// their buffers BECOME the result string (zero-copy BytesToString), so returning them would alias returned data.
+const indentPoolCapBound = 256 * 1024
+
+var indentBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4*1024)
+		return &b
+	},
+}
+
+// getIndentBuffer returns a pooled workspace with at least sizeHint capacity.
+func getIndentBuffer(sizeHint int) *[]byte {
+	bp := indentBufferPool.Get().(*[]byte)
+	if cap(*bp) < sizeHint {
+		nb := make([]byte, 0, sizeHint)
+		*bp = nb
+	} else {
+		*bp = (*bp)[:0]
+	}
+	return bp
+}
+
+// putIndentBuffer returns a workspace to the pool unless it grew past the retention bound.
+func putIndentBuffer(bp *[]byte) {
+	if bp == nil || cap(*bp) > indentPoolCapBound {
+		return
+	}
+	*bp = (*bp)[:0]
+	indentBufferPool.Put(bp)
+}
+
+// Indent appends to dst an indented form of the JSON-encoded src. Compatible with encoding/json.Indent with optional Config support.
 //
 // Example:
 //
 //	var buf bytes.Buffer
-//	err := processor.Indent(&buf, []byte(`{"name":"Alice"}`), "", "  ")
+//	err := processor.Indent(&buf, []byte(`{"name":"Alice"}`), "", " ")
 //
 // Errors:
 //   - ErrProcessorClosed: processor has been closed
 //   - ErrInvalidJSON: src is not valid JSON (the re-decode's syntax error)
-//   - ErrSecurityViolation: src violates the security validation limits
-//     (dangerous patterns, container size caps, ...)
-//   - ErrSizeLimit: input exceeds MaxJSONSize (the re-indented output is not
-//     size-checked and can exceed the limit for inputs near it)
+//   - ErrSecurityViolation: src violates the security validation limits (dangerous patterns, container size caps,
+//
+// ...)
+//   - ErrSizeLimit: input exceeds MaxJSONSize (the re-indented output is not size-checked and can exceed the limit for inputs near it)
 //   - any error returned while writing to dst
 func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) (err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
@@ -483,21 +470,27 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 	if dst == nil {
 		return newOperationError("indent", "nil dst buffer", nil)
 	}
-	_, err = dst.Write(appendIndentJSON(make([]byte, 0, len(src)+len(src)/4), src, prefix, indent))
+	// PERFORMANCE: the intermediate workspace is poolable (unlike Prettify/Compact, whose
+	// buffers become the result string) — it is written to dst and never escapes.
+	bp := getIndentBuffer(len(src) + len(src)/4)
+	defer putIndentBuffer(bp)
+	_, err = dst.Write(appendIndentJSON(*bp, src, prefix, indent))
 	return err
 }
 
-// HTMLEscape appends to dst the JSON-encoded src with HTML-safe escaping.
-// Performs character-level escaping of <, >, &, U+2028, and U+2029 without re-encoding.
-// Compatible with encoding/json.HTMLEscape.
-// dst must be non-nil: a nil dst panics (encoding/json parity) rather than silently
-// skipping the escaping.
+// HTMLEscape appends to dst the JSON-encoded src with HTML-safe escaping. Performs character-level escaping of <,
+// >, &, U+2028, and U+2029 without re-encoding. Compatible with encoding/json.HTMLEscape. NIL SAFETY:
+// a nil dst is a documented no-op — the void signature has no error channel for CompactBuffer's nil-dst error,
+// so the library-wide nil-tolerance convention (ClearCache, iterators) applies instead of encoding/json's panic.
 //
 // Example:
 //
 //	var buf bytes.Buffer
 //	processor.HTMLEscape(&buf, []byte(`{"url":"<script>alert(1)</script>"}`))
 func (p *Processor) HTMLEscape(dst *bytes.Buffer, src []byte, cfg ...Config) {
+	if dst == nil {
+		return
+	}
 	_ = cfg // Config not used; character-level escaping requires no re-encoding
 	// Byte path directly — HTMLEscapeTo(string(src)) would copy the whole input first.
 	internal.HTMLEscapeBytesTo(dst, src)

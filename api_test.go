@@ -22,43 +22,43 @@ import (
 // of the Processor API.
 //
 // Two invariants are guarded:
-//   1. Backward compatibility — calling without cfg behaves exactly
-//      as before (drop-in encoding/json compatible).
-//   2. Mirror — package Foo(v, cfg) produces the same result as p.Foo(v, cfg).
+// 1. Backward compatibility — calling without cfg behaves exactly
+// as before (drop-in encoding/json compatible).
+// 2. Mirror — package Foo(v, cfg) produces the same result as p.Foo(v, cfg).
 //
 // Notes on test data:
-//   - Byte-equality with encoding/json uses structs, not maps. Both libraries
-//     encode structs in field-declaration order, so the comparison is stable.
-//     Map key order is NOT guaranteed byte-identical (this library defaults
-//     SortKeys=false; encoding/json sorts), so maps are only compared by value.
-//   - stdjson aliases encoding/json to avoid shadowing the package's own name.
+// - Byte-equality with encoding/json uses structs, not maps. Both libraries
+// encode structs in field-declaration order, so the comparison is stable.
+// Map key order is NOT guaranteed byte-identical (this library defaults
+// SortKeys=false; encoding/json sorts), so maps are only compared by value.
+// - stdjson aliases encoding/json to avoid shadowing the package's own name.
 //
-// FIX-001 consolidation: the 52 standalone TestUnify_* functions were folded
+// the 52 standalone TestUnify_* functions were folded
 // into the table-driven families below (rows are named after their source
 // tests; assertion bodies are unchanged):
 //
-//	TestUnify_NoConfig_StdlibParity            <- *_NoConfig_MatchesStdlib / *_BehaviorUnchanged
-//	    (Marshal, Unmarshal, MarshalIndent, Valid, CompareJSON)
-//	TestUnify_PerCallConfig_Effect             <- *_WithConfig_AppliesCfg / *_Succeeds / *_AcceptsCfg
-//	    (Marshal, Unmarshal, MarshalIndent, Valid)
-//	TestUnify_PackageMirrorsProcessor          <- *_MethodMirror / *_Mirror / *_Family_ProcessorPerCallCfg
-//	    / *_ReplacesWithConfig / _WithConfig_AgreesWithNoConfig / _MirrorsProcessor
-//	TestUnify_PerCallCfg_Enforced              <- *_EnforcesPerCallCfg / _PackageForwardsCfg / _PerCallCfg
-//	    (Valid, Get, Parse, Set, ForeachWithError, StreamJSONL)
-//	TestUnify_NoCfg_IndependentOfProcessorCfg  <- _NoCfg_Path_UnaffectedByProcessorConfig
-//	    / _CompactString_RemovesWhitespace
-//	    / _Compact_BufferVsString_Distinct / _Encode_Canonical
-//	TestUnify_Foreach_Family                   <- _PackageForwardsCfg / _FamilyAcceptsCfg
-//	TestUnify_JSONL_Family                     <- _StreamJSONL_NoCfg_BehaviorUnchanged
-//	    / _CollectJSONL_AcceptsCfgAndMirrors
-//	    / _ToJSONL_EmptyData_NoProcessorInteraction / _StreamJSONLChunked_PerCallCfgEffect
-//	TestJSONLFamilyCfgParity                   <- _JSONL_Family_ProcessorPerCallCfg
-//	    + _JSONL_FamilyAcceptsCfg (every JSONL wrapper × both API layers; FIX-001 round 2)
-//	TestUnify_D006_BakedConfigWins             <- _D006_* (MergeJSON, Encode, ProcessBatch, SetMultiple)
-//	TestUnify_D007_CfgOverridesBaked           <- _D007_* (MergeMode, MaxBatchSize, EncodePretty)
-//	TestUnify_Mirror_Composites                <- _GetTypedWithProcessor_Mirror
-//	    / _StreamLinesIntoWithProcessor_Mirror / _StreamLinesIntoWithProcessor_NoCfg_UsesBakedConfig
-//	    / _PreParseAndCompiledPath_Mirror
+//	TestUnify_NoConfig_StdlibParity   <- *_NoConfig_MatchesStdlib / *_BehaviorUnchanged
+//	 (Marshal, Unmarshal, MarshalIndent, Valid, CompareJSON)
+//	TestUnify_PerCallConfig_Effect    <- *_WithConfig_AppliesCfg / *_Succeeds / *_AcceptsCfg
+//	 (Marshal, Unmarshal, MarshalIndent, Valid)
+//	TestUnify_PackageMirrorsProcessor   <- *_MethodMirror / *_Mirror / *_Family_ProcessorPerCallCfg
+//	 / *_ReplacesWithConfig / _WithConfig_AgreesWithNoConfig / _MirrorsProcessor
+//	TestUnify_PerCallCfg_Enforced    <- *_EnforcesPerCallCfg / _PackageForwardsCfg / _PerCallCfg
+//	 (Valid, Get, Parse, Set, ForeachWithError, StreamJSONL)
+//	TestUnify_NoCfg_IndependentOfProcessorCfg <- _NoCfg_Path_UnaffectedByProcessorConfig
+//	 / _CompactString_RemovesWhitespace
+//	 / _Compact_BufferVsString_Distinct / _Encode_Canonical
+//	TestUnify_Foreach_Family     <- _PackageForwardsCfg / _FamilyAcceptsCfg
+//	TestUnify_JSONL_Family      <- _StreamJSONL_NoCfg_BehaviorUnchanged
+//	 / _CollectJSONL_AcceptsCfgAndMirrors
+//	 / _ToJSONL_EmptyData_NoProcessorInteraction / _StreamJSONLChunked_PerCallCfgEffect
+//	TestJSONLFamilyCfgParity     <- _JSONL_Family_ProcessorPerCallCfg
+//	 + _JSONL_FamilyAcceptsCfg (every JSONL wrapper × both API layers; round 2)
+//	TestUnify_D006_BakedConfigWins    <- _D006_* (MergeJSON, Encode, ProcessBatch, SetMultiple)
+//	TestUnify_D007_CfgOverridesBaked   <- _D007_* (MergeMode, MaxBatchSize, EncodePretty)
+//	TestUnify_Mirror_Composites    <- _GetTypedWithProcessor_Mirror
+//	 / _StreamLinesIntoWithProcessor_Mirror / _StreamLinesIntoWithProcessor_NoCfg_UsesBakedConfig
+//	 / _PreParseAndCompiledPath_Mirror
 // ============================================================================
 
 // unifyUser is a struct with deterministic field order in both libraries.
@@ -446,7 +446,7 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 		},
 		{
 			// Merged from the former CompactString_MirrorsProcessor + CompactString_Mirror rows
-			// (FIX-001 round 2). Guards both the cfg'd mirror json.CompactString(s, cfg) ≡
+			// (round 2). Guards both the cfg'd mirror json.CompactString(s, cfg) ≡
 			// p.Compact(s, cfg) and the D-005 Phase 2 alias json.CompactString(s) ≡
 			// p.CompactString(s) ≡ p.Compact(s). Byte-compare is safe here: the input
 			// is a single-key object, so the compacted output has deterministic token order
@@ -1194,7 +1194,7 @@ func TestUnify_JSONL_Family(t *testing.T) {
 }
 
 // ============================================================================
-// JSONL family cfg parity (FIX-001 round 2)
+// JSONL family cfg parity (round 2)
 //
 // TestJSONLFamilyCfgParity merges the former JSONL_Family_ProcessorPerCallCfg row (processor
 // layer, lived in TestUnify_PackageMirrorsProcessor) and the JSONL_FamilyAcceptsCfg row (package
@@ -1689,9 +1689,9 @@ func TestUnify_D006_BakedConfigWins(t *testing.T) {
 // ============================================================================ [D-007] Regression
 // round — locks the two directions of the no-cfg/cfg rule separately, so neither the baked
 // fallback nor the replace semantics can silently drift:
-//   1. Per-call cfg REPLACES the baked setting (including loosening it).
-//   2. EncodePretty does not force Pretty on an explicit cfg (historical
-//      contract; Pretty is forced only on the no-cfg path).
+// 1. Per-call cfg REPLACES the baked setting (including loosening it).
+// 2. EncodePretty does not force Pretty on an explicit cfg (historical
+// contract; Pretty is forced only on the no-cfg path).
 // ============================================================================
 
 // TestUnify_D007_CfgOverridesBaked locks the replace direction of the no-cfg/cfg rule per API.
@@ -1953,7 +1953,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 
 				// Same processor, explicit cfg disabling the skip: the comment line is now
 				// data and must fail the unmarshal — a supplied cfg REPLACES the baked
-				// setting (D-006), including an explicitly-default one.
+				// setting, including an explicitly-default one.
 				_, err = StreamLinesIntoWithProcessor[map[string]any](p, strings.NewReader(input), nil, DefaultConfig())
 				if err == nil {
 					t.Error("explicit DefaultConfig did not replace baked JSONLSkipComments")
@@ -2210,11 +2210,11 @@ func TestHashCustomEscapes(t *testing.T) {
 // ============================================================================
 // IS DEFAULT CONFIG TESTS
 // ============================================================================
-// (The former TestConfigFieldsEqual was removed in the FIX-001 consolidation:
+// (The former TestConfigFieldsEqual was removed:
 // TestConfigFieldSync's per-field loop below is its superset — it asserts
 // configFieldsEqual on every modified field plus hash-sync and identity.)
 
-// TestIsDefaultConfig and TestHashConfig were folded into TestConfigFieldSync (FIX-001):
+// TestIsDefaultConfig and TestHashConfig were folded into TestConfigFieldSync :
 // their modified-field rows are strict subsets of the per-field loop; the unique survivors
 // (default/zero-config identity and hash determinism) live in its closing subtests.
 
@@ -2264,7 +2264,7 @@ func Test_processRecursivelyWithOptions_Comprehensive(t *testing.T) {
 	})
 
 	t.Run("Set root replaces document", func(t *testing.T) {
-		// GEN-001: root Set returns the new value as the result.
+		// root Set returns the new value as the result.
 		data := map[string]any{"key": "value"}
 		result, err := rp.processRecursivelyWithOptions(data, "", opSet, "newroot", false)
 		if err != nil {
@@ -2418,7 +2418,7 @@ func TestConfigFieldSync(t *testing.T) {
 		})
 	}
 
-	// Survivors of the folded TestIsDefaultConfig / TestHashConfig (FIX-001):
+	// Survivors of the folded TestIsDefaultConfig / TestHashConfig :
 	// the identity rows the per-field loop cannot express, plus hash determinism.
 	t.Run("isDefaultConfig identity rows", func(t *testing.T) {
 		if !isDefaultConfig(DefaultConfig()) {
@@ -2524,11 +2524,11 @@ func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 }
 
 // --- Typed getter default-value branches --- The former TestTypedGetters_Defaults was removed
-// in the FIX-001 consolidation: its GetInt type-mismatch row is a row
+//: its GetInt type-mismatch row is a row
 // of TestTypedGetters_DefaultContract (coverage_test.go).
 
 // --- getProcessorWithConfig cache paths --- The former TestGetProcessorWithConfig_CacheBehavior
-// was removed in the FIX-001 consolidation: both of its subtests (same-config cache hit,
+// was removed: both of its subtests (same-config cache hit,
 // different-config miss) are subsumed by TestGetProcessorWithConfig in coverage_test.go.
 
 // TestPackageHelpers_ErrorPathsAndConfigHashArms pins the package-level helper arms the main
@@ -2780,4 +2780,123 @@ func TestGetCompiled_SkipValidationNoCache(t *testing.T) {
 	if got := p.cache.GetStats().Entries; got != 0 {
 		t.Fatalf("skip mode must not cache parse entries, got %d", got)
 	}
+}
+
+// Lease-contract pins for the config processor cache: the handout→release pairing,
+// retirement's deferred close, the immediate close when no lease exists, the release
+// no-op for non-cache processors, and the evictionLeaseFallbackDelay backstop for a
+// leaked lease. The retirement protocol requires the cache entry to be detached BEFORE
+// the retire decision, so every retirement subtest deletes its key first.
+func TestConfigProcessorLeaseContracts(t *testing.T) {
+	waitClosed := func(t *testing.T, p *Processor, timeout time.Duration) bool {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if p.IsClosed() {
+				return true
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		return p.IsClosed()
+	}
+	// Distinct MaxCacheSize values isolate each subtest's processor in the global cache.
+	leaseCfg := func(size int) Config {
+		cfg := DefaultConfig()
+		cfg.MaxCacheSize = size
+		return cfg
+	}
+
+	t.Run("LeaseReleasePairing", func(t *testing.T) {
+		cfg := leaseCfg(7771)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		if !p.cacheLeased {
+			t.Fatal("cache-resident processor must be marked cacheLeased")
+		}
+		if got := p.leaseCount.Load(); got != 1 {
+			t.Fatalf("handout lease count = %d, want 1", got)
+		}
+		releaseProcessorLease(p)
+		if got := p.leaseCount.Load(); got != 0 {
+			t.Fatalf("lease count after release = %d, want 0", got)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+	})
+
+	t.Run("RetirementDeferredUntilLastRelease", func(t *testing.T) {
+		cfg := leaseCfg(7772)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+
+		// The handout lease is live: retirement must defer the close.
+		retireOrCloseCacheProcessor(p)
+		if p.IsClosed() {
+			t.Fatal("retired processor with a live lease must stay open")
+		}
+		if !p.retiredByEviction.Load() {
+			t.Fatal("retire decision must mark the processor retiredByEviction")
+		}
+		// No spurious ErrProcessorClosed: the holder can still run operations.
+		if _, err := p.Get(`{"a":1}`, "a"); err != nil {
+			t.Fatalf("operation on retired+leased processor: %v", err)
+		}
+
+		// The last release performs the close retirement deferred.
+		releaseProcessorLease(p)
+		if !waitClosed(t, p, 2*time.Second) {
+			t.Fatal("last lease release must close the retired processor")
+		}
+	})
+
+	t.Run("NoLeaseRetireClosesImmediately", func(t *testing.T) {
+		cfg := leaseCfg(7773)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+		releaseProcessorLease(p)
+
+		retireOrCloseCacheProcessor(p)
+		if !waitClosed(t, p, 2*time.Second) {
+			t.Fatal("retiring an unleased processor must close it immediately")
+		}
+	})
+
+	t.Run("ReleaseNonCacheProcessorIsNoop", func(t *testing.T) {
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		releaseProcessorLease(p)
+		if p.IsClosed() {
+			t.Fatal("releaseProcessorLease must not close a non-cache processor")
+		}
+	})
+
+	t.Run("FallbackTimerClosesLeakedLease", func(t *testing.T) {
+		orig := evictionLeaseFallbackDelay
+		evictionLeaseFallbackDelay = 60 * time.Millisecond
+		defer func() { evictionLeaseFallbackDelay = orig }()
+
+		cfg := leaseCfg(7774)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+
+		// Lease never released: the backstop timer is the leak-proof close.
+		retireOrCloseCacheProcessor(p)
+		if !waitClosed(t, p, 3*time.Second) {
+			t.Fatal("fallback timer must close a retired processor whose lease never drains")
+		}
+	})
 }

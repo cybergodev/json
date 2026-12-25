@@ -81,7 +81,7 @@ The legacy surface is the `pre-refactor` tag (2026-03-03). Options moved from
 | `EncodeFields(v, fields, pretty bool, opts...)` | `EncodeFields(v, fields, cfg ...Config)` | Same |
 | `ProcessBatch(ops, opts...)` / `WarmupCache(s, paths, opts...)` | Same + `cfg ...Config` | Options type only |
 | `NewNDJSONProcessor(bufferSize int)` | **Removed**; use `New(cfg)` + `StreamJSONL` / `StreamJSONLFile` (§4) | Buffer size → `Config.JSONLBufferSize`; superseded |
-| `NewJSONLProcessor(reader)` / `NewJSONLProcessorWithConfig(reader, JSONLConfig)` | `StreamJSONL` / `MapJSONL` / `ReduceJSONL` / `FilterJSONL` / `CollectJSONL` / `FirstJSONL` / `StreamJSONLFile` / `StreamJSONLParallel` / `StreamJSONLChunked` (package-level + `Processor` methods) | Type removed; function family with `cfg ...Config` |
+| `NewJSONLProcessor(reader)` / `NewJSONLProcessorWithConfig(reader, JSONLConfig)` | `StreamJSONL` / `StreamJSONLParallel` / `StreamJSONLParallelWithContext` / `StreamJSONLChunked` / `StreamJSONLFile` / `StreamJSONLFileSegmented` / `StreamJSONLParallelFileSegmented` / `MapJSONL` / `ReduceJSONL` / `FilterJSONL` / `CollectJSONL` / `FirstJSONL` / `ForeachJSONL` (package-level + `Processor` methods; `ParseJSONL` / `ToJSONL` / `ToJSONLString` listed separately below) | Type removed; function family with `cfg ...Config` |
 | `StreamLinesInto[T](reader, fn)` | `StreamLinesInto[T](reader, fn, cfg ...Config)` | + optional cfg |
 | `StreamLinesIntoWithConfig[T](reader, JSONLConfig, fn)` | folded into `StreamLinesInto[T](..., cfg)` | Removed; `JSONLConfig` → `Config` JSONL fields |
 | `ParseJSONL(data)` / `ToJSONL(data)` / `ToJSONLString(data)` | Same names + optional `cfg ...Config` | + optional cfg |
@@ -109,7 +109,7 @@ capabilities, not renames:
 | Family | Package | Processor |
 |---|---|---|
 | Compare / Merge (`CompareJSON`, `MergeJSON`, `MergeMany`) | ✅ new | ✅ new |
-| StreamJSONL family (11 funcs) | ✅ new | ✅ new |
+| StreamJSONL family (12 funcs: 7 stream engines — `StreamJSONL` / `Parallel` / `ParallelWithContext` / `Chunked` / `File` / `FileSegmented` / `ParallelFileSegmented` — plus `MapJSONL` / `ReduceJSONL` / `FilterJSONL` / `CollectJSONL` / `FirstJSONL`; `ForeachJSONL`, `ParseJSONL`, `ToJSONL`, `ToJSONLString` are separate entries) | ✅ new | ✅ new |
 | ForeachFile family (4 funcs) | ✅ new | ✅ new |
 | `GetWithContext` | ✅ new | ✅ new |
 | `ParseAny` | ✅ new | ✅ new |
@@ -170,15 +170,15 @@ config; D-007: a per-call cfg overrides it).
 |---|---|---|---|
 | Get / typed get / SafeGet / GetMultiple / GetWithContext | ✅ | ✅ | ✅ except typed getters (variadic default, by design) |
 | Set / SetMultiple / SetCreate / SetMultipleCreate / Delete / DeleteClean | ✅ | ✅ | ✅ |
-| Marshal / Unmarshal / MarshalIndent / Valid / ValidWithConfig / Compact / CompactString / Indent / HTMLEscape / Prettify | ✅ | ✅ | ✅ |
+| Marshal / Unmarshal / MarshalIndent / Valid / Compact / CompactString / Indent / HTMLEscape / Prettify | ✅ | ✅ | ✅ (`ValidWithConfig` is package-only — the Processor exposes it as `Valid`, see asymmetries below) |
 | Encode / EncodePretty / EncodeBatch / EncodeFields / EncodeStream | ✅ | ✅ | ✅ |
 | Schema: ValidateSchema | ✅ | ✅ | ✅ |
 | Files: LoadFromFile / LoadFromReader / SaveToFile / MarshalToFile / SaveToWriter / UnmarshalFromFile | ✅ | ✅ | ✅ |
 | Batch: ProcessBatch / WarmupCache | ✅ | ✅ | ✅ |
 | Compare / Merge: CompareJSON / MergeJSON / MergeMany | ✅ | ✅ | ✅ |
-| Foreach family (8 funcs) | ✅ | ✅ | ✅ |
-| ForeachFile family (4 funcs) | ✅ | ✅ | ✅ |
-| StreamJSONL family (11 funcs) | ✅ | ✅ | ✅ |
+| Foreach family (8 funcs: `Foreach` / `Nested` / `WithPath` / `WithPathAndControl` / `WithPathAndIterator` / `Return` / `WithError` / `NestedWithError`) | ✅ | ✅ | ✅ |
+| ForeachFile family (4 funcs: `ForeachFile` / `FileChunked` / `FileNested` / `FileWithPath`) | ✅ | ✅ | ✅ |
+| JSONL family (16 funcs: `ForeachJSONL` / `MapJSONL` / `ReduceJSONL` / `FilterJSONL` / `CollectJSONL` / `FirstJSONL` / `ParseJSONL` / `ToJSONL` / `ToJSONLString` / `StreamJSONL` / `StreamJSONLChunked` / `StreamJSONLFile` / `StreamJSONLFileSegmented` / `StreamJSONLParallel` / `StreamJSONLParallelWithContext` / `StreamJSONLParallelFileSegmented`) | ✅ | ✅ | ✅ |
 | Cache/stats: ClearCache / GetStats / GetHealthStatus | ✅ (default processor) | ✅ (instance) | n/a |
 | ParseAny / Parse | ✅ | ✅ | ✅ |
 
@@ -192,6 +192,7 @@ Known asymmetries (deliberate or pending — see Phase 3):
 | Valid family: `json.Valid([]byte)` ↔ `p.ValidBytes([]byte)`; `json.ValidWithConfig(string)` ↔ `p.Valid(string)` | both | Name/type split inherited from the encoding/json drop-in; no `ValidWithConfig` method on Processor |
 | IterableValue getters keep pre-refactor naming: `GetFloat64`, `GetXxxWithDefault(key, def)`, `GetWithDefault` | IterableValue | Diverges from root `GetFloat` + variadic-default style (a rename would be breaking; none planned for v1) |
 | `SetGlobalProcessor` / `ShutdownGlobalProcessor` | package only | By design (global lifecycle) |
+| Lifecycle/utility helpers — Processor-only: `AddHook` / `SetLogger` / `IsClosed` / `GetConfig` / `Close`; package-only: `RedactedPath` / `SafeError` / `RegisterDangerousPattern` / `UnregisterDangerousPattern` / `ListDangerousPatterns` and the 4 hook constructors (`LoggingHook` / `TimingHook` / `ErrorHook` / `ValidationHook`) | single layer | By design (not data operations) |
 | `JSONLWriter` | standalone | By design; honors only `EscapeHTML` (documented) |
 | `NewIterator` cfg | ignored | Documented "reserved"; no field affects Iterator |
 | `Encoder.SetEscapeHTML` / `SetIndent` | mutator methods | encoding/json-compatible API kept alongside cfg |
@@ -207,13 +208,13 @@ argument uses it. But `New()` also accepts a **partially filled** `Config`, and
 | Policy | Fields | Effect of `0` (or invalid) |
 |---|---|---|
 | 0 → **default** (D-005 Phase 3, option A) | The five live acceptance limits — `MaxJSONSize`, `MaxObjectKeys`, `MaxArrayElements`, `MaxBatchSize`, `MaxNestingDepthSecurity` — plus `MaxConcurrency`, `CacheTTL` (≤0), `SaveFileMode` (→0644 at write site) | Friendly: matches `DefaultConfig()` |
-| 0 → **package fallback cap** (AD-002 P0) | `MaxDepth` (→ `MaxNestingDepth`, 200 — matches what the fast encoder already applied to unset caps) | Consistent across fast/custom encode paths |
+| 0 → **package fallback cap** (fast-encoder default) | `MaxDepth` (→ `MaxNestingDepth`, 200 — matches what the fast encoder already applied to unset caps) | Consistent across fast/custom encode paths |
 | 0 → **valid disabled/limit-off** | `MaxOperationsPerSecond` (disabled), `MaxCacheSize` (minimal default-sized cache when `EnableCache` is on — `EnableCache=false` is the off switch; a *negative* size forces it off), `FloatPrecision` (-1 = auto) | Documented opt-outs |
 | 0 → **clamped to minimum** | Resource/buffer knobs only: `ParallelThreshold`→1, `BufferSize`→4KB, `MaxMemory`→10MB, all `JSONL*` sizes/workers/chunk | Smaller-is-safer for resource knobs; documented |
 
 Two invariants hold for all fields under this policy: **explicit positive
 values are always honored** (including tight limits like `MaxJSONSize = 64` —
-the D-002 Round-11 output-size tests rely on this), and **above-maximum values
+the output-size tests rely on this), and **above-maximum values
 still down-clamp**. Only the zero-value semantics changed.
 
 ---
@@ -231,7 +232,7 @@ if err != nil { v = 0 }
 
 // New (choose per need)
 age := json.GetInt(data, "user.age")               // 0 on any failure
-age := json.GetInt(data, "user.age", 18)           // 18 on any failure
+// or: age := json.GetInt(data, "user.age", 18)    // 18 on any failure
 res := json.SafeGet(data, "user.age")              // need the error/Ok detail
 if res.Ok() {
     age, _ := res.AsInt()

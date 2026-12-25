@@ -118,12 +118,12 @@ func TestSafeGetAPI(t *testing.T) {
 // ============================================================================
 // Benchmark Tests
 // (BenchmarkHandlePropertyAccess and BenchmarkJSONPointerEscape moved to
-// benchmark_test.go in the FIX-001 consolidation; BenchmarkMarshal/BenchmarkSet are
+// benchmark_test.go; BenchmarkMarshal/BenchmarkSet are
 // covered by comprehensive versions there.)
 // ============================================================================
 
 // TestArrayExtensionSignal was removed with the arrayExtensionSignal type
-// (D-002: the signal path was unreachable from Set).
+//.
 
 // TestArraySliceEdgeCases tests edge cases for array slicing
 func TestArraySliceEdgeCases(t *testing.T) {
@@ -140,7 +140,7 @@ func TestArraySliceEdgeCases(t *testing.T) {
 		expected []any
 	}{
 		// Value rows not pinned by operation_test.go TestArraySliceGet
-		// (FIX-001: the [:5]/[5:]/[-3:] rows duplicated that table).
+		// (the [:5]/[5:]/[-3:] rows duplicated that table).
 		{
 			name:     "full slice",
 			path:     "items[:]",
@@ -181,7 +181,7 @@ func TestArraySliceEdgeCases(t *testing.T) {
 }
 
 // TestArraySliceSetOperations was folded into operation_test.go TestArraySliceSet as an
-// exact-value row (FIX-001): the array-value slice-Set shape with the former len-only
+// exact-value row : the array-value slice-Set shape with the former len-only
 // assertion tightened.
 
 // TestBoundaryConditions tests edge cases and boundary conditions
@@ -377,7 +377,7 @@ func TestBoundaryConditions(t *testing.T) {
 			testData := `{"arr": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}`
 
 			// Value rows only: the [5:]/[-3:] rows duplicated
-			// operation_test.go TestArraySliceGet (FIX-001).
+			// operation_test.go TestArraySliceGet .
 			tests := []struct {
 				path     string
 				expected []interface{}
@@ -424,7 +424,7 @@ func TestBoundaryConditions(t *testing.T) {
 		})
 
 		// The former MixedTypes subtest (seven unobserved AssertNoError Gets) was deleted in
-		// the FIX-001 cleanup — per-type reads are pinned with exact values in TestSafeGetAPI.
+		// the cleanup — per-type reads are pinned with exact values in TestSafeGetAPI.
 	})
 
 	t.Run("WhitespaceHandling", func(t *testing.T) {
@@ -453,7 +453,7 @@ func TestBoundaryConditions(t *testing.T) {
 		falseVal := GetBool(testData, "false", true)
 		helper.AssertFalse(falseVal)
 
-		// convertToBool's truthiness matrix lives in types_test.go TestConvertToBool (FIX-001).
+		// convertToBool's truthiness matrix lives in types_test.go TestConvertToBool .
 	})
 
 	t.Run("TimestampEdgeCases", func(t *testing.T) {
@@ -468,7 +468,7 @@ func TestBoundaryConditions(t *testing.T) {
 }
 
 // TestCompactBuffer tests compactBuffer function
-// TestCompactBuffer (package-Compact contains-checks) folded away (FIX-001): the buffer form's
+// TestCompactBuffer (package-Compact contains-checks) folded away : the buffer form's
 // exact contract is pinned by TestUnify_NoCfg_IndependentOfProcessorCfg/Compact_BufferVsString_
 // Distinct (api_test.go) and the error arms by TestCompactError plus the audit nil-dst pin.
 
@@ -784,12 +784,12 @@ func TestConfigurationIntegration(t *testing.T) {
 }
 
 // TestDeleteWithCleanupNullsOption tests deletion with null cleanup using Config
-// TestDeleteWithCleanupNullsOption (package-Delete contains-checks) folded away (FIX-001):
+// TestDeleteWithCleanupNullsOption (package-Delete contains-checks) folded away :
 // the null-cleanup contract is pinned with exact JSON by TestProcessorDeleteClean/
 // DeleteNestedKeyCleansUp (operation_test.go) and the per-call CleanupNulls replace semantics
 // by regression_test.go M17; whole-array deletion by the TestDelete family.
 
-// The former TestDelim_TypeMethods was removed in the FIX-001 consolidation:
+// The former TestDelim_TypeMethods was removed:
 // its rows live in TestStringers_Table (types_test.go).
 
 // TestEncodeBatch tests batch encoding
@@ -902,7 +902,7 @@ func TestEncodeStream(t *testing.T) {
 	}
 }
 
-// TestEncoderDecoder was dissolved in the FIX-001 dedupe: its Encoder/Decoder constructor,
+// TestEncoderDecoder was dissolved: its Encoder/Decoder constructor,
 // SetEscapeHTML/SetIndent, Buffered/InputOffset/More, DisallowUnknownFields and non-pointer
 // rows are weaker duplicates of encoding_test.go's TestEncoding_NewEncoder and
 // TestDecoderMoreBufferedOffset; its unique "Decoder.Decode nil" row moved to
@@ -942,7 +942,7 @@ func TestEncodingConfiguration(t *testing.T) {
 }
 
 // TestExtractSyntaxComplex tests complex extraction syntax scenarios
-// TestExtractSyntaxComplex (users{name} len-only) folded away (FIX-001): extraction contracts
+// TestExtractSyntaxComplex (users{name} len-only) folded away : extraction contracts
 // are pinned with exact values by TestMultiFieldExtraction and TestGetExtraction (this file)
 // and the recursive engine's white-box rows in recursive_test.go.
 
@@ -1009,7 +1009,7 @@ func TestMultiFieldExtraction(t *testing.T) {
 	})
 
 	// The former "extract multiple fields from array of objects" row was deleted in the
-	// FIX-001 dedupe: len-only checks duplicated by recursive_test.go
+	// len-only checks duplicated by recursive_test.go
 	// TestRecursiveProcessor_MultiFieldExtract, which pins exact values + field exclusion.
 
 	t.Run("extract with non-existent field", func(t *testing.T) {
@@ -1083,7 +1083,7 @@ func TestMultiFieldExtraction(t *testing.T) {
 }
 
 // TestPerformArraySlice pins internal.PerformArraySlice forward and reverse slicing on the same
-// 5-element array (FIX-001 merge of TestForwardSlice and TestReverseSlice).
+// 5-element array (merge of TestForwardSlice and TestReverseSlice).
 func TestPerformArraySlice(t *testing.T) {
 	arr := []any{0.0, 1.0, 2.0, 3.0, 4.0}
 
@@ -1569,8 +1569,8 @@ func TestGlobalProcessor_ReplaceClosesOld(t *testing.T) {
 
 // TestGlobalProcessor_ThreadSafety tests thread safety of global processor operations
 // TestGlobalProcessor_ThreadSafety (mixed Get/Set/SetGlobalProcessor churn) folded away
-// (FIX-001): the same race surface is covered with per-op assertions and join semantics by
-// TestP002_GlobalProcessorLifecycleChurn (lifecycle_test.go) and the same-file
+// : the same race surface is covered with per-op assertions and join semantics by
+// TestGlobalProcessorLifecycleChurn (lifecycle_test.go) and the same-file
 // TestGlobalProcessor_ConcurrentAccess.
 
 // TestGlobalProcessor_WithPackageFunctions tests that package functions work
@@ -1620,13 +1620,13 @@ func TestGlobalProcessor_WithPackageFunctions(t *testing.T) {
 }
 
 // TestHTMLEscape tests HTMLEscape function
-// TestHTMLEscape (package-HTMLEscape contains-checks) folded away (FIX-001): the escaper's
+// TestHTMLEscape (package-HTMLEscape contains-checks) folded away : the escaper's
 // exact \u003c/\u003e/\u0026 output is pinned by TestProcessorBufferMethods_HTML/HTMLEscape
 // (encoding_test.go); the package surface and stdlib fallback are driven by api_test.go and
 // boundary_test.go.
 
 // TestStructFieldJSONRoundTrip (renamed from the misleading TestHandleStructAccess in
-// FIX-001: the body marshals a struct and reads fields back with Get — it never calls
+// the body marshals a struct and reads fields back with Get — it never calls
 // handleStructAccess; that handler is pinned by boundary_test.go TestArrayExtractHandlers)
 // tests property access over marshaled struct documents.
 func TestStructFieldJSONRoundTrip(t *testing.T) {
@@ -1741,12 +1741,12 @@ func TestIndentTrailingWhitespaceStdlibParity(t *testing.T) {
 
 // TestIsEmptyOrZero is covered by TestIsEmptyOrZeroExtended in test_helpers_new_test.go
 
-// TestNullAndMissingFields folded away (FIX-001): nested-null access and null-with-default
+// TestNullAndMissingFields folded away : nested-null access and null-with-default
 // rows were already pinned by TestSafeGetAPI's null rows and TestTypedGetters_DefaultContract;
 // the array-element null row moved into TestSafeGetAPI ("array element null"); the IsNull
 // method pin lives in iterator_test.go TestIterableValueIsNullAndEmptyData.
 
-// The former TestParseArrayIndex was removed in the FIX-001 consolidation:
+// The former TestParseArrayIndex was removed:
 // its 3-row table is a strict subset of TestParseArrayIndex_Internal
 // (internal/more_test.go), which tests the same internal.ParseArrayIndex.
 
@@ -1771,7 +1771,7 @@ func TestIsValidJSON(t *testing.T) {
 	}
 }
 
-// TestPathParsing pins parsePath acceptance across simple and boundary path forms (FIX-001 merge
+// TestPathParsing pins parsePath acceptance across simple and boundary path forms (merge
 // of TestPathParsingBasic and TestPathParsingBoundaryConditions; the never-asserted description
 // column is dropped). Production code uses the richer internal path parser.
 func TestPathParsing(t *testing.T) {
@@ -1799,7 +1799,7 @@ func TestPathParsing(t *testing.T) {
 		{"complex nested slice", "data.items[0:5].subarray[1:3]", false},
 		{"mixed operations", "users[0:5]{name}.first", false},
 		{"special characters in property", "user_profile.name", false},
-		// Negative rows (FIX-001 gap: this acceptance table previously had zero error rows):
+		// Negative rows (gap: this acceptance table previously had zero error rows):
 		// malformed syntax must fail parse validation before any navigation.
 		{"unterminated bracket", "users[0", true},
 		{"unterminated brace", "users{name", true},
@@ -1863,7 +1863,7 @@ func TestPathReconstruction(t *testing.T) {
 			if splitErr != nil {
 				t.Fatalf("splitPath: %v", splitErr)
 			}
-			// Inline reconstruction (ReconstructPath was removed as dead code, AD-002):
+			// Inline reconstruction (ReconstructPath was removed as dead code, an earlier audit round):
 			var sb strings.Builder
 			for i, seg := range *segments {
 				if i > 0 {
@@ -1970,17 +1970,17 @@ func TestProcessBatch(t *testing.T) {
 	}
 }
 
-// The former TestProcessor_BatchOperations was removed in the FIX-001 consolidation: SetMultiple
+// The former TestProcessor_BatchOperations was removed: SetMultiple
 // is superseded by TestSetMultiple, GetMultiple by TestGetMultiple,
 // and SetMultipleWithCreatePaths by operation_test.go's TestSetMultipleAndCreate.
 
 // TestProcessor_CompiledPath (CompilePath non-nil + GetCompiled happy path) folded away
-// (FIX-001): both layers' happy paths plus the nil-path errors are pinned by
+// : both layers' happy paths plus the nil-path errors are pinned by
 // TestUnify_Mirror_Composites/PreParseAndCompiledPath_Mirror (api_test.go) and
 // regression_test.go's compiled-path pins.
 
 // TestProcessor_EncodeWithOptions (Encode pretty contains-checks) folded away
-// (FIX-001): the same surface is pinned with an indent assertion by
+// : the same surface is pinned with an indent assertion by
 // TestProcessorEncode (encoding_test.go) and the baked-options family by
 // api_test.go D006_Encode_BakedEncodingOptions.
 
@@ -2202,19 +2202,19 @@ func TestProcessor_ForeachNested(t *testing.T) {
 	}
 }
 
-// TestProcessor_ForeachReturn deleted (FIX-001): its assertions are a strict subset of
+// TestProcessor_ForeachReturn deleted : its assertions are a strict subset of
 // iterator_test.go TestForeachReturn, whose "processor method mirrors package function"
 // subtest now carries the Processor-method coverage (the old body also parsed both documents
 // without ever comparing them — dead assertions).
 //
-// TestProcessor_ForeachVsPackageLevel was deleted in the FIX-001 dedupe: its Processor-method
+// TestProcessor_ForeachVsPackageLevel was deleted: its Processor-method
 // subtest duplicated the same-file TestProcessor_ForeachMethods/ForeachWithPath (which also
 // checks names), and its package half is pinned by iterator_test.go TestForeachWrappers and
 // api_test.go TestUnify_Foreach_Family.
 //
-// The former "Parse" subtest of TestProcessor_ParseAndValidate was deleted in the FIX-001
+// The former "Parse" subtest of TestProcessor_ParseAndValidate was deleted in the
 // dedupe: identical input and assertions live in the same-file TestProcessorParse/ParseToMap.
-// TestProcessor_ParseAndValidate (Valid/ValidBytes happy rows) folded away (FIX-001):
+// TestProcessor_ParseAndValidate (Valid/ValidBytes happy rows) folded away :
 // TestProcessorValidBytes (encoding_test.go) is a 6-row table including invalid inputs, and
 // TestIsValidJSON pins the kernel.
 
@@ -2261,12 +2261,12 @@ func TestProcessor_PreParse(t *testing.T) {
 	})
 }
 
-// The former TestProcessor_SafeGet was removed in the FIX-001 consolidation: TestSafeGetAPI
+// The former TestProcessor_SafeGet was removed: TestSafeGetAPI
 // is a 10-row superset, and the closed-processor case
 // is pinned in TestProcessor_ClosedGuard_Table.
 
 // TestProcessor_State (GetConfig non-zero, IsClosed active/closed) folded into
-// TestProcessor_ClosedGuard_Table's preamble and rows (FIX-001) — the closed-state rows were
+// TestProcessor_ClosedGuard_Table's preamble and rows  — the closed-state rows were
 // already pinned there.
 
 func TestProcessor_StatsAndHealth(t *testing.T) {
@@ -2317,11 +2317,11 @@ func TestProcessor_StatsAndHealth(t *testing.T) {
 	})
 }
 
-// TestProcessor_WildcardAndExtraction (users[*].name len-only) folded away (FIX-001): the
+// TestProcessor_WildcardAndExtraction (users[*].name len-only) folded away : the
 // recursive-engine wildcard is pinned with exact values by TestRecursiveProcessor_WildcardOps
 // (recursive_test.go) and the compiled engine's distribution by api_test.go's wildcard pins.
 
-// The former TestReverseSlice was merged into TestPerformArraySlice (FIX-001).
+// The former TestReverseSlice was merged into TestPerformArraySlice .
 
 // TestSetGlobalProcessor tests SetGlobalProcessor function
 func TestSetGlobalProcessor(t *testing.T) {
@@ -2357,7 +2357,7 @@ func TestSetGlobalProcessor(t *testing.T) {
 }
 
 // TestSetMultiple tests setting multiple values at once
-// TestSetMultiple (package-level contains-checks) folded away (FIX-001): the exact-output
+// TestSetMultiple (package-level contains-checks) folded away : the exact-output
 // package pin is TestSetMultiple_EdgeArms/complexPathUpdate (operation_test.go), the empty-
 // updates no-op row moved there, and the MaxBatchSize arms are pinned by api_test.go
 // D006/D007.
@@ -2408,7 +2408,7 @@ func TestShutdownGlobalProcessor(t *testing.T) {
 }
 
 // TestStandardLibraryCompatibility tests encoding/json compatibility
-// TestStandardLibraryCompatibility was deleted in the FIX-001 dedupe: its non-empty/contains
+// TestStandardLibraryCompatibility was deleted: its non-empty/contains
 // checks are strictly weaker than api_test.go TestUnify_NoConfig_StdlibParity, which asserts
 // byte-exact Marshal/MarshalIndent/Unmarshal parity against encoding/json. The Valid rows had
 // already been removed (covered by TestIsValidJSON and TestProcessor_ParseAndValidate/Valid).
@@ -2869,16 +2869,16 @@ func TestPreservingUnmarshal_Boundary(t *testing.T) {
 // ============================================================================
 
 // TestProcessor_ClosedGuard_Table is the single closed-processor contract
-// table (FIX-001 merge of TestProcessorClosedState and the former
+// table (merge of TestProcessorClosedState and the former
 // TestProcessor_ClosedState_Boundary): every checkClosed-guarded public
 // method must reject a closed processor with ErrProcessorClosed.
 //
 // Unguarded BY DESIGN — do not "fix" blindly:
-//   - Foreach / ForeachNested (void, deprecated: documented to drop errors)
-//   - HTMLEscape (pure character-level escaping, no re-encoding)
-//   - ValidBytes (funnels to Valid, surfaces as false, not an error)
-//   - typed getters / SafeGet (swallow the error and return the default)
-//   - GetStats / GetHealthStatus (read-only diagnostics)
+// - Foreach / ForeachNested (void, deprecated: documented to drop errors)
+// - HTMLEscape (pure character-level escaping, no re-encoding)
+// - ValidBytes (funnels to Valid, surfaces as false, not an error)
+// - typed getters / SafeGet (swallow the error and return the default)
+// - GetStats / GetHealthStatus (read-only diagnostics)
 func TestProcessor_ClosedGuard_Table(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -2893,7 +2893,7 @@ func TestProcessor_ClosedGuard_Table(t *testing.T) {
 		t.Fatalf("PreParse: %v", err)
 	}
 	defer parsed.Release()
-	// Active-state lifecycle edges folded from TestProcessor_State (FIX-001): a live
+	// Active-state lifecycle edges folded from TestProcessor_State : a live
 	// processor reports IsClosed=false and GetConfig returns the defaulted config.
 	if p.IsClosed() {
 		t.Error("active processor must report IsClosed=false")
@@ -3023,7 +3023,7 @@ func TestProcessor_ClosedGuard_Table(t *testing.T) {
 }
 
 // ============================================================================
-// CONTEXT / WARMUP / HEALTH / PARSED-JSON BOUNDARY (FIX-001 gap fill)
+// CONTEXT / WARMUP / HEALTH / PARSED-JSON BOUNDARY
 // ============================================================================
 
 // TestGetWithContext_CtxPhases pins GetWithContext's context discipline: an already-expired
@@ -3131,7 +3131,7 @@ func TestWarmupCache_BoundaryPaths(t *testing.T) {
 		}
 	})
 
-	// Arms folded from boundary_test.go warmupCacheArms (FIX-001): the closed-processor
+	// Arms folded from boundary_test.go warmupCacheArms : the closed-processor
 	// rejection and the cfg-forwarded mixed-result warmup (its duplicate invalid-JSON arm dropped).
 	t.Run("closedProcessorRejected", func(t *testing.T) {
 		pc, err := New()
@@ -3244,7 +3244,7 @@ func TestUnmarshal_DisallowUnknownFields(t *testing.T) {
 }
 
 // ============================================================================
-// MUTATION/BATCH PROLOGUE BRANCHES (FIX-001 gap fill: Set/SetMultiple/Delete/
+// MUTATION/BATCH PROLOGUE BRANCHES (Set/SetMultiple/Delete/
 // GetMultiple delegation, rate limit, hooks, metrics, root rows)
 // ============================================================================
 
@@ -3257,7 +3257,7 @@ func (passthroughPathParser) ParsePath(path string) ([]PathSegment, error) {
 }
 
 // TestMutationPrologue_Branches covers the shared Set/SetMultiple/Delete/ GetMultiple prologue
-// branches the happy paths skip: per-call parser delegation (AD-002 M16), the write-side rate
+// branches the happy paths skip: per-call parser delegation, the write-side rate
 // limiter, hooks around mutations and batch reads, metrics accounting on writes, the per-call
 // CreatePaths override, and Set's root-replacement forms.
 func TestMutationPrologue_Branches(t *testing.T) {
@@ -3455,7 +3455,7 @@ func (h *abortBeforeHook) After(ctx HookContext, result any, err error) (any, er
 }
 
 // ============================================================================
-// DELETE / SET-MULTIPLE / LIFECYCLE PINS (FIX-001 gap fill)
+// DELETE / SET-MULTIPLE / LIFECYCLE PINS
 // ============================================================================
 
 // TestDelete_BranchPins covers Delete's fast-path miss, hook abort, and metrics accounting.
@@ -3511,7 +3511,7 @@ func TestSetMultiple_BranchPins(t *testing.T) {
 		}
 	})
 
-	// The former rateLimit subtest was deleted in the FIX-001 dedupe:
+	// The former rateLimit subtest was deleted:
 	// regression_test.go TestD002Round10_SetMultipleRateLimit pins the same
 	// MaxOperationsPerSecond contract (the documented regression home).
 
@@ -3579,7 +3579,7 @@ func TestLifecycle_HelperPins(t *testing.T) {
 }
 
 // ============================================================================
-// Absorbed from coverage_test.go (FIX-001 dissolution)
+// Absorbed from coverage_test.go (dissolution)
 // ============================================================================
 
 // TestGetProcessorWithConfig tests the config-based processor retrieval
@@ -3786,21 +3786,21 @@ func TestParseEdgeCases(t *testing.T) {
 
 // ============================================================================ HELPER FUNCTION
 // TESTS ============================================================================ The former
-// TestHelperFunctions was removed in the FIX-001 consolidation: its isValidJSON rows live
+// TestHelperFunctions was removed: its isValidJSON rows live
 // in TestIsValidJSON (core_test.go), its ValidatePath row is covered by internal/path_test.go,
 // and its CompareJSON happy path by merge_test.go.
 
-// The former TestPatternLevel was removed in the FIX-001 consolidation:
+// The former TestPatternLevel was removed:
 // its rows live in TestStringers_Table (types_test.go).
 
 // ============================================================================ FILE LOW-COVERAGE
 // TESTS Target: validateUnixPath, containsConsecutiveDots,
-//         validatePathSymlinks, validatePathPlatform
+//  validatePathSymlinks, validatePathPlatform
 // ============================================================================ The former
-// TestHasPrefixIgnoreCase was moved to security_test.go in the FIX-001 consolidation
+// TestHasPrefixIgnoreCase was moved to security_test.go
 // (hasPrefixIgnoreCase backs the path-traversal checks).
 
-// TestAPI_UnmarshalFromFile was dissolved in the FIX-001 dedupe: its valid-file and
+// TestAPI_UnmarshalFromFile was dissolved: its valid-file and
 // missing-file rows duplicate file_test.go's TestLoadFromFile and the processor-level
 // read-failure pin; the unique nil-target row moved to file_test.go
 // (TestUnmarshalFromFileNilTarget).
@@ -3949,7 +3949,7 @@ func TestAPIClearCache(t *testing.T) {
 // ============================================================================
 // LOW-COVERAGE ENCODING TESTS - Additional coverage
 // Target: Number.Int64, Number.Float64, Decoder.More/Buffered/InputOffset,
-//         parseString, parseNumber, escapeRune, truncateFloat, valuesEqual
+//  parseString, parseNumber, escapeRune, truncateFloat, valuesEqual
 // ============================================================================
 
 // TestTypedGetters_DefaultContract pins the typed-getter default contract:
@@ -4018,7 +4018,7 @@ func TestTypedGetters_DefaultContract(t *testing.T) {
 }
 
 // TestRecursiveArrayIndexDelete and TestRecursiveArraySliceDelete were folded into
-// operation_test.go in the FIX-001 dedupe: the index rows were 1:1 duplicates of
+// operation_test.go: the index rows were 1:1 duplicates of
 // TestDeleteArrayElement, and the slice rows joined TestArraySliceDelete (the step and
 // delete-all shapes were unique; "delete slice range" was a duplicate). Despite the names,
 // both drove the public Delete API, not the recursive processor directly.
@@ -4027,7 +4027,7 @@ func TestTypedGetters_DefaultContract(t *testing.T) {
 
 // --- PreParse and Release: covered by TestProcessor_PreParse (core_test.go);
 // its double-Release() no-panic guard is being folded there by the core_test
-// owner in the FIX-001 consolidation. ---
+// owner. ---
 
 // ============================================================================
 // operation_set.go: extraction-set paths (low coverage)
@@ -4083,7 +4083,7 @@ func TestGetExtraction(t *testing.T) {
 		}
 	})
 
-	// The "multi-field extract on object" row was deleted in the FIX-001 dedupe: dominated by
+	// The "multi-field extract on object" row was deleted: dominated by
 	// TestMultiFieldExtraction's single-object pin (this file) and the recursive engine's
 	// white-box object row (recursive_test.go).
 
@@ -4112,7 +4112,7 @@ func TestGetExtraction(t *testing.T) {
 // through the public API. They are pure handler functions, so calling them directly is the
 // only way to cover them. (The divergent dead-extraction cluster that used to live in
 // operation_array.go — handleArrayAccess/handleArraySlice/handleExtraction/
-// handleMultiFieldExtraction — was removed in the AD-002 P2 round; live extraction semantics
+// handleMultiFieldExtraction — was removed in an earlier hardening round; live extraction semantics
 // are pinned through the public API in TestAD002_P2_M8_ExtractionLiveEngineSemantics.)
 // ============================================================================
 
@@ -4126,7 +4126,7 @@ func TestSetExtractHandlers(t *testing.T) {
 	t.Run("setValueForExtract on object", func(t *testing.T) {
 		obj := map[string]any{"a": 1}
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "name"}
-		if err := p.setValueForExtract(obj, seg, "x", true); err != nil {
+		if err := p.setValueForExtract(obj, seg, "x", true, nil); err != nil {
 			t.Fatalf("setValueForExtract: %v", err)
 		}
 		if obj["name"] != "x" {
@@ -4137,7 +4137,7 @@ func TestSetExtractHandlers(t *testing.T) {
 	t.Run("setValueForExtract on array (non-flat)", func(t *testing.T) {
 		arr := []any{map[string]any{"a": 1}, "notmap"}
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "k"}
-		if err := p.setValueForExtract(arr, seg, 9, true); err != nil {
+		if err := p.setValueForExtract(arr, seg, 9, true, nil); err != nil {
 			t.Fatalf("setValueForExtract: %v", err)
 		}
 		// both elements now carry k=9; the non-map element is promoted to a map
@@ -4154,7 +4154,7 @@ func TestSetExtractHandlers(t *testing.T) {
 	t.Run("setValueForExtract on array (flat)", func(t *testing.T) {
 		arr := []any{map[string]any{"tags": []any{"a"}}}
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "tags", Flags: internal.FlagIsFlat}
-		if err := p.setValueForExtract(arr, seg, "b", true); err != nil {
+		if err := p.setValueForExtract(arr, seg, "b", true, nil); err != nil {
 			t.Fatalf("setValueForExtract flat: %v", err)
 		}
 		got := arr[0].(map[string]any)["tags"].([]any)
@@ -4165,14 +4165,14 @@ func TestSetExtractHandlers(t *testing.T) {
 
 	t.Run("setValueForExtract rejects non-container", func(t *testing.T) {
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: "name"}
-		if err := p.setValueForExtract(42, seg, "x", true); err == nil {
+		if err := p.setValueForExtract(42, seg, "x", true, nil); err == nil {
 			t.Error("expected error for extraction set on a number")
 		}
 	})
 
 	t.Run("setValueForExtract rejects empty key", func(t *testing.T) {
 		seg := internal.PathSegment{Type: internal.ExtractSegment, Key: ""}
-		if err := p.setValueForExtract(map[string]any{}, seg, "x", true); err == nil {
+		if err := p.setValueForExtract(map[string]any{}, seg, "x", true, nil); err == nil {
 			t.Error("expected error for empty extraction key")
 		}
 	})
@@ -4275,7 +4275,7 @@ func TestArrayExtractHandlers(t *testing.T) {
 
 // ============================================================================
 // Number.UnmarshalJSON kind errors (folded from coverage_gaps_test.go
-// in the FIX-001 consolidation)
+//)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // Number.UnmarshalJSON / jsonKindOfLiteral (encoding.go)

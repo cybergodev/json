@@ -16,9 +16,8 @@ import (
 	"unicode/utf8"
 )
 
-// Lazy-initialized regex patterns for schema validation
-// PERFORMANCE: Using sync.OnceValue to defer compilation until first use
-// This avoids init-time overhead when schema validation isn't needed
+// Lazy-initialized regex patterns for schema validation PERFORMANCE:
+// Using sync.OnceValue to defer compilation until first use This avoids init-time overhead when schema validation isn't needed
 var (
 	// emailLocalRegex validates local part of email addresses
 	emailLocalRegex = sync.OnceValue(func() *regexp.Regexp {
@@ -36,14 +35,13 @@ var (
 
 // ValidateSchema validates JSON data against a schema.
 //
-// Schema violations are reported as the returned []ValidationError slice;
-// the error return value is non-nil only for parse or setup failures.
+// Schema violations are reported as the returned []ValidationError slice; the error return value is non-nil only for parse or setup failures.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: jsonStr is not valid JSON
-//   - ErrSizeLimit: jsonStr exceeds MaxJSONSize
-//   - a JsonsError (errOperationFailed) when schema is nil
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: jsonStr is not valid JSON
+// - ErrSizeLimit: jsonStr exceeds MaxJSONSize
+// - a JsonsError (errOperationFailed) when schema is nil
 func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config) (violations []ValidationError, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -106,10 +104,9 @@ func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config
 	return errors, nil
 }
 
-// validateValue validates a value against a schema with improved performance. depth bounds
-// the schema recursion: Schema is a recursive type, so a self-referential schema (s.Items = s)
-// would otherwise recurse until the goroutine stack is exhausted — a fatal, unrecoverable crash.
-// maxDepth is the effective per-call cap (see ValidateSchema).
+// validateValue validates a value against a schema with improved performance. depth bounds the schema recursion:
+// Schema is a recursive type, so a self-referential schema (s.Items = s) would otherwise recurse until the goroutine stack is exhausted —
+// a fatal, unrecoverable crash. maxDepth is the effective per-call cap (see ValidateSchema).
 func (p *Processor) validateValue(value any, schema *Schema, path string, errors *[]ValidationError, depth int, maxDepth int) {
 	if schema == nil {
 		return
@@ -305,7 +302,7 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 	// Unique items validation. NUMERIC uniqueness is value-based (1 == 1.0 == Number("1")),
 	// normalized through the same numericAsFloat the enum check (valuesEqual) uses — the
 	// former %T-keyed map treated Number("1") and float64(1) as distinct under PreserveNumbers,
-	// contradicting that check in the same file (AD-002 R2). Non-numbers keep the type-qualified
+	// contradicting that check in the same file. Non-numbers keep the type-qualified
 	// %T:%v key: %v alone collides across JSON types ([1, "1"] both render "1"); Go's sorted %v
 	// rendering keeps container keys deterministic.
 	if schema.UniqueItems {
@@ -508,8 +505,7 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	}
 }
 
-// validateStringFormat validates string format (email, date, etc.). Void signature — the whole
-// family reports violations by appending to *errors.
+// validateStringFormat validates string format (email, date, etc.). Void signature — the whole family reports violations by appending to *errors.
 func (p *Processor) validateStringFormat(str, format, path string, errors *[]ValidationError) {
 	switch format {
 	case "email":
@@ -534,8 +530,8 @@ func (p *Processor) validateStringFormat(str, format, path string, errors *[]Val
 	}
 }
 
-// validateEmailFormat validates email format with improved security
-// Prevents consecutive dots, limits length, and validates proper structure
+// validateEmailFormat validates email format with improved security Prevents consecutive dots,
+// limits length, and validates proper structure
 func (p *Processor) validateEmailFormat(email, path string, errors *[]ValidationError) {
 	// Length validation to prevent DoS
 	if len(email) > 254 { // RFC 5321 limit
@@ -652,11 +648,9 @@ func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]Vali
 	}
 }
 
-// validateTimeFormat validates time format: a bare HH:MM:SS or an RFC 3339 full-time
-// ("12:00:00Z", "12:00:00.5+01:00") — the JSON Schema "time" vocabulary. The bare form is
-// kept for backward compatibility with the original HH:MM:SS-only contract; the full-time
-// form closes the gap where a spec-valid full time was rejected while the sibling
-// date-time validator accepted its RFC 3339 layout.
+// validateTimeFormat validates time format: a bare HH:MM:SS or an RFC 3339 full-time ("12:00:00Z",
+// "12:00:00.5+01:00") — the JSON Schema "time" vocabulary. The bare form is kept for backward compatibility with the original HH:MM:SS-only contract;
+// the full-time form closes the gap where a spec-valid full time was rejected while the sibling date-time validator accepted its RFC 3339 layout.
 func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]ValidationError) {
 	if _, err := time.Parse("15:04:05Z07:00", timeStr); err == nil {
 		return
@@ -669,13 +663,11 @@ func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]Validatio
 	}
 }
 
-// validateURIFormat validates URI format: an RFC 3986 scheme (ALPHA *( ALPHA / DIGIT /
-// "+" / "-" / "." )), a non-empty remainder after the scheme colon, and no whitespace or
-// control characters anywhere in the URI. Splitting at the FIRST COLON (not "://") keeps
-// scheme-bearing non-hierarchical forms ("mailto:user@host") and paths containing "://"
-// ("a:b://c" — scheme a, path b://c) conformant, which the old Contains("://") check and
-// its first-"://" rewrite both rejected; the scheme grammar still rejects junk like
-// "a b://c" and "1abc://x".
+// validateURIFormat validates URI format: an RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )),
+// a non-empty remainder after the scheme colon, and no whitespace or control characters anywhere in the URI.
+// Splitting at the FIRST COLON (not "://") keeps scheme-bearing non-hierarchical forms ("mailto:user@host") and paths containing "://" ("a:b://c" —
+// scheme a, path b://c) conformant, which the old Contains("://") check and its first-"://" rewrite both rejected;
+// the scheme grammar still rejects junk like "a b://c" and "1abc://x".
 func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationError) {
 	colon := strings.Index(uri, ":")
 	if colon <= 0 || !validURIScheme(uri[:colon]) || colon == len(uri)-1 ||
@@ -687,8 +679,7 @@ func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationErro
 	}
 }
 
-// validURIScheme reports whether s matches the RFC 3986 scheme grammar:
-// ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+// validURIScheme reports whether s matches the RFC 3986 scheme grammar: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
 func validURIScheme(s string) bool {
 	if s == "" || !isASCIIAlpha(s[0]) {
 		return false
@@ -751,12 +742,9 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 	}
 }
 
-// validateIPv6Format validates IPv6 format.
-// Delegates to the standard library so every legal form — including zero-compression
-// ("::"), e.g. "fe80::1" or "2001:db8::1" — is accepted, while IPv4 and non-IP
-// strings are rejected. IPv4-mapped forms ("::ffff:1.2.3.4",
-// RFC 4291 §2.5.5) are accepted too.
-// The colon requirement keeps pure IPv4 strings in the IPv4 format's domain.
+// validateIPv6Format validates IPv6 format. Delegates to the standard library so every legal form —
+// including zero-compression ("::"), e.g. "fe80::1" or "2001:db8::1" — is accepted, while IPv4 and non-IP strings are rejected.
+// IPv4-mapped forms ("::ffff:1.2.3.4", RFC 4291 §2.5.5) are accepted too. The colon requirement keeps pure IPv4 strings in the IPv4 format's domain.
 func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationError) {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || !strings.Contains(ip, ":") {
@@ -769,10 +757,9 @@ func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationErro
 
 // valuesEqual compares two values for equality.
 //
-// Const/Enum constraints are `any` and routinely hold objects or arrays, so a bare `a == b`
-// is unsafe: comparing two interface values with identical non-comparable dynamic types (e.g. two
-// map[string]any) panics at runtime. Primitives are compared with == only when both sides
-// are comparably typed; everything else falls through to a structural comparison.
+// Const/Enum constraints are `any` and routinely hold objects or arrays, so a bare `a == b` is unsafe:
+// comparing two interface values with identical non-comparable dynamic types (e.g. two map[string]any) panics at runtime.
+// Primitives are compared with == only when both sides are comparably typed; everything else falls through to a structural comparison.
 func (p *Processor) valuesEqual(a, b any) bool {
 	// Handle nil cases
 	if a == nil && b == nil {
@@ -803,8 +790,7 @@ func (p *Processor) valuesEqual(a, b any) bool {
 	return false
 }
 
-// numericAsFloat converts any numeric value (including the Number/json.Number
-// forms produced by PreserveNumbers parsing) to float64.
+// numericAsFloat converts any numeric value (including the Number/json.Number forms produced by PreserveNumbers parsing) to float64.
 func numericAsFloat(v any) (float64, bool) {
 	switch n := v.(type) {
 	case int:
@@ -841,8 +827,8 @@ func numericAsFloat(v any) (float64, bool) {
 	return 0, false
 }
 
-// isComparableValue reports whether v's dynamic type supports == without a runtime panic (maps,
-// slices, and funcs are not comparable).
+// isComparableValue reports whether v's dynamic type supports == without a runtime panic (maps, slices,
+// and funcs are not comparable).
 func isComparableValue(v any) bool {
 	switch v.(type) {
 	case map[string]any, []any:
@@ -859,8 +845,8 @@ func (p *Processor) joinPath(parent, child string) string {
 	return parent + "." + child
 }
 
-// parseInt is a simple integer parser for validation. Rejects empty strings, lone signs,
-// non-digit characters, and values that overflow int.
+// parseInt is a simple integer parser for validation. Rejects empty strings, lone signs, non-digit characters,
+// and values that overflow int.
 func parseInt(s string) (int, error) {
 	if s == "" {
 		return 0, fmt.Errorf("invalid integer: empty string")

@@ -8,29 +8,25 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// Set sets a value in JSON at the specified path.
-// A root path ("", ".", or the JSON Pointer root "/") replaces the entire document with value;
+// Set sets a value in JSON at the specified path. A root path ("", ".", or the JSON Pointer root "/") replaces the entire document with value;
 // Delete has no root equivalent.
 //
 // JSON Pointer negative array indices ("/arr/-1") resolve from the end of the array —
 // the same token Get and Delete resolve ("/arr/-1" is the last element on every operation),
 // including intermediate segments. An out-of-range negative index still errors.
 //
-// Write-through-null divergence: on this dot-notation route, writing through an EXISTING
-// key whose value is JSON null fails with a type error unless CreatePaths is set;
-// SetFromParsed (recursive engine) materializes the container and succeeds without it.
-// Use CreatePaths for uniform write-through-null behavior.
+// Write-through-null divergence: on this dot-notation route,
+// writing through an EXISTING key whose value is JSON null fails with a type error unless CreatePaths is set;
+// SetFromParsed (recursive engine) materializes the container and succeeds without it. Use CreatePaths for uniform write-through-null behavior.
 //
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
-// a supplied cfg's value replaces the setting,
-// otherwise the processor's baked value applies (default true), matching the encode funnel —
-// <, >, & are emitted as <-style escapes and pre-existing escapes in the input are preserved.
-// Set EscapeHTML=false for raw output.
-// See docs/SECURITY.md.
+// a supplied cfg's value replaces the setting, otherwise the processor's baked value applies (default true),
+// matching the encode funnel — <, >, & are emitted as <-style escapes and pre-existing escapes in the input are preserved.
+// Set EscapeHTML=false for raw output. See docs/SECURITY.md.
 //
 // Returns:
-//   - On success: modified JSON string and nil error
-//   - On failure: original unmodified JSON string and error information
+// - On success: modified JSON string and nil error
+// - On failure: original unmodified JSON string and error information
 func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Set error contract), never
@@ -176,14 +172,14 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		return jsonStr, err
 	}
 
-	// GEN-001: re-gate the mutation RESULT on the critical prototype-pollution patterns
-	// (guardMutationResultCritical). Input validation already rejected the document, so only
-	// this call's path, value, or root-replace can introduce a pattern into the output; without
-	// the gate Set could emit a document the library itself refuses to read back. The
-	// SkipValidation opt-out skips the guard exactly like the input-side critical scan;
-	// DisableDefaultPatterns keeps it enabled (critical-pattern parity).
+	// re-gate the mutation RESULT on the read funnel's full enforced-pattern
+	// verdict (guardMutationResultCritical). Input validation already rejected the document,
+	// so only this call's path, value, or root-replace can introduce a pattern into the
+	// output; without the gate Set could emit a document the library itself refuses to read
+	// back. The SkipValidation opt-out skips the guard exactly like the input-side scan;
+	// DisableDefaultPatterns keeps the critical tier enforced (input-funnel parity).
 	if !p.effectiveSkipValidation(options) {
-		if guardErr := guardMutationResultCritical("set", path, result); guardErr != nil {
+		if guardErr := p.securityValidatorFor(options).guardMutationResultCritical("set", path, result); guardErr != nil {
 			p.incrementErrorCount()
 			return jsonStr, guardErr
 		}
@@ -192,14 +188,12 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	return result, nil
 }
 
-// SetMultiple sets multiple values in JSON using a map of path-value pairs.
-// Unlike Set, a root path ("", ".", "/") is not supported here and still errors —
-// replacing the document is a single-value operation; use Set.
-// Returns:
-//   - On success: modified JSON string and nil error
-//   - On failure: original unmodified JSON string and error information
-//   - With ContinueOnError=true and partial failures: the modified JSON
-//     string (successes applied) and an errors.Join of every failed path
+// SetMultiple sets multiple values in JSON using a map of path-value pairs. Unlike Set, a root path ("",
+// ".", "/") is not supported here and still errors — replacing the document is a single-value operation;
+// use Set. Returns:
+// - On success: modified JSON string and nil error
+// - On failure: original unmodified JSON string and error information
+// - With ContinueOnError=true and partial failures: the modified JSON string (successes applied) and an errors.Join of every failed path
 func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...Config) (result string, err error) {
 	// SAFETY: see Set — internal panics surface as an error carrying the original input, never
 	// as a process crash.
@@ -401,7 +395,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 			Op:      "set_multiple",
 			Message: fmt.Sprintf("all %d updates failed, last error: %v", len(updates), lastError),
 			// errors.Join parity with the partial-failure path below: every failed path stays
-			// errors.Is/As-able, not just the last one (AD-002 R2).
+			// errors.Is/As-able, not just the last one.
 			Err: errors.Join(failures...),
 		}
 	}
@@ -431,12 +425,12 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		return jsonStr, err
 	}
 
-	// GEN-001: same critical-pattern result guard as Set (guardMutationResultCritical). Placed
+	// same full-pattern result guard as Set (guardMutationResultCritical). Placed
 	// BEFORE the partial-failure return so a ContinueOnError batch whose landed updates
 	// introduced a pattern returns the ORIGINAL document plus the guard error — emitting the
 	// modified result would ship the poisoned document and drop the security signal.
 	if !p.effectiveSkipValidation(options) {
-		if guardErr := guardMutationResultCritical("set_multiple", "", result); guardErr != nil {
+		if guardErr := p.securityValidatorFor(options).guardMutationResultCritical("set_multiple", "", result); guardErr != nil {
 			p.incrementErrorCount()
 			return jsonStr, guardErr
 		}
@@ -453,10 +447,8 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	return result, nil
 }
 
-// SetCreate sets a value at the specified path, creating intermediate paths as needed.
-// It is a convenience wrapper:
-// SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'),
-// where cfg' is cfg with CreatePaths forced to true.
+// SetCreate sets a value at the specified path, creating intermediate paths as needed. It is a convenience wrapper:
+// SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'), where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //
@@ -475,9 +467,8 @@ func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (s
 	return p.Set(jsonStr, path, value, addOpts)
 }
 
-// SetMultipleCreate sets multiple values, creating intermediate paths as needed.
-// It is a convenience wrapper: SetMultipleCreate(s, u, cfg) is exactly SetMultiple(s, u, cfg'),
-// where cfg' is cfg with CreatePaths forced to true.
+// SetMultipleCreate sets multiple values, creating intermediate paths as needed. It is a convenience wrapper:
+// SetMultipleCreate(s, u, cfg) is exactly SetMultiple(s, u, cfg'), where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //

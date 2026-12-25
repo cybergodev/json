@@ -21,7 +21,6 @@ const (
 	opNameDelete      = "delete"
 	opNameValidate    = "validate"
 	opNameGetMultiple = "get_multiple"
-	// opNameSetMultiple replaces the former "set_multiple" string literal that drifted from the
-	// opName* convention (AD-002 R2 M17).
+	// opNameSetMultiple replaces the former "set_multiple" string literal that drifted from the opName* convention.
 	opNameSetMultiple = "set_multiple"
 )

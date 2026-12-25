@@ -4,9 +4,9 @@ import (
 	"math"
 )
 
-// NormalizeIndex converts a negative index to a positive one using Python-style wrapping.
-// Returns the normalized index, which may be negative if the negative index exceeds the length.
-// Callers MUST validate the result is within [0, length) before using it as an array index.
+// NormalizeIndex converts a negative index to a positive one using Python-style wrapping. Returns the normalized index,
+// which may be negative if the negative index exceeds the length. Callers MUST validate the result is within [0,
+// length) before using it as an array index.
 func NormalizeIndex(index, length int) int {
 	if index < 0 {
 		return length + index
@@ -14,8 +14,8 @@ func NormalizeIndex(index, length int) int {
 	return index
 }
 
-// ParseArrayIndex parses a string as an array index integer.
-// Returns the index and true if valid, or 0 and false otherwise.
+// ParseArrayIndex parses a string as an array index integer. Returns the index and true if valid,
+// or 0 and false otherwise.
 func ParseArrayIndex(property string) (int, bool) {
 	return ParseIntFast(property)
 }
@@ -102,10 +102,8 @@ func PerformArraySlice(arr []any, start, end, step *int) []any {
 // honoring both positive and negative step (Python-style reverse slicing, e.g. [::-1]).
 //
 // It exists so that opSet/opDelete can apply a value to — or mark for deletion —
-// every element a slice touches without hand-rolling a step-direction-dependent loop.
-// A naive `for i := start; i < end; i += step` panics on negative step —
-// i decrements below 0 and indexes container[-1];
-// routing through this helper keeps reverse slices safe.
+// every element a slice touches without hand-rolling a step-direction-dependent loop. A naive `for i := start; i < end; i += step` panics on negative step —
+// i decrements below 0 and indexes container[-1]; routing through this helper keeps reverse slices safe.
 //
 // All returned indices are guaranteed to be within [0, length).
 func PerformArraySliceIndices(length int, start, end, step *int) []int {

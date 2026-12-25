@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in the FIX-001
+// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in the
 // cleanup: constructor×flag behavior now lives in TestPathSegment_Constructors
 // (array_utils_test.go), TypeString coverage in TestPathSegmentType_String (array_utils_test.go —
 // the superset with the unknown-type row), and parse/compile agreement
@@ -260,7 +260,7 @@ func TestCompiledPathCache_GetErrorNotCached(t *testing.T) {
 	}
 }
 
-// TestCompiledPath_NavigateRejectsUnsupportedSegments pins the D-002 fix
+// TestCompiledPath_NavigateRejectsUnsupportedSegments pins the hardening fix
 // (compiled_path.go:261-269): Extract/Append/Recursive/Filter segments used to fall
 // through navigate SILENTLY, returning the value from before the segment. Compiled-path
 // navigation must reject them with ErrInvalidPath instead.
@@ -302,7 +302,7 @@ func TestCompiledPath_NavigateRejectsUnsupportedSegments(t *testing.T) {
 // ============================================================================
 
 // TestCompiledPathError (weak `!= ""` assertions) was folded into the exact-message table
-// below in the FIX-001 cleanup.
+// below in the cleanup.
 
 // ============================================================================
 // PATH VALIDATION TESTS
@@ -404,17 +404,17 @@ func TestPathSegment_IsArrayAccess(t *testing.T) {
 }
 
 // ============================================================================
-// ARRAY INDEX LAYERS (shared matrix, FIX-001 item 22)
+// ARRAY INDEX LAYERS (shared matrix, item 22)
 // ============================================================================
 
 // TestArrayIndexLayers exercises the array-index handling layers on one shared
 // row set (0/-1/10/-10 on length 5) plus each layer's unique boundaries.
 // Layers, raw value first:
 //
-//	parse     ParseArrayIndex                string→int, no bounds (-1 stays -1)
-//	normalize NormalizeIndex                 int+length→wrapped; OOB returned as-is
-//	validate  validateNumericIndex           string+max→syntax/range error
-//	pav       ParseAndValidateArrayIndex     string+length→(idx, ok)
+//	parse  ParseArrayIndex    string→int, no bounds (-1 stays -1)
+//	normalize NormalizeIndex     int+length→wrapped; OOB returned as-is
+//	validate validateNumericIndex   string+max→syntax/range error
+//	pav  ParseAndValidateArrayIndex  string+length→(idx, ok)
 func TestArrayIndexLayers(t *testing.T) {
 	const length = 5
 	type row struct {
@@ -614,7 +614,7 @@ func TestUnescapePathSegment(t *testing.T) {
 }
 
 // TestValidateNumericIndex was merged into TestArrayIndexLayers (validate
-// layer) in the FIX-001 cleanup.
+// layer) in the cleanup.
 
 // ===========================================================================
 // Compiled-path boundary tests (consolidated from compiled_path_boundary_test.go)
@@ -873,7 +873,7 @@ func TestCompiledPath_Navigate_Boundary(t *testing.T) {
 		}
 	})
 
-	// Non-terminal wildcard distribution over scalars (FIX-001 boundary, compiled_path.go
+	// Non-terminal wildcard distribution over scalars (boundary, compiled_path.go
 	// isNavigationContainer): a tail starting with a property/slice/wildcard keeps a NIL SLOT
 	// for non-container elements (the recursive engine's positional-correspondence contract),
 	// skips elements whose tail navigation fails, and keeps successful nils.
@@ -901,7 +901,7 @@ func TestCompiledPath_Navigate_Boundary(t *testing.T) {
 	})
 	t.Run("nonTerminalWildcard_sliceTailOverScalars", func(t *testing.T) {
 		// A slice TAIL (`[0:1]`, the ArraySliceSegment type) is in the nil-slot set:
-		// non-container elements keep positional nils (FIX-001 boundary).
+		// non-container elements keep positional nils (boundary).
 		cp := mustCompile("arr[*][0:1]")
 		v, err := cp.Get(map[string]any{"arr": []any{1, "x"}})
 		if err != nil {
@@ -913,7 +913,7 @@ func TestCompiledPath_Navigate_Boundary(t *testing.T) {
 		}
 	})
 	t.Run("mapNumericKeyFallback", func(t *testing.T) {
-		// [0] over a map with a "0" key falls back to key semantics (FIX-001 boundary).
+		// [0] over a map with a "0" key falls back to key semantics (boundary).
 		cp := mustCompile("[0]")
 		v, err := cp.Get(map[string]any{"0": "x"})
 		if err != nil {
@@ -1019,10 +1019,10 @@ func countShardItems() int {
 // ============================================================================
 // Compiled-path engine, segment pools, and validator/parser agreement — merged
 // from compiled_path_test.go, pools_test.go, and path_differential_test.go
-// (FIX-001 file consolidation: one test file per path-family production file).
+// (file consolidation: one test file per path-family production file).
 // ============================================================================
 
-// AD-002 P0: Release previously skipped released-marking and field clearing in the large-cap (>32
+// Release previously skipped released-marking and field clearing in the large-cap (>32
 // segments) branch, so a contract violation after Release handed back a fully populated object
 // while the pooled branch handed back an empty one. Both branches now clear symmetrically;
 // idempotence is unchanged.
@@ -1144,12 +1144,12 @@ func TestPoolsConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestPathValidateParseAgreement machine-checks the tokenizer-convergence invariant (AD-002 P2,
+// TestPathValidateParseAgreement machine-checks the tokenizer-convergence invariant (an earlier hardening round,
 // invariant form): the escape model and grammar acceptance of the path layer previously lived in
 // FOUR independent implementations that drifted apart — the CR2/P0 and MJ-P1/P2/P3 defect classes
 // all came from validator-accepts-parser-rejects windows. The invariant:
 //
-//	ValidatePath(path) == nil  MUST imply  ParsePath(path) succeeds.
+//	ValidatePath(path) == nil MUST imply ParsePath(path) succeeds.
 //
 // Any future grammar change that reopens the window fails here first. The reverse direction
 // (parser accepts, validator rejects — M13's stricter stray-']' policy) is deliberately allowed.
@@ -1213,5 +1213,27 @@ func TestCompiledPathCache_NegativeMaxSizeClamped(t *testing.T) {
 	// Repeat: a zero-capacity cache must not poison itself across calls.
 	if _, err := c.Get("user.profile.name"); err != nil {
 		t.Fatalf("second Get: %v", err)
+	}
+}
+
+// TestValidatePath_LengthGate pins the MaxPathLength ceiling inside ValidatePath: the global
+// compiled-path cache inserts via CompilePath → ValidatePath, so an oversize path must be
+// rejected — and never cached — even though no processor funnel pre-checked it (the
+// processor-independent IterableValue route feeds the cache directly).
+func TestValidatePath_LengthGate(t *testing.T) {
+	atLimit := strings.Repeat("k", MaxPathLength)
+	if err := ValidatePath(atLimit); err != nil {
+		t.Fatalf("path at the %d-byte limit rejected: %v", MaxPathLength, err)
+	}
+	oversize := atLimit + "x"
+	if err := ValidatePath(oversize); err == nil {
+		t.Fatalf("path of %d bytes accepted (max %d)", len(oversize), MaxPathLength)
+	}
+	// The cache entry point (CompilePath) inherits the gate.
+	if _, err := CompilePath(oversize); err == nil {
+		t.Fatal("CompilePath accepted an oversize path")
+	}
+	if _, err := GetGlobalCompiledPathCache().Get(oversize); err == nil {
+		t.Fatal("global compiled-path cache accepted an oversize path")
 	}
 }

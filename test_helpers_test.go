@@ -2,6 +2,7 @@ package json
 
 import (
 	stdjson "encoding/json"
+
 	"errors"
 	"fmt"
 	"reflect"
@@ -9,13 +10,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // failWriter is an io.Writer for pinning write-error paths: it fails every Write,
 // optionally after `after` successful writes first, and optionally reports the number of
 // Write calls (successful or not) through wrote for post-hoc assertions. It replaces the
 // per-file errWriter / alwaysErrWriter / failAfterNWriter / gapWriteFailsAfter variants
-// (FIX-001 consolidation); no test asserts the injected error's text.
+// (consolidation); no test asserts the injected error's text.
 type failWriter struct {
 	after int
 	wrote *int
@@ -379,7 +382,7 @@ func genItemFragments(count int) string {
 }
 
 // mustParseMap parses a JSON string into a map, failing the test on invalid
-// input. (Moved here from hook_test.go in the FIX-001 retrospective.)
+// input. (Moved here from hook_test.go in the retrospective.)
 func mustParseMap(t *testing.T, jsonStr string) map[string]any {
 	t.Helper()
 	var m map[string]any
@@ -407,11 +410,11 @@ func assertJSONEqual(t *testing.T, expected, actual string) {
 }
 
 // containsConsecutiveDots moved to boundary_test.go next to its single consumer
-// TestPathSecurityDetectors (FIX-001).
+// TestPathSecurityDetectors .
 
 // ============================================================================
 // Shared comparators, goroutine probes, and stream helpers — the single hub
-// for symbols used across multiple test files (FIX-001 consolidation).
+// for symbols used across multiple test files (consolidation).
 // ============================================================================
 
 // equalValues is the consolidated comparator for decoded-JSON test values across this package's
@@ -489,4 +492,12 @@ func collectStream(si *StreamIterator) error {
 	for si.Next() {
 	}
 	return si.Err()
+}
+
+// fixedKeyParser is a deterministic custom PathParser stub for api_test custom-parser
+// delegation tests (its original home, audit_regression_test.go, was folded away).
+type fixedKeyParser struct{}
+
+func (f *fixedKeyParser) ParsePath(path string) ([]internal.PathSegment, error) {
+	return []internal.PathSegment{{Type: internal.PropertySegment, Key: "custom"}}, nil
 }

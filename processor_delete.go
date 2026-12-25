@@ -5,9 +5,8 @@ import (
 	"fmt"
 )
 
-// Delete removes a value from JSON at the specified path.
-// Like Set, the mutation output honors the effective EscapeHTML option
-// (default true — see Set's SECURITY note).
+// Delete removes a value from JSON at the specified path. Like Set, the mutation output honors the effective EscapeHTML option (default true —
+// see Set's SECURITY note).
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Delete error contract),
@@ -97,24 +96,13 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
 			}
-			// Defense-in-depth only — deletion usually shrinks the document, but the
+			// Shared family output gates (see guardMutationOutput): size gate —
+			// defense-in-depth only, deletion usually shrinks the document but the
 			// EscapeHTML re-encode can GROW it (each raw <, >, & re-emits as a six-byte
-			// \u00XX escape), so near the limit this gate can genuinely fire; it stays
-			// because the limit must see the final bytes (encode-funnel parity with Set).
-			if err := p.checkMutationOutputSize(result, p.config.MaxJSONSize, "delete", path); err != nil {
-				p.incrementErrorCount()
+			// \u00XX escape) — plus the result guard, kept for future Delete routes
+			// that may gain insertion semantics.
+			if err := p.guardMutationOutput("delete", path, result, options, false, true); err != nil {
 				return jsonStr, err
-			}
-			// GEN-001: same critical-pattern result guard as Set (guardMutationResultCritical),
-			// keeping the mutation family uniform per doc.go's re-gate contract. The gate cannot
-			// fire for Delete today — the input funnel rejects the critical trio on
-			// escape-normalized text and deletion inserts nothing — but it stays as
-			// defense-in-depth for future Delete routes that may gain insertion semantics.
-			if !p.effectiveSkipValidation(options) {
-				if guardErr := guardMutationResultCritical("delete", path, result); guardErr != nil {
-					p.incrementErrorCount()
-					return jsonStr, guardErr
-				}
 			}
 			return result, nil
 		}
@@ -178,36 +166,19 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// See Set — output honors the effective MaxJSONSize, gated on the final
-	// (already HTML-escaped) bytes. Deletion usually shrinks the document, but the
-	// EscapeHTML re-encode can grow it (raw <>& re-emit as six-byte escapes); the
-	// check keeps every mutation path uniform.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "delete", path); err != nil {
-		p.incrementErrorCount()
+	// Shared family output gates (see guardMutationOutput): size gate on the final
+	// (already HTML-escaped) bytes — deletion usually shrinks the document, but the
+	// EscapeHTML re-encode can grow it (raw <>& re-emit as six-byte escapes) — plus the
+	// result guard, kept as defense-in-depth per doc.go's re-gate contract.
+	if err := p.guardMutationOutput("delete", path, result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
-	}
-
-	// GEN-001: same critical-pattern result guard as Set (guardMutationResultCritical),
-	// keeping the mutation family uniform per doc.go's re-gate contract. The gate cannot
-	// fire for Delete today — the input funnel rejects the critical trio on
-	// escape-normalized text and deletion inserts nothing — but it stays as
-	// defense-in-depth for future Delete routes that may gain insertion semantics.
-	// SkipValidation skips it exactly like the input-side critical scan.
-	if !p.effectiveSkipValidation(options) {
-		if guardErr := guardMutationResultCritical("delete", path, result); guardErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, guardErr
-		}
 	}
 
 	return result, nil
 }
 
-// DeleteClean removes a value from JSON.
-// It also cleans up the resulting null placeholders and empty array slots.
-// It is a convenience wrapper:
-// DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'),
-// where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
+// DeleteClean removes a value from JSON. It also cleans up the resulting null placeholders and empty array slots.
+// It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'), where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
 func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 	// SAFETY: see SetCreate — guard the nil receiver before mergeOptionsWithOverride;
 	// the original jsonStr is returned, matching Delete's failure contract.

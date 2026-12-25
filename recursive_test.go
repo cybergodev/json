@@ -109,7 +109,7 @@ func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
 			want: []any{3, 4},
 		},
 		// Rows folded from TestRecursiveProcessor_SliceWithStep and
-		// TestRecursiveProcessor_ArraySliceOnMap (FIX-001), tightened from len-only
+		// TestRecursiveProcessor_ArraySliceOnMap , tightened from len-only
 		// assertions to exact values.
 		{
 			name: "slice with step visits every step-th index",
@@ -265,7 +265,7 @@ func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
 			},
 		},
 		{
-			// GEN-001: root Set replaces the document; the new root arrives as the operation
+			// root Set replaces the document; the new root arrives as the operation
 			// result (the in-place data cannot express it).
 			name:  "set root replaces document",
 			data:  map[string]any{"key": "value"},
@@ -550,7 +550,7 @@ func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 // Wildcard segment operations
 // ============================================================================
 
-// TestRecursiveProcessor_Wildcard_Table was removed in the FIX-001 test consolidation:
+// TestRecursiveProcessor_Wildcard_Table was removed in the test consolidation:
 // the public-API TestRecursive_WildcardArray below pins the same wildcard Get/Set behavior
 // at the JSON level (plus Delete and nested paths).
 
@@ -691,12 +691,11 @@ func TestRecursiveProcessor_NilInput(t *testing.T) {
 	defer processor.Close()
 
 	t.Run("nil data with get", func(t *testing.T) {
-		result, err := rp.processRecursively(nil, "path", opGet, nil)
-		if err != nil {
-			t.Errorf("get on nil data: unexpected error %v", err)
-		}
-		if result != nil {
-			t.Errorf("get on nil data: result = %v, want nil", result)
+		// engine parity: descent through JSON null reports the compiled engine's
+		// ErrPathNotFound ("nil value in path") — the former (nil, nil) tolerance is gone.
+		_, err := rp.processRecursively(nil, "path", opGet, nil)
+		if err == nil {
+			t.Errorf("get on nil data: want an error, got nil")
 		}
 	})
 
@@ -807,13 +806,12 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 			},
 		}
 
-		result, err := rp.processRecursively(data, "departments.teams{name}", opGet, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
+		// engine parity: the root is an array, so the property segment "departments" no
+		// longer broadcasts across it — the type error replaces the former collect.
+		_, err := rp.processRecursively(data, "departments.teams{name}", opGet, nil)
+		if err == nil {
+			t.Fatal("want a type error for the property segment over the array root, got nil")
 		}
-		// departments (array of one object) -> teams (array of two objects)
-		// -> {name} collects one name per team: ["Alpha", "Beta"].
-		compareResults(t, []any{"Alpha", "Beta"}, result)
 	})
 }
 
@@ -846,7 +844,7 @@ func TestRecursiveProcessor_EmptyContainers(t *testing.T) {
 			data:    []any{},
 			path:    "[0]",
 			op:      opGet,
-			wantErr: true, // GEN-001 P0-4: out of bounds now returns ErrPathNotFound
+			wantErr: true, // out of bounds now returns ErrPathNotFound
 		},
 		{
 			name: "slice empty array",
@@ -1021,7 +1019,7 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 // ============================================================================
 
 // TestRecursiveProcessor_SliceWithStep and TestRecursiveProcessor_ArraySliceOnMap were
-// folded into TestRecursiveProcessor_GetOperation_Table as exact-value rows (FIX-001).
+// folded into TestRecursiveProcessor_GetOperation_Table as exact-value rows .
 
 // ============================================================================
 // Error paths and type mismatches
@@ -1044,7 +1042,7 @@ func TestRecursiveProcessor_ErrorPaths(t *testing.T) {
 			data:    "string_value",
 			path:    "key",
 			op:      opGet,
-			wantErr: false, // Returns nil for get on non-container
+			wantErr: true, // engine parity: the compiled engine's ErrTypeMismatch, not a silent nil
 		},
 		{
 			name:    "array index on string",
@@ -1066,14 +1064,14 @@ func TestRecursiveProcessor_ErrorPaths(t *testing.T) {
 			data:    []any{1, 2, 3},
 			path:    "[100]",
 			op:      opGet,
-			wantErr: true, // GEN-001 P0-4: returns ErrPathNotFound, matching errors.go's contract
+			wantErr: true, // returns ErrPathNotFound, matching errors.go's contract
 		},
 		{
 			name:    "slice on non-array type",
 			data:    map[string]any{"key": "value"},
 			path:    "[0:1]",
 			op:      opGet,
-			wantErr: false, // Returns nil for get on non-array
+			wantErr: true, // engine parity: "cannot slice non-array", not a silent nil
 		},
 		{
 			name:    "extract from non-container",
@@ -1195,7 +1193,7 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 	})
 
 	// "delete via extract then slice" moved to TestRecursive_ExtractThenSlice
-	// (FIX-001 consolidation: one home for the extract-then-slice DELETE
+	// (one home for the extract-then-slice DELETE
 	// semantics, now pinned instead of accept-anything).
 }
 
@@ -1549,7 +1547,7 @@ func TestRecursiveProcessor_ExtractMultipleFieldsFromMap(t *testing.T) {
 			fields: []string{"a", ""},
 			want:   map[string]any{"a": 1},
 		},
-		// Rows folded from TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases (FIX-001).
+		// Rows folded from TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases .
 		{
 			name:   "empty source map returns nil",
 			source: map[string]any{},
@@ -1603,9 +1601,9 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 		wantErr bool
 		wantNil bool
 	}{
-		{"property get on int", "key", opGet, nil, false, true},
+		{"property get on int", "key", opGet, nil, true, true}, // engine parity: ErrTypeMismatch, not a silent nil
 		{"property set on int", "key", opSet, "val", true, false},
-		{"wildcard get on int", "*", opGet, nil, false, true},
+		{"wildcard get on int", "*", opGet, nil, true, true}, // engine parity: "wildcard requires array or object"
 		{"wildcard set on int", "*", opSet, "val", true, false},
 	}
 	for _, tt := range tests {
@@ -1626,13 +1624,13 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 
 // ============================================================================
 // Array slice segment on non-array types
-// (TestRecursiveProcessor_ArraySliceOnMap folded into GetOperation_Table, FIX-001)
+// (TestRecursiveProcessor_ArraySliceOnMap folded into GetOperation_Table)
 // ============================================================================
 
 // ============================================================================
 // extractMultipleFieldsFromMap edge cases
 // (TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases folded into the main
-// table below, FIX-001)
+// table below)
 // ============================================================================
 
 // ============================================================================
@@ -1678,19 +1676,11 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 		assertJSONEqual(t, `{"matrix":[99,[3,4]]}`, result)
 	})
 
-	t.Run("get from map with array values", func(t *testing.T) {
+	t.Run("index on map values is a type error (broadcast removed)", func(t *testing.T) {
 		json := `{"data":{"a":[1,2],"b":[3,4]}}`
-		result, err := Get(json, "data[0]")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		// Should get first element from each array
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 || arr[0] != float64(1) || arr[1] != float64(3) {
-			t.Errorf("data[0] = %#v, want first element of each array [1 3]", arr)
+		_, err := Get(json, "data[0]")
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("Get data[0] err = %v, want ErrTypeMismatch (cannot access index on non-array)", err)
 		}
 	})
 
@@ -1732,7 +1722,7 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 }
 
 // TestRecursiveProcessor_WildcardOps folds the former TestRecursiveProcessor_WildcardArray
-// and TestRecursiveProcessor_WildcardMap into one exact-output table (FIX-001) over
+// and TestRecursiveProcessor_WildcardMap into one exact-output table  over
 // handleWildcardSegmentUnified: every Get row asserts values, not just length, and the
 // formerly result-discarded array delete pins the emptied container.
 func TestRecursiveProcessor_WildcardOps(t *testing.T) {
@@ -1815,21 +1805,17 @@ func TestRecursiveProcessor_ExtractThenSlice(t *testing.T) {
 // handleArraySliceSegmentUnified defensive branches.
 func TestRecursiveProcessor_ArrayIndex_Boundary(t *testing.T) {
 	t.Run("index_on_map_no_panic", func(t *testing.T) {
-		// Array index access over a map of scalars must not panic. Per the distributed-Get
-		// family contract (collection semantics — see the map-index arm's comment and the
-		// superseded M9 pin in audit_regression_test), an all-fail distribution returns a
-		// non-nil empty slice with nil error; the old (nil, nil) shape was ambiguous with a
-		// real JSON null.
+		// engine parity: an array index over a map of scalars reports the compiled engine's
+		// "cannot access index on non-array" — no panic, no silent empty collection.
 		v, err := Get(`{"a":1}`, "[0]")
-		if err != nil {
-			t.Fatalf("all-fail distribution must follow the family collection contract, got err %v", err)
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("Get [0] over map err = %v, want ErrTypeMismatch", err)
 		}
-		arr, ok := v.([]any)
-		if !ok || len(arr) != 0 {
-			t.Errorf("expected an empty []any for array index over scalar map values, got %#v", v)
+		if v != nil {
+			t.Errorf("expected nil result, got %#v", v)
 		}
 	})
-	// The former oob_index_extends_with_createPaths subtest was deleted in the FIX-001
+	// The former oob_index_extends_with_createPaths subtest was deleted in the
 	// dedupe — a[5] extension is pinned exactly (three times over) by TestSetArrayExtension.
 	t.Run("slice_delete", func(t *testing.T) {
 		r, err := Delete(`{"a":[1,2,3]}`, "a[0:1]")
@@ -1979,7 +1965,7 @@ func TestRecursiveProcessor_Extract_Boundary(t *testing.T) {
 }
 
 // TestRecursiveProcessor_EmptyPath_Boundary exercises processRecursivelyWithOptions empty-path
-// handling (recursive.go): Set with an empty path replaces the whole document (GEN-001); Delete
+// handling (recursive.go): Set with an empty path replaces the whole document; Delete
 // with an empty path must still error.
 func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 	result, err := Set(`{"a":1}`, "", 99)
@@ -1996,8 +1982,8 @@ func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 // semantics of the recursive engine via the public API: Get collects a slice per row, Set/Delete
 // write per row, a property tail after the slice resolves against the sliced rows, and an index
 // tail fails on the sliced element type. Complements
-// TestAD002_R6_DistributedSliceSetDeleteRejected, which pins the write-back rejection
-// for the object-distributed shape.
+// TestDistributedSlice_SetDeleteTailRejected, which pins the write-back rejection
+// for the extraction-result (object-distributed) shape.
 func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 	const doc = `{"m":[[1,2],[3,4]]}`
 	p, err := New()
@@ -2037,19 +2023,18 @@ func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 		assertJSONEqual(t, `{"m":[[2],[4]]}`, out)
 	})
 
-	t.Run("property tail after slice resolves on rows", func(t *testing.T) {
+	t.Run("property tail after slice skips non-matching rows", func(t *testing.T) {
 		const doc2 = `{"m":[[{"v":1},{"v":2}],[{"v":3},{"v":4}]]}`
+		// m[*][0:1] slices each row to its first element; the .v tail then fails on those
+		// scalar rows, and under the wildcard the failing element is SKIPPED — the collected
+		// result is empty, not an error (verified verdict, engine parity).
 		got, err := p.Get(doc2, "m[*][0:1].v")
 		if err != nil {
 			t.Fatalf("Get m[*][0:1].v: %v", err)
 		}
-		results := got.([]any)
-		if len(results) != 2 {
-			t.Fatalf("result = %v, want 2 collected rows", got)
-		}
-		first := results[0].([]any)
-		if len(first) != 1 || first[0] != float64(1) {
-			t.Errorf("row 0 = %v, want [1]", results[0])
+		results, ok := got.([]any)
+		if !ok || len(results) != 0 {
+			t.Fatalf("result = %v, want an empty collected slice (failing rows skipped)", got)
 		}
 	})
 
@@ -2060,8 +2045,31 @@ func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 	})
 }
 
+// TestDistributedSlice_SetDeleteTailRejected pins the extraction-result (object-distributed)
+// shape's write-back rejection: a container shaped like an extraction wrapper routes the slice
+// to the distributed arm, whose per-row PerformArraySlice copies have no parent write-back —
+// a Set/Delete bracket tail after that slice is rejected, while Get keeps full tail recursion.
+func TestDistributedSlice_SetDeleteTailRejected(t *testing.T) {
+	const doc = `[[[1,2]]]`
+
+	if _, err := Set(doc, "[0:1][0]", 99); err == nil {
+		t.Fatal("Set bracket tail after a distributed slice must be rejected")
+	}
+	if _, err := Delete(doc, "[0:1][0]"); err == nil {
+		t.Fatal("Delete bracket tail after a distributed slice must be rejected")
+	}
+
+	got, err := Get(doc, "[0:1][0]")
+	if err != nil {
+		t.Fatalf("Get bracket tail after a distributed slice: %v", err)
+	}
+	if got == nil {
+		t.Fatal("Get bracket tail after a distributed slice returned nil")
+	}
+}
+
 // ============================================================================
-// FIX-001 boundary arms: create-path security limits, distributed-array
+// boundary arms: create-path security limits, distributed-array
 // contracts, flat-extract two-phase flow, extract-then-index deletes.
 // ============================================================================
 
@@ -2162,10 +2170,19 @@ func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 		}
 	}
 
-	t.Run("get with tail keeps hits and skips misses without failing", func(t *testing.T) {
-		got, err := rp.processRecursivelyWithOptions(newDoc(), "[0].a", opGet, nil, false)
+	t.Run("plain index tail is a type error; wildcard tail keeps hits", func(t *testing.T) {
+		// engine parity: a PLAIN index selection ([0]) no longer broadcasts the tail across
+		// the selected row — ".a" over the row (an array) reports the type error. The
+		// skip-misses contract survives under the wildcard form.
+		_, err := rp.processRecursivelyWithOptions(newDoc(), "[0].a", opGet, nil, false)
+		if err == nil {
+			t.Fatal("Get [0].a: want a type error (property tail over non-object), got nil")
+		}
+
+		got, err := rp.processRecursivelyWithOptions(
+			[]any{map[string]any{"a": 1.0}, map[string]any{"b": 3.0}}, "[*].a", opGet, nil, false)
 		if err != nil {
-			t.Fatalf("Get [0].a: %v", err)
+			t.Fatalf("Get [*].a: %v", err)
 		}
 		results, ok := got.([]any)
 		if !ok || len(results) != 1 || results[0] != float64(1) {

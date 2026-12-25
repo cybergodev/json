@@ -4,12 +4,11 @@ package json
 // PERFORMANCE OPTIMIZATION MODULE
 // Fast-path detection that lets the most common Get/Set/Delete operations
 // bypass the recursive processor:
-//   - Simple single-level property-access detection (lookup-table based).
+// - Simple single-level property-access detection (lookup-table based).
 // ============================================================================
 
-// simpleCharTable is a lookup table for valid simple property characters.
-// Index: byte value. True if the byte is [a-zA-Z0-9_].
-// PERFORMANCE: Replaces 4-range branch per byte with single table lookup.
+// simpleCharTable is a lookup table for valid simple property characters. Index: byte value.
+// True if the byte is [a-zA-Z0-9_]. PERFORMANCE: Replaces 4-range branch per byte with single table lookup.
 var simpleCharTable = [256]bool{
 	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
 	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
@@ -21,9 +20,8 @@ var simpleCharTable = [256]bool{
 	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
 }
 
-// simpleFirstCharTable is a lookup table for valid first characters.
-// True only for [a-zA-Z_]. SECURITY: digits are excluded to prevent
-// ambiguity with array indices.
+// simpleFirstCharTable is a lookup table for valid first characters. True only for [a-zA-Z_].
+// SECURITY: digits are excluded to prevent ambiguity with array indices.
 var simpleFirstCharTable = [256]bool{
 	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
 	'K': true, 'L': true, 'M': true, 'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true,
@@ -34,9 +32,8 @@ var simpleFirstCharTable = [256]bool{
 	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
 }
 
-// isSimplePropertyAccess checks if path is a simple single-level property access.
-// PERFORMANCE: Uses lookup tables instead of 4-range branch per byte.
-// Benchmarks show ~40% improvement over the range-check version.
+// isSimplePropertyAccess checks if path is a simple single-level property access. PERFORMANCE:
+// Uses lookup tables instead of 4-range branch per byte. Benchmarks show ~40% improvement over the range-check version.
 func isSimplePropertyAccess(path string) bool {
 	n := len(path)
 	if n == 0 || n > 64 {

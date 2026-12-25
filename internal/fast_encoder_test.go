@@ -340,7 +340,7 @@ func TestFastEncoder_EncodeString(t *testing.T) {
 // escapeString arms the round-trip table above cannot express: invalid UTF-8
 // bytes become literal \ufffd escapes (round-trip is intentionally lossy),
 // and U+2028/U+2029 are unconditionally escaped for JS-embedded safety
-// (GEN-001 stdlib parity - including under EscapeHTML(false)).
+// ).
 func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -370,7 +370,7 @@ func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
 }
 
 // TestNeedsEscape was deleted together with the dead needsEscape production function
-// in the FIX-001 cleanup (zero non-test callers; isSafeString is the live
+// in the cleanup (zero non-test callers; isSafeString is the live
 // combined escape+UTF-8 check).
 
 // testRawNumber is a test stand-in for the root package's Number (internal cannot import it):
@@ -428,7 +428,7 @@ func TestFastEncoder_RegisterRawNumberType(t *testing.T) {
 // TestFastEncoder_FusedHTMLEscapeParity pins the fused HTML-escape contract:
 // EncodeString under SetHTMLEscape(true) must be byte-identical to the raw
 // encode followed by the NeedsHTMLEscapeBytes/HTMLEscapeBytes post-pass it
-// replaces (SP-001 fusion). Covers plain, HTML-carrying, quote/backslash,
+// replaces. Covers plain, HTML-carrying, quote/backslash,
 // control-char, U+2028/29, invalid-UTF-8, and mixed shapes, plus the pool
 // contract (checkout-side resetState clears the flag).
 func TestFastEncoder_FusedHTMLEscapeParity(t *testing.T) {
@@ -693,7 +693,7 @@ func TestFastEncoder_EncodeFloat(t *testing.T) {
 
 // TestCommonFloatsTableIntegrity pins every commonFloats entry to its exact IEEE 754 roundtrip:
 // the table previously shipped hand-written 2.x/3.x blocks whose keys were built with a wrong
-// exponent, silently encoding 2.2 as 2.4 on the default encode path (AD-002 C1). The table is now
+// exponent, silently encoding 2.2 as 2.4 on the default encode path. The table is now
 // generated from commonFloatValues via AppendJSONFloat; this test keeps any regression
 // to hand-written keys impossible to miss, including against stdlib.
 func TestCommonFloatsTableIntegrity(t *testing.T) {
@@ -732,7 +732,7 @@ func TestCommonFloatsTableIntegrity(t *testing.T) {
 
 // TestFastEncoder_FloatCrossCheckStdlib cross-checks EncodeFloat against encoding/json over
 // seeded pseudo-random magnitudes, float32-widened values and every table value. Roundtrip-only
-// tests cannot see silent numeric corruption (the AD-002 C1 failure mode: "2.4" parses back
+// tests cannot see silent numeric corruption (a historical silent-corruption failure mode: "2.4" parses back
 // to a valid float).
 func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
 	rng := rand.New(rand.NewSource(1)) // deterministic
@@ -768,7 +768,7 @@ func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
 }
 
 func TestFastEncoder_EncodeFloat_SpecialValues(t *testing.T) {
-	// D-002/R11 (m4): NaN/Inf are not representable in JSON (RFC 8259);
+	// NaN/Inf are not representable in JSON (RFC 8259);
 	// EncodeFloat rejects them like encoding/json's UnsupportedValueError
 	// instead of emitting "null" (the pre-R11 behavior).
 	t.Run("NaN", func(t *testing.T) {
@@ -1022,7 +1022,7 @@ func TestFastEncoder_EncodeTime(t *testing.T) {
 }
 
 func TestFastEncoder_EncodeTime_YearOutOfRange(t *testing.T) {
-	// D-002/R11 (M3): RFC3339 cannot represent years outside [0,9999]; encoding/json errors
+	// RFC3339 cannot represent years outside [0,9999]; encoding/json errors
 	// for them, so the fast path must too instead of emitting an invalid 5-digit-year timestamp
 	// with a nil error.
 	for _, tc := range []struct {
@@ -1140,7 +1140,7 @@ func TestFastParseInt(t *testing.T) {
 }
 
 // TestFastParseFloat and TestFastParseFloat_SpecialValues were deleted
-// together with the dead FastParseFloat production function in the FIX-001
+// together with the dead FastParseFloat production function in the
 // cleanup (zero non-test callers).
 
 // ============================================================================
@@ -1201,7 +1201,7 @@ func TestFastMarshalToString(t *testing.T) {
 // boomLiteral is a string-kind literal-holder type registered with a panicking
 // extractor for the panic-net tests; nothing else constructs it, so the global
 // registration cannot affect other tests. (panicMarshaler lives in encoding_test.go
-// now — it exercises MarshalStdSafe's recover net there, FIX-001.)
+// now — it exercises MarshalStdSafe's recover net there, .)
 type boomLiteral string
 
 func nestedMaps(depth int) map[string]any {
@@ -1239,7 +1239,7 @@ func TestFastMarshalToStringHTMLEscapedParity(t *testing.T) {
 }
 
 // TestFastMarshal_PanicNetFamily pins the shared panic net on ALL FOUR package-level marshal
-// variants (table-merged from the per-variant tests, FIX-001): a panic escaping EncodeValue
+// variants (table-merged from the per-variant tests): a panic escaping EncodeValue
 // surfaces as the "fast marshal panicked" error, never a crash. A panicking MarshalJSON cannot
 // trigger it (encodeSlow's MarshalStdSafe recovers those into errors — see
 // TestMarshalStdSafe_PanicNetAndError in encoding_test.go), so the reachable trigger is a
@@ -1380,7 +1380,7 @@ func TestFastEncoderSlowPathUsed(t *testing.T) {
 // ============================================================================
 // ============================================================================
 // TestIsValidUTF8 was deleted together with the dead IsValidUTF8 production
-// function in the FIX-001 cleanup (zero non-test callers).
+// function in the cleanup (zero non-test callers).
 
 // ============================================================================
 // ============================================================================
@@ -1803,9 +1803,9 @@ func TestFastEncoder_EncodeBase64_Large(t *testing.T) {
 
 // the reflect.Struct consumer.
 
-// --- AD-002 P2 audit regression (consolidated from ad002_p2_test.go) ---
+// --- earlier hardening round regression (consolidated from an earlier hardening round test file) ---
 
-// AD-002 P2: GetEncoder rotates across all three pool tiers, so buffers that PutEncoder routed
+// GetEncoder rotates across all three pool tiers, so buffers that PutEncoder routed
 // into medium/large are reachable again — previously those pools had no production exit and grown
 // encoders accumulated there unreusable while every GetEncoder allocated a fresh small object.
 func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
@@ -1825,13 +1825,13 @@ func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
 	}
 }
 
-// --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
+// --- earlier audit round regression (consolidated from an earlier audit round test file) ---
 
-// --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
+// --- fast-line-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
 // ---
 
 // ============================================================================
-// SP-001 round 2 in-process A/B benchmarks.
+// fast-line round 2 in-process A/B benchmarks.
 //
 // Cross-run ns/op comparisons are unreliable on this box (sustained-load
 // thermal throttling, ±10-60% drift between runs — see bench/sp001r2/NOTES);

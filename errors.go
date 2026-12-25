@@ -9,8 +9,7 @@ import (
 
 // Primary errors for common cases.
 var (
-	// ErrInvalidJSON indicates that the input is not valid JSON.
-	// This error is returned when JSON parsing fails due to syntax errors,
+	// ErrInvalidJSON indicates that the input is not valid JSON. This error is returned when JSON parsing fails due to syntax errors,
 	// malformed structures, or invalid UTF-8 encoding.
 	ErrInvalidJSON = errors.New("invalid JSON format")
 
@@ -18,81 +17,68 @@ var (
 	// This can occur when accessing nested keys that don't exist or using array indices out of bounds.
 	ErrPathNotFound = errors.New("path not found")
 
-	// ErrTypeMismatch indicates that the value at the path is not of the expected type.
-	// For example, trying to get a string when the value is a number.
+	// ErrTypeMismatch indicates that the value at the path is not of the expected type. For example,
+	// trying to get a string when the value is a number.
 	ErrTypeMismatch = errors.New("type mismatch")
 
-	// errOperationFailed indicates that a JSON operation failed.
-	// The error message contains details about the specific failure.
+	// errOperationFailed indicates that a JSON operation failed. The error message contains details about the specific failure.
 	// Internal: wrapped in JsonsError with context before returning to callers.
 	errOperationFailed = errors.New("operation failed")
 
-	// ErrInvalidPath indicates that the path syntax is invalid.
-	// Paths should use format: "key.subkey" or "array[0]".
+	// ErrInvalidPath indicates that the path syntax is invalid. Paths should use format: "key.subkey" or "array[0]".
 	ErrInvalidPath = errors.New("invalid path format")
 
-	// ErrProcessorClosed indicates that the processor has been closed,
-	// and cannot accept new operations. Create a new processor with New().
+	// ErrProcessorClosed indicates that the processor has been closed, and cannot accept new operations.
+	// Create a new processor with New().
 	ErrProcessorClosed = errors.New("processor is closed")
 
-	// errInternalError indicates an unexpected internal error.
-	// This typically indicates a bug in the library.
+	// errInternalError indicates an unexpected internal error. This typically indicates a bug in the library.
 	// Internal: not actionable by callers; normally wrapped in JsonsError —
-	// getProcessorOrFail returns it bare on the (near-unreachable) path where
-	// the default processor itself cannot be constructed.
+	// getProcessorOrFail returns it bare on the (near-unreachable) path where the default processor itself cannot be constructed.
 	errInternalError = errors.New("internal error")
 
-	// errInternalPanic marks an error produced by the public-entry recover net (SEC-003):
-	// an unexpected panic inside library internals was converted to an error instead of crashing
-	// the caller's process. Callers can classify it via errors.Is; the panic value itself stays
-	// in the message text only.
+	// errInternalPanic marks an error produced by the public-entry recover net:
+	// an unexpected panic inside library internals was converted to an error instead of crashing the caller's process.
+	// Callers can classify it via errors.Is; the panic value itself stays in the message text only.
 	errInternalPanic = errors.New("internal panic")
 
-	// errBreak is an internal signal to stop iteration.
-	// Use item.Break() to stop iteration from callback functions.
+	// errBreak is an internal signal to stop iteration. Use item.Break() to stop iteration from callback functions.
 	errBreak = errors.New("iteration break")
 
-	// ErrSizeLimit indicates that the JSON size exceeds the configured limit.
-	// MaxJSONSize is a CEILING, not a knob: Config.Validate clamps values back to the default
-	// (100MB), so a caller already at the default cannot raise it — larger inputs need the
-	// streaming APIs (the JSONL family) instead (AD-002 R2: the old "increase MaxJSONSize"
-	// advice was a no-op at the default).
+	// ErrSizeLimit indicates that the JSON size exceeds the configured limit. MaxJSONSize is a CEILING,
+	// not a knob: Config.Validate clamps values back to the default (100MB), so a caller already at the default cannot raise it —
+	// larger inputs need the streaming APIs (the JSONL family) instead.
 	ErrSizeLimit = errors.New("size limit exceeded")
 
-	// ErrDepthLimit indicates that the JSON nesting depth exceeds the configured limit.
-	// For DECODING, MaxNestingDepthSecurity is likewise a ceiling (its default IS the max, 200);
-	// for ENCODING, MaxDepth can be raised up to 1000.
+	// ErrDepthLimit indicates that the JSON nesting depth exceeds the configured limit. For DECODING,
+	// MaxNestingDepthSecurity is likewise a ceiling (its default IS the max, 200); for ENCODING,
+	// MaxDepth can be raised up to 1000.
 	ErrDepthLimit = errors.New("depth limit exceeded")
 
-	// ErrConcurrencyLimit indicates that the concurrent operation count exceeds the limit.
-	// Increase MaxConcurrency in Config for high-concurrency scenarios.
+	// ErrConcurrencyLimit indicates that the concurrent operation count exceeds the limit. Increase MaxConcurrency in Config for high-concurrency scenarios.
 	// Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached.
 	ErrConcurrencyLimit = errors.New("concurrency limit exceeded")
 
-	// ErrRateLimit indicates that operations arrive faster than MaxOperationsPerSecond
-	// allows. Returned by Get/Set/Delete and the Multiple variants when the configured
-	// window is exceeded. Leave MaxOperationsPerSecond at 0 (the default) to disable
-	// rate limiting.
+	// ErrRateLimit indicates that operations arrive faster than MaxOperationsPerSecond allows.
+	// Returned by Get/Set/Delete and the Multiple variants when the configured window is exceeded.
+	// Leave MaxOperationsPerSecond at 0 (the default) to disable rate limiting.
 	ErrRateLimit = errors.New("rate limit exceeded")
 
-	// ErrSecurityViolation indicates that potentially dangerous content was detected.
-	// This includes prototype pollution patterns and other security risks.
+	// ErrSecurityViolation indicates that potentially dangerous content was detected. This includes prototype pollution patterns and other security risks.
 	ErrSecurityViolation = errors.New("security violation detected")
 
-	// ErrDuplicateKey indicates that an input object contains a repeated key.
-	// Only returned when Config.DetectDuplicateKeys is enabled;
+	// ErrDuplicateKey indicates that an input object contains a repeated key. Only returned when Config.DetectDuplicateKeys is enabled;
 	// the default behavior matches encoding/json (last occurrence wins).
 	ErrDuplicateKey = errors.New("duplicate object key")
 
-	// errCacheDisabled indicates that caching is not enabled.
-	// Internal: cache configuration detail, not actionable by callers.
+	// errCacheDisabled indicates that caching is not enabled. Internal: cache configuration detail,
+	// not actionable by callers.
 	errCacheDisabled = errors.New("cache is disabled")
 )
 
-// errDisplayMaxLen caps caller-supplied data embedded in Error() text, so a multi-megabyte
-// duplicate key or a maximal-length path cannot bloat logs or create a log-injection surface.
-// Only the rendered text is capped: the structured fields keep the full values, so errors.Is
-// matching and JSON serialization are unaffected.
+// errDisplayMaxLen caps caller-supplied data embedded in Error() text,
+// so a multi-megabyte duplicate key or a maximal-length path cannot bloat logs or create a log-injection surface.
+// Only the rendered text is capped: the structured fields keep the full values, so errors.Is matching and JSON serialization are unaffected.
 const errDisplayMaxLen = 256
 
 // JsonsError represents a JSON processing error with essential context
@@ -107,9 +93,8 @@ type JsonsError struct {
 	Err error `json:"err"`
 }
 
-// Error returns a human-readable description of the JSON processing failure,
-// including the operation, path, message, and underlying cause when present.
-// Caller-supplied data in the output (Path, Message) is display-truncated to errDisplayMaxLen;
+// Error returns a human-readable description of the JSON processing failure, including the operation,
+// path, message, and underlying cause when present. Caller-supplied data in the output (Path, Message) is display-truncated to errDisplayMaxLen;
 // the struct fields keep the full values.
 func (e *JsonsError) Error() string {
 	if e == nil {
@@ -138,12 +123,9 @@ func (e *JsonsError) Unwrap() error {
 	return e.Err
 }
 
-// Is implements error matching for Go 1.13+ error handling.
-// Compares the Op and Path fields,
-// and the Err fields via errors.Is (a plain == on interface values panics,
-// when both hold the same uncomparable dynamic type;
-// chain matching subsumes equality for comparable values).
-// Note: Message is intentionally excluded as it's derived from other fields.
+// Is implements error matching for Go 1.13+ error handling. Compares the Op and Path fields,
+// and the Err fields via errors.Is (a plain == on interface values panics, when both hold the same uncomparable dynamic type;
+// chain matching subsumes equality for comparable values). Note: Message is intentionally excluded as it's derived from other fields.
 func (e *JsonsError) Is(target error) bool {
 	if e == nil {
 		return target == nil
@@ -161,38 +143,33 @@ func (e *JsonsError) Is(target error) bool {
 	return errors.Is(e.Err, target)
 }
 
-// SafeError returns a client-safe error message that omits internal details.
-// Use this when returning errors to external clients (HTTP responses, APIs).
-// The full Error() output may include path names and internal structure,
-// which should not be exposed to clients (CWE-209): a JsonsError renders as its
-// allowlisted sentinel's static message, its Message, or a static op-based
-// fallback — never the raw Error() text.
+// SafeError returns a client-safe error message that omits internal details. Use this when returning errors to external clients (HTTP responses,
+// APIs). The full Error() output may include path names and internal structure, which should not be exposed to clients (CWE-209):
+// a JsonsError renders as its allowlisted sentinel's static message, its Message, or a static op-based fallback —
+// never the raw Error() text.
 //
 // Example:
 //
 //	result, err := processor.Get(json, "users.admin.password")
 //	if err != nil {
-//	    // Do not expose: "JSON get failed at path 'users.admin.password': ..."
-//	    // Instead return: "path not found"
-//	    http.Error(w, json.SafeError(err), http.StatusBadRequest)
+//	 // Do not expose: "JSON get failed at path 'users.admin.password': ..."
+//	 // Instead return: "path not found"
+//	 http.Error(w, json.SafeError(err), http.StatusBadRequest)
 //	}
 //
-// safeErrorSentinels is the allowlist of exported, caller-actionable sentinels whose
-// static messages SafeError may pass through. Any other cause renders per the chain in
-// SafeError: a JsonsError shows its Message, or — with no Message — a static op-based
-// string, never the raw Error() text (paths + internal chains, CWE-209); a non-JsonsError
-// goes through safeFallbackError, where OS-shaped errors are replaced statically and
-// anything else (parse transcripts, internal panic markers, plain fmt.Errorf wraps)
-// passes through verbatim. The full Error() output remains the operator-facing channel.
+// safeErrorSentinels is the allowlist of exported, caller-actionable sentinels whose static messages SafeError may pass through.
+// Any other cause renders per the chain in SafeError: a JsonsError shows its Message, or —
+// with no Message — a static op-based string, never the raw Error() text (paths + internal chains, CWE-209);
+// a non-JsonsError goes through safeFallbackError, where OS-shaped errors are replaced statically and anything else (parse transcripts,
+// internal panic markers, plain fmt.Errorf wraps) passes through verbatim. The full Error() output remains the operator-facing channel.
 var safeErrorSentinels = []error{
 	ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath,
 	ErrProcessorClosed, ErrSizeLimit, ErrDepthLimit, ErrConcurrencyLimit,
 	ErrRateLimit, ErrSecurityViolation, ErrDuplicateKey,
 }
 
-// safeSentinelCause returns the allowlisted sentinel matching err's chain, if any. The
-// sentinel's own static message is returned rather than the wrapped chain text, so context
-// an intermediate layer added cannot leak through a sentinel match.
+// safeSentinelCause returns the allowlisted sentinel matching err's chain, if any. The sentinel's own static message is returned rather than the wrapped chain text,
+// so context an intermediate layer added cannot leak through a sentinel match.
 func safeSentinelCause(err error) error {
 	for _, s := range safeErrorSentinels {
 		if errors.Is(err, s) {
@@ -202,11 +179,9 @@ func safeSentinelCause(err error) error {
 	return nil
 }
 
-// safeFallbackError renders err for SafeError's final fallback. OS-shaped errors whose TEXT
-// embeds filesystem paths (*fs.PathError, *fs.LinkError, *os.LinkError) — including ones the
-// JSONL engines wrap in plain fmt.Errorf rather than JsonsError — are replaced with a static
-// string; everything else passes through verbatim. The full Error() output remains the
-// operator-facing channel.
+// safeFallbackError renders err for SafeError's final fallback. OS-shaped errors whose TEXT embeds filesystem paths (*fs.PathError,
+// *fs.LinkError, *os.LinkError) — including ones the JSONL engines wrap in plain fmt.Errorf rather than JsonsError —
+// are replaced with a static string; everything else passes through verbatim. The full Error() output remains the operator-facing channel.
 func safeFallbackError(err error) string {
 	var pathErr *fs.PathError
 	if errors.As(err, &pathErr) {
@@ -219,6 +194,10 @@ func safeFallbackError(err error) string {
 	return err.Error()
 }
 
+// SafeError renders err as a caller-safe string, hardened against internal-detail leakage (CWE-209):
+// the wrapped sentinel's text, else the truncated Message, else a static "<op> operation failed" —
+// non-JsonsError errors pass through safeFallbackError, which replaces path-embedding OS error text.
+// Nil-safe: a nil err returns "". The full operator-facing detail remains on Error.
 func SafeError(err error) string {
 	if err == nil {
 		return ""
@@ -255,6 +234,24 @@ func newOperationError(operation, message string, err error) error {
 	return &JsonsError{Op: operation, Message: message, Err: err}
 }
 
+// callbackPanicError is the JSONL/foreach engines' panic-net error: the
+// family's historical "<label> panicked: <value>" text, with errInternalPanic in the unwrap
+// chain so errors.Is classification matches every other recover net in the library. These nets
+// previously used a bare fmt.Errorf and were the only unclassified panic errors, so a caller
+// with uniform panic telemetry saw the same event classify differently per engine.
+type callbackPanicError struct {
+	label string
+	value any
+}
+
+func (e *callbackPanicError) Error() string { return fmt.Sprintf("%s panicked: %v", e.label, e.value) }
+func (e *callbackPanicError) Unwrap() error { return errInternalPanic }
+
+// callbackPanic builds the engines' panic-net error (see callbackPanicError).
+func callbackPanic(label string, r any) error {
+	return &callbackPanicError{label: label, value: r}
+}
+
 // newPathError creates a JsonsError for path-related errors
 func newPathError(path, message string, err error) error {
 	return &JsonsError{Op: "path_operation", Path: path, Message: message, Err: err}
@@ -265,10 +262,9 @@ func newOperationPathError(operation, path, message string, err error) error {
 	return &JsonsError{Op: operation, Path: path, Message: message, Err: err}
 }
 
-// sizeLimitMessage is the single ErrSizeLimit message source — every oversize rejection
-// (input gates, encode funnels, mutation output gates, Encoder fast path) carries the same
-// subject-neutral text so callers can grep and alert on one string. The neutral "JSON size"
-// subject is deliberate: the input gates measure raw input/file size (nothing encoded yet),
+// sizeLimitMessage is the single ErrSizeLimit message source — every oversize rejection (input gates,
+// encode funnels, mutation output gates, Encoder fast path) carries the same subject-neutral text so callers can grep and alert on one string.
+// The neutral "JSON size" subject is deliberate: the input gates measure raw input/file size (nothing encoded yet),
 // while the output gates measure encoded bytes — one string stays accurate for both.
 func sizeLimitMessage(actual, limit int64) string {
 	return fmt.Sprintf("JSON size %d exceeds maximum %d", actual, limit)
@@ -284,11 +280,11 @@ func newSecurityError(operation, message string) error {
 	return &JsonsError{Op: operation, Message: message, Err: ErrSecurityViolation}
 }
 
-// RedactedPath returns a redacted version of a path for safe inclusion in error messages.
-// SECURITY: Prevents path content from leaking into logs or error responses.
+// RedactedPath returns a redacted version of a path for safe inclusion in error messages. SECURITY:
+// Prevents path content from leaking into logs or error responses.
 //
-// Every non-empty path is fully masked to "***" so no segment —
-// including the boundary characters of long paths — can leak.
+// Every non-empty path is fully masked to "***" so no segment — including the boundary characters of long paths —
+// can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

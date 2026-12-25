@@ -172,9 +172,8 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	return true
 }
 
-// countUnescaped counts occurrences of target that are not escaped by a preceding backslash
-// (the documented \. \\ \[ \] \{ \} escape model — a backslash escapes the next byte only
-// when that byte is itself escapable syntax).
+// countUnescaped counts occurrences of target that are not escaped by a preceding backslash (the documented \.
+// \\ \[ \] \{ \} escape model — a backslash escapes the next byte only when that byte is itself escapable syntax).
 func countUnescaped(path string, target byte) int {
 	count := 0
 	for i := 0; i < len(path); i++ {
@@ -189,9 +188,8 @@ func countUnescaped(path string, target byte) int {
 	return count
 }
 
-// errExtensionOutOfRange reports a user-supplied index/slice end outside [0, maxArrayExtension]
-// — the extend helpers' bound. kind is the bounded quantity's label; the message bytes are the
-// single source for every site so the wording cannot drift.
+// errExtensionOutOfRange reports a user-supplied index/slice end outside [0, maxArrayExtension] —
+// the extend helpers' bound. kind is the bounded quantity's label; the message bytes are the single source for every site so the wording cannot drift.
 func errExtensionOutOfRange(kind string, v int) error {
 	return &JsonsError{
 		Op:      "array_extension",
@@ -202,6 +200,9 @@ func errExtensionOutOfRange(kind string, v int) error {
 
 // errExtensionExceeded reports a value beyond maxArrayExtension on the create-path funnels.
 // path carries the failing segment when the branch knows it ("" omits the field).
+// Op LABEL SPLIT (documented): callers pass "create_path" (the FromParsed route)
+// or "array_extension" (the walker route) for the same underlying bound — classify by
+// errors.Is(err, ErrSizeLimit), never by Op, if both routes must match one handler.
 func errExtensionExceeded(op, kind string, v int, path string) error {
 	return &JsonsError{
 		Op:      op,
@@ -243,8 +244,7 @@ func (p *Processor) setValueWithSegments(data any, segments []internal.PathSegme
 	return p.setValueForSegment(current, finalSegment, value, createPaths, budget)
 }
 
-// handleAppendOperation handles the [+] append syntax
-// It navigates to the parent container and appends the value to the array
+// handleAppendOperation handles the [+] append syntax It navigates to the parent container and appends the value to the array
 func (p *Processor) handleAppendOperation(data any, segments []internal.PathSegment, value any, createPaths bool, budget *int64) error {
 	if len(segments) < 2 {
 		return fmt.Errorf("append operation requires a parent path before [+]")
@@ -276,12 +276,11 @@ func (p *Processor) handleAppendOperation(data any, segments []internal.PathSegm
 	return p.appendAndSetParent(parent, arraySegment, arr, value)
 }
 
-// mapParentArrayKey resolves the map key a container segment addresses in a map parent:
-// an ArrayIndexSegment addresses the digit-string key — exactly the fallback navigation
-// (operation_array's digit-key read) uses — while a property/extract segment addresses its
-// Key. The canonical parser leaves ArrayIndexSegment.Key empty, so a raw Key write here
-// silently created a phantom "" key instead of updating the addressed element (any other
-// segment type cannot address a map slot: fail loudly like the array-parent branch).
+// mapParentArrayKey resolves the map key a container segment addresses in a map parent: an ArrayIndexSegment addresses the digit-string key —
+// exactly the fallback navigation (operation_array's digit-key read) uses — while a property/extract segment addresses its Key.
+// The canonical parser leaves ArrayIndexSegment.Key empty,
+// so a raw Key write here silently created a phantom "" key instead of updating the addressed element (any other segment type cannot address a map slot:
+// fail loudly like the array-parent branch).
 func mapParentArrayKey(segment internal.PathSegment, op string) (string, error) {
 	switch segment.Type {
 	case internal.ArrayIndexSegment:
@@ -379,7 +378,7 @@ func (p *Processor) setValueForSegment(current any, segment internal.PathSegment
 	case internal.ArraySliceSegment:
 		return p.setValueForArraySlice(current, segment, value, budget)
 	case internal.ExtractSegment:
-		return p.setValueForExtract(current, segment, value, createPaths)
+		return p.setValueForExtract(current, segment, value, createPaths, budget)
 	default:
 		return fmt.Errorf("unsupported segment type for set: %v", segment.Type.String())
 	}
@@ -544,13 +543,12 @@ func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength
 	return start, end, step, nil
 }
 
-// extendParentArrayContainer is the shared engine of extendArrayAndSetValue /
-// extendArrayAndSetSliceValue: one root-navigation, one parent-container switch, one budget
-// charge, and one make/copy per branch, with the index-vs-slice difference converged into
-// requiredLen + the fill callback. The three previously hand-copied blocks drifted once already
-// — the step-wrap clamp existed in only one of the three fill loops (AD-002 R2 M6).
-// requiredLen must be pre-validated by the caller (the caller's error text names the raw
-// index/slice end); the bound below is defense-in-depth only.
+// extendParentArrayContainer is the shared engine of extendArrayAndSetValue / extendArrayAndSetSliceValue:
+// one root-navigation, one parent-container switch, one budget charge, and one make/copy per branch,
+// with the index-vs-slice difference converged into requiredLen + the fill callback. The three previously hand-copied blocks drifted once already —
+// the step-wrap clamp existed in only one of the three fill loops.
+// requiredLen must be pre-validated by the caller (the caller's error text names the raw index/slice end);
+// the bound below is defense-in-depth only.
 func (p *Processor) extendParentArrayContainer(rootData any, segments []internal.PathSegment, requiredLen int, fill func(arr []any), budget *int64) error {
 	if len(segments) == 0 {
 		return fmt.Errorf("no segments provided")
@@ -559,7 +557,7 @@ func (p *Processor) extendParentArrayContainer(rootData any, segments []internal
 	// Set(`{"a":[]}`, "a[9999999999]", v) would allocate a multi-GB slice via make([]any, end).
 	// BOUND is maxArrayExtension+1: the INDEX caller's historical length cap (index
 	// maxArrayExtension valid ⟹ length maxArrayExtension+1, HEAD behavior — a check against
-	// maxArrayExtension here regressed the a[1000000] boundary, AD-002 R2 follow-up); the SLICE
+	// maxArrayExtension here regressed the a[1000000] boundary, an earlier hardening follow-up); the SLICE
 	// caller pre-rejects end > maxArrayExtension, so its effective cap is unchanged.
 	if requiredLen < 0 || requiredLen > maxArrayExtension+1 {
 		return errExtensionOutOfRange("array index", requiredLen)
@@ -712,7 +710,7 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 func (p *Processor) extendArrayAndSetValue(rootData any, segments []internal.PathSegment, targetIndex int, value any, budget *int64) error {
 	// SECURITY: bound memory amplification from a user-supplied index (the RAW index kept in the
 	// error text — the shared engine sees the required LENGTH). Without this, Set(
-	// `{"a":[]}` , "a/9999999999", v) would allocate a multi-GB slice.
+	// `{"a":[]}`, "a/9999999999", v) would allocate a multi-GB slice.
 	if targetIndex < 0 || targetIndex > maxArrayExtension {
 		return errExtensionOutOfRange("array index", targetIndex)
 	}
@@ -933,7 +931,7 @@ func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSeg
 
 // Extraction-related set operations
 
-func (p *Processor) setValueForExtract(current any, segment internal.PathSegment, value any, _ bool) error {
+func (p *Processor) setValueForExtract(current any, segment internal.PathSegment, value any, _ bool, budget *int64) error {
 	field := segment.Key
 	if field == "" {
 		return fmt.Errorf("invalid extraction syntax: %s", segment.String())
@@ -942,9 +940,9 @@ func (p *Processor) setValueForExtract(current any, segment internal.PathSegment
 	// Handle array extraction
 	if arr, ok := current.([]any); ok {
 		if segment.IsFlatExtract() {
-			return p.setValueForArrayExtractFlat(arr, field, value)
+			return p.setValueForArrayExtractFlat(arr, field, value, budget)
 		}
-		return p.setValueForArrayExtract(arr, field, value)
+		return p.setValueForArrayExtract(arr, field, value, budget)
 	}
 
 	// Handle single object
@@ -956,61 +954,89 @@ func (p *Processor) setValueForExtract(current any, segment internal.PathSegment
 	return fmt.Errorf("cannot perform extraction set on type %T", current)
 }
 
-func (p *Processor) setValueForArrayExtract(arr []any, extractKey string, value any) error {
+func (p *Processor) setValueForArrayExtract(arr []any, extractKey string, value any, budget *int64) error {
+	// Slot independence (the fan-out contract used by every other multi-slot write): the
+	// first written slot keeps the caller's reference, every later slot a budget-charged
+	// deep copy. Reachable only through a CustomPathParser emitting a terminal extract
+	// segment over an array — the built-in grammar routes extraction sets to the recursive
+	// engine's fan-out.
+	firstWrite := true
 	for i, item := range arr {
+		slot := value
+		if !firstWrite {
+			sv, serr := fanOutSlotCopy(value, budget)
+			if serr != nil {
+				return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
+			}
+			slot = sv
+		}
+		firstWrite = false
 		if obj, ok := item.(map[string]any); ok {
-			obj[extractKey] = value
+			obj[extractKey] = slot
 		} else {
 			// Create new object if item is not a map
-			newObj := map[string]any{extractKey: value}
+			newObj := map[string]any{extractKey: slot}
 			arr[i] = newObj
 		}
 	}
 	return nil
 }
 
-func (p *Processor) setValueForArrayExtractFlat(arr []any, extractKey string, value any) error {
-	// For flat extraction, we need to handle nested arrays
+func (p *Processor) setValueForArrayExtractFlat(arr []any, extractKey string, value any, budget *int64) error {
+	// For flat extraction, we need to handle nested arrays.
+	// Slot independence: same fan-out contract as setValueForArrayExtract — every arr
+	// element after the first works on a per-slot deep copy of the caller's value, so the
+	// appended/stored references never alias across slots.
+	firstWrite := true
 	for i, item := range arr {
+		slot := value
+		if !firstWrite {
+			sv, serr := fanOutSlotCopy(value, budget)
+			if serr != nil {
+				return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
+			}
+			slot = sv
+		}
+		firstWrite = false
 		if obj, ok := item.(map[string]any); ok {
 			// Check if the field contains an array that should be flattened
 			if existingValue, exists := obj[extractKey]; exists {
 				if existingArr, ok := existingValue.([]any); ok {
 					// Flatten the value into the existing array
-					if valueArr, ok := value.([]any); ok {
+					if valueArr, ok := slot.([]any); ok {
 						// Merge arrays
 						existingArr = append(existingArr, valueArr...)
 						obj[extractKey] = existingArr
 					} else {
 						// Add single value to array
-						existingArr = append(existingArr, value)
+						existingArr = append(existingArr, slot)
 						obj[extractKey] = existingArr
 					}
 				} else {
 					// Convert existing value to array and add new value
 					newArr := []any{existingValue}
-					if valueArr, ok := value.([]any); ok {
+					if valueArr, ok := slot.([]any); ok {
 						newArr = append(newArr, valueArr...)
 					} else {
-						newArr = append(newArr, value)
+						newArr = append(newArr, slot)
 					}
 					obj[extractKey] = newArr
 				}
 			} else {
 				// Create new field
-				if valueArr, ok := value.([]any); ok {
+				if valueArr, ok := slot.([]any); ok {
 					obj[extractKey] = valueArr
 				} else {
-					obj[extractKey] = []any{value}
+					obj[extractKey] = []any{slot}
 				}
 			}
 		} else {
 			// Create new object with array field
 			var newValue any
-			if valueArr, ok := value.([]any); ok {
+			if valueArr, ok := slot.([]any); ok {
 				newValue = valueArr
 			} else {
-				newValue = []any{value}
+				newValue = []any{slot}
 			}
 			newObj := map[string]any{extractKey: newValue}
 			arr[i] = newObj
@@ -1024,9 +1050,14 @@ func (p *Processor) setValueJSONPointerWithCreation(data any, path string, value
 		return fmt.Errorf("cannot set root value")
 	}
 
-	// Remove leading slash and split
-	pathWithoutSlash := path[1:]
-	segments := strings.Split(pathWithoutSlash, "/")
+	// Canonical tokenizer (see internal.SplitJSONPointer): the same parseJSONPointer Get uses.
+	// Tokens arrive unescaped ("~0"/"~1" already decoded), so the per-segment "~" unescape the
+	// hand-rolled split needed is gone, and overflow digit tokens now error like Get's pointer
+	// parser instead of silently becoming object keys.
+	segments, err := internal.SplitJSONPointer(path)
+	if err != nil {
+		return err
+	}
 
 	// Handle array extension for JSON Pointer
 	return p.setValueJSONPointerWithArrayExtension(data, segments, value, createPaths)
@@ -1037,15 +1068,10 @@ func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []s
 		return fmt.Errorf("no segments provided")
 	}
 
-	// Navigate to parent segments
+	// Navigate to parent segments. Tokens arrive unescaped from internal.SplitJSONPointer.
 	current := data
 	for i := 0; i < len(segments)-1; i++ {
 		segment := segments[i]
-
-		// Unescape JSON Pointer characters
-		if strings.Contains(segment, "~") {
-			segment = internal.UnescapeJSONPointer(segment)
-		}
 
 		next, err := p.createPathSegmentForJSONPointerWithExtension(current, segment, segments, i, createPaths)
 		if err != nil {
@@ -1056,9 +1082,6 @@ func (p *Processor) setValueJSONPointerWithArrayExtension(data any, segments []s
 
 	// Set final value
 	finalSegment := segments[len(segments)-1]
-	if strings.Contains(finalSegment, "~") {
-		finalSegment = internal.UnescapeJSONPointer(finalSegment)
-	}
 
 	return p.setJSONPointerFinalValue(current, finalSegment, value)
 }

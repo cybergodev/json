@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// TestFloatEncoding_MatchesStdlib is a golden test for [D-002] C1: this package's
+// TestFloatEncoding_MatchesStdlib is a golden test for this package's
 // float formatting must match encoding/json byte-for-byte, including the 1e21
 // threshold (scientific notation) and the very-small (<1e-6) scientific form.
 // Previously the fast encoder used 'f' unconditionally, emitting a 22-digit
@@ -826,7 +827,7 @@ func TestProcessorValidateSchema(t *testing.T) {
 // Additional encoding coverage tests
 // ============================================================================
 
-// TestEncoding_ParseBooleanAndNull was removed in the FIX-001 consolidation:
+// TestEncoding_ParseBooleanAndNull was removed:
 // its boolean/null Token() rows (including the trx/nulx error rows) are folded
 // into the merged decoder-literal table kept in coverage_test.go.
 
@@ -872,7 +873,7 @@ func TestEncodeStructConfigVariants(t *testing.T) {
 		Active bool    `json:"active"`
 	}
 
-	// The "escape unicode" row was removed in the FIX-001 consolidation:
+	// The "escape unicode" row was removed:
 	// boundary_test.go keeps the CJK EscapeUnicode coverage.
 
 	t.Run("escape slash", func(t *testing.T) {
@@ -934,7 +935,7 @@ func TestEncodeStructCustomAllFlags(t *testing.T) {
 	}
 }
 
-// TestEncodeValueTypes is the merged scalar/composite value table (FIX-001): the former
+// TestEncodeValueTypes is the merged scalar/composite value table : the former
 // TestEncodingTypes BasicTypes and ComplexTypes subtests fold in here as exact-output rows.
 // SortKeys forces the custom encoder so the object rows take the deterministic sorted route
 // (encodeMap sorts keys regardless).
@@ -1002,7 +1003,7 @@ func TestEncoding_ParseStringErrors(t *testing.T) {
 }
 
 // TestEncoding_NewEncoder tests NewEncoder with various configs. The constructor subtests absorb
-// the former core_test.go TestEncoderDecoder rows (FIX-001 consolidation): non-nil constructor +
+// the former core_test.go TestEncoderDecoder rows (consolidation): non-nil constructor +
 // Encode, SetEscapeHTML, and SetIndent are all explicit here.
 func TestEncoding_NewEncoder(t *testing.T) {
 	t.Run("default config", func(t *testing.T) {
@@ -1083,13 +1084,13 @@ func TestEncoding_NewEncoder(t *testing.T) {
 	})
 }
 
-// TestEncoding_EncodeStruct was removed in the FIX-001 consolidation:
+// TestEncoding_EncodeStruct was removed:
 // its default/pretty/include-nulls rows duplicate TestEncodeStruct_StdlibFallback
 // and TestEncodeStructFields; the unique sort-keys row moved
 // into TestEncodeStruct_StdlibFallback below.
 
 // ---------------------------------------------------------------------------
-// FIX-001: encoding boundary & error-path coverage
+// encoding boundary & error-path coverage
 // ---------------------------------------------------------------------------
 
 // TestEncode_DeepNesting_MaxDepthLimit exercises the pre-encode depth guard
@@ -1133,7 +1134,7 @@ func TestEncode_DeepStructNesting_ErrDepthLimit(t *testing.T) {
 	}
 }
 
-// TestEncodeJSONNumber covers encodeJSONNumber's branches in both modes (FIX-001: absorbs
+// TestEncodeJSONNumber covers encodeJSONNumber's branches in both modes (absorbs
 // coverage_test.go's PreserveNumbers rows). With PreserveNumbers=false the literal is normalized
 // through Int64/Float64, and literals outside the float64 range fall back to the verbatim
 // literal. With PreserveNumbers=true the literal is emitted byte-for-byte.
@@ -1241,7 +1242,7 @@ func TestNumberMethods_Direct(t *testing.T) {
 	}
 }
 
-// TestNumber_FastEncodeParity pins the fast encoder's registered raw-literal path (SP-001 Number
+// TestNumber_FastEncodeParity pins the fast encoder's registered raw-literal path (fast-line Number
 // analysis): Number leaves emit byte-identically to json.Number leaves (whose EncodeValue case
 // always emitted verbatim) across container shapes — replacing the former per-leaf
 // encodeSlow/stdlib detour — and invalid literals fail with MarshalJSON's error text.
@@ -1334,11 +1335,11 @@ func TestEncodeStruct_OmitEmpty_ZeroFields(t *testing.T) {
 }
 
 // TestEncodeStruct_UnsupportedKindsAlwaysRejected pins the chan/func omitempty contract
-// (FIX-001 boundary): BOTH encoder paths reject channel/func kinds outright — even when the
+// (boundary): BOTH encoder paths reject channel/func kinds outright — even when the
 // field is nil and tagged omitempty — because stdlib's isEmptyValue has no chan/func case, so
 // the field never qualifies as omittable. The custom encoder previously omitted a nil chan/func
 // (its isEmpty had a Chan/Func arm) — a stdlib divergence found by this boundary test and fixed
-// in encoding.go (FIX-001).
+// in encoding.go .
 func TestEncodeStruct_UnsupportedKindsAlwaysRejected(t *testing.T) {
 	type tagged struct {
 		Ch chan int `json:"ch,omitempty"`
@@ -1373,7 +1374,7 @@ func TestEncodeStruct_UnsupportedKindsAlwaysRejected(t *testing.T) {
 }
 
 // TestCompact_EscapedContentPreserved pins appendCompactJSON's escape-pair handling
-// (FIX-001 boundary): whitespace removal must never eat string content — escaped quotes stay
+// (boundary): whitespace removal must never eat string content — escaped quotes stay
 // content, an escaped backslash is copied verbatim, and bulk-copy handoffs at backslashes keep
 // the pair semantics exact.
 func TestCompact_EscapedContentPreserved(t *testing.T) {
@@ -1401,7 +1402,7 @@ func TestCompact_EscapedContentPreserved(t *testing.T) {
 }
 
 // TestEncodeStruct_StringTagNilPointerStdlibParity pins the json:",string" nil-pointer arm
-// (FIX-001 boundary): a nil pointer under the `,string` tag encodes plain null on the CUSTOM
+// (boundary): a nil pointer under the `,string` tag encodes plain null on the CUSTOM
 // encoder path too — byte-identical with stdlib (a quoted "null" would be the historical bug).
 func TestEncodeStruct_StringTagNilPointerStdlibParity(t *testing.T) {
 	type strTag struct {
@@ -1421,7 +1422,7 @@ func TestEncodeStruct_StringTagNilPointerStdlibParity(t *testing.T) {
 }
 
 // TestEncodePretty_CustomEncoderStruct pins the pretty-mode writeIndent arm of the CUSTOM
-// encoder (FIX-001 boundary): Pretty structs previously fell through to stdlib MarshalIndent,
+// encoder (boundary): Pretty structs previously fell through to stdlib MarshalIndent,
 // so the custom encoder's own indentation never ran on struct roots.
 func TestEncodePretty_CustomEncoderStruct(t *testing.T) {
 	cfg := DefaultConfig()
@@ -1439,7 +1440,7 @@ func TestEncodePretty_CustomEncoderStruct(t *testing.T) {
 }
 
 // TestParseAny_PreserveNumbers_LiteralPins pins isStrictLiteralPrefix through ParseAny with
-// PreserveNumbers (FIX-001 boundary): exact literals decode to their native kinds, and a
+// PreserveNumbers (boundary): exact literals decode to their native kinds, and a
 // literal-plus-suffix (truex) is rejected as invalid structure rather than truncated.
 func TestParseAny_PreserveNumbers_LiteralPins(t *testing.T) {
 	pres := DefaultConfig()
@@ -1482,10 +1483,10 @@ func TestParseAny_PreserveNumbers_LiteralPins(t *testing.T) {
 
 // TestEncodeStructFields exercises the field-iteration branches of encodeStructCustom
 // (encoding.go:1747) that no other test reaches:
-//   - json:"-" excludes the field entirely
-//   - unexported fields are never emitted
-//   - a json tag renames the field, and SortKeys orders by the renamed key
-//   - a nil pointer is dropped when IncludeNulls=false and emitted as null when true
+// - json:"-" excludes the field entirely
+// - unexported fields are never emitted
+// - a json tag renames the field, and SortKeys orders by the renamed key
+// - a nil pointer is dropped when IncludeNulls=false and emitted as null when true
 func TestEncodeStructFields(t *testing.T) {
 	type fields struct {
 		Public   string  `json:"public"`
@@ -1568,7 +1569,7 @@ func TestEncodeStructFields(t *testing.T) {
 }
 
 // ============================================================================ EncodeStruct
-// fallback paths (folded from production_readiness_test.go in the FIX-001 consolidation)
+// fallback paths (folded from production_readiness_test.go)
 // ============================================================================
 // TestEncodeStruct_StdlibFallback covers encodeStruct's stdlib paths (15.4% coverage).
 func TestEncodeStruct_StdlibFallback(t *testing.T) {
@@ -1656,7 +1657,7 @@ func TestEncodeStruct_Nested(t *testing.T) {
 }
 
 // ============================================================================
-// Decoder/encoder/schema gaps (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Decoder/encoder/schema gaps (folded from coverage_gaps_test.go)
 // ============================================================================
 func TestUnicodeEscapeDecoding(t *testing.T) {
 	bs := string(rune(92)) // backslash
@@ -1674,7 +1675,7 @@ func TestUnicodeEscapeDecoding(t *testing.T) {
 		{"truncated escape kept verbatim", "a" + bs + "u12", "a" + bs + "u12"},
 		{"backslash without u", bs + "n", bs + "n"},
 		// P-003 block-copy path: greedy left-to-right discipline must survive
-		// segment-wise copying. AD-002 M12: an escaped backslash is ONE
+		// segment-wise copying. hardening fix M12: an escaped backslash is ONE
 		// literal backslash — the pair is consumed together, so the following
 		// "u0041" is literal TEXT and stays verbatim (the old greedy walk
 		// decoded it, rejecting legal JSON like {"h":"\\u003cscript\\u003e"}).
@@ -2063,7 +2064,7 @@ func TestDecoder_StringEscapes(t *testing.T) {
 		{name: "invalidEscape", input: bs(`\` + "x"), wantErr: "invalid escape sequence"},
 		{name: "invalidHexEscape", input: bs(`\` + "uZZZZ"), wantErr: "invalid \\u escape"},
 		{name: "truncatedHexEscape", input: `"` + `\` + "u12", wantErr: "EOF"},
-		// AD-002: the surrogate arms were reworked to peek instead of consume,
+		// the surrogate arms were reworked to peek instead of consume,
 		// matching encoding/json byte-for-byte. Non-pair outcomes substitute
 		// U+FFFD and re-parse the tail; only genuine truncation errors.
 		{name: "highSurrogateThenEOF", input: `"` + `\` + "ud800", wantErr: "unexpected EOF in JSON string"},
@@ -2113,7 +2114,7 @@ func TestDecoder_StringEscapes(t *testing.T) {
 	})
 
 	t.Run("highThenNonLowEscapeMatchesStdlib", func(t *testing.T) {
-		// AD-002 parity anchor: Token output must equal encoding/json for a high surrogate
+		// Token output must equal encoding/json for a high surrogate
 		// followed by a non-low \u escape — U+FFFD, then the second escape re-parsed
 		// as its own rune.
 		in := bs(`\` + "ud800" + `\` + "u0041")
@@ -2736,7 +2737,7 @@ func TestProcessor_EncodeDepthAndFields(t *testing.T) {
 }
 
 // ============================================================================
-// Absorbed from coverage_test.go (FIX-001 dissolution)
+// Absorbed from coverage_test.go (dissolution)
 // ============================================================================
 
 // TestDecoderLiteralParsing is the survivor for Decoder literal parsing (parseBoolean /
@@ -2929,7 +2930,7 @@ func TestValidateFormats(t *testing.T) {
 	}
 	defer processor.Close()
 
-	// AD-002 P3: the format-validator family is void — violations are reported via the *errors
+	// the format-validator family is void — violations are reported via the *errors
 	// accumulator (the harness below already inspects only errs).
 	type validateFunc func(string, string, *[]ValidationError)
 
@@ -3860,7 +3861,7 @@ func TestDecoderParseNumber(t *testing.T) {
 
 // TestCustomEncoderEscapeRune tests escapeRune paths via Encode;
 // the EscapeHTML-branch rows moved to boundary_test.go
-// (TestEscapeRune_ConfigBranches) in the FIX-001 consolidation.
+// (TestEscapeRune_ConfigBranches).
 func TestCustomEncoderEscapeRune(t *testing.T) {
 	t.Run("EscapeUnicode", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -4131,7 +4132,7 @@ func TestDecoderSurrogatePair(t *testing.T) {
 }
 
 // --- encodeJSONNumber: preserve-rows folded into encoding_test.go
-// in the FIX-001 consolidation ---
+// ---
 
 // --- validateInputEssential (processor.go:1736, 0% coverage) ---
 // Tested via Processor with SkipValidation enabled and oversized input.
@@ -4166,6 +4167,28 @@ func TestProcessorBufferMethods_HTML(t *testing.T) {
 		if dst.String() != string(src) {
 			t.Error("HTMLEscape should write original on error")
 		}
+	})
+}
+
+// TestHTMLEscape_NilDstNoOp pins the the panic-net audit contract change: a nil *bytes.Buffer dst is a
+// no-op at both layers — previously a documented panic (encoding/json parity). The void
+// signature has no error channel for CompactBuffer's nil-dst error, so the library-wide
+// nil-tolerance convention (ClearCache, iterators) applies instead. Fails (panics) on
+// pre-fix code.
+func TestHTMLEscape_NilDstNoOp(t *testing.T) {
+	src := []byte(`{"url":"<script>"}`)
+
+	t.Run("package-level", func(t *testing.T) {
+		HTMLEscape(nil, src) // must not panic
+	})
+
+	t.Run("processor-method", func(t *testing.T) {
+		processor, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer processor.Close()
+		processor.HTMLEscape(nil, src) // must not panic
 	})
 }
 
@@ -4356,7 +4379,7 @@ func TestEncode(t *testing.T) {
 // ============================================================================
 
 // The former TestProcessorClosedState was merged into TestProcessor_ClosedGuard_Table
-// (core_test.go) in the FIX-001 consolidation, which asserts errors.Is(err, ErrProcessorClosed)
+// (core_test.go), which asserts errors.Is(err, ErrProcessorClosed)
 // across every guarded method.
 
 // TestFastEncoderFunctions tests the fast encoder functions
@@ -4651,7 +4674,7 @@ func TestMapKeyExoticKindsUnsupportedType(t *testing.T) {
 	}
 }
 
-// TestDecoder_DecodeNilTarget moved from core_test.go TestEncoderDecoder (FIX-001):
+// TestDecoder_DecodeNilTarget moved from core_test.go TestEncoderDecoder :
 // the sole unique row of that test — decoding into a nil target must error.
 func TestDecoder_DecodeNilTarget(t *testing.T) {
 	r := strings.NewReader(`{"key": "value"}`)
@@ -4662,7 +4685,7 @@ func TestDecoder_DecodeNilTarget(t *testing.T) {
 }
 
 // TestDecoder_DisallowUnknownFields re-pins the DisallowUnknownFields decoder route (its
-// former home was core_test.go TestEncoderDecoder; the FIX-001 coverage diff showed that
+// former home was core_test.go TestEncoderDecoder; the coverage diff showed that
 // test was the sole exerciser of dec.disallowUnknownFields's processor-Unmarshal branch,
 // so the row is restored here): an unknown field must error, known fields still decode.
 func TestDecoder_DisallowUnknownFields(t *testing.T) {
@@ -4682,5 +4705,141 @@ func TestDecoder_DisallowUnknownFields(t *testing.T) {
 	}
 	if err := dec2.Decode(&ok); err != nil || ok.Known != "ok" {
 		t.Errorf("Decode with flag on known fields = %v (%+v)", err, ok)
+	}
+}
+
+// TestCustomEscapes_WriteGuardFailsSafe pins escapeRune's hard guard: a hand-built Config that
+// skipped Validate with an HTML-significant replacement must NOT emit raw '<' — the output
+// safety contract (HTML-escape, unconditional U+2028/U+2029 escaping) is enforced at write
+// time too, falling back to the standard escape. The positive control proves the custom path
+// itself stays active for safe replacements.
+func TestCustomEscapes_WriteGuardFailsSafe(t *testing.T) {
+	out, err := Marshal(map[string]any{"k": "b"}, Config{CustomEscapes: map[rune]string{'b': "<b>"}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(out), "<b>") {
+		t.Fatalf("raw HTML-significant replacement escaped the write guard: %s", out)
+	}
+
+	sep := string([]byte{0xe2, 0x80, 0xa8}) // raw U+2028
+	out, err = Marshal(map[string]any{"k": "x"}, Config{CustomEscapes: map[rune]string{'x': sep}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(out), sep) {
+		t.Fatalf("raw U+2028 replacement escaped the write guard: %q", out)
+	}
+
+	// Pollution-pattern MINTING must be inert too: a mapping whose replacement carries a
+	// critical pattern would otherwise transform benign planted data ("café") into pattern
+	// text at encode time, producing a document the read gate refuses.
+	out, err = Marshal(map[string]any{"k": "café"}, Config{CustomEscapes: map[rune]string{'é': "__proto__"}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(out), "__proto__") {
+		t.Fatalf("pollution-pattern-minting replacement escaped the write guard: %s", out)
+	}
+
+	// Positive control: a safe replacement proves the custom-escape path is active.
+	out, err = Marshal(map[string]any{"k": "b"}, Config{CustomEscapes: map[rune]string{'b': "BB"}})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(out), "BB") {
+		t.Fatalf("custom escape path inactive: %s", out)
+	}
+}
+
+// TestDecoder_TokenSeparatorGate pins the Token separator-legality gate:
+// misplaced ':'/',' and value-without-comma return a *SyntaxError (stdlib's verdict class)
+// instead of streaming through; well-formed multi-value streams still drain to io.EOF.
+func TestDecoder_TokenSeparatorGate(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"double comma", "[1,,2]"},
+		{"colon in array", "[1:]"},
+		{"comma in object key position", "{,}"},
+		{"missing comma", `["a" "b"]`},
+		{"top-level comma", "1,2"},
+		{"colon at top level", "1:2"},
+		{"value after object key", `{"a" 1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader(tc.in))
+			for {
+				_, err := dec.Token()
+				if err != nil {
+					var se *SyntaxError
+					if !errors.As(err, &se) {
+						t.Fatalf("expected SyntaxError, got %T: %v", err, err)
+					}
+					return
+				}
+			}
+		})
+	}
+
+	// Well-formed stream: unchanged drain behavior (documented leniencies included).
+	dec := NewDecoder(strings.NewReader(`{"a":[1,{"b":2}]} [3] "x"`))
+	tokens := 0
+	for {
+		_, err := dec.Token()
+		if err != nil {
+			if err != io.EOF {
+				t.Fatalf("want io.EOF, got %v", err)
+			}
+			break
+		}
+		tokens++
+	}
+	if tokens == 0 {
+		t.Fatal("no tokens drained")
+	}
+}
+
+// TestDecoder_BufferedSnapshot pins Buffered()'s snapshot semantics: consuming
+// the returned reader must not steal bytes from the decoder — matching encoding/json, a later
+// Decode still sees the buffered remainder.
+func TestDecoder_BufferedSnapshot(t *testing.T) {
+	dec := NewDecoder(strings.NewReader(`{"a":1} {"b":2}`))
+	var v map[string]any
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("first Decode: %v", err)
+	}
+	rest, err := io.ReadAll(dec.Buffered())
+	if err != nil || len(rest) == 0 {
+		t.Fatalf("Buffered read: len=%d err=%v", len(rest), err)
+	}
+	var v2 map[string]any
+	if err := dec.Decode(&v2); err != nil {
+		t.Fatalf("second Decode after consuming Buffered: %v", err)
+	}
+	if v2["b"] == nil {
+		t.Fatal("second object lost after Buffered consumption")
+	}
+}
+
+// Mixed Token/Decode usage: Decode re-anchors the separator gate, so a Token() sequence
+// (however far into a container it ran) followed by Decode() leaves no stale grading
+// state behind for the next Token() calls.
+func TestDecoder_TokenGateResetAcrossDecode(t *testing.T) {
+	dec := NewDecoder(strings.NewReader(`{"a":[1,{"b":2}]} [1,2] {"k":"v"}`))
+	for range 10 {
+		if _, err := dec.Token(); err != nil {
+			t.Fatalf("Token over first value: %v", err)
+		}
+	}
+	var got any
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("Decode after Token: %v", err)
+	}
+	if arr, ok := got.([]any); !ok || len(arr) != 2 {
+		t.Fatalf("Decode got %T %v, want [1,2]", got, got)
+	}
+	for range 4 {
+		if _, err := dec.Token(); err != nil {
+			t.Fatalf("Token over third value after Decode: %v", err)
+		}
 	}
 }

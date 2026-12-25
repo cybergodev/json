@@ -9,6 +9,10 @@ import (
 )
 
 // ProcessBatch processes multiple operations in a single batch
+//
+// Lifecycle: the batch holds no governed slot across its operations — each Get/Set/Delete registers its own slot,
+// so a concurrent Close interleaving between two operations surfaces as per-operation ErrProcessorClosed entries inside BatchResult.Error,
+// not as a batch-level error. Long-lived callers that park a batch mid-run should inspect per-op errors to distinguish a teardown from data failures.
 func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (results []BatchResult, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -32,10 +36,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 	// Batch size bound. Per-call cfg overrides; otherwise the processor's
 	// baked MaxBatchSize applies — the same no-cfg rule as Set's CreatePaths
 	// and the security limits.
-	maxBatchSize := p.config.MaxBatchSize
-	if len(cfg) > 0 {
-		maxBatchSize = options.MaxBatchSize
-	}
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(operations) > maxBatchSize {
 		p.incrementErrorCount() // batch-level rejections surface in GetStats().ErrorCount — SetMultiple's byte-identical check counts
 		return nil, &JsonsError{
@@ -69,7 +70,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 		default:
 			p.incrementErrorCount() // same accounting as the size bound above
 			// *JsonsError parity: every other library failure path is errors.As-able with Op/Path;
-			// the bare fmt.Errorf here was the one exception (AD-002 R2).
+			// the bare fmt.Errorf here was the one exception.
 			result.Error = &JsonsError{
 				Op:      "process_batch",
 				Message: fmt.Sprintf("unknown operation type: %s", op.Type),
@@ -129,10 +130,7 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 
 	// Batch size bound, matching SetMultiple/ProcessBatch: an unbounded path list is the
 	// same memory-exhaustion vector (each path pays a validation scan plus a Get).
-	maxBatchSize := p.config.MaxBatchSize
-	if len(cfg) > 0 {
-		maxBatchSize = options.MaxBatchSize
-	}
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(paths) > maxBatchSize {
 		p.incrementErrorCount()
 		return nil, &JsonsError{
@@ -274,17 +272,14 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 
 // GetStats returns processor performance statistics.
 //
-// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
-// Set, SetMultiple, Delete, the StreamJSONL family). The Foreach variants count only via the
-// inner Get that iterRoot routes through (their own iteration work adds nothing), and
-// StreamJSONL counts per stream, not per line. The parsed-document family — PreParse/
-// GetFromParsed/SetFromParsed/GetCompiled — is governed (they take a drain slot) but NOT
-// counted: they deliberately skip the operation bookkeeping (see GetFromParsed's governance
-// exemption; GetCompiled's parse runs through the Get/PreParse funnel — Parse itself on the
-// cache-disabled fallback — none of which does bookkeeping either).
-// Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
-// Context cancellation (context.Canceled/DeadlineExceeded) is not counted as an operation error
-// by any counted family — it is a lifecycle rejection.
+// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple, Set, SetMultiple,
+// Delete, the StreamJSONL family). The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing),
+// and StreamJSONL counts per stream, not per line. The parsed-document family — PreParse/ GetFromParsed/SetFromParsed/GetCompiled —
+// is governed (they take a drain slot) but NOT counted: they deliberately skip the operation bookkeeping (see GetFromParsed's governance exemption;
+// GetCompiled's parse runs through the Get/PreParse funnel — Parse itself on the cache-disabled fallback —
+// none of which does bookkeeping either). Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
+// Context cancellation (context.Canceled/DeadlineExceeded) is not counted as an operation error by any counted family —
+// it is a lifecycle rejection.
 func (p *Processor) GetStats() Stats {
 	if p == nil {
 		return Stats{}
@@ -382,9 +377,8 @@ func (p *Processor) incrementOperationCount() {
 	atomic.AddInt64(&p.metrics.operationCount, 1)
 }
 
-// checkRateLimit checks if the operation rate is within acceptable limits. Uses CAS loop
-// to prevent TOCTOU race where concurrent goroutines both pass the rate check before either
-// updates the timestamp.
+// checkRateLimit checks if the operation rate is within acceptable limits.
+// Uses CAS loop to prevent TOCTOU race where concurrent goroutines both pass the rate check before either updates the timestamp.
 func (p *Processor) checkRateLimit() error {
 	if p.metrics.operationWindow <= 0 {
 		return nil
@@ -415,8 +409,7 @@ func (p *Processor) checkRateLimit() error {
 	return nil
 }
 
-// incrementErrorCount atomically increments the error counter. Rate limiting
-// lives in checkRateLimit.
+// incrementErrorCount atomically increments the error counter. Rate limiting lives in checkRateLimit.
 func (p *Processor) incrementErrorCount() {
 	atomic.AddInt64(&p.metrics.errorCount, 1)
 }

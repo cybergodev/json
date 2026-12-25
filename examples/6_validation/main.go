@@ -108,9 +108,9 @@ func demonstratePathValidation() {
 	// The package exposes no standalone path validator; path syntax is validated implicitly
 	// by operations. Issuing a Get against sample data classifies each path
 	// by the error it returns:
-	//   - nil => valid syntax AND the path exists in the sample
-	//   - ErrPathNotFound => valid syntax, but the path is absent here
-	//   - any other error => invalid path syntax (rejected by the parser)
+	// - nil => valid syntax AND the path exists in the sample
+	// - ErrPathNotFound => valid syntax, but the path is absent here
+	// - any other error => invalid path syntax (rejected by the parser)
 	testPaths := []string{
 		".",                // root
 		"user.name",        // simple property

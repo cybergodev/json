@@ -22,11 +22,9 @@ type ParallelIterator struct {
 	closed  atomic.Bool
 }
 
-// NewParallelIterator creates a new parallel iterator.
-// The optional cfg parameter allows customization using the unified Config pattern.
-// The worker count is cfg.MaxConcurrency;
-// a non-positive value resolves to DefaultMaxConcurrency and values above 200
-// clamp to 200, matching Config.Validate's library-wide rules for MaxConcurrency.
+// NewParallelIterator creates a new parallel iterator. The optional cfg parameter allows customization using the unified Config pattern.
+// The worker count is cfg.MaxConcurrency; a non-positive value resolves to DefaultMaxConcurrency and values above 200 clamp to 200,
+// matching Config.Validate's library-wide rules for MaxConcurrency.
 //
 // Example:
 //
@@ -69,27 +67,25 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 	}
 }
 
-// ForEach processes each element in parallel using the provided function.
-// The function receives the index and value of each element.
+// ForEach processes each element in parallel using the provided function. The function receives the index and value of each element.
 // Returns the first error encountered, or nil if all operations succeed.
 func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 	return it.ForEachWithContext(context.Background(), fn)
 }
 
-// forEachParallel is the shared dispatch/worker skeleton behind ForEachWithContext (items =
-// it.data, T = any) and ForEachBatchWithContext (items = batches, T = []any). panicLabel keeps
-// each caller's panic message unchanged.
+// forEachParallel is the shared dispatch/worker skeleton behind ForEachWithContext (items = it.data, T = any) and ForEachBatchWithContext (items = batches,
+// T = []any). panicLabel keeps each caller's panic message unchanged.
 //
 // Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
-//   - a ctx cancellation that DROPS work returns ctx.Err() (the feed exited via ctx with unfed
-//     items, or workers skipped fed items on their ctx check); a cancellation observed after
-//     every item was processed returns nil; iterator Close returns nil
+//   - a ctx cancellation that DROPS work returns ctx.Err() (the feed exited via ctx with unfed items, or workers skipped fed items on their ctx check);
+//
+// a cancellation observed after every item was processed returns nil; iterator Close returns nil
 //   - a callback panic is converted to an error instead of crashing
 //
-// DISPATCH: workers drain an index channel from a fixed worker pool, so throughput is bounded
-// by callback cost, not dispatch latency. Worker count stays exactly the configured maximum (the
-// semaphore's capacity), and every semantic above is preserved item-for-item.
+// DISPATCH: workers drain an index channel from a fixed worker pool, so throughput is bounded by callback cost,
+// not dispatch latency. Worker count stays exactly the configured maximum (the semaphore's capacity),
+// and every semantic above is preserved item-for-item.
 func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T, fn func(idx int, val T) error, panicLabel string) (retErr error) {
 	// NIL SAFETY (house convention, see Processor): a nil iterator has no elements.
 	if it == nil {
@@ -109,7 +105,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	// feed's cancelled flag it discriminates "cancellation dropped work" (report ctx.Err) from
 	// "the cancellation fired after every item was processed" (report nil) — the former
 	// unconditional post-join ctx.Err() replaced a fully-successful run with context.Canceled,
-	// the same defect the JSONL parallel engine had (AD-002 R2 review follow-up).
+	// the same defect the JSONL parallel engine had.
 	var skippedByCtx atomic.Int64
 
 	workers := it.workers
@@ -155,7 +151,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 						if r := recover(); r != nil {
 							if atomic.CompareAndSwapInt32(&hasError, 0, 1) {
 								select {
-								case errCh <- fmt.Errorf("%s panicked: %v", panicLabel, r):
+								case errCh <- callbackPanic(panicLabel, r):
 								default:
 								}
 							}
@@ -227,7 +223,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	// and sets retErr; the join defer then skips its own selection.
 	defer func() {
 		if r := recover(); r != nil {
-			retErr = fmt.Errorf("%s feed panicked: %v", panicLabel, r)
+			retErr = callbackPanic(panicLabel+" feed", r)
 		}
 	}()
 
@@ -261,10 +257,9 @@ feed:
 }
 
 // ForEachWithContext processes each element in parallel with context support for cancellation.
-// The function receives the index and value of each element.
-// Returns the first error encountered, or ctx.Err() when the cancellation dropped work
-// (cancelled before completion — unfed or worker-skipped items); a cancellation observed after
-// every element was processed returns nil.
+// The function receives the index and value of each element. Returns the first error encountered,
+// or ctx.Err() when the cancellation dropped work (cancelled before completion — unfed or worker-skipped items);
+// a cancellation observed after every element was processed returns nil.
 func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int, any) error) error {
 	// NIL SAFETY: the argument expression below derefs it.data, ahead of
 	// forEachParallel's own guard — check here first.
@@ -274,12 +269,11 @@ func (it *ParallelIterator) ForEachWithContext(ctx context.Context, fn func(int,
 	return forEachParallel(ctx, it, it.data, fn, "parallel iterator worker")
 }
 
-// ForEachBatch processes elements in batches in parallel.
-// Each batch is processed by a single goroutine.
+// ForEachBatch processes elements in batches in parallel. Each batch is processed by a single goroutine.
 //
 // Errors:
-//   - the first error returned by fn across all batches
-//   - nil if all batches succeed, or if the iterator has been closed
+// - the first error returned by fn across all batches
+// - nil if all batches succeed, or if the iterator has been closed
 func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) error) error {
 	return it.ForEachBatchWithContext(context.Background(), batchSize, fn)
 }
@@ -287,15 +281,13 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 // ForEachBatchWithContext processes elements in batches with context support for cancellation.
 // Each batch is processed by a single goroutine.
 //
-// MEMORY: batch headers are materialized up front (one slice header per batch),
-// and the job channel is sized to the element count —
-// together about 72 bytes of transient allocation per element at batchSize=1.
-// Prefer a realistic batchSize (or the lazy serial BatchIterator) for very large arrays.
+// MEMORY: batch headers are materialized up front (one slice header per batch), and the job channel is sized to the element count —
+// together about 72 bytes of transient allocation per element at batchSize=1. Prefer a realistic batchSize (or the lazy serial BatchIterator) for very large arrays.
 //
 // Errors:
-//   - the first error returned by fn across all batches
-//   - ctx.Err() if the context is cancelled before completion
-//   - nil if all batches succeed, or if the iterator has been closed
+// - the first error returned by fn across all batches
+// - ctx.Err() if the context is cancelled before completion
+// - nil if all batches succeed, or if the iterator has been closed
 func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSize int, fn func(int, []any) error) error {
 	// NIL SAFETY: the batch building below derefs it.data, ahead of
 	// forEachParallel's own guard — check here first.
@@ -319,14 +311,13 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 	return forEachParallel(ctx, it, batches, fn, "parallel iterator batch worker")
 }
 
-// Map applies a transformation function to each element in parallel.
-// Returns a new slice with the transformed values.
+// Map applies a transformation function to each element in parallel. Returns a new slice with the transformed values.
 //
 // Errors:
 //   - the first error returned by transform (returned with a nil slice)
-//   - an error when the iterator is closed before every element is transformed: ForEach reports
-//     Close as success (Close wins over recorded errors), so Map counts completed transformations
-//     itself and refuses to return a partially-filled slice as success
+//   - an error when the iterator is closed before every element is transformed: ForEach reports Close as success (Close wins over recorded errors),
+//
+// so Map counts completed transformations itself and refuses to return a partially-filled slice as success
 //   - nil if all elements transform successfully
 func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, error) {
 	// NIL SAFETY: a nil iterator transforms nothing — (nil, nil) mirrors the empty-input result.
@@ -363,15 +354,11 @@ func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, e
 	return result, nil
 }
 
-// Filter filters elements in parallel using a predicate function.
-// Returns a new slice with elements that pass the predicate,
-// preserving the input order (results land in preallocated slots keyed by index, like Map —
-// appending under a mutex would return completion order instead).
+// Filter filters elements in parallel using a predicate function. Returns a new slice with elements that pass the predicate,
+// preserving the input order (results land in preallocated slots keyed by index, like Map — appending under a mutex would return completion order instead).
 //
-// Filter has no error return: if the iterator is closed concurrently,
-// the result covers only the elements evaluated before the close,
-// and a warning is logged;
-// use ForEachWithContext when completeness must be observable as an error.
+// Filter has no error return: if the iterator is closed concurrently, the result covers only the elements evaluated before the close,
+// and a warning is logged; use ForEachWithContext when completeness must be observable as an error.
 func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	// NIL SAFETY: a nil iterator keeps nothing — mirrors the empty-input result.
 	if it == nil {
@@ -409,12 +396,10 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 	return result
 }
 
-// Close releases resources associated with the ParallelIterator.
-// Signals any running goroutines to stop;
-// it does NOT join them —
-// an in-flight ForEach call joins its own workers via wg.Wait before returning,
-// and a callback already running simply finishes.
-// Safe to call from multiple goroutines — uses CAS to prevent double-close panic.
+// Close releases resources associated with the ParallelIterator. Signals any running goroutines to stop;
+// it does NOT join them — an in-flight ForEach call joins its own workers via wg.Wait before returning,
+// and a callback already running simply finishes. Safe to call from multiple goroutines —
+// uses CAS to prevent double-close panic.
 func (it *ParallelIterator) Close() {
 	if it == nil {
 		return

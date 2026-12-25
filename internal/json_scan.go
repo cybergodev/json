@@ -3,8 +3,7 @@ package internal
 // JSONScanState tracks the string/escape/depth discipline of a byte-level JSON structure walker.
 // The inString/escaped state machine lives here once as the single source of truth:
 // security.go's validateStructureLimits and file.go's checkNestingDepth consume its event stream,
-// instead of carrying private copies,
-// whose hand-mirrored fixes could let the JSONL depth cap silently diverge from the document cap.
+// instead of carrying private copies, whose hand-mirrored fixes could let the JSONL depth cap silently diverge from the document cap.
 // Each walker keeps only its own accounting (duplicate keys, container counts, bracket defenses).
 type JSONScanState struct {
 	depth    int
@@ -16,11 +15,10 @@ type JSONScanState struct {
 type JSONScanEvent uint8
 
 const (
-	// JSONScanStringSkip is a byte with no consecutive-open accounting:
-	// inside a string and consumed by a prior escape, or the in-string backslash itself.
+	// JSONScanStringSkip is a byte with no consecutive-open accounting: inside a string and consumed by a prior escape,
+	// or the in-string backslash itself.
 	JSONScanStringSkip JSONScanEvent = iota
-	// JSONScanInString is an ordinary in-string byte.
-	// It resets consecutive-open counters under the large-input defenses.
+	// JSONScanInString is an ordinary in-string byte. It resets consecutive-open counters under the large-input defenses.
 	JSONScanInString
 	// JSONScanStringClose is the closing quote of a string.
 	JSONScanStringClose
@@ -36,13 +34,11 @@ const (
 	JSONScanComma
 	// JSONScanColon is ':' outside any string.
 	JSONScanColon
-	// JSONScanOther is any other byte outside strings (whitespace, digits,
-	// literals).
+	// JSONScanOther is any other byte outside strings (whitespace, digits, literals).
 	JSONScanOther
 )
 
-// Step consumes one byte, updates the state machine, and classifies the byte.
-// Depth changes happen inside Step (before the event returns),
+// Step consumes one byte, updates the state machine, and classifies the byte. Depth changes happen inside Step (before the event returns),
 // so Depth() is final for the byte when the caller acts on the event.
 func (s *JSONScanState) Step(c byte) JSONScanEvent {
 	if s.escaped {
@@ -84,3 +80,64 @@ func (s *JSONScanState) Step(c byte) JSONScanEvent {
 func (s *JSONScanState) Depth() int {
 	return s.depth
 }
+
+// Scan phase encoding for the table-driven walker: 0 = outside any string, 1 = inside a string,
+// 2 = inside a string just after a backslash. Values are fixed constants — jsonScanTables pin their equivalence to Step.
+const (
+	jsonScanPhaseOutside  = uint8(0)
+	jsonScanPhaseInString = uint8(1)
+	jsonScanPhaseEscaped  = uint8(2)
+)
+
+// jsonScanEventTable / jsonScanNextTable reproduce Step's transitions as [phase][256] lookups.
+// Build-time pinned to Step by TestJSONScanTablesMatchStep: every (phase, byte) pair's event and next-phase must equal a Step call on the matching {inString,
+// escaped} state, so the hot walker cannot silently diverge from the shared state machine.
+// Treat both as read-only after init.
+var (
+	jsonScanEventTable [3][256]JSONScanEvent
+	jsonScanNextTable  [3][256]uint8
+)
+
+func init() {
+	for c := 0; c < 256; c++ {
+		b := byte(c)
+		// Defaults: outside bytes are JSONScanOther and stay outside; in-string bytes
+		// are JSONScanInString and stay in-string. (The zero event value is
+		// JSONScanStringSkip, so the outside default must be set explicitly.)
+		jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanOther
+		jsonScanEventTable[jsonScanPhaseInString][b] = JSONScanInString
+		jsonScanNextTable[jsonScanPhaseInString][b] = jsonScanPhaseInString
+		// Every escaped-phase byte returns to the in-string phase with a Skip event.
+		jsonScanEventTable[jsonScanPhaseEscaped][b] = JSONScanStringSkip
+		jsonScanNextTable[jsonScanPhaseEscaped][b] = jsonScanPhaseInString
+
+		switch b {
+		case '"':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanQuoteOpen
+			jsonScanNextTable[jsonScanPhaseOutside][b] = jsonScanPhaseInString
+			jsonScanEventTable[jsonScanPhaseInString][b] = JSONScanStringClose
+			jsonScanNextTable[jsonScanPhaseInString][b] = jsonScanPhaseOutside
+		case '{', '[':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanContainerOpen
+		case '}', ']':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanContainerClose
+		case '\\':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanEscapeOutside
+			jsonScanEventTable[jsonScanPhaseInString][b] = JSONScanStringSkip
+			jsonScanNextTable[jsonScanPhaseInString][b] = jsonScanPhaseEscaped
+		case ',':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanComma
+		case ':':
+			jsonScanEventTable[jsonScanPhaseOutside][b] = JSONScanColon
+		}
+	}
+}
+
+// JSONScanStepTable is Step's table-driven form for hot walkers: it returns the same event and the same phase transition for the same (phase,
+// byte) input. phase must be one of jsonScanPhaseOutside/InString/Escaped (0/1/2); equivalence to Step is pinned by TestJSONScanTablesMatchStep.
+func JSONScanStepTable(phase, c uint8) (JSONScanEvent, uint8) {
+	return jsonScanEventTable[phase][c], jsonScanNextTable[phase][c]
+}
+
+// JSONScanPhaseInitial is the walker's starting phase (outside any string).
+const JSONScanPhaseInitial = jsonScanPhaseOutside

@@ -22,7 +22,7 @@ import (
 // - SetCreate and SetMultipleCreate for path auto-creation
 // - DeleteClean for automatic cleanup after deletion
 // - Package-level convenience functions (no Processor needed), including the
-//   PreParse / CompilePath mirrors of the processor-form APIs above
+// PreParse / CompilePath mirrors of the processor-form APIs above
 //
 // Run: go run -tags=example ./examples/17_advanced_patterns
 

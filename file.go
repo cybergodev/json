@@ -15,24 +15,27 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// goosWindows is the runtime.GOOS value this file's path validation special-cases
-// (goconst: single definition for the repeated literal).
+// goosWindows is the runtime.GOOS value this file's path validation special-cases (goconst: single definition for the repeated literal).
 const goosWindows = "windows"
 
-// LoadFromFile loads JSON data from a file and returns the raw JSON string.
-// The file path is validated for security (path traversal, symlinks, etc.).
+// goosDarwin is the other GOOS whose path validation case-folds like Windows (HFS+/APFS are
+// case-insensitive by default; same single-definition rationale as goosWindows).
+const goosDarwin = "darwin"
+
+// LoadFromFile loads JSON data from a file and returns the raw JSON string. The file path is validated for security (path traversal,
+// symlinks, etc.).
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrSecurityViolation: path contains traversal or unsafe patterns
-//   - ErrSizeLimit: file exceeds MaxJSONSize
-//   - File system errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrSecurityViolation: path contains traversal or unsafe patterns
+// - ErrSizeLimit: file exceeds MaxJSONSize
+// - File system errors (wrapped in JsonsError)
 //
 // Example:
 //
 //	jsonStr, err := processor.LoadFromFile("data.json")
 //	if err != nil {
-//	    // Handle error
+//	 // Handle error
 //	}
 func (p *Processor) LoadFromFile(filePath string, cfg ...Config) (string, error) {
 	data, err := p.readValidatedFile(filePath, cfg...)
@@ -44,10 +47,10 @@ func (p *Processor) LoadFromFile(filePath string, cfg ...Config) (string, error)
 
 // effectiveReadMaxSize returns the byte cap to apply when reading input for an operation.
 // When the caller supplies a per-call Config with a positive MaxJSONSize it takes effect —
-// which can LOOSEN a tight processor (the read layer trusts the per-call limit). The validation
-// layer (validateInputForOptions) applies the raw per-call value after Config.Validate clamps it,
-// so the two agree only when the cfg's value is positive; a per-call cfg with MaxJSONSize <= 0
-// leaves the read at the processor default while validation uses the clamped value.
+// which can LOOSEN a tight processor (the read layer trusts the per-call limit).
+// The validation layer (validateInputForOptions) applies the raw per-call value after Config.Validate clamps it,
+// so the two agree only when the cfg's value is positive;
+// a per-call cfg with MaxJSONSize <= 0 leaves the read at the processor default while validation uses the clamped value.
 // A non-positive processor limit falls back to DefaultMaxJSONSize here.
 func (p *Processor) effectiveReadMaxSize(cfg ...Config) int64 {
 	maxSize := p.config.MaxJSONSize
@@ -66,18 +69,26 @@ func (p *Processor) effectiveReadMaxSize(cfg ...Config) int64 {
 	return maxSize
 }
 
-// readValidatedFile validates the file path and reads the file content. Shared helper
-// to eliminate duplicate validation+reading code. Uses io.LimitReader to enforce size limits
-// during read, preventing TOCTOU races. Honors a per-call cfg.MaxJSONSize so tightened limits
-// take effect during the read itself, not only at the subsequent Parse/Unmarshal step.
+// readValidatedFile validates the file path and reads the file content. Shared helper to eliminate duplicate validation+reading code.
+// Uses io.LimitReader to enforce size limits during read, preventing TOCTOU races.
+// Honors a per-call cfg.MaxJSONSize so tightened limits take effect during the read itself,
+// not only at the subsequent Parse/Unmarshal step.
 func (p *Processor) readValidatedFile(filePath string, cfg ...Config) ([]byte, error) {
 	return p.readValidatedFileOp("load_from_file", filePath, cfg...)
 }
 
-// readValidatedFileOp is readValidatedFile with a caller-specific error Op so each public API
-// reports its own operation name (load_from_file, unmarshal_from_file, ...)
-// while sharing one implementation.
-func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]byte, error) {
+// readValidatedFileOp is readValidatedFile with a caller-specific error Op so each public API reports its own operation name (load_from_file,
+// unmarshal_from_file, ...) while sharing one implementation.
+func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) (data []byte, err error) {
+	// SAFETY: shared read pipeline of LoadFromFile / UnmarshalFromFile / the ForeachFile family.
+	// A panic in path validation or file I/O surfaces as the caller's error, never as a process
+	// crash; content validation runs downstream in already-netted frames (Parse/Get/Unmarshal).
+	defer func() {
+		if r := recover(); r != nil {
+			data = nil
+			err = recoverInternalPanic(op, r)
+		}
+	}()
 	if err := p.checkClosed(); err != nil {
 		return nil, err
 	}
@@ -119,7 +130,7 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]b
 
 	// Read up to maxSize+1 bytes: if we get more than maxSize, the file is too large
 	limitedReader := io.LimitReader(f, maxSize+1)
-	data, err := io.ReadAll(limitedReader)
+	data, err = io.ReadAll(limitedReader) // named results: reuse, not redeclare
 	if err != nil {
 		// SECURITY (CWE-209): keep the raw cause in .Err only (see the open-failure note above)
 		// so client-facing SafeError output cannot carry OS error text.
@@ -139,31 +150,53 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) ([]b
 	return data, nil
 }
 
-// resolvePhysicalPath returns the symlink-resolved form of path. When the leaf
-// does not exist (a file about to be created), the PARENT is resolved instead
-// so intermediate symlink redirections are still folded away.
-func resolvePhysicalPath(path string) string {
+// resolvePhysicalPath returns the symlink-resolved form of path. When the leaf does not exist (a file about to be created),
+// the PARENT is resolved instead so intermediate symlink redirections are still folded away.
+// A parent whose resolution fails for any reason OTHER than "does not exist yet" (permissions, loop-adjacent exotic shapes) fails closed:
+// returning the lexical path would let the caller's allowlist check run on a location an intermediate symlink may not lead to.
+func resolvePhysicalPath(path string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+		return resolved, nil
 	}
-	if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(resolvedParent, filepath.Base(path))
+	resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return path, nil
+		}
+		return path, err
 	}
-	return path
+	return filepath.Join(resolvedParent, filepath.Base(path)), nil
 }
 
-// openValidatedFile is the single implementation of the security-critical file-open sequence
-// shared by every file-opening site: validate the path → resolve symlinks → re-validate the
-// resolved textual form when it changed → open THAT resolved string. Centralizing the sequence
-// means a future hardening fix cannot miss one of the copies (five sites funnel through here).
+// openValidatedFile is the single implementation of the security-critical file-open sequence shared by every file-opening site:
+// validate the path → resolve symlinks → re-validate the resolved textual form when it changed → open THAT resolved string.
+// Centralizing the sequence means a future hardening fix cannot miss one of the copies (five sites funnel through here).
 //
-// validate is applied to the caller-supplied path and again to the resolved form. wrapOpen
-// shapes raw os.Open errors into the caller's error contract (bare fmt.Errorf for the JSONL
-// engines, *JsonsError with the caller's Op for the document family); validation errors pass
-// through untouched. The caller owns the returned file (defer Close).
+// validate is applied to the caller-supplied path and again to the resolved form.
+// wrapOpen shapes raw os.Open errors into the caller's error contract (bare fmt.Errorf for the JSONL engines,
+// *JsonsError with the caller's Op for the document family); validation errors pass through untouched.
+// The caller owns the returned file (defer Close).
 func openValidatedFile(path string, validate func(string) error, wrapOpen func(error) error) (*os.File, error) {
 	if err := validate(path); err != nil {
 		return nil, err
+	}
+	// CWD ANCHOR: pin the absolute form ONCE and validate/resolve/open that one string. A
+	// relative path is otherwise resolved against the CURRENT working directory at every
+	// syscall — a concurrent os.Chdir between validate and open would land the operation in
+	// a directory the allowlist never checked. The raw form is validated first (its literal
+	// traversal/encoding gates see text Abs+Clean would erase), then the anchored form is
+	// re-validated (idempotent verdicts; one extra pass on relative inputs only).
+	// FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — proceeding
+	// on the raw relative path would silently re-open the Chdir hazard the anchor exists to close.
+	abs, aerr := filepath.Abs(path)
+	if aerr != nil {
+		return nil, wrapOpen(fmt.Errorf("cannot anchor %s to an absolute path: %w", RedactedPath(path), aerr))
+	}
+	if abs != path {
+		if err := validate(abs); err != nil {
+			return nil, err
+		}
+		path = abs
 	}
 	// Mirror atomicWriteFileValidated — re-apply the security checks on the resolved location
 	// before opening it, and then open THAT resolved string directly. Validating and opening
@@ -171,11 +204,23 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 	// the resolved file itself between the re-check and open remains inherent to path-based APIs.
 	// Same semantics as the write side: a textual form change under resolution (Windows 8.3 short
 	// names, unclean separators) also re-validates idempotently.
-	resolved := resolvePhysicalPath(path)
+	resolved, rerr := resolvePhysicalPath(path)
+	if rerr != nil {
+		return nil, wrapOpen(fmt.Errorf("cannot resolve physical path %s: %w", RedactedPath(path), ErrSecurityViolation))
+	}
 	if resolved != path {
 		if err := validate(resolved); err != nil {
 			return nil, err
 		}
+	}
+	// SECURITY (TOCTOU parent pin): capture the parent's filesystem identity right after the
+	// final validation and re-verify it immediately before os.Open — the write path's pin
+	// (atomicWriteFileValidated) read-side counterpart, closing the same parent-swap window the
+	// write side covers from validation time. Only the leaf type-gate Lstat below sits between
+	// the two probes. Fail closed on capture failure.
+	parentBefore, lerr := os.Lstat(filepath.Dir(resolved))
+	if lerr != nil {
+		return nil, wrapOpen(fmt.Errorf("cannot verify parent directory of %s: %w", RedactedPath(resolved), ErrSecurityViolation))
 	}
 	// PRE-OPEN TYPE GATE: reject non-regular leaves BEFORE os.Open. On POSIX, opening a
 	// writer-less FIFO blocks inside open(2) itself, so the post-open Stat gate can never
@@ -187,6 +232,9 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 	if fi, serr := os.Lstat(resolved); serr == nil && fi.Mode()&os.ModeType != 0 && fi.Mode()&os.ModeSymlink == 0 {
 		return nil, wrapOpen(fmt.Errorf("not a regular file: %s", RedactedPath(resolved)))
 	}
+	if parentAfter, perr := os.Lstat(filepath.Dir(resolved)); perr != nil || !os.SameFile(parentBefore, parentAfter) {
+		return nil, wrapOpen(fmt.Errorf("read target parent directory changed during open (possible symlink race): %w", ErrSecurityViolation))
+	}
 	f, err := os.Open(resolved)
 	if err != nil {
 		return nil, wrapOpen(err)
@@ -195,9 +243,8 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 }
 
 // pathWithinDir reports whether path is dir itself or located inside it. Both must be cleaned,
-// absolute paths (Config.Validate enforces this for AllowedFileDirs). Windows comparison
-// is case-insensitive, matching its case-insensitive filesystem; a '/' separator is accepted
-// alongside the platform separator for defensiveness.
+// absolute paths (Config.Validate enforces this for AllowedFileDirs). Windows comparison is case-insensitive,
+// matching its case-insensitive filesystem; a '/' separator is accepted alongside the platform separator for defensiveness.
 func pathWithinDir(path, dir string) bool {
 	// An empty dir is the only entry that wildcard-matches resolved absolute paths ("" is a
 	// prefix of everything): Validate keeps an all-junk allowlist raw (fail-closed), so the
@@ -229,11 +276,10 @@ func pathWithinDir(path, dir string) bool {
 	return rest[0] == os.PathSeparator || rest[0] == '/'
 }
 
-// normalizeAllowedDirs applies the per-entry normalization the allowlist check needs: empty
-// entries dropped, every entry resolved to absolute (Clean+Abs) so it can match the physical
-// path. Sole caller: validateFileDirAllowlist's per-call branch (per-call entries bypass
-// Config.Validate). NDJSON gates iterate their processor-level list RAW — Validate already
-// normalized those entries, and all-junk lists stay fail-closed via pathWithinDir.
+// normalizeAllowedDirs applies the per-entry normalization the allowlist check needs: empty entries dropped,
+// every entry resolved to absolute (Clean+Abs) so it can match the physical path. Sole caller:
+// validateFileDirAllowlist's per-call branch (per-call entries bypass Config.Validate). NDJSON gates iterate their processor-level list RAW —
+// Validate already normalized those entries, and all-junk lists stay fail-closed via pathWithinDir.
 func normalizeAllowedDirs(dirs []string) []string {
 	out := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
@@ -249,10 +295,9 @@ func normalizeAllowedDirs(dirs []string) []string {
 	return out
 }
 
-// validateFileDirAllowlist enforces Config.AllowedFileDirs: when configured, every file path must
-// resolve inside one of the allowed directories. The check runs on the PHYSICAL path (symlinks
-// resolved) so a link cannot bridge out of an allowed tree. A per-call cfg with a non-empty
-// AllowedFileDirs overrides the processor's list, mirroring effectiveReadMaxSize.
+// validateFileDirAllowlist enforces Config.AllowedFileDirs: when configured, every file path must resolve inside one of the allowed directories.
+// The check runs on the PHYSICAL path (symlinks resolved) so a link cannot bridge out of an allowed tree.
+// A per-call cfg with a non-empty AllowedFileDirs overrides the processor's list, mirroring effectiveReadMaxSize.
 func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) error {
 	dirs := p.config.AllowedFileDirs
 	if len(cfg) > 0 && len(cfg[0].AllowedFileDirs) > 0 {
@@ -272,7 +317,13 @@ func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) erro
 	if len(dirs) == 0 {
 		return nil
 	}
-	physical := resolvePhysicalPath(absPath)
+	physical, rerr := resolvePhysicalPath(absPath)
+	if rerr != nil {
+		// Fail closed: the physical location cannot be verified, so no allowlist verdict is
+		// sound (an intermediate symlink may redirect the eventual open elsewhere).
+		return newSecurityError("validate_file_dir_allowlist",
+			fmt.Sprintf("cannot resolve physical path: %v", rerr))
+	}
 	for _, dir := range dirs {
 		if pathWithinDir(physical, dir) {
 			return nil
@@ -282,13 +333,12 @@ func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) erro
 		"path resolves outside the configured AllowedFileDirs")
 }
 
-// LoadFromReader loads JSON data from an io.Reader and returns the raw JSON string.
-// The reader is limited to MaxJSONSize to prevent excessive memory usage.
+// LoadFromReader loads JSON data from an io.Reader and returns the raw JSON string. The reader is limited to MaxJSONSize to prevent excessive memory usage.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrSizeLimit: data exceeds MaxJSONSize
-//   - Reader errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrSizeLimit: data exceeds MaxJSONSize
+// - Reader errors (wrapped in JsonsError)
 //
 // Example:
 //
@@ -311,14 +361,12 @@ func (p *Processor) LoadFromReader(reader io.Reader, cfg ...Config) (result stri
 	return string(data), nil
 }
 
-// readValidatedReader reads from a reader with size limiting and validation.
-// Shared helper to eliminate duplicate reader validation code.
+// readValidatedReader reads from a reader with size limiting and validation. Shared helper to eliminate duplicate reader validation code.
 // Honors a per-call cfg.MaxJSONSize (see effectiveReadMaxSize).
 //
-// NOTE: like Unmarshal's no-config branch, this pure-I/O path is not registered
-// via beginGovernedOp — it reads only immutable processor config, so Close-drain
-// and the MaxConcurrency slot do not apply (accepted divergence; the governed entry points
-// are the Parse/Get calls layered on top by callers like loadFromReaderAsData).
+// NOTE: like Unmarshal's no-config branch, this pure-I/O path is not registered via beginGovernedOp —
+// it reads only immutable processor config, so Close-drain and the MaxConcurrency slot do not apply (accepted divergence;
+// the governed entry points are the Parse/Get calls layered on top by callers like loadFromReaderAsData).
 func (p *Processor) readValidatedReader(reader io.Reader, cfg ...Config) ([]byte, error) {
 	if err := p.checkClosed(); err != nil {
 		return nil, err
@@ -360,10 +408,8 @@ func (p *Processor) readValidatedReader(reader io.Reader, cfg ...Config) ([]byte
 // Memory-efficient processing for large JSON files
 // ============================================================================
 
-// preprocessDataForEncoding normalizes string/[]byte inputs to prevent double-encoding.
-// cfg (when supplied) is honored by the internal parse, so a caller passing
-// custom size limits to SaveToFile/SaveToWriter gets the same
-// parsing rules as the encoding step.
+// preprocessDataForEncoding normalizes string/[]byte inputs to prevent double-encoding. cfg (when supplied) is honored by the internal parse,
+// so a caller passing custom size limits to SaveToFile/SaveToWriter gets the same parsing rules as the encoding step.
 func (p *Processor) preprocessDataForEncoding(data any, cfg ...Config) (any, error) {
 	switch v := data.(type) {
 	case string:
@@ -411,37 +457,33 @@ func (p *Processor) createDirectoryIfNotExists(filePath string) error {
 	return nil
 }
 
-// renameSharingRetryBounds bounds the Windows rename retry for a target held open by another
-// handle: Go's Windows os.Open does not grant FILE_SHARE_DELETE, so MoveFileEx(REPLACE_EXISTING)
-// fails with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while any reader (another goroutine,
-// an editor, a tailer, antivirus) holds the file open — a failure POSIX does not have. A short
-// bounded retry covers the common transient case (an in-library LoadFromFile closes its handle
-// in milliseconds); a permanently-open target still errors after ~0.5s instead of hanging.
+// renameSharingRetryBounds bounds the Windows rename retry for a target held open by another handle:
+// Go's Windows os.Open does not grant FILE_SHARE_DELETE,
+// so MoveFileEx(REPLACE_EXISTING) fails with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while any reader (another goroutine,
+// an editor, a tailer, antivirus) holds the file open — a failure POSIX does not have.
+// A short bounded retry covers the common transient case (an in-library LoadFromFile closes its handle in milliseconds);
+// a permanently-open target still errors after ~0.5s instead of hanging.
 const (
 	renameSharingRetries = 10
 	renameSharingBackoff = 50 * time.Millisecond
 )
 
-// atomicWriteFile writes data to path atomically: it writes to a sibling temp file in the same
-// directory, then renames it over the target. Rename is atomic on POSIX (rename(2))
-// and on Windows (MoveFileEx with REPLACE_EXISTING), so a PROCESS crash or I/O error mid-write
-// cannot leave the existing file truncated/half-written. Scope note: rename atomicity protects
-// the NAME swap, not data durability — syncFile=false (the default, matching os.WriteFile)
-// leaves the temp file unfsynced before the rename, so a POWER-LOSS can still surface the target
-// with unflushed/zero blocks, filesystem-dependent; syncFile=true fsyncs the temp before the
-// rename and the parent directory after it (best-effort on platforms where a directory handle
-// cannot be synced). Existing file permissions are preserved (matching os.WriteFile, which does
-// not change perms on truncate); the NEW-file mode is applied through the process umask on POSIX
-// (os.WriteFile parity — a hardened umask 077 yields 0600, not the literal 0644). A Windows
-// target carrying the readonly attribute rejects the rename (os.WriteFile parity): such
-// files are an explicit immutability marker and must be unlocked by the caller.
-// atomicWriteFile writes data to path via temp-file + atomic rename. path must already be
-// symlink-resolved (atomicWriteFileValidated, its sole caller, does that): os.Rename replaces
-// the directory ENTRY, so renaming onto a symlinked path would destroy the link and leave the
-// real target stale — the opposite of os.WriteFile, which follows the link and updates the
-// target. Resolving before the rename lands it on the target file, matching the write-through
-// semantics callers had before atomization.
-func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool) error {
+// atomicWriteFile writes data to path atomically: it writes to a sibling temp file in the same directory,
+// then renames it over the target. Rename is atomic on POSIX (rename(2)) and on Windows (MoveFileEx with REPLACE_EXISTING),
+// so a PROCESS crash or I/O error mid-write cannot leave the existing file truncated/half-written.
+// Scope note: rename atomicity protects the NAME swap, not data durability — syncFile=false (the default,
+// matching os.WriteFile) leaves the temp file unfsynced before the rename, so a POWER-LOSS can still surface the target with unflushed/zero blocks,
+// filesystem-dependent;
+// syncFile=true fsyncs the temp before the rename and the parent directory after it (best-effort on platforms where a directory handle cannot be synced).
+// Existing file permissions are preserved (matching os.WriteFile, which does not change perms on truncate);
+// the NEW-file mode is applied through the process umask on POSIX (os.WriteFile parity — a hardened umask 077 yields 0600,
+// not the literal 0644). A Windows target carrying the readonly attribute rejects the rename (os.WriteFile parity):
+// such files are an explicit immutability marker and must be unlocked by the caller. atomicWriteFile writes data to path via temp-file + atomic rename.
+// path must already be symlink-resolved (atomicWriteFileValidated, its sole caller, does that):
+// os.Rename replaces the directory ENTRY, so renaming onto a symlinked path would destroy the link and leave the real target stale —
+// the opposite of os.WriteFile, which follows the link and updates the target. Resolving before the rename lands it on the target file,
+// matching the write-through semantics callers had before atomization.
+func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool, parentBefore os.FileInfo) error {
 	existed := false
 	dir := filepath.Dir(path)
 	if fi, err := os.Stat(path); err == nil {
@@ -449,19 +491,14 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool) 
 		mode = fi.Mode()
 		existed = true
 	}
-	// SECURITY (TOCTOU pin): the write-path validation ran on `path` BEFORE this call; the
-	// temp file and the final rename both re-resolve the parent chain at USE time. A symlink
-	// in that chain retargeted inside the validate→rename window would land both outside the
-	// validated (allowlisted) tree. Capture the parent's filesystem identity now; the rename
-	// re-verifies it before EVERY attempt (renameWithSharingRetry can span ~0.5s of retries —
-	// far wider than a micro-window). Fail closed when the identity cannot be captured: CreateTemp
-	// opens no directory handle, so its success proves nothing about the parent's identity.
-	// A dirfd/openat design would close the residual in-place-retarget gap fully but has no
-	// portable os-level form (POSIX-only); this pin is the cross-platform mitigation.
-	parentBefore, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
+	// SECURITY (TOCTOU pin): parentBefore was captured by the caller (atomicWriteFileValidated)
+	// immediately after the final validation — the earliest possible baseline. The temp file and
+	// the final rename both re-resolve the parent chain at USE time; a symlink retargeted inside
+	// the validate→rename window would land both outside the validated (allowlisted) tree, and the
+	// rename re-verifies the captured identity before EVERY attempt (renameWithSharingRetry can
+	// span ~0.5s of retries — far wider than a micro-window). A dirfd/openat design would close
+	// the residual in-place-retarget gap fully but has no portable os-level form (POSIX-only);
+	// this pin is the cross-platform mitigation, covering the window from validation time onward.
 	f, err := os.CreateTemp(dir, ".json-tmp-*")
 	if err != nil {
 		return err
@@ -517,17 +554,14 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool) 
 	return nil
 }
 
-// renameWithSharingRetry renames tmp over target, retrying briefly when the failure is a
-// Windows sharing violation (target held open by another handle — see
-// renameSharingRetryBounds). Non-Windows platforms return the first error untouched.
+// renameWithSharingRetry renames tmp over target, retrying briefly when the failure is a Windows sharing violation (target held open by another handle —
+// see renameSharingRetryBounds). Non-Windows platforms return the first error untouched.
 //
-// SECURITY (TOCTOU pin, per attempt): before EVERY attempt the parent directory's identity is
-// re-verified against parentBefore (captured before CreateTemp). The retry loop can span
-// ~0.5s — long enough for a parent swap to land between attempts — so the pin must cover the
-// whole window, not just the first attempt. os.SameFile compares dev/inode (file IDs on
-// Windows), detecting any swap-in replacement; a failed verification Lstat also fails closed.
-// The residual gap (an in-place reparse-point retarget that preserves the file ID) is inherent
-// to path-based APIs and documented in the security guide.
+// SECURITY (TOCTOU pin, per attempt): before EVERY attempt the parent directory's identity is re-verified against parentBefore (captured before CreateTemp).
+// The retry loop can span ~0.5s — long enough for a parent swap to land between attempts —
+// so the pin must cover the whole window, not just the first attempt. os.SameFile compares dev/inode (file IDs on Windows),
+// detecting any swap-in replacement; a failed verification Lstat also fails closed.
+// The residual gap (an in-place reparse-point retarget that preserves the file ID) is inherent to path-based APIs and documented in the security guide.
 func renameWithSharingRetry(tmp, target, dir string, parentBefore os.FileInfo) error {
 	var err error
 	for attempt := 0; attempt <= renameSharingRetries; attempt++ {
@@ -545,14 +579,12 @@ func renameWithSharingRetry(tmp, target, dir string, parentBefore os.FileInfo) e
 	return err
 }
 
-// isWindowsSharingViolation reports whether err is an os rename/access failure caused by
-// another handle holding the target open: ERROR_ACCESS_DENIED (5) or
-// ERROR_SHARING_VIOLATION (32) — the two errnos MoveFileEx(REPLACE_EXISTING) yields when the
-// destination is open without FILE_SHARE_DELETE. Checked only on Windows.
-// TRADEOFF (documented, AD-002 R2): errno 5 also comes from permanent causes (ACL denial, the
-// readonly attribute), so those pay the ~0.5s retry budget before failing with the same error.
-// Keeping 5 is deliberate: MoveFileEx yields it for some share modes where a retry DOES succeed
-// once the conflicting handle closes — the retry's documented purpose.
+// isWindowsSharingViolation reports whether err is an os rename/access failure caused by another handle holding the target open:
+// ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) — the two errnos MoveFileEx(REPLACE_EXISTING) yields when the destination is open without FILE_SHARE_DELETE.
+// Checked only on Windows. TRADEOFF (documented): errno 5 also comes from permanent causes (ACL denial,
+// the readonly attribute), so those pay the ~0.5s retry budget before failing with the same error.
+// Keeping 5 is deliberate: MoveFileEx yields it for some share modes where a retry DOES succeed once the conflicting handle closes —
+// the retry's documented purpose.
 func isWindowsSharingViolation(err error) bool {
 	if runtime.GOOS != goosWindows {
 		return false
@@ -564,42 +596,78 @@ func isWindowsSharingViolation(err error) bool {
 	return errno == syscall.Errno(5) || errno == syscall.Errno(32)
 }
 
-// atomicWriteFileValidated re-applies the write-path security checks on the symlink-resolved
-// location immediately before writing. writeFileJSON validates the path at T0,
-// but atomicWriteFile resolves the leaf again at T1 so the rename lands on a swapped-in symlink's
-// TARGET — a location that may fail validateUnixPath/validateFileDirAllowlist and is not
-// re-checked by atomicWriteFile alone. The read path mirrors this re-check (readValidatedFileOp);
-// both paths give the same "validation inspected the location used" guarantee. When the path has
-// no resolvable symlink (common case: new file, no links), the resolution equals the lexical path
-// and no re-validation runs. A path whose TEXTUAL form changes under resolution (Windows 8.3
-// short names, unclean separators) also re-validates — the verdict is identical, only
-// one extra pass.
-func (p *Processor) atomicWriteFileValidated(filePath string, data []byte, mode os.FileMode, cfg ...Config) error {
-	resolved := resolvePhysicalPath(filePath)
+// atomicWriteFileValidated re-applies the write-path security checks on the symlink-resolved location immediately before writing,
+// then creates the parent directory on the RESOLVED form (never on the T0-validated lexical path — see the mkdir comment in the body).
+// writeFileJSON validates the path at T0, but atomicWriteFile resolves the leaf again at T1 so the rename lands on a swapped-in symlink's TARGET —
+// a location that may fail validateUnixPath/validateFileDirAllowlist and is not re-checked by atomicWriteFile alone.
+// The read path mirrors this re-check (readValidatedFileOp); both paths give the same "validation inspected the location used" guarantee.
+// When the path has no resolvable symlink (common case: new file, no links), the resolution equals the lexical path and no re-validation runs.
+// A path whose TEXTUAL form changes under resolution (Windows 8.3 short names, unclean separators) also re-validates —
+// the verdict is identical, only one extra pass.
+func (p *Processor) atomicWriteFileValidated(op, filePath string, data []byte, mode os.FileMode, cfg ...Config) error {
+	resolved, rerr := resolvePhysicalPath(filePath)
+	if rerr != nil {
+		// Fail closed: the T1 location cannot be verified (see resolvePhysicalPath).
+		return &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("cannot resolve physical path: %v", rerr),
+			Err:     ErrSecurityViolation,
+		}
+	}
 	if resolved != filePath {
 		if err := p.validateFilePathForWrite(resolved, cfg...); err != nil {
 			return err
 		}
 	}
+	// SECURITY (TOCTOU pin baseline): capture the parent's filesystem identity as early as
+	// possible — BEFORE directory creation when the parent already exists (the common case),
+	// otherwise immediately after we create it. Capturing inside atomicWriteFile instead let
+	// the validate→pin window span mkdir plus the caller's Stat syscalls; a parent swap landing
+	// before a late capture would record the attacker's directory as the baseline and sail
+	// through every later os.SameFile re-check. Fail closed when the identity cannot be captured.
+	parentBefore, lerr := os.Lstat(filepath.Dir(resolved))
+	if lerr != nil {
+		// Directory creation runs only AFTER the T1 re-validation above: creating it at the
+		// T0-validated lexical path let an intermediate symlink retargeted inside the
+		// validate→mkdir window land the new directory outside the allowlisted tree. The FILE
+		// itself was protected by the re-check; the escaped primitive was directory creation.
+		if err := p.createDirectoryIfNotExists(resolved); err != nil {
+			return &JsonsError{
+				Op:      op,
+				Message: "failed to create directory for output file",
+				Err:     fmt.Errorf("directory creation error: %w", err),
+			}
+		}
+		// Freshly created parent: capture now — the earliest identity probe a new directory allows.
+		if parentBefore, lerr = os.Lstat(filepath.Dir(resolved)); lerr != nil {
+			return &JsonsError{
+				Op:      op,
+				Message: fmt.Sprintf("cannot verify parent directory of %s: %v", RedactedPath(resolved), lerr),
+				Err:     ErrSecurityViolation,
+			}
+		}
+	}
+	// A successful Lstat above already proves the parent chain exists — no directory
+	// creation call is needed on that path.
 	// Per-call cfg REPLACES the baked durability switch (the resolveBoolOption convention —
 	// SaveFileSync participates in cfg equality/hash, and MarshalToFile's doc promises the
-	// supplied cfg is honored in full).
+	// supplied cfg is honored in full). OVERRIDE-RULE NOTE: this is the UNCONDITIONAL replace
+	// rule — sibling SaveFileMode uses zero-inherits instead (see Config field docs, the sibling-option override rules).
 	syncFile := p.config.SaveFileSync
 	if len(cfg) > 0 {
 		syncFile = cfg[0].SaveFileSync
 	}
-	return atomicWriteFile(resolved, data, mode, syncFile)
+	return atomicWriteFile(resolved, data, mode, syncFile, parentBefore)
 }
 
-// SaveToFile saves data to a JSON file using Config.
-// This is the unified API that accepts variadic Config.
+// SaveToFile saves data to a JSON file using Config. This is the unified API that accepts variadic Config.
 // Creates parent directories if they don't exist.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrSecurityViolation: path contains traversal or unsafe patterns
-//   - ErrInvalidJSON: data contains invalid JSON string
-//   - File system errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrSecurityViolation: path contains traversal or unsafe patterns
+// - ErrInvalidJSON: data contains invalid JSON string
+// - File system errors (wrapped in JsonsError)
 //
 // Example:
 //
@@ -612,10 +680,18 @@ func (p *Processor) SaveToFile(filePath string, data any, cfg ...Config) error {
 	return p.writeFileJSON("save_to_file", filePath, data, cfg...)
 }
 
-// writeFileJSON is the single encode-and-atomic-write pipeline shared by SaveToFile
-// and MarshalToFile. op is the caller's operation name so each public API keeps its own error Op.
-// Encoding goes through Encode exclusively, so one pipeline serves both.
-func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) error {
+// writeFileJSON is the single encode-and-atomic-write pipeline shared by SaveToFile and MarshalToFile.
+// op is the caller's operation name so each public API keeps its own error Op. Encoding goes through Encode exclusively,
+// so one pipeline serves both.
+func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) (err error) {
+	// SAFETY: shared encode-and-write pipeline of SaveToFile / MarshalToFile. A panic in path
+	// validation, directory creation, or the atomic write surfaces as the caller's error, never
+	// as a process crash; encoding itself is already netted (p.Encode).
+	defer func() {
+		if r := recover(); r != nil {
+			err = recoverInternalPanic(op, r)
+		}
+	}()
 	if err := p.checkClosed(); err != nil {
 		return err
 	}
@@ -626,13 +702,23 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 		return err
 	}
 
-	// Create directory if it doesn't exist
-	if err := p.createDirectoryIfNotExists(filePath); err != nil {
-		return &JsonsError{
-			Op:      op,
-			Message: "failed to create directory for output file",
-			Err:     fmt.Errorf("directory creation error: %w", err),
+	// CWD ANCHOR: pin the absolute form ONCE and validate/create/write that one string. A
+	// relative path is otherwise resolved against the CURRENT working directory at every
+	// syscall — a concurrent os.Chdir between validation and the write would land the
+	// operation in a directory the allowlist never checked. The raw form is validated first
+	// (its literal traversal/encoding gates see text Abs+Clean would erase), then the
+	// anchored form is re-validated (idempotent verdicts; one extra pass on relative inputs).
+	// FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — proceeding
+	// on the raw relative path would silently re-open the Chdir hazard the anchor exists to close.
+	abs, aerr := filepath.Abs(filePath)
+	if aerr != nil {
+		return fmt.Errorf("cannot anchor %s to an absolute path: %w", RedactedPath(filePath), aerr)
+	}
+	if abs != filePath {
+		if err := p.validateFilePathForWrite(abs, cfg...); err != nil {
+			return err
 		}
+		filePath = abs
 	}
 
 	// Preprocess data to prevent double-encoding of string/[]byte inputs
@@ -651,7 +737,9 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 
 	// Permission bits for a newly created file: existing files keep
 	// their permissions (see atomicWriteFile); zero falls back to 0644,
-	// matching os.WriteFile. A per-call cfg overrides the processor setting.
+	// matching os.WriteFile. A per-call cfg overrides the processor setting
+	// only when non-zero — the ZERO-INHERITS rule, deliberately different from
+	// sibling SaveFileSync's unconditional replace (see Config field docs, the sibling-option override rules).
 	mode := os.FileMode(0644)
 	if p.config.SaveFileMode != 0 {
 		mode = p.config.SaveFileMode
@@ -661,8 +749,9 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 	}
 
 	// Write to file atomically (temp + rename) so a crash mid-write cannot truncate the existing
-	// file. The validated wrapper re-checks the symlink-resolved location first.
-	if err := p.atomicWriteFileValidated(filePath, []byte(jsonStr), mode, cfg...); err != nil {
+	// file. The validated wrapper re-checks the symlink-resolved location first and creates the
+	// parent directory only after that re-check passes.
+	if err := p.atomicWriteFileValidated(op, filePath, []byte(jsonStr), mode, cfg...); err != nil {
 		// SECURITY (CWE-209): write-path errors are *fs.PathError-shaped (temp/rename carry
 		// resolved paths) — keep the cause in .Err only (see the open-failure note above).
 		return &JsonsError{
@@ -675,13 +764,12 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 	return nil
 }
 
-// SaveToWriter saves data to an io.Writer using Config.
-// This is the unified API that accepts variadic Config.
+// SaveToWriter saves data to an io.Writer using Config. This is the unified API that accepts variadic Config.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: data contains invalid JSON string
-//   - Writer errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: data contains invalid JSON string
+// - Writer errors (wrapped in JsonsError)
 //
 // Example:
 //
@@ -734,15 +822,14 @@ func (p *Processor) SaveToWriter(writer io.Writer, data any, cfg ...Config) (err
 	return nil
 }
 
-// MarshalToFile converts data to JSON and saves it to the specified file.
-// Parent directories are created if they don't exist.
+// MarshalToFile converts data to JSON and saves it to the specified file. Parent directories are created if they don't exist.
 // The supplied cfg is honored in full (indent, prefix, HTML escaping, and other encoding options).
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrSecurityViolation: path contains traversal or unsafe patterns
-//   - ErrInvalidJSON: data cannot be marshaled
-//   - File system errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrSecurityViolation: path contains traversal or unsafe patterns
+// - ErrInvalidJSON: data cannot be marshaled
+// - File system errors (wrapped in JsonsError)
 //
 // Example:
 //
@@ -755,21 +842,20 @@ func (p *Processor) MarshalToFile(path string, data any, cfg ...Config) error {
 	return p.writeFileJSON("marshal_to_file", path, data, cfg...)
 }
 
-// UnmarshalFromFile reads JSON data from the specified file,
-// and unmarshals it into the provided value.
+// UnmarshalFromFile reads JSON data from the specified file, and unmarshals it into the provided value.
 // The file path is validated for security before reading.
 //
 // Parameters:
-//   - path: JSON file to read
-//   - v: pointer to the target variable where JSON will be unmarshaled
-//   - opts: optional Config for security validation and processing
+// - path: JSON file to read
+// - v: pointer to the unmarshal target
+// - opts: optional Config for security validation and processing
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - ErrInvalidJSON: file content is not valid JSON
-//   - ErrSecurityViolation: path contains traversal or unsafe patterns
-//   - ErrSizeLimit: file exceeds MaxJSONSize
-//   - File system errors (wrapped in JsonsError)
+// - ErrProcessorClosed: processor has been closed
+// - ErrInvalidJSON: file content is not valid JSON
+// - ErrSecurityViolation: path contains traversal or unsafe patterns
+// - ErrSizeLimit: file exceeds MaxJSONSize
+// - File system errors (wrapped in JsonsError)
 //
 // Example:
 //
@@ -808,12 +894,10 @@ func (p *Processor) UnmarshalFromFile(path string, v any, cfg ...Config) error {
 	return nil
 }
 
-// checkNestingDepth validates that a JSON line's nesting depth does not exceed maxDepth.
-// This prevents stack overflow from deeply nested JSON structures. The string/escape/depth state
-// machine is shared with validateStructureLimits (internal.JSONScanState). PERFORMANCE: string
-// bodies are skipped in bulk via IndexByte (plain-body fast path); an escape inside the string
-// re-enters the per-byte walk on the backslash, keeping escape-pair
-// and escaped-quote semantics exact.
+// checkNestingDepth validates that a JSON line's nesting depth does not exceed maxDepth. This prevents stack overflow from deeply nested JSON structures.
+// The string/escape/depth state machine is shared with validateStructureLimits (internal.JSONScanState).
+// PERFORMANCE: string bodies are skipped in bulk via IndexByte (plain-body fast path); an escape inside the string re-enters the per-byte walk on the backslash,
+// keeping escape-pair and escaped-quote semantics exact.
 func checkNestingDepth(data []byte, maxDepth int) error {
 	var sc internal.JSONScanState
 	for i := 0; i < len(data); i++ {
@@ -840,26 +924,24 @@ func checkNestingDepth(data []byte, maxDepth int) error {
 // Direct file iteration for convenience
 // ============================================================================
 
-// ForeachFile iterates over JSON arrays or objects directly from a file.
-// The callback returns an error to signal iteration control:
-//   - nil: continue iteration
-//   - item.Break(): stop iteration without error
-//   - other error: stop iteration and return the error
+// ForeachFile iterates over JSON arrays or objects directly from a file. The callback returns an error to signal iteration control:
+// - nil: continue iteration
+// - item.Break(): stop iteration without error
+// - other error: stop iteration and return the error
 //
 // Example:
 //
 //	err := processor.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
-//	    fmt.Println(item.GetString("name"))
-//	    return nil // continue
+//	 fmt.Println(item.GetString("name"))
+//	 return nil // continue
 //	})
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
-//   - any error returned by fn (item.Break() stops iteration without an error)
+// - ErrProcessorClosed: processor has been closed
+// - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
+// - any error returned by fn (item.Break() stops iteration without an error)
 //
-// cfg accepts an optional Config for per-call parsing and security-validation options,
-// forwarded to LoadFromFile and the underlying iteration.
+// cfg accepts an optional Config for per-call parsing and security-validation options, forwarded to LoadFromFile and the underlying iteration.
 func (p *Processor) ForeachFile(filePath string, fn func(key any, item *IterableValue) error, cfg ...Config) error {
 	if err := p.checkClosed(); err != nil {
 		return err
@@ -878,18 +960,17 @@ func (p *Processor) ForeachFile(filePath string, fn func(key any, item *Iterable
 // Example:
 //
 //	err := processor.ForeachFileWithPath("data.json", ".users", func(key any, item *json.IterableValue) error {
-//	    fmt.Println(item.GetString("name"))
-//	    return nil
+//	 fmt.Println(item.GetString("name"))
+//	 return nil
 //	})
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
-//   - errors from resolving path (ErrPathNotFound, ErrTypeMismatch)
-//   - any error returned by fn (item.Break() stops iteration without an error)
+// - ErrProcessorClosed: processor has been closed
+// - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
+// - errors from resolving path (ErrPathNotFound, ErrTypeMismatch)
+// - any error returned by fn (item.Break() stops iteration without an error)
 //
-// Accepts an optional Config for per-call parsing and security-validation options,
-// forwarded to LoadFromFile and the underlying iteration.
+// Accepts an optional Config for per-call parsing and security-validation options, forwarded to LoadFromFile and the underlying iteration.
 func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableValue) error, cfg ...Config) error {
 	if err := p.checkClosed(); err != nil {
 		return err
@@ -903,41 +984,37 @@ func (p *Processor) ForeachFileWithPath(filePath, path string, fn func(key any, 
 	return p.ForeachWithError(jsonStr, path, fn, cfg...)
 }
 
-// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
-// It loads and parses the whole file first,
-// then delivers elements in chunks — memory is O(file size);
-// for genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
+// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches). It loads and parses the whole file first,
+// then delivers elements in chunks — memory is O(file size); for genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
 //
 // Example:
 //
 //	err := processor.ForeachFileChunked("data.json", 100, func(chunk []*json.IterableValue) error {
-//	    // Process batch of 100 items
-//	    for _, item := range chunk {
-//	        fmt.Println(item.GetString("name"))
-//	    }
-//	    return nil
+//	 // Process batch of 100 items
+//	 for _, item := range chunk {
+//	  fmt.Println(item.GetString("name"))
+//	 }
+//	 return nil
 //	})
 //
-// ITEM LIFETIME: chunk items are pooled *IterableValue objects,
-// recycled as soon as fn returns for that chunk — the same contract StreamJSONLChunked documents.
-// Copy any data a callback must retain past fn's return;
+// ITEM LIFETIME: chunk items are pooled *IterableValue objects, recycled as soon as fn returns for that chunk —
+// the same contract StreamJSONLChunked documents. Copy any data a callback must retain past fn's return;
 // a retained item is silently cleared and reused by the next chunk.
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
-//   - ErrTypeMismatch: the root value is not a JSON array
-//   - any error returned by fn (item.Break() stops iteration without an error)
+// - ErrProcessorClosed: processor has been closed
+// - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
+// - ErrTypeMismatch: the root value is not a JSON array
+// - any error returned by fn (item.Break() stops iteration without an error)
 //
-// Accepts an optional Config for per-call parsing and security-validation options,
-// forwarded to LoadFromFile and the underlying Get.
+// Accepts an optional Config for per-call parsing and security-validation options, forwarded to LoadFromFile and the underlying Get.
 func (p *Processor) ForeachFileChunked(filePath string, chunkSize int, fn func(chunk []*IterableValue) error, cfg ...Config) (err error) {
 	// SAFETY: a panicking user callback must not crash the program.
 	// A pooled IterableValue held in the current chunk at panic time is simply not
 	// returned — sync.Pool tolerates that (best-effort by design).
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("foreach file callback panicked: %v", r)
+			err = callbackPanic("foreach file callback", r)
 		}
 	}()
 	if err := p.checkClosed(); err != nil {
@@ -1009,17 +1086,16 @@ func (p *Processor) ForeachFileChunked(filePath string, chunkSize int, fn func(c
 // Example:
 //
 //	err := processor.ForeachFileNested("data.json", func(key any, item *json.IterableValue) error {
-//	    fmt.Printf("Key: %v, Type: %T\n", key, item.Value)
-//	    return nil
+//	 fmt.Printf("Key: %v, Type: %T\n", key, item.Value)
+//	 return nil
 //	})
 //
 // Errors:
-//   - ErrProcessorClosed: processor has been closed
-//   - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
-//   - any error returned by fn (item.Break() stops iteration without an error)
+// - ErrProcessorClosed: processor has been closed
+// - errors from LoadFromFile (ErrSecurityViolation, file read, ErrSizeLimit, ErrInvalidJSON)
+// - any error returned by fn (item.Break() stops iteration without an error)
 //
-// Accepts an optional Config for per-call parsing and security-validation options,
-// forwarded to LoadFromFile and the underlying iteration.
+// Accepts an optional Config for per-call parsing and security-validation options, forwarded to LoadFromFile and the underlying iteration.
 func (p *Processor) ForeachFileNested(filePath string, fn func(key any, item *IterableValue) error, cfg ...Config) error {
 	if err := p.checkClosed(); err != nil {
 		return err
@@ -1037,17 +1113,16 @@ func (p *Processor) ForeachFileNested(filePath string, fn func(key any, item *It
 // Package-level file iteration wrappers (dual-layer design)
 // ============================================================================
 
-// ForeachFile iterates over JSON arrays or objects directly from a file.
-// The callback returns an error to signal iteration control:
-//   - nil: continue iteration
-//   - item.Break(): stop iteration without error
-//   - other error: stop iteration and return the error
+// ForeachFile iterates over JSON arrays or objects directly from a file. The callback returns an error to signal iteration control:
+// - nil: continue iteration
+// - item.Break(): stop iteration without error
+// - other error: stop iteration and return the error
 //
 // Example:
 //
 //	err := json.ForeachFile("data.json", func(key any, item *json.IterableValue) error {
-//	    fmt.Println(item.GetString("name"))
-//	    return nil // continue
+//	 fmt.Println(item.GetString("name"))
+//	 return nil // continue
 //	})
 //
 // Errors: see Processor.ForeachFile.
@@ -1064,8 +1139,8 @@ func ForeachFile(filePath string, fn func(key any, item *IterableValue) error, c
 // Example:
 //
 //	err := json.ForeachFileWithPath("data.json", ".users", func(key any, item *json.IterableValue) error {
-//	    fmt.Println(item.GetString("name"))
-//	    return nil
+//	 fmt.Println(item.GetString("name"))
+//	 return nil
 //	})
 //
 // Errors: see Processor.ForeachFileWithPath.
@@ -1077,23 +1152,21 @@ func ForeachFileWithPath(filePath, path string, fn func(key any, item *IterableV
 	})
 }
 
-// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches).
-// NOTE: this loads and parses the WHOLE file first, then delivers elements in chunks —
-// memory is O(file size).
-// For genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
+// ForeachFileChunked iterates over JSON arrays from a file in chunks (batches). NOTE: this loads and parses the WHOLE file first,
+// then delivers elements in chunks — memory is O(file size). For genuinely streaming batch processing use StreamJSONLChunked on a JSONL reader.
 //
 // Example:
 //
 //	err := json.ForeachFileChunked("data.json", 100, func(chunk []*json.IterableValue) error {
-//	    // Process batch of 100 items
-//	    for _, item := range chunk {
-//	        fmt.Println(item.GetString("name"))
-//	    }
-//	    return nil
+//	 // Process batch of 100 items
+//	 for _, item := range chunk {
+//	  fmt.Println(item.GetString("name"))
+//	 }
+//	 return nil
 //	})
 //
-// ITEM LIFETIME: chunk items are pooled and recycled after fn returns
-// (see Processor.ForeachFileChunked) — copy anything a callback must retain.
+// ITEM LIFETIME: chunk items are pooled and recycled after fn returns (see Processor.ForeachFileChunked) —
+// copy anything a callback must retain.
 //
 // Errors: see Processor.ForeachFileChunked.
 //
@@ -1109,8 +1182,8 @@ func ForeachFileChunked(filePath string, chunkSize int, fn func(chunk []*Iterabl
 // Example:
 //
 //	err := json.ForeachFileNested("data.json", func(key any, item *json.IterableValue) error {
-//	    fmt.Printf("Key: %v, Type: %T\n", key, item.Value)
-//	    return nil
+//	 fmt.Printf("Key: %v, Type: %T\n", key, item.Value)
+//	 return nil
 //	})
 //
 // Errors: see Processor.ForeachFileNested.

@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -240,7 +243,7 @@ func TestConvertToBool(t *testing.T) {
 			expected:      false,
 			shouldSucceed: true,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToBoolArms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToBoolArms :
 		// the float32 arms (zero/non-zero) are their own conversion switch cases.
 		{
 			name:          "from float32 non-zero",
@@ -459,7 +462,7 @@ func TestConvertToFloat64(t *testing.T) {
 			shouldSucceed: true,
 			wantNaN:       true,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToFloat64Arms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToFloat64Arms :
 		// string NaN/Inf are parse failures (unlike the math.Inf/NaN pass-through rows above),
 		// and the library Number type converts like json.Number.
 		{
@@ -480,7 +483,7 @@ func TestConvertToFloat64(t *testing.T) {
 			expected:      4.5,
 			shouldSucceed: true,
 		},
-		// Folded from TestHelpers_Conversions/convertToFloat64Arms (FIX-001): the bare
+		// Folded from TestHelpers_Conversions/convertToFloat64Arms : the bare
 		// `uint` case is its own conversion switch arm, distinct from the uint64 row above.
 		{
 			name:          "from uint",
@@ -781,7 +784,7 @@ func TestConvertToUint64(t *testing.T) {
 			expected:      0,
 			shouldSucceed: false,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToUint64Arms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToUint64Arms :
 		// the float32 arms, the 1e30 overflow rejection, the MaxUint64 Number literal, and the
 		// negative-Number rejection.
 		{
@@ -938,7 +941,7 @@ func TestErrorMessages(t *testing.T) {
 	})
 }
 
-// The former TestErrorRecovery was removed in the FIX-001 consolidation: it asserted
+// The former TestErrorRecovery was removed: it asserted
 // an always-true property (sequential independent GetString calls); the default-on-missing
 // contract it relied on is pinned by TestTypedGetters_DefaultContract (coverage_test.go).
 
@@ -1112,7 +1115,7 @@ func TestErrorScenarios(t *testing.T) {
 }
 
 // TestGetStatsWithResourceManager and TestHealthCheckSystem were folded
-// into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the FIX-001
+// into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the
 // consolidation; the cannot-fail HealthCheckWithLoad subtest was dropped.
 
 // TestInvalidUnmarshalError tests the InvalidUnmarshalError type
@@ -1174,7 +1177,7 @@ func TestMarshalerError(t *testing.T) {
 	}
 }
 
-// TestStringers_Table covers every small Stringer in one table. FIX-001
+// TestStringers_Table covers every small Stringer in one table.
 // consolidation of TestOperation_String (types_test.go),
 // TestDelim_TypeMethods (core_test.go), TestPatternLevel (coverage_test.go),
 // and TestMergeMode_String (production_readiness_test.go).
@@ -1905,7 +1908,7 @@ func TestResourceManager(t *testing.T) {
 // TestSchemaComprehensive pins DefaultSchema's zero-constraint contract.
 // The former "constraint fields" / "mutable constraint updates" /
 // "exclusive with numeric constraints" subtests asserted Go struct-literal
-// semantics (write a field, read it back) and were removed (FIX-001).
+// semantics (write a field, read it back) and were removed .
 func TestSchemaComprehensive(t *testing.T) {
 	s := DefaultSchema()
 	if s == nil {
@@ -2035,7 +2038,7 @@ func TestAccessResultConversions(t *testing.T) {
 }
 
 // TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr were merged
-// into TestAccessResultOkUnwrapUnwrapOr (bottom of this file) in the FIX-001 consolidation: one
+// into TestAccessResultOkUnwrapUnwrapOr (bottom of this file): one
 // scenario table drives both result twins, Result[T] and AccessResult.
 
 // TestUnifiedResourceManager tests the internal pool functionality
@@ -2119,7 +2122,7 @@ func TestUnifiedResourceManager(t *testing.T) {
 }
 
 // TestUnifiedTypeConversion tests generic type conversion. The former
-// TestUnifiedTypeConversion_Boundary was merged here in the FIX-001
+// TestUnifiedTypeConversion_Boundary was merged here in the
 // consolidation (nil/direct-assertion/failure rows were duplicates; the array
 // unwrap and pointer-target rows are unique and kept).
 func TestUnifiedTypeConversion(t *testing.T) {
@@ -2166,7 +2169,7 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			shouldSucceed: true,
 		},
 		{
-			// AD-002 R2 M2: a JSON null is NOT a conversion success — reporting success let a
+			// a JSON null is NOT a conversion success — reporting success let a
 			// null wrapped in a single-element array bypass getTypedWithDefault's default
 			// while a bare null took it. nil now reports false so the caller's default
 			// (or the fallback's type-mismatch error) applies.
@@ -2255,6 +2258,38 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The single-element unwrap loop is depth-capped at deepCopyMaxDepth: a self-referential
+// []any terminates with a not-ok verdict (the marshal fallback's error path) instead of
+// spinning forever, and a chain beyond the tree-depth bound is treated as unreachable
+// scalar. A chain within the bound still unwraps.
+func TestUnifiedTypeConversion_UnwrapLoopBounded(t *testing.T) {
+	self := make([]any, 1)
+	self[0] = self
+	if _, ok := unifiedTypeConversion[string](self); ok {
+		t.Error("cyclic []any: want not-ok, got ok")
+	}
+	if _, ok := unifiedTypeConversion[int](self); ok {
+		t.Error("cyclic []any (int target): want not-ok, got ok")
+	}
+
+	deep := any(42)
+	for i := 0; i < deepCopyMaxDepth+10; i++ {
+		deep = []any{deep}
+	}
+	if _, ok := unifiedTypeConversion[int](deep); ok {
+		t.Error("single-element chain beyond deepCopyMaxDepth: want not-ok, got ok")
+	}
+
+	within := any(42)
+	for i := 0; i < 10; i++ {
+		within = []any{within}
+	}
+	got, ok := unifiedTypeConversion[int](within)
+	if !ok || got != 42 {
+		t.Errorf("single-element chain within bound: got (%d, %v), want (42, true)", got, ok)
+	}
 }
 
 // TestUnmarshalTypeError tests the UnmarshalTypeError type
@@ -2349,7 +2384,7 @@ func TestValidationError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// FIX-001: typed map/slice conversion coverage (helpers.go convertToMapWithDepth,
+// typed map/slice conversion coverage (helpers.go convertToMapWithDepth,
 // convertToSliceWithDepth) exercised through the generic GetTyped[T] API.
 // ---------------------------------------------------------------------------
 
@@ -2504,6 +2539,33 @@ func TestSafeError(t *testing.T) {
 	}
 }
 
+// SafeError must not leak filesystem paths carried by OS-shaped errors (CWE-209):
+// *fs.PathError / *os.LinkError — including when a JSONL engine wraps them in a plain
+// fmt.Errorf — render as the static "file operation failed", while the full Error()
+// channel keeps the operator-facing detail.
+func TestSafeError_OSShapedErrorsRedacted(t *testing.T) {
+	pathErr := &fs.PathError{Op: "open", Path: filepath.Join("C:", "secret", "data.json"), Err: errors.New("permission denied")}
+	linkErr := &os.LinkError{Op: "rename", Old: filepath.Join("C:", "secret", "a"), New: filepath.Join("C:", "secret", "b"), Err: errors.New("file exists")}
+
+	for name, err := range map[string]error{"fs.PathError": pathErr, "os.LinkError": linkErr} {
+		if got := SafeError(err); got != "file operation failed" {
+			t.Errorf("SafeError(%s) = %q, want the static redaction", name, got)
+		}
+		wrapped := fmt.Errorf("jsonl line 3: %w", err)
+		if got := SafeError(wrapped); got != "file operation failed" {
+			t.Errorf("SafeError(wrapped %s) = %q, want the static redaction", name, got)
+		}
+	}
+
+	// Dual-channel contract: the operator-facing Error() output still carries the path.
+	if !strings.Contains(pathErr.Error(), "data.json") {
+		t.Fatal("test setup: PathError.Error() should embed the path")
+	}
+	if got := SafeError(pathErr); strings.Contains(got, "secret") || strings.Contains(got, "data.json") {
+		t.Errorf("SafeError leaked the path: %q", got)
+	}
+}
+
 // TestRedactedPath verifies path redaction for safe logging.
 func TestRedactedPath(t *testing.T) {
 	tests := []struct {
@@ -2559,7 +2621,7 @@ func TestIsEmptyOrZero_Boundary(t *testing.T) {
 		{"bool_false", false, true},
 		{"bool_true", true, false},
 		{"number_zero", Number("0"), true},
-		// Rows folded from boundary_test.go isEmptyOrZeroArms (FIX-001): the fractional-zero
+		// Rows folded from boundary_test.go isEmptyOrZeroArms : the fractional-zero
 		// literal and the malformed-Number negative.
 		{"number_fractional_zero", Number("0.0"), true},
 		{"number_nonzero", Number("5"), false},
@@ -2769,7 +2831,7 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 }
 
 // ============================================================================ AccessResult
-// Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go)
 // ============================================================================
 // ----------------------------------------------------------------------------- AccessResult.Ok /
 // Unwrap / UnwrapOr (types.go)
@@ -2778,7 +2840,7 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 // TestAccessResultOkUnwrapUnwrapOr covers the Ok/Unwrap/UnwrapOr accessors of both result twins —
 // Result[T] (types.go) and AccessResult — through one scenario table, plus their interaction
 // with a real SafeGet result. It absorbed the former TestResult_Ok / TestResult_Unwrap /
-// TestResult_UnwrapOr in the FIX-001 consolidation. The twins differ in exactly one place:
+// TestResult_UnwrapOr. The twins differ in exactly one place:
 // Result.Ok additionally requires Error == nil.
 func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 	scenarios := []struct {
@@ -2904,7 +2966,7 @@ func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // ============================================================================
-// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // deepCopySliceWithDepth (helpers.go)
@@ -2934,7 +2996,7 @@ func TestDeepCopySliceWithDepth(t *testing.T) {
 }
 
 // ============================================================================ deepCopy helper
-// tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
+// tables (folded from boundary_test.go and coverage_test.go)
 // ============================================================================
 
 // TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the marshal/unmarshal
@@ -3009,7 +3071,7 @@ func TestDeepCopy_FastPathAndFallback(t *testing.T) {
 // TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow) copies of arrays
 // with nested containers. The copy flows through the deepCopySubtree fast path (Get's cache
 // isolation uses this). The deepCopySliceWithDepth fallback branch is unreachable for []any —
-// the fast path succeeds first — see the GEN-001 dead-code finding in changes.log.
+// the fast path succeeds first — see the the re-gate contract dead-code finding in changes.log.
 func TestDeepCopySliceBranch(t *testing.T) {
 	original := []any{
 		1, "two", 3.5, true, nil,

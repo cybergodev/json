@@ -44,7 +44,7 @@ func TestLoadFromFile(t *testing.T) {
 	})
 
 	// The missing-file error shape (*JsonsError, Op load_from_file) is pinned by
-	// TestAD002_P2_M6_OpenValidatedFileErrorShapes; no duplicate row here (FIX-001).
+	// TestAD002_P2_M6_OpenValidatedFileErrorShapes; no duplicate row here .
 	t.Run("EmptyFilePath", func(t *testing.T) {
 		_, err := processor.LoadFromFile("")
 		if err == nil {
@@ -573,7 +573,7 @@ func TestForeachFileChunked(t *testing.T) {
 
 	// The chunkSize<=0 clamp contract (0/-1 accepted, positive passthrough) is pinned by
 	// TestForeachFile_WrapperErrors/nonPositiveChunkSizeClamped in jsonl_test.go; the former
-	// DefaultChunkSize subtest duplicated it (FIX-001).
+	// DefaultChunkSize subtest duplicated it .
 }
 
 // ============================================================================
@@ -653,7 +653,7 @@ func TestPackageLevel_SaveToFile(t *testing.T) {
 
 	// The write-error arm (save onto an existing directory) is pinned by
 	// TestFilePath_WriteValidation/existingDirectoryRejected below — the package wrapper
-	// delegates to the same validator, so no duplicate row here (FIX-001).
+	// delegates to the same validator, so no duplicate row here .
 }
 
 // TestForeachFilePackageFunctions covers the package-level ForeachFile family
@@ -678,7 +678,7 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 			t.Errorf("ForeachFile iterated %d items, want 3", count)
 		}
 		// The missing-file error row is pinned by TestForeachFile_WrapperErrors/missingFile
-		// in jsonl_test.go (FIX-001 dedupe).
+		// in jsonl_test.go (dedupe).
 	})
 
 	t.Run("ForeachFileWithPath", func(t *testing.T) {
@@ -737,7 +737,7 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 }
 
 // ============================================================================
-// PATH-VALIDATION TABLES (FIX-001 gap fill: validateWindowsPath branches,
+// PATH-VALIDATION TABLES (validateWindowsPath branches,
 // validatePathFileSize, validateFilePathForWrite)
 // ============================================================================
 
@@ -797,6 +797,12 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		{"non-drive letter before colon", `1:\x.json`},
 		{"UNC backslash", `\\srv\share\f.json`},
 		{"UNC slash", "//srv/share/f.json"},
+		// Mixed leading separators evade the raw-form UNC prefix check ("\/" is not
+		// "\\\"), but the CWD anchor folds them into canonical UNC via Abs/Clean
+		// (VolumeName recognizes \\server\share) and the re-validation rejects it.
+		// Pins the anchor's re-validation, not just the raw check (probe-verified
+		// folding behavior on Go 1.26).
+		{"UNC mixed separators", `\/server/share/f.json`},
 	}
 	for _, tc := range windowsOnly {
 		t.Run("load/"+tc.name, func(t *testing.T) {
@@ -893,7 +899,7 @@ func TestFilePath_SizeLimit(t *testing.T) {
 	})
 
 	t.Run("perCallCfgOverride", func(t *testing.T) {
-		// Folded from TestLoadFromFileSizeLimit (FIX-001): a per-call cfg tightens the read
+		// Folded from TestLoadFromFileSizeLimit : a per-call cfg tightens the read
 		// cap without baking it into the processor; the same file under the default limit loads.
 		p, err := New()
 		if err != nil {
@@ -955,7 +961,7 @@ func TestFilePath_WriteValidation(t *testing.T) {
 	})
 }
 
-// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs (FIX-001 gap fill).
+// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs.
 // Each subtest documents the current contract; these are disclosed behaviors,
 // not permanent guarantees.
 func TestFileOps_BoundaryBehaviors(t *testing.T) {
@@ -1143,7 +1149,7 @@ func TestFileOps(t *testing.T) {
 	})
 
 	// The former validatePathFileSizeArms subtest was folded into
-	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck (FIX-001):
+	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck :
 	// its nil-FileInfo arm moved there; the size-bound case duplicated oversizedRegularFileErrors.
 
 	t.Run("pathWithinDirArms", func(t *testing.T) {
@@ -1183,7 +1189,7 @@ func TestFileOps(t *testing.T) {
 // nil) — so the validate-time size check never runs for reads through a leaf symlink, and the
 // read-time io.LimitReader in readValidatedFileOp enforces the cap there. The former symlink
 // subtests (unreachable-target skip, target-size adoption) drove os.Stat-fallback arms that no
-// production caller can reach; they were removed with that dead branch (AD-002 R3) in favor of
+// production caller can reach; they were removed with that dead branch in favor of
 // the caller-contract invariant pinned in the first subtest.
 func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 	const max = 8
@@ -1250,7 +1256,7 @@ func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
 
-// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile (FIX-001):
+// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile :
 // the sole unique row of that test — a nil target into the package-level UnmarshalFromFile
 // must error, not panic. The valid-file and missing-file rows remain pinned by TestLoadFromFile
 // and the processor-level read-failure pin above.
@@ -1262,4 +1268,74 @@ func TestUnmarshalFromFileNilTarget(t *testing.T) {
 	if err := UnmarshalFromFile(path, nil); err == nil {
 		t.Error("UnmarshalFromFile with nil target should return error")
 	}
+}
+
+// TestSaveFileModeResolutionRules pins the per-call override rules of the sibling write
+// options: SaveFileMode uses ZERO-INHERITS (a per-call cfg with mode 0 keeps the
+// processor's baked mode), while SaveFileSync — not externally observable — uses the
+// UNCONDITIONAL replace rule documented on the Config fields. POSIX-only: Windows maps
+// modes to the readonly attribute, so distinct modes are indistinguishable there.
+func TestSaveFileModeResolutionRules(t *testing.T) {
+	if runtime.GOOS == goosWindows {
+		t.Skip("file mode bits are not enforceable on Windows")
+	}
+	dir := t.TempDir()
+
+	assertMode := func(t *testing.T, path string, want os.FileMode) {
+		t.Helper()
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", path, err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Fatalf("created file mode: got %o, want %o", got, want)
+		}
+	}
+
+	t.Run("per-call zero cfg inherits baked mode", func(t *testing.T) {
+		p, err := New(Config{SaveFileMode: 0600})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "inherit.json")
+		if err := p.SaveToFile(path, map[string]any{"a": 1}, PrettyConfig()); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		assertMode(t, path, 0600)
+	})
+
+	t.Run("per-call non-zero mode replaces baked", func(t *testing.T) {
+		p, err := New(Config{SaveFileMode: 0600})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "replace.json")
+		cfg := DefaultConfig()
+		cfg.SaveFileMode = 0640
+		if err := p.SaveToFile(path, map[string]any{"a": 1}, cfg); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		assertMode(t, path, 0640)
+	})
+
+	t.Run("zero baked falls back within 0644", func(t *testing.T) {
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "fallback.json")
+		if err := p.SaveToFile(path, map[string]any{"a": 1}); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if got := fi.Mode().Perm(); got&^0644 != 0 {
+			t.Fatalf("created file mode: got %o, want bits within 0644", got)
+		}
+	})
 }

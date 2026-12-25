@@ -72,7 +72,7 @@ type orderRecord struct {
 // ============================================================================
 
 func TestAddHook(t *testing.T) {
-	// The former HookFiresDuringGet subtest was deleted in the FIX-001 dedupe:
+	// The former HookFiresDuringGet subtest was deleted:
 	// TestHookChainOrdering drives the same real Get with three hooks and asserts the exact
 	// before/after sequences — if ordering holds, single-hook firing holds a fortiori.
 	t.Run("NilProcessorDoesNotPanic", func(t *testing.T) {
@@ -84,7 +84,7 @@ func TestAddHook(t *testing.T) {
 }
 
 // TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
-// and TestHookChainExecution/ExecuteAfterReverseOrder (FIX-001 consolidation): with three hooks
+// and TestHookChainExecution/ExecuteAfterReverseOrder (consolidation): with three hooks
 // installed on one processor, a single REAL Get must run the Before hooks in installation order
 // and the After hooks in reverse order.
 func TestHookChainOrdering(t *testing.T) {
@@ -225,7 +225,7 @@ func TestLoggingHook(t *testing.T) {
 		if entry.msg != "operation completed" {
 			t.Errorf("expected msg 'operation completed', got %q", entry.msg)
 		}
-		// GEN-001 P1: the error is logged SANITIZED (as a string, like the library's own logError
+		// the error is logged SANITIZED (as a string, like the library's own logError
 		// redaction), not as the raw error value.
 		found := false
 		for i := 0; i < len(entry.args)-1; i++ {
@@ -240,7 +240,7 @@ func TestLoggingHook(t *testing.T) {
 	})
 
 	t.Run("SensitivePathRedacted", func(t *testing.T) {
-		// GEN-001 P1: LoggingHook must sanitize the path exactly like the library's own logging —
+		// LoggingHook must sanitize the path exactly like the library's own logging —
 		// a path through a credential field must not reach logs verbatim.
 		logger := &mockLogger{}
 		hook := LoggingHook(logger)
@@ -274,7 +274,7 @@ func TestLoggingHook(t *testing.T) {
 // ============================================================================
 
 func TestTimingHook(t *testing.T) {
-	// The former BeforeReturnsNilNoBeforeFn subtest was deleted in the FIX-001 dedupe:
+	// The former BeforeReturnsNilNoBeforeFn subtest was deleted:
 	// TimingHook wraps HookFunc with only AfterFn, so it re-asserted the HookFunc nil-BeforeFn
 	// contract already pinned by TestHookChainExecution/HookFuncNilBeforeFnReturnsNil.
 
@@ -405,7 +405,7 @@ func TestValidationHook(t *testing.T) {
 		}
 	})
 
-	// The former AfterReturnsOriginalResultAndError subtest was deleted in the FIX-001 dedupe:
+	// The former AfterReturnsOriginalResultAndError subtest was deleted:
 	// ValidationHook wraps HookFunc with only BeforeFn, so its After passthrough re-asserted the
 	// HookFunc nil-AfterFn contract pinned by TestHookChainExecution/HookFuncNilAfterFnReturnsOriginal.
 }
@@ -506,7 +506,7 @@ func TestErrorHook(t *testing.T) {
 
 // TestHookChainExecution pins the HookFunc nil-field contract. It is the sole surviving owner
 // of that coverage: the duplicate TestHookFunc rows in coverage_test.go were removed
-// in the FIX-001 consolidation. (The former ExecuteBeforeStopsAtFirstError /
+// . (The former ExecuteBeforeStopsAtFirstError /
 // ExecuteAfterReverseOrder subtests merged
 // into TestValidationHookAbortsBeforeOtherHooks and TestHookChainOrdering.)
 func TestHookChainExecution(t *testing.T) {
@@ -602,11 +602,11 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 	})
 }
 
-// mustParseMap lives in test_helpers_test.go; assertContains was removed in the FIX-001
+// mustParseMap lives in test_helpers_test.go; assertContains was removed in the
 // consolidation (its only caller strengthened to exact-JSON equality in operation_test.go).
 
 // ============================================================================
-// Hook result coercion (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Hook result coercion (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // executeAfterString (interfaces.go)
@@ -654,7 +654,7 @@ func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
 }
 
 // ============================================================================
-// Boundary additions (FIX-001 round): nil-hook pin, After-panic recovery,
+// Boundary additions (round): nil-hook pin, After-panic recovery,
 // op-level result transforms, and the AddHook/Get race for the -race suite.
 // ============================================================================
 
@@ -716,7 +716,8 @@ func TestAfterHookPanicRecovered(t *testing.T) {
 // lives in TestExecuteAfterStringHookResultCoercion):
 //   - Get (any result): the After hook's transformed value is what the caller sees.
 //   - Set (string result): executeAfterString uses a string transform verbatim; a non-string
-//     After result is a no-op on the result (original kept).
+//
+// After result is a no-op on the result (original kept).
 func TestHookResultTransformOnOps(t *testing.T) {
 	t.Run("GetResultTransformed", func(t *testing.T) {
 		p, err := New()

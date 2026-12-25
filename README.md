@@ -59,7 +59,7 @@
 - **Path operations** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
 - **Type safe** - `GetTyped[T]` generics, typed getters with defaults, `AccessResult` conversions
 - **Streaming** - File iteration, stream iterators, JSONL/NDJSON processing, parallel workers
-- **Configurable** - 70+ field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
+- **Configurable** - 56-field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
 - **Observable** - Thread-safe processors with stats, health checks, and cache warmup
 
 ---
@@ -646,7 +646,7 @@ err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.I
 })
 
 // Untrusted JSONL sources: opt in to per-line dangerous-pattern + UTF-8 scanning
-// (see docs/COMPATIBILITY.md D-003; document APIs scan by default, stream lines do not)
+// (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences; document APIs scan by default, stream lines do not)
 secCfg := json.DefaultConfig()
 secCfg.JSONLLineSecurityScan = true
 
@@ -923,7 +923,7 @@ import "encoding/json"
 import "github.com/cybergodev/json"
 ```
 
-All standard functions are fully compatible:
+All standard functions are available with matching signatures (plus an optional trailing `Config`):
 - `json.Marshal()` / `json.Unmarshal()`
 - `json.MarshalIndent()`
 - `json.NewEncoder()` / `json.NewDecoder()`
@@ -934,7 +934,7 @@ Compatible types: `Encoder`, `Decoder`, `Number`, `Token`, `Delim`, `SyntaxError
 
 **Note**: `RawMessage` is not currently re-exported. Use `encoding/json.RawMessage` if needed.
 
-**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (stdlib-exact behavior) or `DisableDefaultPatterns: true` (keep size/depth limits, drop content patterns).
+**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (skips the content/UTF-8/path scans — the size and depth baseline limits still apply) or `DisableDefaultPatterns: true` (keep size/depth limits, drop content patterns).
 
 See [Compatibility Guide](docs/COMPATIBILITY.md) for full details.
 
