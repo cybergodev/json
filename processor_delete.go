@@ -5,12 +5,16 @@ import (
 	"fmt"
 )
 
-// Delete removes a value from JSON at the specified path. Like Set, the mutation output honors the effective EscapeHTML option (default true —
-// see Set's SECURITY note).
+// Delete removes a value from JSON at the specified path. Like Set,
+// the mutation output honors the effective EscapeHTML option (default true — see Set's SECURITY note).
+// Error conditions mirror Set: a closed processor, input-validation failures, and path errors;
+// internal panics surface as errors carrying the original input.
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Delete error contract),
-	// never as a process crash. Registered first so the whole method is covered.
+	// never as a process crash. Registered first so the whole method is covered; the
+	// opEpilogue below converts an in-flight panic for hooks/metrics before this
+	// net re-converts it (see opEpilogue's panic-accuracy note).
 	defer func() {
 		if r := recover(); r != nil {
 			result = jsonStr
@@ -178,7 +182,8 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 }
 
 // DeleteClean removes a value from JSON. It also cleans up the resulting null placeholders and empty array slots.
-// It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'), where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
+// It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'),
+// where cfg' is cfg with CleanupNulls and CompactArrays forced to true. The error surface is Delete's.
 func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 	// SAFETY: see SetCreate — guard the nil receiver before mergeOptionsWithOverride;
 	// the original jsonStr is returned, matching Delete's failure contract.

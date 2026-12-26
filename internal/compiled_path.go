@@ -2,7 +2,7 @@ package internal
 
 import (
 	"errors"
-	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -15,7 +15,8 @@ import (
 var (
 	// ErrPathNotFound indicates the requested path does not exist. Initialized to match root package sentinel via SetErrorSentinels.
 	ErrPathNotFound = errors.New("path not found")
-	// ErrTypeMismatch indicates a type mismatch during path navigation. Initialized to match root package sentinel via SetErrorSentinels.
+	// ErrTypeMismatch indicates a type mismatch during path navigation.
+	// Initialized to match root package sentinel via SetErrorSentinels.
 	ErrTypeMismatch = errors.New("type mismatch")
 	// ErrInvalidPath indicates an invalid path format. Initialized to match root package sentinel via SetErrorSentinels.
 	ErrInvalidPath = errors.New("invalid path format")
@@ -24,9 +25,9 @@ var (
 // errorSentinelsOnce ensures SetErrorSentinels writes values exactly once, preventing data races if called concurrently after init.
 var errorSentinelsOnce sync.Once
 
-// SetErrorSentinels sets the error sentinel values used by compiled path operations. The root package calls this during initialization,
-// to ensure errors.Is() works correctly across package boundaries. Without this, users cannot match internal errors against the public json.ErrPathNotFound,
-// json.ErrTypeMismatch, etc.
+// SetErrorSentinels sets the error sentinel values used by compiled path operations.
+// The root package calls this during initialization, to ensure errors.Is() works correctly across package boundaries.
+// Without this, users cannot match internal errors against the public json.ErrPathNotFound, json.ErrTypeMismatch, etc.
 //
 // Concurrent calls are serialized (only the first takes effect, via sync.Once),
 // but a concurrent READ of the sentinel vars racing the FIRST write is still a data race —
@@ -68,7 +69,9 @@ var compiledPathPool = sync.Pool{
 	},
 }
 
-// CompilePath parses and compiles a JSON path string into a CompiledPath. The returned CompiledPath can be reused for multiple operations.
+// CompilePath parses and compiles a JSON path string into a CompiledPath.
+// The returned CompiledPath can be reused for multiple operations.
+// It returns an error when the path fails validation (see ValidatePath).
 func CompilePath(path string) (*CompiledPath, error) {
 	// Validate path first
 	if err := ValidatePath(path); err != nil {
@@ -86,9 +89,12 @@ func compilePathUnchecked(path string) (*CompiledPath, error) {
 	return newCompiledPathFromSegments(path, segments), nil
 }
 
-// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled CompiledPath — WITHOUT consulting or populating the global cache.
-// Custom-path-parser processors compile locally — the cache is keyed by path string and parses with the built-in parser,
-// so a cache hit would silently hand them standard-syntax segments. Release() still returns the object to the shared pool (checkout resets every field).
+// NewCompiledPathFromSegments wraps caller-supplied segments in a pooled CompiledPath —
+// WITHOUT consulting or populating the global cache. Custom-path-parser processors compile locally —
+// the cache is keyed by path string and parses with the built-in parser,
+// so a cache hit would silently hand them standard-syntax segments.
+// Release() still returns the object to the shared pool (checkout resets every field).
+// The error return is always nil (kept for signature compatibility).
 func NewCompiledPathFromSegments(path string, segments []PathSegment) (*CompiledPath, error) {
 	return newCompiledPathFromSegments(path, segments), nil
 }
@@ -161,11 +167,13 @@ func (cp *CompiledPath) IsEmpty() bool {
 // Get retrieves a value from parsed JSON data using the compiled path.
 //
 // PARITY: Get and this navigator share one verdict/value contract for every path both engines execute —
-// ill-typed access errors with the same verdicts (ErrTypeMismatch for property-on-non-object, index-on-non-array,
-// slice-on-non-array, wildcard-on-scalar; ErrPathNotFound for descent through null and OOB indexes),
-// and wildcard element rules match (nil slots for primitive elements under property/slice/wildcard tails,
-// failing tails skip). The remaining differences are syntax, not semantics: extract ({a,b}) and append ([+]) segments are Get-exclusive —
-// this navigator rejects them with ErrInvalidPath at execution time — and Get's Set/Delete fan-out write distribution has no navigator counterpart.
+// ill-typed access errors with the same verdicts
+// (ErrTypeMismatch for property-on-non-object, index-on-non-array, slice-on-non-array,
+// wildcard-on-scalar; ErrPathNotFound for descent through null and OOB indexes),
+// and wildcard element rules match (nil slots for primitive elements under property/slice/wildcard tails, failing tails skip).
+// The remaining differences are syntax, not semantics: extract ({a,b}) and append ([+]) segments are Get-exclusive —
+// this navigator rejects them with ErrInvalidPath at execution time —
+// and Get's Set/Delete fan-out write distribution has no navigator counterpart.
 func (cp *CompiledPath) Get(data any) (result any, err error) {
 	// SAFETY: public navigation entry (users hold *CompiledPath directly,
 	// not only via Processor.GetCompiled) — a panic in the recursive segment
@@ -173,7 +181,11 @@ func (cp *CompiledPath) Get(data any) (result any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = nil
-			err = fmt.Errorf("compiled path navigation panicked: %v", r)
+			// NewPanicError (not bare fmt.Errorf): the panic value can embed document
+			// fragments, and this error reaches users of the exported CompiledPath type
+			// directly — classify it so the root's SafeError renders the static redaction
+			// (Error() text unchanged).
+			err = NewPanicError("compiled path navigation", r)
 		}
 	}()
 	return cp.navigate(data)
@@ -181,9 +193,13 @@ func (cp *CompiledPath) Get(data any) (result any, err error) {
 
 // Exists checks if a value exists at the compiled path
 func (cp *CompiledPath) Exists(data any) (exists bool) {
-	// SAFETY: see Get.
+	// SAFETY: see Get. A boolean API cannot return the panic as an error, so the occurrence
+	// is logged — with the value SUPPRESSED (it can embed document fragments; the log-site
+	// redaction discipline) — so a library-internal panic is distinguishable from a clean
+	// "path not found" false.
 	defer func() {
 		if r := recover(); r != nil {
+			slog.Error("compiled path navigation panicked during Exists (panic value suppressed)")
 			exists = false
 		}
 	}()
@@ -381,7 +397,8 @@ type CompiledPathError struct {
 	Path string
 	// Message describes the failure (e.g. "key not found", "cannot slice non-array").
 	Message string
-	// Err is the underlying sentinel error (ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath) that errors.Is and errors.As match against.
+	// Err is the underlying sentinel error (ErrPathNotFound, ErrTypeMismatch,
+	// ErrInvalidPath) that errors.Is and errors.As match against.
 	Err error
 }
 
@@ -398,7 +415,8 @@ func (e *CompiledPathError) Unwrap() error {
 	return e.Err
 }
 
-// Is supports errors.Is matching against the underlying sentinel error. This enables users to check errors from compiled path operations with:
+// Is supports errors.Is matching against the underlying sentinel error.
+// This enables users to check errors from compiled path operations with:
 //
 //	errors.Is(err, json.ErrPathNotFound)
 func (e *CompiledPathError) Is(target error) bool {
@@ -425,8 +443,8 @@ type CompiledPathCache struct {
 // globalCompiledPathCache is the global cache for compiled paths
 var globalCompiledPathCache = NewCompiledPathCache(1000)
 
-// NewCompiledPathCache creates a new compiled path cache. A negative maxSize is clamped to 0:
-// make's map hint tolerates negatives, but the orderTail ring's modulo and the insert-time capacity check would misbehave on a negative max.
+// NewCompiledPathCache creates a new compiled path cache. A negative maxSize is clamped to 0: make's map hint tolerates negatives,
+// but the orderTail ring's modulo and the insert-time capacity check would misbehave on a negative max.
 func NewCompiledPathCache(maxSize int) *CompiledPathCache {
 	if maxSize < 0 {
 		maxSize = 0
@@ -443,8 +461,9 @@ func (c *CompiledPathCache) orderTail() int {
 	return (c.head + c.count) % c.max
 }
 
-// Get retrieves a compiled path from the cache, compiling it if not found. The returned *CompiledPath is an independent copy that cache eviction does not affect;
-// callers must call Release() when done to return it to the pool.
+// Get retrieves a compiled path from the cache, compiling it if not found.
+// The returned *CompiledPath is an independent copy that cache eviction does not affect;
+// callers must call Release() when done to return it to the pool. The error reports a path parse failure (see CompilePath).
 func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 	// PERFORMANCE: Use RLock for initial read-only cache lookup
 	c.mu.RLock()
@@ -503,12 +522,13 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 	return result, nil
 }
 
-// cloneCompiledPathLocked creates an independent copy of a CompiledPath. The caller MUST hold c.mu (read or write):
-// cached entries are immutable once stored, and FIFO eviction only removes the map entry —
-// it does not return the object to the pool — so the source pointer is never mutated or alias-reused while in the cache.
+// cloneCompiledPathLocked creates an independent copy of a CompiledPath.
+// The caller MUST hold c.mu (read or write): cached entries are immutable once stored,
+// and FIFO eviction only removes the map entry — it does not return the object to the pool —
+// so the source pointer is never mutated or alias-reused while in the cache.
 // EXCEPTION: Clear() RELEASES every cached entry back to the pool, but under the WRITE lock,
-// which is exclusive with the cloning read lock — the invariant holds under either lock granularity (
-// the note previously denied the exception outright). A read lock is therefore sufficient for concurrent cloning;
+// which is exclusive with the cloning read lock — the invariant holds under either lock granularity ( the note previously denied the exception outright).
+// A read lock is therefore sufficient for concurrent cloning;
 // the lock must be held across the clone so the source fields are observed atomically.
 func cloneCompiledPathLocked(src *CompiledPath) *CompiledPath {
 	dst := compiledPathPool.Get().(*CompiledPath)

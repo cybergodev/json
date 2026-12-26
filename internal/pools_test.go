@@ -114,3 +114,41 @@ func TestFastLineParserPoolOversizeKeyCacheClearedOnPut(t *testing.T) {
 	}
 	PutFastLineParser(p3)
 }
+
+// TestSortedKeysSlicePool pins GetSortedKeysSlice/PutSortedKeysSlice: the pooled round trip resets length,
+// the oversize-hint bypass allocates directly and is discarded on put, and a nil pointer put is a no-op.
+func TestSortedKeysSlicePool(t *testing.T) {
+	t.Run("roundTripResetsLength", func(t *testing.T) {
+		s := GetSortedKeysSlice(4)
+		*s = append(*s, "a", "b", "c", "d")
+		PutSortedKeysSlice(s)
+		s2 := GetSortedKeysSlice(4)
+		if len(*s2) != 0 {
+			t.Errorf("pooled buffer len = %d, want 0 after put", len(*s2))
+		}
+		PutSortedKeysSlice(s2)
+	})
+
+	t.Run("smallHintSwapsExactBuffer", func(t *testing.T) {
+		// A pooled buffer smaller than the hint must come back exact-sized, not grown by append.
+		small := GetSortedKeysSlice(1)
+		PutSortedKeysSlice(small)
+		big := GetSortedKeysSlice(64)
+		if cap(*big) < 64 {
+			t.Errorf("cap = %d, want >= 64 after hint 64", cap(*big))
+		}
+		PutSortedKeysSlice(big)
+	})
+
+	t.Run("oversizeHintBypassesPool", func(t *testing.T) {
+		s := GetSortedKeysSlice(maxPooledKeysCap + 1)
+		if cap(*s) <= maxPooledKeysCap {
+			t.Fatalf("cap = %d, want direct allocation above %d", cap(*s), maxPooledKeysCap)
+		}
+		PutSortedKeysSlice(s) // oversize buffers are discarded, not pooled
+	})
+
+	t.Run("nilPutIsNoOp", func(t *testing.T) {
+		PutSortedKeysSlice(nil)
+	})
+}

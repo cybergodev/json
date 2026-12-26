@@ -9,8 +9,7 @@ import (
 )
 
 // ============================================================================
-// PARALLEL ITERATOR - Concurrent processing for CPU-bound operations
-// PERFORMANCE: Parallelizes processing across multiple goroutines
+// PARALLEL ITERATOR - Concurrent processing for CPU-bound operations PERFORMANCE: Parallelizes processing across multiple goroutines
 // ============================================================================
 
 // ParallelIterator processes arrays in parallel using worker goroutines
@@ -67,14 +66,24 @@ func NewParallelIterator(data []any, cfg ...Config) *ParallelIterator {
 	}
 }
 
-// ForEach processes each element in parallel using the provided function. The function receives the index and value of each element.
-// Returns the first error encountered, or nil if all operations succeed.
+// ForEach processes each element in parallel using the provided function.
+// The function receives the index and value of each element. Returns the first error encountered, or nil if all operations succeed.
 func (it *ParallelIterator) ForEach(fn func(int, any) error) error {
 	return it.ForEachWithContext(context.Background(), fn)
 }
 
-// forEachParallel is the shared dispatch/worker skeleton behind ForEachWithContext (items = it.data, T = any) and ForEachBatchWithContext (items = batches,
-// T = []any). panicLabel keeps each caller's panic message unchanged.
+// indexRange is one dispatch unit of forEachParallel: a half-open run of item indexes
+// processed by a single worker (per-item checks and callbacks stay per-item inside the run).
+type indexRange struct {
+	start, end int
+}
+
+// chunkSpread keeps ~4 dispatch chunks per worker in flight so chunked handoff still spreads
+// work across the pool; below 4×workers items the chunk size collapses to 1 (per-item dispatch).
+const chunkSpread = 4
+
+// forEachParallel is the shared dispatch/worker skeleton behind ForEachWithContext (items = it.data, T = any) and ForEachBatchWithContext (items = batches, T = []any).
+// panicLabel keeps each caller's panic message unchanged.
 //
 // Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
@@ -100,7 +109,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	}
 
 	errCh := make(chan error, 1)
-	var hasError int32
+	var hasError atomic.Int32
 	// skippedByCtx counts fed items a worker skipped on its ctx.Done check. Together with the
 	// feed's cancelled flag it discriminates "cancellation dropped work" (report ctx.Err) from
 	// "the cancellation fired after every item was processed" (report nil) — the former
@@ -109,66 +118,70 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	var skippedByCtx atomic.Int64
 
 	workers := it.workers
-	if workers > len(items) {
-		workers = len(items)
-	}
+	workers = min(workers, len(items))
 	if workers <= 0 {
 		return nil
 	}
 
 	var wg sync.WaitGroup
-	// Buffer the full item count (8B/index): one transient allocation removes feeder backpressure
-	// stalls — measured no-op dispatch over 10k items fell from ~790ns/item (goroutine-per-item)
-	// to ~230ns/item with this pool (BenchmarkParallelIterator_ForEach_10k).
-	jobs := make(chan int, len(items))
+	// DISPATCH GRANULARITY (profiled): the feed hands off RUNS of indexes, not single indexes.
+	// The channel still drains a fixed worker pool and every per-item check inside the worker
+	// stays per-item, so the semantics bullets above are preserved item-for-item; only the
+	// channel round-trips collapse. chunkSize targets ~chunkSpread chunks per worker; small
+	// inputs collapse to 1-item chunks, so tiny-slice parallelism is unchanged. The buffer still
+	// holds every chunk, so — as with the former per-index full buffering — the feed never
+	// blocks on a stalled worker and completes immediately on the happy path.
+	chunkSize := (len(items) + workers*chunkSpread - 1) / (workers * chunkSpread)
+	numChunks := (len(items) + chunkSize - 1) / chunkSize
+	jobs := make(chan indexRange, numChunks)
 
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				// Per-item checks: the ctx/Close select plus the hasError gate.
-				select {
-				case <-ctx.Done():
-					// The fed item is skipped unprocessed — count it for the post-join
-					// "did the cancellation drop work" decision (see skippedByCtx).
-					skippedByCtx.Add(1)
-					continue
-				case <-it.done:
-					continue
-				default:
-				}
-				if atomic.LoadInt32(&hasError) == 1 {
-					continue
-				}
+		wg.Go(func() {
+			for chunk := range jobs {
+				for idx := chunk.start; idx < chunk.end; idx++ {
+					// Per-item checks: the ctx/Close select plus the hasError gate.
+					select {
+					case <-ctx.Done():
+						// The fed item is skipped unprocessed — count it for the post-join
+						// "did the cancellation drop work" decision (see skippedByCtx).
+						skippedByCtx.Add(1)
+						continue
+					case <-it.done:
+						continue
+					default:
+					}
+					if hasError.Load() == 1 {
+						continue
+					}
 
-				// SAFETY: a panic inside the user callback fn must
-				// not tear down the process; convert it to an error reported
-				// to the caller. Recovered INSIDE the loop so the worker
-				// survives and keeps draining.
-				err := func() (err error) {
-					defer func() {
-						if r := recover(); r != nil {
-							if atomic.CompareAndSwapInt32(&hasError, 0, 1) {
-								select {
-								case errCh <- callbackPanic(panicLabel, r):
-								default:
+					// SAFETY: a panic inside the user callback fn must
+					// not tear down the process; convert it to an error reported
+					// to the caller. Recovered INSIDE the loop so the worker
+					// survives and keeps draining.
+					err := func() (err error) {
+						defer func() {
+							if r := recover(); r != nil {
+								if hasError.CompareAndSwap(0, 1) {
+									select {
+									case errCh <- callbackPanic(panicLabel, r):
+									default:
+									}
 								}
 							}
-						}
+						}()
+						return fn(idx, items[idx])
 					}()
-					return fn(idx, items[idx])
-				}()
-				if err != nil {
-					if atomic.CompareAndSwapInt32(&hasError, 0, 1) {
-						select {
-						case errCh <- err:
-						default:
+					if err != nil {
+						if hasError.CompareAndSwap(0, 1) {
+							select {
+							case errCh <- err:
+							default:
+							}
 						}
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	// cancelled records that THIS call's feed exited via ctx.Done (top-of-loop or send-select) —
@@ -186,20 +199,25 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		if retErr != nil {
 			return
 		}
-		// Post-join error selection, applied in priority order after the join (a fully-buffered
-		// feed completes before the join, so mid-run cancellation can only be observed here): ctx
-		// cancellation > Close > recorded error. The ctx branch reports ONLY when the
-		// cancellation actually dropped work — the feed exited via ctx (cancelled; unfed items
-		// lost) or a worker skipped fed items (skippedByCtx > 0) — which is what the documented
-		// "ctx.Err() when cancelled BEFORE completion" contract always meant. A cancellation
-		// firing after every item was processed drops nothing and returns nil. Both signals are
-		// load-bearing here: the fully-buffered feed finishes feeding almost instantly, so a
-		// mid-run cancellation is normally observed through the WORKER skips, not the feed flag.
-		// The TestParallelIteratorContextContract rows all cancel mid-run with real work loss and
-		// are unchanged.
+		// Drain the recorded error once (a callback transform error or a recovered callback
+		// panic). The branches below can win the priority contest over it
+		// (ctx > Close > recorded — pinned by TestParallelIteratorContextContract and
+		// TestParallelIteratorClose/MidFlightClose, and Map's incomplete-result detection
+		// relies on Close-as-success), but it must never be SILENTLY dropped: a ForEach that
+		// reports nil while a callback panicked hides a real failure. When a higher-priority
+		// branch wins, the recorded error is logged (redacted — panic values can embed
+		// document fragments) so operators still see it.
+		var recordedErr error
+		select {
+		case recordedErr = <-errCh:
+		default:
+		}
 		if cancelled || skippedByCtx.Load() > 0 {
 			select {
 			case <-ctx.Done():
+				if recordedErr != nil {
+					slog.Error("parallel iterator callback error superseded by context cancellation", slog.String("error", sanitizeError(recordedErr)))
+				}
 				retErr = ctx.Err()
 				return
 			default:
@@ -207,14 +225,13 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 		}
 		select {
 		case <-it.done:
+			if recordedErr != nil {
+				slog.Error("parallel iterator callback error superseded by Close", slog.String("error", sanitizeError(recordedErr)))
+			}
 			return // Close wins over a recorded error: retErr stays nil
 		default:
 		}
-		select {
-		case err := <-errCh:
-			retErr = err
-		default:
-		}
+		retErr = recordedErr
 	}()
 
 	// Parity with the JSONL engines: the feed loop runs on this goroutine and an unexpected panic
@@ -232,7 +249,7 @@ func forEachParallel[T any](ctx context.Context, it *ParallelIterator, items []T
 	// drain it — mid-run cancellation is therefore adjudicated AFTER the join,
 	// in the join defer above.
 feed:
-	for i := range items {
+	for start := 0; start < len(items); start += chunkSize {
 		select {
 		case <-ctx.Done():
 			cancelled = true
@@ -241,11 +258,12 @@ feed:
 			break feed
 		default:
 		}
-		if atomic.LoadInt32(&hasError) == 1 {
+		if hasError.Load() == 1 {
 			break feed
 		}
+		end := min(start+chunkSize, len(items))
 		select {
-		case jobs <- i:
+		case jobs <- indexRange{start: start, end: end}:
 		case <-ctx.Done():
 			cancelled = true
 			break feed
@@ -281,8 +299,9 @@ func (it *ParallelIterator) ForEachBatch(batchSize int, fn func(int, []any) erro
 // ForEachBatchWithContext processes elements in batches with context support for cancellation.
 // Each batch is processed by a single goroutine.
 //
-// MEMORY: batch headers are materialized up front (one slice header per batch), and the job channel is sized to the element count —
-// together about 72 bytes of transient allocation per element at batchSize=1. Prefer a realistic batchSize (or the lazy serial BatchIterator) for very large arrays.
+// MEMORY: batch headers are materialized up front (one slice header per batch),
+// and the job channel is sized to the element count — together about 72 bytes of transient allocation per element at batchSize=1.
+// Prefer a realistic batchSize (or the lazy serial BatchIterator) for very large arrays.
 //
 // Errors:
 // - the first error returned by fn across all batches
@@ -301,10 +320,7 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 	// Create batches
 	batches := make([][]any, 0)
 	for i := 0; i < len(it.data); i += batchSize {
-		end := i + batchSize
-		if end > len(it.data) {
-			end = len(it.data)
-		}
+		end := min(i+batchSize, len(it.data))
 		batches = append(batches, it.data[i:end])
 	}
 
@@ -398,8 +414,7 @@ func (it *ParallelIterator) Filter(predicate func(int, any) bool) []any {
 
 // Close releases resources associated with the ParallelIterator. Signals any running goroutines to stop;
 // it does NOT join them — an in-flight ForEach call joins its own workers via wg.Wait before returning,
-// and a callback already running simply finishes. Safe to call from multiple goroutines —
-// uses CAS to prevent double-close panic.
+// and a callback already running simply finishes. Safe to call from multiple goroutines — uses CAS to prevent double-close panic.
 func (it *ParallelIterator) Close() {
 	if it == nil {
 		return

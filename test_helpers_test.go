@@ -314,7 +314,9 @@ func genNestedJSON(depth int, leaf string) string {
 	for i := 0; i < depth; i++ {
 		sb.WriteString(`{"a":`)
 	}
-	sb.WriteString(`"` + leaf + `"`)
+	sb.WriteByte('"')
+	sb.WriteString(leaf)
+	sb.WriteByte('"')
 	for i := 0; i < depth; i++ {
 		sb.WriteByte('}')
 	}

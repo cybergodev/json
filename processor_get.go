@@ -35,9 +35,8 @@ func (p *Processor) SafeGet(jsonStr, path string, cfg ...Config) AccessResult {
 	}
 }
 
-// typeName returns the type label AccessResult.Type carries: byte-identical to fmt.Sprintf("%T",
-// v) for every JSON value shape (including json.Number from preserve-numbers decoding), with nil mapped to "null" per the SafeGet contract.
-// Exotic types fall back to Sprintf.
+// typeName returns the type label AccessResult.Type carries: byte-identical to fmt.Sprintf("%T", v) for every JSON value shape (including json.Number from preserve-numbers decoding),
+// with nil mapped to "null" per the SafeGet contract. Exotic types fall back to Sprintf.
 func typeName(v any) string {
 	switch v.(type) {
 	case nil:
@@ -69,22 +68,28 @@ func typeName(v any) string {
 // On success with a cache-enabled processor the returned maps/slices are defensive copies,
 // so caller mutation does not poison the cache (Config.CacheSharedResults opts into shared, do-not-mutate results).
 //
-// JSON Pointer note: the "/" path reads the ROOT OBJECT's empty-key member per RFC 6901. Set/Delete cannot address that member:
-// "/" is treated as the root itself and rejected, and "//" navigates INTO the empty-key member's own empty key (two segments) —
-// there is no mutation spelling for it. The split is pinned v1 behavior; aligning all operations would be a breaking change and is out of scope for v1.
+// JSON Pointer note: the "/" path reads the ROOT OBJECT's empty-key member per RFC 6901.
+// Set/Delete cannot address that member: "/" is treated as the root itself and rejected,
+// and "//" navigates INTO the empty-key member's own empty key (two segments) — there is no mutation spelling for it.
+// The split is pinned v1 behavior; aligning all operations would be a breaking change and is out of scope for v1.
+//
+// EXTRACT TOLERANCE: extract syntax ("{field}") is batch-shaped — a MISSING single extract
+// field returns (nil, nil), not ErrPathNotFound, matching the multi-field arm (synthesizes an
+// empty map) and the array-of-objects arm (skips elements missing the field). SafeGet
+// therefore reports Exists=true, Type="null" for a missing extract field — indistinguishable
+// from a real JSON null leaf; check the source document's shape when that distinction matters.
 //
 // Errors:
 //   - ErrInvalidJSON: jsonStr is not valid JSON
 //   - ErrPathNotFound: path does not exist in the JSON structure
 //   - ErrTypeMismatch: a segment's access does not fit the container type (property on a scalar/array,
 //
-// index over a map without the numeric-string key, slice over a non-array, wildcard over a scalar) —
-// parity with GetCompiled
+// index over a map without the numeric-string key, slice over a non-array, wildcard over a scalar) — parity with GetCompiled
+//   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the validation gates
 //   - ErrProcessorClosed: processor has been closed
 //
 // Parity: Get and GetCompiled agree on verdict AND value for every path both engines execute;
-// the distributed reads the former tolerances served live on the wildcard forms (see docs/COMPATIBILITY.md,
-// Engine Verdict Convergence).
+// the distributed reads the former tolerances served live on the wildcard forms (see docs/COMPATIBILITY.md, Engine Verdict Convergence).
 //
 // Example:
 //
@@ -93,7 +98,8 @@ func typeName(v any) string {
 func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err error) {
 	// SAFETY: an unexpected panic in library internals (path resolution, security scanning, cache
 	// handling) surfaces as an error, never as a process crash. Registered first so the whole
-	// method is covered.
+	// method is covered; the opEpilogue below converts an in-flight panic for hooks/metrics
+	// before this net re-converts it (see opEpilogue's panic-accuracy note).
 	defer func() {
 		if r := recover(); r != nil {
 			result = nil
@@ -272,7 +278,20 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	// would hold the very map/slice stored in the get: cache (and aliased into the parse:
 	// cache), and any mutation would poison every subsequent hit. Same defensive-copy policy
 	// as the hit path above (copyResultForCaller).
-	p.setCachedResult(cacheKey, result, options)
+	//
+	// ADMISSION FLOOR: a container result is a subtree of the parsed document — its true
+	// footprint can far exceed estimateSize's node-budget-capped walk (a 1M-element subtree
+	// of 100-byte strings estimates ~16MB while pinning ~100MB, defeating the admission
+	// gate's memory ceiling ~6x). Floor container results at the source document length:
+	// conservative accounting is the safe direction for a memory ceiling (over-accounting
+	// evicts early; under-accounting pins unbounded), exact for whole-document Gets, and a
+	// no-op for primitives whose estimate is already exact.
+	floor := 0
+	switch result.(type) {
+	case map[string]any, []any:
+		floor = len(jsonStr)
+	}
+	p.setCachedResult(cacheKey, result, options, floor)
 	copied, copyErr := p.copyResultForCaller(result, path, "get")
 	if copyErr != nil {
 		p.incrementErrorCount()
@@ -310,8 +329,9 @@ func (p *Processor) copyResultForCaller(value any, path, op string) (any, error)
 	return copied, nil
 }
 
-// GetWithContext retrieves a value from JSON with boundary-level context checks. Context is checked before and after the operation,
-// NOT during parsing/navigation. For large JSON documents, the operation may not respond to cancellation mid-parse.
+// GetWithContext retrieves a value from JSON with boundary-level context checks.
+// Context is checked before and after the operation, NOT during parsing/navigation. For large JSON documents,
+// the operation may not respond to cancellation mid-parse.
 // This is the context-aware version of Get() that supports timeout deadlines.
 //
 // Example:
@@ -361,11 +381,12 @@ func (p *Processor) GetWithContext(ctx context.Context, jsonStr, path string, cf
 //
 // SHARED DATA: the tree behind Data() is the parse-cache entry itself (zero-copy);
 // it may be read concurrently by other PreParse/GetFromParsed callers on the same processor;
-// it MUST NOT be mutated — mutation poisons the cache for every reader. GetFromParsed remains safe for value extraction by default:
-// results are copied unless Config.CacheSharedResults is set; for mutating workflows use Get (which deep-copies results),
-// or copy what Data() returns before changing it.
+// it MUST NOT be mutated — mutation poisons the cache for every reader.
+// GetFromParsed remains safe for value extraction by default: results are copied unless Config.CacheSharedResults is set;
+// for mutating workflows use Get (which deep-copies results), or copy what Data() returns before changing it.
 //
-// Call Release() on the returned ParsedJSON when finished, so the parsed tree can be garbage-collected even while the ParsedJSON itself stays referenced;
+// Call Release() on the returned ParsedJSON when finished,
+// so the parsed tree can be garbage-collected even while the ParsedJSON itself stays referenced;
 // ParsedJSON holds data only — no processor reference.
 //
 // Example:
@@ -420,15 +441,21 @@ func (p *Processor) PreParse(jsonStr string, cfg ...Config) (parsed *ParsedJSON,
 	}, nil
 }
 
-// GetFromParsed retrieves a value from a pre-parsed JSON document at the specified path. The document is parsed once (by PreParse) and held in ParsedJSON;
-// every call navigates that already-parsed tree directly, skipping JSON parsing, so repeated queries on the same ParsedJSON cost only path traversal.
+// GetFromParsed retrieves a value from a pre-parsed JSON document at the specified path.
+// The document is parsed once (by PreParse) and held in ParsedJSON; every call navigates that already-parsed tree directly,
+// skipping JSON parsing, so repeated queries on the same ParsedJSON cost only path traversal.
 //
 // The optional cfg is validation-only here (an invalid Config errors as usual): navigation reads no encoding/security options,
-// and the defensive-copy decision follows the processor's baked CacheSharedResults — matching Get's use of the baked value for cache trees.
+// and the defensive-copy decision follows the processor's baked CacheSharedResults —
+// matching Get's use of the baked value for cache trees.
 //
-// GOVERNANCE EXEMPTION: this path skips the shared op tail (rate limit, operation count, metrics samples,
-// hooks) that Get applies — it registers only the Close-drain slot. Loops that must respect MaxOperationsPerSecond or fire hooks should use Get;
+// GOVERNANCE EXEMPTION: this path skips the shared op tail (rate limit, operation count, metrics samples, hooks) that Get applies —
+// it registers only the Close-drain slot. Loops that must respect MaxOperationsPerSecond or fire hooks should use Get;
 // this family trades governance for parse-free traversal.
+//
+// Errors:
+// - ErrPathNotFound / ErrTypeMismatch: navigation fails in the parsed tree (the engine's standard verdicts)
+// - JsonsError: parsed is nil
 func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config) (result any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -520,14 +547,15 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 	return result, nil
 }
 
-// SetFromParsed modifies a pre-parsed JSON document at the specified path. Returns a new ParsedJSON with the modified data (original is not modified).
+// SetFromParsed modifies a pre-parsed JSON document at the specified path.
+// Returns a new ParsedJSON with the modified data (original is not modified).
 //
 // SEMANTIC NOTE: writing THROUGH a JSON null (an existing key whose value is null) succeeds WITHOUT CreatePaths on this route —
 // the recursive engine materializes the container at the parent while reads still see null.
 // Set's dot-notation route rejects the same shape with a type error unless CreatePaths is set;
 // pass CreatePaths to Set for uniform write-through-null behavior.
 //
-// OPTIMIZED: Skips JSON parsing, works directly on parsed data.
+// SetFromParsed skips JSON parsing and works directly on parsed data.
 //
 // SKIPVALIDATION EXCEPTION: the critical-pattern gates (path scan + planted-tree scan) run UNCONDITIONALLY —
 // unlike Set's result guard, they do not honor SkipValidation.
@@ -700,9 +728,9 @@ func (p *Processor) GetObject(jsonStr, path string, defaultValue ...map[string]a
 }
 
 // GetTypedWithProcessor retrieves a typed value from JSON at the specified path, using the given processor —
-// the Processor-layer form of json.GetTyped. Go methods cannot declare type parameters, so the receiver is an explicit first parameter.
-// Returns defaultValue if provided, otherwise the zero value of T when: path not found, value is null,
-// or type conversion fails. A nil processor returns the default.
+// the Processor-layer form of json.GetTyped. Go methods cannot declare type parameters,
+// so the receiver is an explicit first parameter. Returns defaultValue if provided,
+// otherwise the zero value of T when: path not found, value is null, or type conversion fails. A nil processor returns the default.
 func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, defaultValue ...T) (result T) {
 	if processor == nil {
 		var def T
@@ -736,8 +764,8 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 // GetMultiple retrieves multiple values from JSON using multiple path expressions.
 //
 // PARTIAL-FAILURE CONTRACT: on failure the returned map is still usable — failed paths hold a nil entry,
-// succeeded paths hold their value, and err is non-nil (the first failure). A caller that treats err != nil as "discard everything" loses the partial results;
-// one that ignores err must nil-check each entry.
+// succeeded paths hold their value, and err is non-nil (the first failure).
+// A caller that treats err != nil as "discard everything" loses the partial results; one that ignores err must nil-check each entry.
 //
 // ALIASING: the returned values alias the internally parsed tree (zero-copy) —
 // mutating a container result in place can change another entry sharing the same subtree (e.g. paths "a" and "a.b"),

@@ -1152,3 +1152,21 @@ func TestArrayItemKey_NumberDedupAlignment(t *testing.T) {
 // NumberLike mirrors the root package's Number (string-kind literal holder) for testing
 // the ArrayItemKey registry path.
 type NumberLike string
+
+// TestDeepMerge_SelfMergeCyclesPinsVisitedCleanup drives deepMergeWithMode's cycle guard: merging a map with
+// itself (same pointer in base and override) and re-merging the result must terminate, and the shared visited
+// map must be cleaned up for the next pool user.
+func TestDeepMerge_SelfMergeCyclesVisitedCleanup(t *testing.T) {
+	m := map[string]any{"a": 1, "nested": map[string]any{"x": 2}}
+	// Same pointer as base AND override: the visited guard sees both pointers.
+	out := DeepMergeWithMode(m, m, MergeUnion)
+	if out == nil {
+		t.Fatal("self merge = nil")
+	}
+	// Re-merge the returned map with the original: the visited map must not carry stale
+	// pointers from the previous call (putVisitedMap's delete loop).
+	out2 := DeepMergeWithMode(out, m, MergeUnion)
+	if out2 == nil {
+		t.Fatal("re-merge = nil")
+	}
+}

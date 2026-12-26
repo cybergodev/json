@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -36,8 +37,7 @@ func (m MergeMode) String() string {
 	}
 }
 
-// deepMerge recursively merges two JSON values using union merge strategy
-// (default). Currently test-only.
+// deepMerge recursively merges two JSON values using union merge strategy (default). Currently test-only.
 // Delegates to DeepMergeWithMode.
 func deepMerge(base, override any) any {
 	return DeepMergeWithMode(base, override, MergeUnion)
@@ -105,12 +105,11 @@ func deepMergeWithMode(base, override any, mode MergeMode, depth int, visited ma
 	}
 }
 
-// mapPtr extracts the map header pointer for use as a cycle-detection identity key. It goes
-// through reflect.ValueOf(...).Pointer(), which returns the runtime hmap pointer as a uintptr;
-// the transient reflect.Value wrapper is a small stack allocation, traded for staying off unsafe
-// here. As with any uintptr derived from a pointer, the value must not outlive the map it
-// identifies — safe for the visited-set usage in mergeObjects, whose maps are held live
-// by the caller for the duration of the merge.
+// mapPtr extracts the map header pointer for use as a cycle-detection identity key.
+// It goes through reflect.ValueOf(...).Pointer(), which returns the runtime hmap pointer as a uintptr;
+// the transient reflect.Value wrapper is a small stack allocation, traded for staying off unsafe here.
+// As with any uintptr derived from a pointer, the value must not outlive the map it identifies —
+// safe for the visited-set usage in mergeObjects, whose maps are held live by the caller for the duration of the merge.
 func mapPtr(m map[string]any) uintptr {
 	return reflect.ValueOf(m).Pointer()
 }
@@ -137,8 +136,7 @@ func mergeObjects(baseMap, overrideMap map[string]any, mode MergeMode, depth int
 	return make(map[string]any)
 }
 
-// mergeObjectsUnion performs union merge - combines all keys from both objects
-// PERFORMANCE: Pre-allocates result map with capacity hint
+// mergeObjectsUnion performs union merge - combines all keys from both objects PERFORMANCE: Pre-allocates result map with capacity hint
 func mergeObjectsUnion(baseMap, overrideMap map[string]any, mode MergeMode, depth int, visited map[uintptr]bool) map[string]any {
 	// PERFORMANCE: Pre-allocate with combined size hint
 	result := make(map[string]any, len(baseMap)+len(overrideMap))
@@ -160,8 +158,7 @@ func mergeObjectsUnion(baseMap, overrideMap map[string]any, mode MergeMode, dept
 	return result
 }
 
-// mergeObjectsIntersection performs intersection merge - only keys present in both PERFORMANCE:
-// Pre-allocates result map with capacity hint
+// mergeObjectsIntersection performs intersection merge - only keys present in both PERFORMANCE: Pre-allocates result map with capacity hint
 func mergeObjectsIntersection(baseMap, overrideMap map[string]any, mode MergeMode, depth int, visited map[uintptr]bool) map[string]any {
 	// PERFORMANCE: Pre-allocate with min size hint
 	minLen := min(len(baseMap), len(overrideMap))
@@ -181,8 +178,7 @@ func mergeObjectsIntersection(baseMap, overrideMap map[string]any, mode MergeMod
 	return result
 }
 
-// mergeObjectsDifference performs difference merge - keys only in base (A - B)
-// PERFORMANCE: Pre-allocates result map with capacity hint
+// mergeObjectsDifference performs difference merge - keys only in base (A - B) PERFORMANCE: Pre-allocates result map with capacity hint
 func mergeObjectsDifference(baseMap, overrideMap map[string]any, mode MergeMode, depth int, visited map[uintptr]bool) map[string]any {
 	// PERFORMANCE: Pre-allocate with base size hint
 	result := make(map[string]any, len(baseMap))
@@ -281,10 +277,11 @@ type arrayMergeContext struct {
 
 // prepareArrayMergeContext creates a shared context for array merge operations
 //
-// A shared-merge-encoder variant (one encoder per merge, prefix-in-buffer keys) is deliberately
-// not used: the eliminable per-element overhead (pool round trip + one string concat, ~30-50ns)
-// is noise next to the semantically-required per-element encode, and a shared encoder measured +3
-// allocs/op from pool dynamics.
+// A shared-merge-encoder variant (one encoder per merge, prefix-in-buffer keys)
+// is deliberately not used: the eliminable per-element overhead
+// (pool round trip + one string concat, ~30-50ns)
+// is noise next to the semantically-required per-element encode,
+// and a shared encoder measured +3 allocs/op from pool dynamics.
 func prepareArrayMergeContext(baseArray, overrideArray []any) *arrayMergeContext {
 	overrideSet := make(map[string]bool, len(overrideArray))
 	for _, item := range overrideArray {
@@ -297,8 +294,7 @@ func prepareArrayMergeContext(baseArray, overrideArray []any) *arrayMergeContext
 	}
 }
 
-// mergeArraysUnion performs union merge - combines all elements with deduplication
-// PERFORMANCE: Pre-allocates result and seen map with capacity hints
+// mergeArraysUnion performs union merge - combines all elements with deduplication PERFORMANCE: Pre-allocates result and seen map with capacity hints
 func mergeArraysUnion(baseArray, overrideArray []any) []any {
 	ctx := prepareArrayMergeContext(baseArray, overrideArray)
 	result := make([]any, 0, ctx.totalLen)
@@ -324,8 +320,7 @@ func mergeArraysUnion(baseArray, overrideArray []any) []any {
 	return result
 }
 
-// mergeArraysIntersection performs intersection merge - only elements in both arrays
-// PERFORMANCE: Pre-allocates result and sets with capacity hints
+// mergeArraysIntersection performs intersection merge - only elements in both arrays PERFORMANCE: Pre-allocates result and sets with capacity hints
 func mergeArraysIntersection(baseArray, overrideArray []any) []any {
 	ctx := prepareArrayMergeContext(baseArray, overrideArray)
 	result := make([]any, 0, min(len(baseArray), len(overrideArray)))
@@ -341,8 +336,7 @@ func mergeArraysIntersection(baseArray, overrideArray []any) []any {
 	return result
 }
 
-// mergeArraysDifference performs difference merge - elements only in base (A - B)
-// PERFORMANCE: Pre-allocates result and sets with capacity hints
+// mergeArraysDifference performs difference merge - elements only in base (A - B) PERFORMANCE: Pre-allocates result and sets with capacity hints
 func mergeArraysDifference(baseArray, overrideArray []any) []any {
 	ctx := prepareArrayMergeContext(baseArray, overrideArray)
 	result := make([]any, 0, len(baseArray))
@@ -358,8 +352,8 @@ func mergeArraysDifference(baseArray, overrideArray []any) []any {
 	return result
 }
 
-// ArrayItemKey generates a unique key for array item deduplication.
-// PERFORMANCE: Use strconv for integer formatting, avoid fmt.Sprintf for common types.
+// ArrayItemKey generates a unique key for array item deduplication. PERFORMANCE: Use strconv for integer formatting,
+// avoid fmt.Sprintf for common types.
 func ArrayItemKey(item any) string {
 	switch v := item.(type) {
 	case string:
@@ -412,9 +406,8 @@ func ArrayItemKey(item any) string {
 	}
 }
 
-// FormatNumberForDedup formats a number for deduplication key generation.
-// Handles edge cases: NaN, Inf, and values outside int64 range.
-// PERFORMANCE: Uses strconv instead of fmt.Sprintf for integer path.
+// FormatNumberForDedup formats a number for deduplication key generation. Handles edge cases: NaN, Inf,
+// and values outside int64 range. PERFORMANCE: Uses strconv instead of fmt.Sprintf for integer path.
 func FormatNumberForDedup(f float64) string {
 	if !math.IsInf(f, 0) && !math.IsNaN(f) && f >= math.MinInt64 && f <= math.MaxInt64 && f == float64(int64(f)) {
 		return strconv.FormatInt(int64(f), 10)
@@ -424,11 +417,9 @@ func FormatNumberForDedup(f float64) string {
 
 // IndexIgnoreCase finds a pattern in s case-insensitively without allocation.
 // This is a shared utility function used by multiple packages for security pattern matching.
-// PERFORMANCE: candidate positions are located by strings.IndexByte,
-// whose SIMD scan runs at memmove speed, instead of one folded compare per byte.
-// A case-insensitive first byte can only match its own upper/lower ASCII variants,
-// so the earliest IndexByte hit of either variant is always at or before the next true candidate;
-// no match can be skipped.
+// PERFORMANCE: candidate positions are located by strings.IndexByte, whose SIMD scan runs at memmove speed,
+// instead of one folded compare per byte. A case-insensitive first byte can only match its own upper/lower ASCII variants,
+// so the earliest IndexByte hit of either variant is always at or before the next true candidate; no match can be skipped.
 func IndexIgnoreCase(s, pattern string) int {
 	plen := len(pattern)
 	if plen == 0 {
@@ -483,8 +474,7 @@ func IndexIgnoreCase(s, pattern string) int {
 	return -1
 }
 
-// matchPatternIgnoreCaseFast checks if s matches pattern case-insensitively
-// PERFORMANCE: Unrolled loop for common pattern lengths
+// matchPatternIgnoreCaseFast checks if s matches pattern case-insensitively PERFORMANCE: Unrolled loop for common pattern lengths
 func matchPatternIgnoreCaseFast(s, pattern string) bool {
 	n := len(pattern)
 	if len(s) != n {
@@ -521,8 +511,7 @@ func matchPatternIgnoreCaseFast(s, pattern string) bool {
 }
 
 // FoldLowerASCII lowercases a byte if it is an ASCII letter, and returns it unchanged otherwise.
-// OR-ing 0x20 unconditionally is NOT a case fold: it rewrites other bytes
-// ('[' matches '{', '@' matches '`'), producing false matches for non-letter patterns.
+// OR-ing 0x20 unconditionally is NOT a case fold: it rewrites other bytes ('[' matches '{', '@' matches '`'), producing false matches for non-letter patterns.
 func FoldLowerASCII(c byte) byte {
 	if c >= 'A' && c <= 'Z' {
 		return c | 0x20
@@ -531,8 +520,8 @@ func FoldLowerASCII(c byte) byte {
 }
 
 // matchBytesIgnoreCase checks if 8 bytes match case-insensitively.
-// Both sides are folded: caller-supplied patterns may contain uppercase
-// letters, and folding only the subject would make them unmatchable.
+// Both sides are folded: caller-supplied patterns may contain uppercase letters,
+// and folding only the subject would make them unmatchable.
 func matchBytesIgnoreCase(s, pattern string) bool {
 	// Process each byte
 	for i := 0; i < 8; i++ {
@@ -549,37 +538,31 @@ func IsMatchPatternIgnoreCase(s, pattern string) bool {
 }
 
 // CleanupNullValues recursively removes null values and empty containers from JSON data.
-// When compactArrays is true, null elements are also removed from arrays.
-// Empty STRING values are removed too — the IsNilOrEmpty filter treats "" as empty.
-// User-visible via Processor.Delete's CleanupNulls option.
+// When compactArrays is true, null elements are also removed from arrays. Empty STRING values are removed too —
+// the IsNilOrEmpty filter treats "" as empty. User-visible via Processor.Delete's CleanupNulls option.
 //
 // CONTRACT (copy-on-write): subtrees with nothing to clean are returned as-is,
 // so the result MAY ALIAS input subtrees (and, for a fully clean input, the input itself).
-// Callers must not mutate the result in place.
-// The only production caller (Processor.Delete) freshly parses the tree per operation,
-// and immediately re-encodes it, which the aliasing is safe for;
-// any future caller that mutates the result must deep-copy first.
+// Callers must not mutate the result in place. The only production caller (Processor.Delete) freshly parses the tree per operation,
+// and immediately re-encodes it, which the aliasing is safe for; any future caller that mutates the result must deep-copy first.
 func CleanupNullValues(data any, compactArrays bool) any {
 	cleaned, _ := cleanupNullValuesCOW(data, compactArrays, 0)
 	return cleaned
 }
 
-// cleanupNullValuesMaxDepth bounds the COW walk's recursion (defense-in-depth parity with the
-// package's other data-driven walkers, all capped at 200). Production input is bounded by
-// Processor validation (MaxNestingDepthSecurity clamps at 200), so the cap can only fire for a
-// future caller handing CleanupNullValues an unvalidated or self-referential tree — walking
-// stops there (fail-open: deeper levels stay uncleaned) instead of exhausting the stack.
+// cleanupNullValuesMaxDepth bounds the COW walk's recursion (defense-in-depth parity with the package's other data-driven walkers, all capped at 200).
+// Production input is bounded by Processor validation (MaxNestingDepthSecurity clamps at 200),
+// so the cap can only fire for a future caller handing CleanupNullValues an unvalidated or self-referential tree —
+// walking stops there (fail-open: deeper levels stay uncleaned) instead of exhausting the stack.
 const cleanupNullValuesMaxDepth = 200
 
-// cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed cleaning, cleanedData
-// == data and changed is false — untouched containers are returned as-is instead
-// of being rebuilt. Divergence is tracked by the bool, never by interface-to-interface comparison
-// (comparing two non-nil interfaces with non-comparable dynamic types panics).
+// cleanupNullValuesCOW returns (cleanedData, changed). When nothing needed cleaning,
+// cleanedData == data and changed is false — untouched containers are returned as-is instead of being rebuilt.
+// Divergence is tracked by the bool,
+// never by interface-to-interface comparison (comparing two non-nil interfaces with non-comparable dynamic types panics).
 //
-// Map copy-on-first-divergence is correct despite randomized map iteration:
-// every entry visited BEFORE the first divergence had cleanedValue == value
-// (else it would have been the divergence), so a plain copy of v is exactly
-// right for them, and entries after it are rewritten/deleted in place below.
+// Map copy-on-first-divergence is correct despite randomized map iteration: every entry visited BEFORE the first divergence had cleanedValue == value (else it would have been the divergence),
+// so a plain copy of v is exactly right for them, and entries after it are rewritten/deleted in place below.
 func cleanupNullValuesCOW(data any, compactArrays bool, depth int) (any, bool) {
 	if depth > cleanupNullValuesMaxDepth {
 		return data, false
@@ -648,11 +631,10 @@ func cleanupNullValuesCOW(data any, compactArrays bool, depth int) (any, bool) {
 	}
 }
 
-// cleanupArrayCompactCOW removes null elements from an array while recursively cleaning nested
-// values. On the first divergence it copies the PREFIX as-is (correct by the same argument
-// as the map case: earlier entries were all kept unchanged), then continues appending from there.
-// Returns a typed slice so the unchanged case never boxes a fresh interface header — the caller
-// returns the original `data` instead (see the boxing note above).
+// cleanupArrayCompactCOW removes null elements from an array while recursively cleaning nested values.
+// On the first divergence it copies the PREFIX as-is (correct by the same argument as the map case: earlier entries were all kept unchanged),
+// then continues appending from there. Returns a typed slice so the unchanged case never boxes a fresh interface header —
+// the caller returns the original `data` instead (see the boxing note above).
 func cleanupArrayCompactCOW(arr []any, compactArrays bool, depth int) ([]any, bool) {
 	var result []any
 	for i, item := range arr {
@@ -676,4 +658,35 @@ func cleanupArrayCompactCOW(arr []any, compactArrays bool, depth int) ([]any, bo
 		return arr, false
 	}
 	return result, true
+}
+
+// ErrInternalPanic marks an error produced by an internal recover net: the wrapped panic
+// value can embed arbitrary internal state (document fragments, encoder buffers, type
+// graphs), so the root package's SafeError redaction renders the class statically.
+// internal cannot import the root (import cycle), so the root recognizes THIS marker
+// alongside its own errInternalPanic.
+var ErrInternalPanic = errors.New("internal panic")
+
+// panicError is internal's classified recover-net error: a historical message text with
+// ErrInternalPanic in the unwrap chain — the internal mirror of the root package's
+// callbackPanicError (Error() text is unchanged for every converted net).
+type panicError struct {
+	msg string
+}
+
+// Error renders the net's historical message text verbatim.
+func (e *panicError) Error() string { return e.msg }
+
+// Unwrap exposes ErrInternalPanic so errors.Is classifies these panics like the root's nets.
+func (e *panicError) Unwrap() error { return ErrInternalPanic }
+
+// NewPanicError builds the classified error for the "<label> panicked: <value>" family shape.
+func NewPanicError(label string, r any) error {
+	return &panicError{msg: fmt.Sprintf("%s panicked: %v", label, r)}
+}
+
+// NewClassifiedPanicError builds the classified error for a net whose historical text is not
+// the family shape (MarshalStdSafe) — same marker chain, custom message.
+func NewClassifiedPanicError(msg string) error {
+	return &panicError{msg: msg}
 }

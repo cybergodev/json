@@ -8,7 +8,8 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// normalizeNegativeIndex converts a negative array index to a positive one. Returns an error if the resulting index is out of bounds.
+// normalizeNegativeIndex converts a negative array index to a positive one.
+// Returns an error if the resulting index is out of bounds.
 func normalizeNegativeIndex(index, length int) (int, error) {
 	if index < 0 {
 		index = length + index
@@ -21,8 +22,7 @@ func normalizeNegativeIndex(index, length int) (int, error) {
 
 // resolveParentArrayIndex normalizes a segment's raw index against the parent array it will be written back into.
 // The three container write-back sites in operation_set.go (append / extend-index / extend-slice) all funnel through this single helper,
-// which also carries the RAW index in the error (reporting only the normalized value would read as "pass -5,
-// got -2").
+// which also carries the RAW index in the error (reporting only the normalized value would read as "pass -5, got -2").
 func resolveParentArrayIndex(raw, parentLen int) (int, error) {
 	idx, err := normalizeNegativeIndex(raw, parentLen)
 	if err != nil {
@@ -153,13 +153,13 @@ func containsDeletedMarkerDepth(data any, depth int) bool {
 	switch v := data.(type) {
 	case []any:
 		for _, item := range v {
-			if item == deletedMarker || containsDeletedMarkerDepth(item, depth+1) {
+			if isDeletedMarker(item) || containsDeletedMarkerDepth(item, depth+1) {
 				return true
 			}
 		}
 	case map[string]any:
 		for _, value := range v {
-			if value == deletedMarker || containsDeletedMarkerDepth(value, depth+1) {
+			if isDeletedMarker(value) || containsDeletedMarkerDepth(value, depth+1) {
 				return true
 			}
 		}
@@ -167,10 +167,10 @@ func containsDeletedMarkerDepth(data any, depth int) bool {
 	return false
 }
 
-// cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders. DEPTH-BOUND like its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth):
-// beyond the cap the subtree is returned unchanged — the probe reports "no markers" there too,
-// so both walks share the same bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both (
-// the rebuild previously recursed unbounded, a pure defense-in-depth gap).
+// cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders.
+// DEPTH-BOUND like its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth): beyond the cap the subtree is returned unchanged —
+// the probe reports "no markers" there too,
+// so both walks share the same bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both ( the rebuild previously recursed unbounded, a pure defense-in-depth gap).
 func (p *Processor) cleanupDeletedMarkers(data any) any {
 	return p.cleanupDeletedMarkersDepth(data, 0)
 }
@@ -184,13 +184,13 @@ func (p *Processor) cleanupDeletedMarkersDepth(data any, depth int) any {
 		// PERFORMANCE: Count non-deleted elements for precise pre-allocation
 		n := 0
 		for _, item := range v {
-			if item != deletedMarker {
+			if !isDeletedMarker(item) {
 				n++
 			}
 		}
 		result := make([]any, 0, n)
 		for _, item := range v {
-			if item != deletedMarker {
+			if !isDeletedMarker(item) {
 				result = append(result, p.cleanupDeletedMarkersDepth(item, depth+1))
 			}
 		}
@@ -199,7 +199,7 @@ func (p *Processor) cleanupDeletedMarkersDepth(data any, depth int) any {
 	case map[string]any:
 		result := make(map[string]any, len(v))
 		for key, value := range v {
-			if value != deletedMarker {
+			if !isDeletedMarker(value) {
 				result[key] = p.cleanupDeletedMarkersDepth(value, depth+1)
 			}
 		}

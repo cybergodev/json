@@ -656,7 +656,7 @@ func TestTypedGettersEdgeCases(t *testing.T) {
 		}
 	})
 	t.Run("GetTyped missing path returns default", func(t *testing.T) {
-		if result := GetTyped[int](`{"a":1}`, "missing_key", 99); result != 99 {
+		if result := GetTyped(`{"a":1}`, "missing_key", 99); result != 99 {
 			t.Fatalf("expected 99, got %d", result)
 		}
 	})
@@ -3228,7 +3228,7 @@ func TestSet_WalkerDispatches(t *testing.T) {
 	t.Run("containsDeletedMarkerDepthCap", func(t *testing.T) {
 		// operation_array.go containsDeletedMarkerDepth depth cap.
 		deep := any([]any{0})
-		for i := 0; i < 210; i++ {
+		for range 210 {
 			deep = []any{deep}
 		}
 		if containsDeletedMarker(deep) {
@@ -3427,7 +3427,7 @@ func TestSetMultiple_EdgeArms(t *testing.T) {
 		}
 		defer p.Close()
 		// processor_set.go SetMultiple delegation success branch.
-		got, err := p.SetMultiple(doc, map[string]any{"a": 2}, Config{CustomPathParser: passthroughPathParser{}})
+		got, err := p.SetMultiple(doc, map[string]any{"a": 2}, Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
 		if err != nil {
 			t.Fatalf("delegated SetMultiple: %v", err)
 		}
@@ -3485,7 +3485,7 @@ func TestSet_MarshalAndDelegation(t *testing.T) {
 		}
 		defer p.Close()
 		// processor_set.go Set delegation success branch.
-		got, err := p.Set(`{"a":1}`, "a", 2, Config{CustomPathParser: passthroughPathParser{}})
+		got, err := p.Set(`{"a":1}`, "a", 2, Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
 		if err != nil {
 			t.Fatalf("delegated Set: %v", err)
 		}
@@ -3555,7 +3555,7 @@ func TestDelete(t *testing.T) {
 		}
 		defer p.Close()
 		// processor_delete.go Delete delegation success branch.
-		got, err := p.Delete(doc, "a", Config{CustomPathParser: passthroughPathParser{}})
+		got, err := p.Delete(doc, "a", Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
 		if err != nil {
 			t.Fatalf("delegated Delete: %v", err)
 		}
@@ -3583,7 +3583,7 @@ func TestDelete(t *testing.T) {
 	})
 
 	t.Run("customParserDeleteMissingPath", func(t *testing.T) {
-		p, err := New(Config{CustomPathParser: passthroughPathParser{}})
+		p, err := New(Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -3658,6 +3658,61 @@ func TestDelete_Walkers(t *testing.T) {
 		}
 		if err := p.deleteArrayElementByIndex([]any{1, 2}, -5); err == nil {
 			t.Fatal("expected out-of-range error")
+		}
+	})
+}
+
+// TestSet_CustomParserDelegationPaths pins the two custom-parser wiring paths Set must honor: a per-call
+// Config.CustomPathParser delegates the whole operation to a one-shot processor (delegateForPerCallParser,
+// including processor-hook merge), and a processor-baked parser replaces splitPath's standard branch.
+func TestSet_CustomParserDelegationPaths(t *testing.T) {
+	t.Run("perCallParserDelegates", func(t *testing.T) {
+		out, err := Set(`{}`, "a.b", 2, Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
+		if err != nil {
+			t.Fatalf("Set with per-call parser: %v", err)
+		}
+		if out != `{"a":{"b":2}}` {
+			t.Errorf("Set = %s, want {\"a\":{\"b\":2}}", out)
+		}
+	})
+
+	t.Run("perCallParserDelegatesWithProcessorHooks", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		var hookRan bool
+		p.AddHook(&HookFunc{
+			AfterFn: func(ctx HookContext, result any, err error) (any, error) {
+				hookRan = true
+				return result, err
+			},
+		})
+		out, err := p.Set(`{}`, "a.b", 2, Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
+		if err != nil {
+			t.Fatalf("p.Set with per-call parser: %v", err)
+		}
+		if out != `{"a":{"b":2}}` {
+			t.Errorf("p.Set = %s, want {\"a\":{\"b\":2}}", out)
+		}
+		if !hookRan {
+			t.Error("processor hook did not run on delegated operation; hook merge missing")
+		}
+	})
+
+	t.Run("bakedParserUsesSplitPathCustomBranch", func(t *testing.T) {
+		p, err := New(Config{CustomPathParser: passthroughPathParser{}, CreatePaths: true})
+		if err != nil {
+			t.Fatalf("New with baked parser: %v", err)
+		}
+		defer p.Close()
+		out, err := p.Set(`{}`, "a.b", 2)
+		if err != nil {
+			t.Fatalf("p.Set with baked parser: %v", err)
+		}
+		if out != `{"a":{"b":2}}` {
+			t.Errorf("p.Set = %s, want {\"a\":{\"b\":2}}", out)
 		}
 	})
 }

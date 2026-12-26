@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -54,7 +53,7 @@ func TestCacheManager(t *testing.T) {
 			t.Error("Should not find nonexistent key")
 		}
 
-		missCount := atomic.LoadInt64(&cm.missCount)
+		missCount := cm.missCount.Load()
 		if missCount == 0 {
 			t.Error("Miss count should be incremented")
 		}
@@ -66,7 +65,7 @@ func TestCacheManager(t *testing.T) {
 		cm.Set(testKey("key"), "value")
 		cm.Get(testKey("key"))
 
-		hitCount := atomic.LoadInt64(&cm.hitCount)
+		hitCount := cm.hitCount.Load()
 		if hitCount == 0 {
 			t.Error("Hit count should be incremented")
 		}
@@ -127,7 +126,7 @@ func TestCacheManager(t *testing.T) {
 		wg.Wait()
 
 		totalOps := int64(workers * operations)
-		hitCount := atomic.LoadInt64(&cm.hitCount)
+		hitCount := cm.hitCount.Load()
 		if hitCount == 0 {
 			t.Error("Should have cache hits from concurrent access")
 		}
@@ -822,10 +821,10 @@ func TestClearVsSetCounterInvariant(t *testing.T) {
 		total += int64(len(shard.items))
 		shard.mu.Unlock()
 	}
-	if got := atomic.LoadInt64(&cm.entryCount); got != total {
+	if got := cm.entryCount.Load(); got != total {
 		t.Fatalf("entryCount = %d, want %d (Σ len(shard.items)) — Clear lost-update regression", got, total)
 	}
-	if got := atomic.LoadInt64(&cm.memoryUsage); got < 0 {
+	if got := cm.memoryUsage.Load(); got < 0 {
 		t.Fatalf("memoryUsage = %d, want >= 0", got)
 	}
 }
@@ -1118,9 +1117,9 @@ func TestCacheManager_MaintenanceGuards(t *testing.T) {
 
 	t.Run("negativeMemoryClampedToZero", func(t *testing.T) {
 		cm := NewCacheManager(true, 100, time.Hour)
-		atomic.StoreInt64(&cm.memoryUsage, -1)
+		cm.memoryUsage.Store(-1)
 		cm.clampMemoryUsage()
-		if got := atomic.LoadInt64(&cm.memoryUsage); got != 0 {
+		if got := cm.memoryUsage.Load(); got != 0 {
 			t.Errorf("negative memory usage = %d, want clamped 0", got)
 		}
 	})
@@ -1191,12 +1190,12 @@ func TestCacheAdmissionGate(t *testing.T) {
 		cm := newSmallCM()
 		defer cm.Close()
 
-		before := atomic.LoadInt64(&cm.memoryUsage)
+		before := cm.memoryUsage.Load()
 		cm.SetWithFloor(testKey("huge"), strings.Repeat("x", 8192), 8192)
 		if _, found := cm.Get(testKey("huge")); found {
 			t.Error("an entry larger than the ceiling must be refused")
 		}
-		if after := atomic.LoadInt64(&cm.memoryUsage); after != before {
+		if after := cm.memoryUsage.Load(); after != before {
 			t.Errorf("refused admission must roll back exactly: before=%d after=%d", before, after)
 		}
 	})
@@ -1208,7 +1207,7 @@ func TestCacheAdmissionGate(t *testing.T) {
 		for i := range 200 {
 			cm.SetWithFloor(testKey("flood"+strconv.Itoa(i)), strings.Repeat("y", 512), 512)
 		}
-		if mem := atomic.LoadInt64(&cm.memoryUsage); mem > cm.maxMemory {
+		if mem := cm.memoryUsage.Load(); mem > cm.maxMemory {
 			t.Errorf("flood pushed memoryUsage %d past the ceiling %d", mem, cm.maxMemory)
 		}
 	})
@@ -1222,7 +1221,7 @@ func TestCacheAdmissionGate(t *testing.T) {
 		if _, found := cm.Get(testKey("floored")); !found {
 			t.Fatal("an entry within the ceiling must be admitted")
 		}
-		if mem := atomic.LoadInt64(&cm.memoryUsage); mem < 2048 {
+		if mem := cm.memoryUsage.Load(); mem < 2048 {
 			t.Errorf("floor charge missing from accounting: memoryUsage=%d, want >= 2048", mem)
 		}
 	})

@@ -14,8 +14,9 @@ import (
 
 // PatternLevel represents the severity level of a dangerous pattern.
 //
-// SECURITY: currently metadata only — the scanner never consults the level, and any registered pattern (custom or global) blocks unconditionally on a match,
-// including Info and Warning. The two lower levels are reserved for future tiered enforcement;
+// SECURITY: currently metadata only — the scanner never consults the level,
+// and any registered pattern (custom or global) blocks unconditionally on a match, including Info and Warning.
+// The two lower levels are reserved for future tiered enforcement;
 // the built-in patterns carry no level and behave as PatternLevelCritical. See docs/SECURITY.md (Dangerous Pattern Detection).
 type PatternLevel int
 
@@ -54,7 +55,8 @@ type DangerousPattern struct {
 	// Name is a human-readable description of the security risk.
 	Name string
 
-	// Level is the pattern's severity. Currently metadata only: the scanner never consults it and blocks on any match regardless of level (see PatternLevel).
+	// Level is the pattern's severity.
+	// Currently metadata only: the scanner never consults it and blocks on any match regardless of level (see PatternLevel).
 	Level PatternLevel
 }
 
@@ -145,7 +147,7 @@ type HookFunc struct {
 	AfterFn func(ctx HookContext, result any, err error) (any, error)
 }
 
-// Before calls the BeforeFn if set, otherwise returns nil.
+// Before calls the BeforeFn if set and returns its error; otherwise returns nil.
 func (h *HookFunc) Before(ctx HookContext) error {
 	if h.BeforeFn != nil {
 		return h.BeforeFn(ctx)
@@ -153,7 +155,7 @@ func (h *HookFunc) Before(ctx HookContext) error {
 	return nil
 }
 
-// After calls the AfterFn if set, otherwise returns the original result.
+// After calls the AfterFn if set and returns its (result, error) pair; otherwise returns the original result.
 func (h *HookFunc) After(ctx HookContext, result any, err error) (any, error) {
 	if h.AfterFn != nil {
 		return h.AfterFn(ctx, result, err)
@@ -194,8 +196,7 @@ func LoggingHook(logger interface{ Info(msg string, args ...any) }) Hook {
 	}
 }
 
-// TimingHook creates a hook that records operation duration. The recorder must implement Record(op string,
-// duration time.Duration).
+// TimingHook creates a hook that records operation duration. The recorder must implement Record(op string, duration time.Duration).
 //
 // Example:
 //
@@ -251,14 +252,19 @@ func ErrorHook(handler func(ctx HookContext, err error) error) Hook {
 // hookChain manages multiple hooks for sequential execution.
 type hookChain []Hook
 
-// executeBefore runs all Before hooks in order, stopping at first error. Recovers from panics to prevent a misbehaving hook from crashing the processor.
+// executeBefore runs all Before hooks in order, stopping at first error.
+// Recovers from panics to prevent a misbehaving hook from crashing the processor.
 func (hc hookChain) executeBefore(ctx HookContext) error {
 	for _, h := range hc {
 		var hookErr error
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					hookErr = fmt.Errorf("hook panicked: %v", r)
+					// callbackPanic (not bare fmt.Errorf): the panic value can embed document
+					// fragments, and this error reaches the caller AND SafeError — the same
+					// CWE-209 class every other recover net classifies via errInternalPanic.
+					// Error text is unchanged ("hook panicked: <value>").
+					hookErr = callbackPanic("hook", r)
 				}
 			}()
 			hookErr = h.Before(ctx)
@@ -271,8 +277,10 @@ func (hc hookChain) executeBefore(ctx HookContext) error {
 }
 
 // executeAfter runs all After hooks in reverse order. Recovers from panics to prevent a misbehaving hook from crashing the processor.
-// Logs recovered panics so they are not silently lost — with the SAME redaction discipline as every other production log site (sanitizePath/sanitizeError):
-// the raw path may carry credentials (.users[0].auth.token) and an unrecovered panic value can embed document fragments,
+// Logs recovered panics so they are not silently lost —
+// with the SAME redaction discipline as every other production log site
+// (sanitizePath/sanitizeError): the raw path may carry credentials (.users[0].auth.token)
+// and an unrecovered panic value can embed document fragments,
 // so neither may reach logs verbatim.
 func (hc hookChain) executeAfter(ctx HookContext, result any, err error) (any, error) {
 	for i := len(hc) - 1; i >= 0; i-- {
@@ -293,10 +301,12 @@ func (hc hookChain) executeAfter(ctx HookContext, result any, err error) (any, e
 	return result, err
 }
 
-// executeAfterString is the string-returning variant of executeAfter, used by the operations whose result is a JSON string (Set,
-// Delete). It runs the same reverse-order After chain, then coerces the (possibly hook-transformed) result back to string.
+// executeAfterString is the string-returning variant of executeAfter,
+// used by the operations whose result is a JSON string (Set, Delete). It runs the same reverse-order After chain,
+// then coerces the (possibly hook-transformed) result back to string.
 // A hook that returns a non-string value is treated as a no-op on the result (the original string is kept) —
-// the error is still propagated. This keeps a misbehaving hook from crashing the operation while still honoring well-formed result transforms.
+// the error is still propagated.
+// This keeps a misbehaving hook from crashing the operation while still honoring well-formed result transforms.
 func (hc hookChain) executeAfterString(ctx HookContext, result string, err error) (string, error) {
 	r, e := hc.executeAfter(ctx, result, err)
 	if s, ok := r.(string); ok {

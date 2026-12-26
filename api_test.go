@@ -1825,8 +1825,8 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 					{"null-uses-default", "nul", "dflt", "dflt"},
 				}
 				for _, tc := range cases {
-					pkg := GetTyped[string](data, tc.path, tc.def)
-					proc := GetTypedWithProcessor[string](p, data, tc.path, tc.def)
+					pkg := GetTyped(data, tc.path, tc.def)
+					proc := GetTypedWithProcessor(p, data, tc.path, tc.def)
 					if pkg != tc.want || proc != tc.want {
 						t.Errorf("%s: pkg=%q proc=%q want=%q", tc.name, pkg, proc, tc.want)
 					}
@@ -1859,7 +1859,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 				}
 
 				// Nil processor returns the default rather than panicking.
-				if got := GetTypedWithProcessor[string](nil, data, "name", "dflt"); got != "dflt" {
+				if got := GetTypedWithProcessor(nil, data, "name", "dflt"); got != "dflt" {
 					t.Errorf("nil processor: got %q, want default %q", got, "dflt")
 				}
 			},
@@ -1904,7 +1904,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 
 				// Callback receives the same items in the same order.
 				var seen []int
-				if _, err := StreamLinesIntoWithProcessor[map[string]any](p, strings.NewReader(input), func(_ int, m map[string]any) error {
+				if _, err := StreamLinesIntoWithProcessor(p, strings.NewReader(input), func(_ int, m map[string]any) error {
 					seen = append(seen, int(m["n"].(float64)))
 					return nil
 				}, cfg); err != nil || !slices.Equal(seen, []int{1, 2}) {

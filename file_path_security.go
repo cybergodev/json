@@ -13,8 +13,8 @@ import (
 )
 
 // validatePathCommon runs the shared steps 1-5 of path validation: basic checks, security patterns,
-// normalization to an absolute path, platform validation on that path, and symlink resolution with restricted-area checks on the physical target.
-// Single implementation, single place to add steps.
+// normalization to an absolute path, platform validation on that path,
+// and symlink resolution with restricted-area checks on the physical target. Single implementation, single place to add steps.
 func validatePathCommon(filePath string) (absPath string, info os.FileInfo, err error) {
 	// Step 1: Basic validation
 	if err := validatePathBasic(filePath); err != nil {
@@ -46,7 +46,8 @@ func validatePathCommon(filePath string) (absPath string, info os.FileInfo, err 
 	return absPath, info, nil
 }
 
-// validateFilePath provides enhanced security validation for file paths. Uses smaller helper functions for better maintainability and testability.
+// validateFilePath provides enhanced security validation for file paths.
+// Uses smaller helper functions for better maintainability and testability.
 // The optional cfg honors a per-call MaxJSONSize for the existing-file size check,
 // matching effectiveReadMaxSize so validation and the actual read agree (see that method's doc comment).
 func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
@@ -64,10 +65,10 @@ func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 	return p.validatePathFileSize(absPath, info, p.effectiveReadMaxSize(cfg...))
 }
 
-// validateFilePathForWrite validates a path that is about to be written. It applies the same security checks as validateFilePath but skips the existing-file size check:
-// the size of the file being replaced is irrelevant to the write, and MaxJSONSize applies to the payload being written (enforced by the encoder),
-// not to the stale target file. The optional cfg honors a per-call AllowedFileDirs override,
-// matching validateFilePath.
+// validateFilePathForWrite validates a path that is about to be written.
+// It applies the same security checks as validateFilePath but skips the existing-file size check: the size of the file being replaced is irrelevant to the write,
+// and MaxJSONSize applies to the payload being written (enforced by the encoder), not to the stale target file.
+// The optional cfg honors a per-call AllowedFileDirs override, matching validateFilePath.
 func (p *Processor) validateFilePathForWrite(filePath string, cfg ...Config) error {
 	absPath, _, err := validatePathCommon(filePath)
 	if err != nil {
@@ -204,13 +205,16 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	return nil, validateWindowsPath(realPath)
 }
 
-// validatePathFileSize checks if file size is within limits. maxSize is the effective limit (processor config or per-call cfg —
-// see effectiveReadMaxSize), not always the processor's baked-in value: a per-call Config with a larger MaxJSONSize loosens the read cap here,
+// validatePathFileSize checks if file size is within limits.
+// maxSize is the effective limit (processor config or per-call cfg — see effectiveReadMaxSize),
+// not always the processor's baked-in value: a per-call Config with a larger MaxJSONSize loosens the read cap here,
 // and the two sources must agree or validation rejects input the read path would accept.
 //
 // info is the leaf's FileInfo from validatePathSymlinks when available: for a non-symlink it carries the same size a separate os.Stat would report,
-// so that syscall is skipped. A symlink leaf arrives as nil info — validatePathSymlinks hands out the target's FileInfo only for non-symlink leaves —
-// so the validate-time size check does NOT run for reads through a leaf symlink; the read-time io.LimitReader in readValidatedFileOp enforces the cap there.
+// so that syscall is skipped. A symlink leaf arrives as nil info —
+// validatePathSymlinks hands out the target's FileInfo only for non-symlink leaves —
+// so the validate-time size check does NOT run for reads through a leaf symlink;
+// the read-time io.LimitReader in readValidatedFileOp enforces the cap there.
 // nil info also covers a not-yet-existing path (no size check).
 func (p *Processor) validatePathFileSize(_ string, info os.FileInfo, maxSize int64) error {
 	if info != nil && info.Size() > maxSize {
@@ -256,7 +260,8 @@ func containsBasicTraversalPattern(s string) bool {
 	return false
 }
 
-// getTraversalPatterns returns the list of known traversal attack patterns. Uses sync.OnceValue for lazy initialization to avoid allocating the slice at package init.
+// getTraversalPatterns returns the list of known traversal attack patterns.
+// Uses sync.OnceValue for lazy initialization to avoid allocating the slice at package init.
 var getTraversalPatterns = sync.OnceValue(func() []string {
 	return []string{
 		// URL encoded patterns
@@ -330,8 +335,8 @@ func containsUnicodeLookalike(s string) bool {
 	return false
 }
 
-// criticalUnixDirs lists critical system directories blocked by validateUnixPath. The list targets the classic persistence vectors alongside the core system trees:
-// per-file entries (/etc/passwd, ...) block that file AND same-prefix siblings (fail-closed over-ban),
+// criticalUnixDirs lists critical system directories blocked by validateUnixPath.
+// The list targets the classic persistence vectors alongside the core system trees: per-file entries (/etc/passwd, ...) block that file AND same-prefix siblings (fail-closed over-ban),
 // while trailing-slash entries block the whole directory subtree. An explicit AllowedFileDirs allowlist remains the strong control;
 // this list is the baseline deny set. Package-level and immutable after init.
 var criticalUnixDirs = []string{
@@ -444,13 +449,43 @@ func validateWindowsPath(absPath string) error {
 				return newSecurityError("validate_windows_path", "alternate data streams not allowed")
 			}
 			// Valid drive letter - both "C:\path" and "C:path" (drive-relative) are allowed.
-			// This is NOT an ADS.
+			// This is NOT an ADS. NOTE (audit finding, deliberately NOT changed): a drive-relative
+			// form resolves against the PER-DRIVE current directory, which filepath.Abs does NOT
+			// anchor (IsAbs("C:cfg.json") is true → Abs returns the input unchanged), so the
+			// CWD-anchor invariant never pins it. TestFilePath_PlatformRejections
+			// ("driveRelativePassesValidation") pins drive-relative paths as VALID — the
+			// accept-and-resolve-on-that-drive semantics are a documented contract, and the
+			// allowlist's physical re-resolution still governs the destination. Callers wanting
+			// strict cwd confinement should pass absolute paths (or configure AllowedFileDirs).
 		} else if colonIdx == 0 {
 			// Colon at position 0 is invalid (e.g., ":stream")
 			return newSecurityError("validate_windows_path", "alternate data streams not allowed")
 		} else if colonIdx > 1 {
 			// Colon not at position 1 (e.g., "file.txt:stream") - this is ADS
 			return newSecurityError("validate_windows_path", "alternate data streams not allowed")
+		}
+	}
+
+	// SECURITY (Win32 trailing trim): the Win32 path normalizer strips trailing spaces and
+	// dots from the FINAL component ("secret.txt ." opens "secret.txt", "dir\.. " resolves to
+	// the parent directory — verified on Windows 11; intermediate components are NOT trimmed).
+	// A leaf that trims to ".." therefore RESOLVES to a directory: os.Open lands on the parent
+	// (the read path's regular-file gate rejects it) and a rename target aims at it. Lexically,
+	// ".."-trimming variants (".. ", ".. .") slip past containsBasicTraversalPattern, which
+	// requires '/' or '\\' immediately after the dots. Reject any element whose Win32-trimmed
+	// form is ".." — fail-closed and behavior-preserving: such elements cannot name a
+	// resolvable file today (they ENOENT or open a directory), so no working caller changes
+	// outcome, only the error class (ErrSecurityViolation instead of a downstream failure).
+	{
+		elemStart := 0
+		for i := 0; i <= len(absPath); i++ {
+			if i == len(absPath) || absPath[i] == '\\' || absPath[i] == '/' {
+				elem := absPath[elemStart:i]
+				if strings.TrimRight(elem, " .") == ".." {
+					return newSecurityError("validate_windows_path", "path traversal detected (trailing space/dot trimmed element resolves to '..')")
+				}
+				elemStart = i + 1
+			}
 		}
 	}
 

@@ -9,13 +9,12 @@ import (
 	"time"
 )
 
-// Processor logging helpers: structured error/operation logs with sensitive-data redaction
-// (sanitizePath/sanitizeError) and shared truncation. Split out of processor_stats.go (an earlier audit round
-// M#2) — logging, not stats.
+// Processor logging helpers: structured error/operation logs with sensitive-data redaction (sanitizePath/sanitizeError) and shared truncation.
+// Split out of processor_stats.go (an earlier audit round M#2) — logging, not stats.
 
 // logErrorExcluded logs an operation failure via structured logging, with sensitive-data redaction.
-// It is the only production logging entry: no operation path calls a recording variant, so MetricsCollector.RecordError/errorsByType is not fed from here —
-// GetHealthStatus's error_rate reads FailedOps instead,
+// It is the only production logging entry: no operation path calls a recording variant,
+// so MetricsCollector.RecordError/errorsByType is not fed from here — GetHealthStatus's error_rate reads FailedOps instead,
 // and feeding cancellations here as well made it report a rising error_rate while ErrorCount stayed clean (two contradicting signals for the same events).
 func (p *Processor) logErrorExcluded(ctx context.Context, operation, path string, err error) {
 	// getLogger never returns nil (SetLogger and New both store non-nil; a nil receiver falls
@@ -96,11 +95,14 @@ func sanitizePath(path string) string {
 // sanitizeError removes potentially sensitive information from error messages before they are written to logs.
 // Two layers, mirroring sanitizePath:
 //
-// 1. Any sensitive keyword (the shared sensitivePatterns list) anywhere in the message redacts
-// the WHOLE message — a fragment of the surrounding sentence could still reveal the value's context.
-// 2. Otherwise, quoted spans longer than sanitizeQuoteKeepLen bytes are replaced
-// with [REDACTED]: this library's error convention embeds caller-supplied data (values, pattern mismatches,
-// paths) inside '...' or "..." (e.g. "string 'x' does not match pattern 'y'"). Short spans (typical identifiers like 'a' or 'user.name') are kept for debuggability;
+// 1. Any sensitive keyword (the shared sensitivePatterns list) anywhere in the message redacts the WHOLE message —
+// a fragment of the surrounding sentence could still reveal the value's context.
+// 2. Otherwise,
+// quoted spans longer than sanitizeQuoteKeepLen bytes are replaced with [REDACTED]:
+// this library's error convention embeds caller-supplied data
+// (values, pattern mismatches, paths) inside '...' or "..."
+// (e.g. "string 'x' does not match pattern 'y'").
+// Short spans (typical identifiers like 'a' or 'user.name') are kept for debuggability;
 // longer spans are assumed to be payloads (tokens, cards, free text) and masked whole.
 //
 // The returned error's errors.Is/As chain is unaffected — only the logged text is sanitized.
@@ -125,8 +127,7 @@ func sanitizeError(err error) string {
 }
 
 // maskQuotedSpans replaces the content of '...' and "..." spans longer than sanitizeQuoteKeepLen bytes with [REDACTED].
-// Escapes are not interpreted: an unterminated quote masks the remainder of the string (fail-closed —
-// a truncated message must not leak its tail verbatim).
+// Escapes are not interpreted: an unterminated quote masks the remainder of the string (fail-closed — a truncated message must not leak its tail verbatim).
 func maskQuotedSpans(s string) string {
 	// Fast path: nothing to mask unless a quote byte is present.
 	hasQuote := false

@@ -707,7 +707,7 @@ func TestStreamLinesInto(t *testing.T) {
 
 	input := "{\"id\":1,\"value\":\"first\"}\n{\"id\":2,\"value\":\"second\"}"
 
-	results, err := StreamLinesInto[Item](strings.NewReader(input), func(lineNum int, data Item) error {
+	results, err := StreamLinesInto(strings.NewReader(input), func(lineNum int, data Item) error {
 		if data.ID <= 0 {
 			return ErrInvalidJSON
 		}
@@ -733,7 +733,7 @@ func TestStreamLinesInto_CallbackError(t *testing.T) {
 
 	input := "{\"value\":1}\n{\"value\":2}\n{\"value\":3}"
 
-	_, err := StreamLinesInto[Data](strings.NewReader(input), func(lineNum int, data Data) error {
+	_, err := StreamLinesInto(strings.NewReader(input), func(lineNum int, data Data) error {
 		if data.Value == 2 {
 			return errOperationFailed
 		}
@@ -1402,7 +1402,7 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 
 	t.Run("nilProcessor", func(t *testing.T) {
 		// json.go StreamLinesIntoWithProcessor: nil processor guard.
-		if _, err := StreamLinesIntoWithProcessor[map[string]any](nil, reader, func(int, map[string]any) error { return nil }); err == nil {
+		if _, err := StreamLinesIntoWithProcessor(nil, reader, func(int, map[string]any) error { return nil }); err == nil {
 			t.Fatal("expected nil-processor error")
 		}
 	})
@@ -1414,7 +1414,7 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		defer p.Close()
-		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, nil, func(int, map[string]any) error { return nil }); err == nil {
+		if _, err := StreamLinesIntoWithProcessor(p, nil, func(int, map[string]any) error { return nil }); err == nil {
 			t.Fatal("expected nil-reader error")
 		}
 	})
@@ -1426,7 +1426,7 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		_ = p.Close()
-		if _, err := StreamLinesIntoWithProcessor[map[string]any](p, reader, func(int, map[string]any) error { return nil }); err == nil {
+		if _, err := StreamLinesIntoWithProcessor(p, reader, func(int, map[string]any) error { return nil }); err == nil {
 			t.Fatal("expected closed-processor error")
 		}
 	})
@@ -1439,7 +1439,7 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		defer p.Close()
-		results, err := StreamLinesInto[map[string]any](
+		results, err := StreamLinesInto(
 			strings.NewReader("notjson\n{\"a\":1}\n"),
 			func(lineNum int, data map[string]any) error { return nil },
 			Config{JSONLContinueOnErr: true})
@@ -1460,7 +1460,7 @@ func TestJSONL_StreamLineArms(t *testing.T) {
 		}
 		defer p.Close()
 		long := strings.Repeat("a", 4096)
-		_, err = StreamLinesInto[map[string]any](
+		_, err = StreamLinesInto(
 			strings.NewReader("\""+long+"\"\n"),
 			func(lineNum int, data map[string]any) error { return nil },
 			Config{JSONLMaxLineSize: 64})
@@ -1836,9 +1836,11 @@ func TestDecodeJSONLLineBytes_PreserveParity(t *testing.T) {
 	}
 }
 
-// TestJSONL_LineSecurityScan pins the opt-in per-line security scan: default off, pattern/UTF-8
-// rejection with line numbers when on, ContinueOnErr downgrade, SkipValidation precedence,
-// pattern-config honors, per-call cfg plumbing, and engine coverage.
+// TestJSONL_LineSecurityScan pins the per-line security pipeline: the DEFAULT path rejects
+// invalid UTF-8 unconditionally (family-consistent with the document family; SkipValidation
+// opts out) while the dangerous-pattern scan stays opt-in (JSONLLineSecurityScan) —
+// pattern/UTF-8 rejection with line numbers when on, ContinueOnErr downgrade,
+// SkipValidation precedence, pattern-config honors, per-call cfg plumbing, and engine coverage.
 func TestJSONL_LineSecurityScan(t *testing.T) {
 	good := `{"id":1,"name":"ok"}`
 	evil := `{"x":"__proto__"}`
@@ -1863,6 +1865,59 @@ func TestJSONL_LineSecurityScan(t *testing.T) {
 		}
 		if n != 2 {
 			t.Errorf("processed %d lines, want 2", n)
+		}
+	})
+
+	t.Run("defaultPathRejectsInvalidUTF8", func(t *testing.T) {
+		// Family consistency: the document family rejects invalid UTF-8 by default; the
+		// default (scan-off) JSONL path must too — the stdlib fallback used to decode the
+		// line with U+FFFD substitution, silently mutating the delivered value.
+		p, _ := New()
+		defer p.Close()
+		err := p.StreamJSONL(strings.NewReader(invalidUTF8+"\n"), func(_ int, _ *IterableValue) error { return nil })
+		if !errors.Is(err, ErrInvalidJSON) {
+			t.Fatalf("err = %v, want ErrInvalidJSON (default-path UTF-8 gate)", err)
+		}
+		if !strings.Contains(err.Error(), "line 1") {
+			t.Errorf("err = %v, want line-1 prefix", err)
+		}
+	})
+
+	t.Run("defaultPathUTF8ContinueOnErr", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.JSONLContinueOnErr = true
+		p, _ := New(cfg)
+		defer p.Close()
+		var lines []int
+		err := p.StreamJSONL(strings.NewReader(invalidUTF8+"\n"+good+"\n"), func(lineNum int, _ *IterableValue) error {
+			lines = append(lines, lineNum)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (downgraded)", err)
+		}
+		if len(lines) != 1 || lines[0] != 2 {
+			t.Errorf("delivered lines = %v, want [2]", lines)
+		}
+	})
+
+	t.Run("skipValidationOmitsUTF8Gate", func(t *testing.T) {
+		// SkipValidation is the stdlib-exact opt-out: the document family accepts invalid
+		// UTF-8 under it (stdlib coerces), and the JSONL default path must match.
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+		p, _ := New(cfg)
+		defer p.Close()
+		var n int
+		err := p.StreamJSONL(strings.NewReader(invalidUTF8+"\n"), func(_ int, _ *IterableValue) error {
+			n++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil (SkipValidation opts out of the UTF-8 gate)", err)
+		}
+		if n != 1 {
+			t.Errorf("processed %d lines, want 1", n)
 		}
 	})
 

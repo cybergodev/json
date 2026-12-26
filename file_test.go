@@ -803,6 +803,14 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		// Pins the anchor's re-validation, not just the raw check (probe-verified
 		// folding behavior on Go 1.26).
 		{"UNC mixed separators", `\/server/share/f.json`},
+		// Win32 trailing-trim traversal (validateWindowsPath element check): an element whose
+		// trailing spaces/dots trim to ".." resolves to the parent directory at the OS layer
+		// (Win32 trims the FINAL component; verified on Windows 11) while slipping past
+		// containsBasicTraversalPattern, which requires a separator right after the dots.
+		{"dot-dot trailing space", `dir\.. \evil.json`},
+		{"dot-dot trailing space dot", `dir\.. .\evil.json`},
+		{"dot-dot trailing space final leaf", `dir\.. `},
+		{"dot-dot trailing space dot final leaf", `dir\.. .`},
 	}
 	for _, tc := range windowsOnly {
 		t.Run("load/"+tc.name, func(t *testing.T) {
@@ -817,12 +825,18 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		})
 	}
 
-	// Allowed-but-nonexistent: a drive-relative path passes the Windows validator (colon
-	// at position 1 is a drive letter, not an ADS) and then fails downstream with a plain file
-	// error, not a security rejection.
+	// Allowed-but-nonexistent: drive-relative and Win32-trim LEAF spellings pass the Windows
+	// validator (the trailing-trim gate only rejects elements that TRIM TO "..", never a leaf
+	// that merely carries trailing spaces/dots — Win32 resolves those to the same file) and
+	// then fail downstream with a plain file error, not a security rejection.
 	t.Run("load/driveRelativePassesValidation", func(t *testing.T) {
 		if err := p.validateFilePath(`C:definitely-missing-file.json`); err != nil {
 			t.Errorf("drive-relative path must pass validateFilePath: %v", err)
+		}
+	})
+	t.Run("load/leafTrailingSpacePassesValidation", func(t *testing.T) {
+		if err := p.validateFilePath(`some-dir\definitely-missing-file.json `); err != nil {
+			t.Errorf("leaf with trailing spaces must pass validateFilePath: %v", err)
 		}
 	})
 }

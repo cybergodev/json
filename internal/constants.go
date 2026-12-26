@@ -1,8 +1,6 @@
 package internal
 
-// Unified constants for the JSON library
-// These constants are used across multiple files to ensure consistency
-// IMPORTANT: These are the single source of truth - do not duplicate in other packages
+// Unified constants for the JSON library These constants are used across multiple files to ensure consistency IMPORTANT: These are the single source of truth - do not duplicate in other packages
 
 const (
 	// Depth limits for various operations.
@@ -24,7 +22,8 @@ const (
 	// MaxPathLength is the maximum path length for security (single source of truth).
 	MaxPathLength = 5000
 
-	// MaxArrayIndex bounds array indices AND slice steps parsed from paths — it is the memory-amplification budget for a single path segment.
+	// MaxArrayIndex bounds array indices AND slice steps parsed from paths —
+	// it is the memory-amplification budget for a single path segment.
 	// A near-MaxInt slice step overflows the consumers' `i += step` loops into negative indices,
 	// so steps are clamped to this value at parse time; |step| >= segment width is semantically identical to the clamped value everywhere.
 	// Exported so the root package's maxArrayExtension aliases this value, instead of re-declaring the number.
@@ -39,7 +38,8 @@ const (
 
 	// MinPoolBufferSize is the minimum capacity to pool (smaller buffers not worth pooling).
 	MinPoolBufferSize = 256
-	// MaxPoolBufferSize is the upper bound on pooled byte-slice capacity. The encoder and HTML-escape pools retain only up to MaxPoolBufferSize/4 (8KB) —
+	// MaxPoolBufferSize is the upper bound on pooled byte-slice capacity.
+	// The encoder and HTML-escape pools retain only up to MaxPoolBufferSize/4 (8KB) —
 	// escaping/encoding outputs of the full 32KB are discarded. Tune the per-pool divisors where the pools are defined,
 	// not here.
 	MaxPoolBufferSize = 32768

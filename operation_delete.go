@@ -48,39 +48,37 @@ func (p *Processor) deleteValueAtPath(data any, path string) error {
 }
 
 // isPreciseComplexPath reports whether a complex path targets a precise location (property/index only) rather than a batch/container operation.
-// Paths containing wildcard (*), extraction ({}), or slice (:) carry batch semantics where missing targets are tolerated;
-// precise paths require an existence pre-check to preserve the "delete missing path → error" public contract.
-// Slice syntax only lives inside an unclosed [...]: a colon in a key name ("ns:key[0]") is a literal property character and must keep the precise contract,
-// not silently downgrade a missing-path delete to a no-op success.
+// Batch-shaped paths (wildcard/extract/slice/...) carry tolerant semantics where missing targets are skipped, so they skip the existence pre-check;
+// precise paths require it to preserve the "delete missing path → error" public contract.
+//
+// The classification is SEMANTIC — it runs the same cached parser the engine itself uses and
+// admits only Property/ArrayIndex segments — so it cannot drift from the parser's token model.
+// The previous raw-byte scan classified any literal '*'/'{'/'}' byte as batch syntax, so a
+// precise path whose KEY contains one (the parser resolves "a*b" to one literal property,
+// '*' is standalone-token-only grammar) silently skipped the pre-check and Delete reported
+// success while returning the document unchanged, where Get("a*b") correctly errored.
+// A parse failure classifies batch: the engine's own parse error then surfaces unchanged.
 func (p *Processor) isPreciseComplexPath(path string) bool {
-	bracketDepth := 0
-	for i := 0; i < len(path); i++ {
-		switch c := path[i]; c {
-		case '\\':
-			// Parser escape model: a backslash pairs with the next byte only when that byte
-			// is itself escapable syntax (internal.EscapedPathChars); otherwise the backslash
-			// is literal data and the next byte stays live.
-			if i+1 < len(path) && strings.IndexByte(internal.EscapedPathChars, path[i+1]) >= 0 {
-				i++ // escaped syntax char is data — never slice syntax
-			}
-		case '[':
-			bracketDepth++
-		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
-			}
-		case '*', '{', '}':
+	segments, err := p.getCachedPathSegments(path)
+	if err != nil {
+		return false
+	}
+	if len(segments) == 0 {
+		return false
+	}
+	for i := range segments {
+		switch segments[i].Type {
+		case internal.PropertySegment, internal.ArrayIndexSegment:
+			// Precise target — keep walking.
+		default:
 			return false
-		case ':':
-			if bracketDepth > 0 {
-				return false
-			}
 		}
 	}
 	return true
 }
 
-// navigateToParent navigates through data to the parent container of the final segment. Returns the parent container and the final segment key/index.
+// navigateToParent navigates through data to the parent container of the final segment.
+// Returns the parent container and the final segment key/index.
 // Shared by deleteValueDotNotation and deleteValueJSONPointer to avoid duplicating the map[string]any/map[any]any/[]any switch logic.
 func (p *Processor) navigateToParent(data any, segments []string) (any, string, error) {
 	if len(segments) == 0 {

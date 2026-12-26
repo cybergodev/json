@@ -8,7 +8,8 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// pathSegmentProvider is the minimal interface RecursiveProcessor needs. This interface breaks the circular dependency between Processor and RecursiveProcessor.
+// pathSegmentProvider is the minimal interface RecursiveProcessor needs.
+// This interface breaks the circular dependency between Processor and RecursiveProcessor.
 type pathSegmentProvider interface {
 	getCachedPathSegments(path string) ([]internal.PathSegment, error)
 }
@@ -59,7 +60,8 @@ func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path stri
 	// per element — without an aggregate cap a small document drives terabytes of allocation.
 	// The budget is shared by pointer down the whole recursion; the recursiveProcessor stays
 	// stateless so concurrent operations each carry their own.
-	budget := int64(maxArrayExtension)
+	// maxArrayCreateBudget carries the +1 index→length slack (see its doc).
+	budget := int64(maxArrayCreateBudget)
 
 	// Detect the flat-extract-with-post-ops shape BEFORE the main traversal. In that shape
 	// the full traversal's result is discarded and the two-phase flow re-runs phase 1
@@ -88,10 +90,11 @@ func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path stri
 	return result, nil
 }
 
-// processRecursivelyAtSegmentsWithOptionsBudget is processRecursivelyWithOptions with a CALLER-SUPPLIED create-path budget:
-// the SetMultiple loop passes one shared budget across all updates so a batch of per-site-legal extensions (each ≤ maxArrayExtension) cannot multiply into a gigabyte-scale allocation before the output-size gate fires.
-// A nil budget means "charge nothing" (the per-site maxArrayExtension caps still apply) —
-// the single-Set default.
+// processRecursivelyAtSegmentsWithOptionsBudget is processRecursivelyWithOptions
+// with a CALLER-SUPPLIED create-path budget: the SetMultiple loop passes one shared budget
+// across all updates so a batch of per-site-legal extensions (each ≤ maxArrayExtension)
+// cannot multiply into a gigabyte-scale allocation before the output-size gate fires.
+// A nil budget means "charge nothing" (the per-site maxArrayExtension caps still apply) — the single-Set default.
 func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptionsBudget(data any, path string, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	segments, err := urp.provider.getCachedPathSegments(path)
 	if err != nil {
@@ -108,9 +111,8 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptionsBudget(dat
 	return urp.processRecursivelyAtSegmentsWithOptions(data, segments, 0, op, value, createPaths, budget)
 }
 
-// runFlatExtractTwoPhase executes the two-phase flow for Get paths whose last flat extract is followed by more segments:
-// phase 1 processes up to and including the flat segment, the collected results are flattened,
-// and phase 2 applies the remaining segments to the flattened input.
+// runFlatExtractTwoPhase executes the two-phase flow for Get paths whose last flat extract is followed by more segments: phase 1 processes up to and including the flat segment,
+// the collected results are flattened, and phase 2 applies the remaining segments to the flattened input.
 func (urp *recursiveProcessor) runFlatExtractTwoPhase(data any, segments []internal.PathSegment, flatSegmentIndex int, value any, createPaths bool, budget *int64) (any, error) {
 	// Phase 1: process up to and including the flat segment.
 	preFlatSegments := segments[:flatSegmentIndex+1]
@@ -201,9 +203,11 @@ func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptions(data any,
 }
 
 // maxDistributionDepth caps the same-segment distribution recursion:
-// a container distributing ONE path segment across its children (map values / array elements) recurses per child with an unchanged segmentIndex,
+// a container distributing ONE path segment across its children
+// (map values / array elements) recurses per child with an unchanged segmentIndex,
 // so segment-driven path-depth bounds cannot cap it. JSON documents are bounded by the security nesting caps,
-// so legitimate data stays far below this limit; the cap turns a planted reference cycle (SetFromParsed accepts arbitrary Go values) into an error instead of a fatal,
+// so legitimate data stays far below this limit;
+// the cap turns a planted reference cycle (SetFromParsed accepts arbitrary Go values) into an error instead of a fatal,
 // unrecoverable stack overflow.
 const maxDistributionDepth = 200
 
@@ -424,8 +428,8 @@ func createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast 
 			// SECURITY: bound the RAW index BEFORE Index+1 — the canonical token
 			// 2147483647 parses on 32-bit, where the addition wraps to MinInt32 and the
 			// <0 rewrite below masks it to size 1, silently dodging the bound. Negative
-			// indices keep the from-end rewrite; the requiredSize check below still owns
-			// the 64-bit boundary (Index == maxArrayExtension errors on the +1 length).
+			// indices keep the from-end rewrite; the requiredSize check below is
+			// defense-in-depth for the 64-bit boundary.
 			if nextSegment.Index > maxArrayExtension {
 				return nil, errExtensionExceeded("create_path", "array index", nextSegment.Index, "")
 			}
@@ -433,8 +437,13 @@ func createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast 
 			if requiredSize < 0 {
 				requiredSize = 1
 			}
-			// SECURITY: bound memory amplification from a user-supplied index.
-			if requiredSize > maxArrayExtension {
+			// SECURITY: bound memory amplification from a user-supplied index. BOUND is
+			// maxArrayExtension+1 — the index→length conversion (requiredLen = Index+1)
+			// makes index maxArrayExtension a length of maxArrayExtension+1, the same
+			// per-site cap the walker's extendParentArrayContainer applies; binding at
+			// maxArrayExtension here made the verdict route-dependent (a[1000000] passed
+			// on the walker while items[0].x[1000000] failed on the engine).
+			if requiredSize > maxArrayExtension+1 {
 				return nil, errExtensionExceeded("create_path", "array index", nextSegment.Index, "")
 			}
 			// SECURITY: charge the operation-wide budget — the per-call cap above bounds
@@ -635,7 +644,7 @@ func reserveCreateBudget(budget *int64, n int64) error {
 	if *budget < 0 {
 		return &JsonsError{
 			Op:      "create_path",
-			Message: fmt.Sprintf("aggregated create-path allocation exceeds the operation budget (%d elements)", maxArrayExtension),
+			Message: fmt.Sprintf("aggregated create-path allocation exceeds the operation budget (%d elements)", maxArrayCreateBudget),
 			Err:     ErrSizeLimit,
 		}
 	}
@@ -643,8 +652,7 @@ func reserveCreateBudget(budget *int64, n int64) error {
 }
 
 // fanOutSlotCopy deep-copies value for one additional fan-out slot,
-// charging the copy's estimated size against the operation's create-path budget (one element per 64 estimated bytes,
-// from the same bounded walk the cache admission gate uses).
+// charging the copy's estimated size against the operation's create-path budget (one element per 64 estimated bytes, from the same bounded walk the cache admission gate uses).
 // A fan-out that stored ONE caller container reference in every slot would let a later targeted write (e.g. the next SetMultiple entry) mutate every other slot through the shared backing.
 // Immutable primitives are their own deep copy — returned as-is with no allocation and no charge,
 // so a scalar fill at the maxArrayExtension boundary stays within the budget it always had.
@@ -663,8 +671,8 @@ func fanOutSlotCopy(value any, budget *int64) (any, error) {
 
 // sliceSegmentIndices returns the array indices that the given slice segment resolves to on container,
 // honoring start/end/step — including negative step (reverse slices such as [::-1]).
-// Shared by the opSet and opDelete last-segment handlers in handleArraySliceSegmentUnified so neither hand-rolls a step-direction-dependent loop:
-// a plain `for i := start; i < end; i += step` only handles positive step and panics on negative step (i decrements below 0 and indexes container[-1]).
+// Shared by the opSet and opDelete last-segment handlers in handleArraySliceSegmentUnified so neither hand-rolls a step-direction-dependent loop: a plain `for i := start;
+// i < end; i += step` only handles positive step and panics on negative step (i decrements below 0 and indexes container[-1]).
 // startVal/endVal are used only when the segment explicitly carries start/end;
 // omitted fields stay nil and PerformArraySliceIndices' direction-aware defaults take over.
 func sliceSegmentIndices(container []any, segment internal.PathSegment, startVal, endVal int) []int {
@@ -683,12 +691,13 @@ func sliceSegmentIndices(container []any, segment internal.PathSegment, startVal
 	return internal.PerformArraySliceIndices(len(container), startPtr, endPtr, stepPtr)
 }
 
-// buildSlicePtrs assembles the start/end/step pointer triple for the PerformArraySlice family from a caller-resolved start/end baseline:
-// a pointer is set only when the segment explicitly carries the field, and step gets its own copy of segment.Step when present.
-// Unlike sliceSegmentIndices, step 0 is NOT normalized here —
-// the Get-side slice paths pass it through and the slice helpers yield an empty result (the parser rejects [a:b:0] anyway).
-// sliceBounds resolves the absolute [start, end) baseline for a slice segment: HasStart/HasEnd fall back to [0,
-// containerLen]. The three call sites (distributed slices, non-distributed slices, extract-then-slice) previously hand-copied this pattern.
+// buildSlicePtrs assembles the start/end/step pointer triple for the PerformArraySlice family
+// from a caller-resolved start/end baseline:
+// a pointer is set only when the segment explicitly carries the field,
+// and step gets its own copy of segment.Step when present. Unlike sliceSegmentIndices,
+// step 0 is NOT normalized here — the Get-side slice paths pass it through and the slice helpers yield an empty result (the parser rejects [a:b:0] anyway).
+// sliceBounds resolves the absolute [start, end) baseline for a slice segment: HasStart/HasEnd fall back to [0, containerLen].
+// The three call sites (distributed slices, non-distributed slices, extract-then-slice) previously hand-copied this pattern.
 func sliceBounds(segment internal.PathSegment, containerLen int) (startVal, endVal int) {
 	if segment.HasStart() {
 		startVal = segment.Index // Index stores start for slices
@@ -1327,6 +1336,17 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 
 		// Recursively process extracted value
 		if extractedValue, exists := container[actualKey]; exists {
+			// exists-but-null materializes for opSet: the same contract as the property arm
+			// (SetFromParsed's write-through-null SEMANTIC NOTE covers the extract syntax too —
+			// a{b}.c must not diverge from a.b.c on the identical exists-but-null shape).
+			if op == opSet && isNullJSONContainer(extractedValue) {
+				newContainer, cerr := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+				if cerr != nil {
+					return nil, cerr
+				}
+				container[actualKey] = newContainer
+				return urp.processRecursivelyAtSegmentsWithOptions(newContainer, segments, segmentIndex+1, op, value, createPaths, budget)
+			}
 			return urp.processRecursivelyAtSegmentsWithOptions(extractedValue, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
@@ -1774,7 +1794,8 @@ func (urp *recursiveProcessor) applySliceDeletion(arr []any, sliceSegment intern
 	}
 }
 
-// handleWildcardSegmentUnified handles wildcard segments for all ops. Note: segment parameter is unused as wildcard operations don't need segment-specific data.
+// handleWildcardSegmentUnified handles wildcard segments for all ops.
+// Note: segment parameter is unused as wildcard operations don't need segment-specific data.
 func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal.PathSegment, segments []internal.PathSegment, segmentIndex int, isLastSegment bool, op operation, value any, createPaths bool, budget *int64) (any, error) {
 	switch container := data.(type) {
 	case []any:
@@ -1899,7 +1920,9 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 					return nil, fmt.Errorf("wildcard [*] matches no entries in empty object")
 				}
 				first := true
-				for key := range container {
+				// Deterministic order: iterate in sorted key order (see sortedMapKeys) so WHICH
+				// entry keeps the caller's live reference vs a deep copy is stable across runs.
+				for _, key := range sortedMapKeys(container) {
 					slot := value
 					if !first {
 						sv, serr := fanOutSlotCopy(value, budget)
@@ -2023,8 +2046,9 @@ func (urp *recursiveProcessor) combineErrors(errs []error) error {
 
 // findTargetArrayForDistributedOp finds the actual target array for distributed ops This handles nested array structures that may result from extraction ops.
 // SECURITY: depth-guarded like every other data-driven walk (deepCopyMaxDepth) —
-// a self-referential []any tree would otherwise recurse unbounded (unreachable through normal API flow,
-// which only passes parse trees; past the cap the walk fail-opens to nil and the caller skips the element,
+// a self-referential []any tree would otherwise recurse unbounded
+// (unreachable through normal API flow, which only passes parse trees;
+// past the cap the walk fail-opens to nil and the caller skips the element,
 // matching the nil-not-a-target contract).
 func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any, depth int) []any {
 	if depth > deepCopyMaxDepth {
@@ -2063,9 +2087,11 @@ func (urp *recursiveProcessor) findTargetArrayForDistributedOp(item any, depth i
 }
 
 // deepFlattenDistributedResults flattens distributed op results. This flattens EXACTLY TWO levels —
-// an element of `results` that is an array contributes its elements, and an element-of-element that is itself an array contributes ITS elements spliced in;
+// an element of `results` that is an array contributes its elements,
+// and an element-of-element that is itself an array contributes ITS elements spliced in;
 // deeper nesting is preserved ("[[[[x]]]]" yields "[[x]]"). Contrast deepFlattenResults below,
-// which recurses fully. The distinction matters for the extractionCount >= 3 heuristic, whose output shape depends on which flattener runs.
+// which recurses fully. The distinction matters for the extractionCount >= 3 heuristic,
+// whose output shape depends on which flattener runs.
 func (urp *recursiveProcessor) deepFlattenDistributedResults(results []any) []any {
 	var flattened []any
 
@@ -2087,8 +2113,8 @@ func (urp *recursiveProcessor) deepFlattenDistributedResults(results []any) []an
 	return flattened
 }
 
-// deepFlattenResults recursively flattens nested arrays into a single flat array This is used for flat:
-// extraction syntax to completely flatten all nested structures. SECURITY: depth-guarded like every other data-driven walk (deepCopyMaxDepth) —
+// deepFlattenResults recursively flattens nested arrays into a single flat array This is used for flat: extraction syntax to completely flatten all nested structures.
+// SECURITY: depth-guarded like every other data-driven walk (deepCopyMaxDepth) —
 // past the cap deeper levels stay unflattened (fail-open truncation; parse trees cannot reach it without violating ParsedJSON.Data()'s no-mutation contract).
 func (urp *recursiveProcessor) deepFlattenResults(results []any, flattened *[]any, depth int) {
 	if depth > deepCopyMaxDepth {
@@ -2110,8 +2136,8 @@ func (urp *recursiveProcessor) deepFlattenResults(results []any, flattened *[]an
 //
 // SEMANTIC DISCLOSURE: the heuristic decides by DATA SHAPE, not by path context —
 // a plain document whose arrays of arrays all contain objects ([[{"r":1}],[{"r":3}]]) is indistinguishable here from an extraction result,
-// so a plain index into it is DISTRIBUTED (Get("[0]") yields each inner array's element 0,
-// not the first row). This is pinned behavior with tests; changing it to context-driven semantics would be a breaking change and is out of scope for v1.
+// so a plain index into it is DISTRIBUTED (Get("[0]") yields each inner array's element 0, not the first row).
+// This is pinned behavior with tests; changing it to context-driven semantics would be a breaking change and is out of scope for v1.
 func (urp *recursiveProcessor) shouldUseDistributedArrayOp(container []any) bool {
 	// Distributed ops should ONLY be used for extraction results, not regular nested arrays
 	// Regular nested arrays like [[1,2,3], [4,5,6]] should use normal array indexing

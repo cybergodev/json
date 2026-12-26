@@ -227,8 +227,9 @@ default and runs on every operation; set `SkipValidation: true` only for
 trusted input.
 
 The JSONL streaming engines (`StreamJSONL` family, `StreamLinesInto`) always
-enforce the per-line size, memory, and nesting-depth caps, but the
-dangerous-pattern and strict UTF-8 scans are opt-in there via
+enforce the per-line size, memory, nesting-depth, and strict-UTF-8 caps
+(the UTF-8 check matches the document entry points' default; `SkipValidation`
+opts out), but the dangerous-pattern scan is opt-in there via
 `Config.JSONLLineSecurityScan` (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences) — streaming
 lines are stream elements, not documents.
 
@@ -1818,7 +1819,7 @@ func (vc *validationCache) evictLRU() {
 #### Cache Security Guarantees
 1. **Collision Safety**: single 64-bit identity-hash key plus exact-input comparison on every hit — a hash collision cannot skip validation
 2. **Memory Protection**: Proactive eviction at 8,000 entries prevents OOM
-3. **Timing Safety**: The validation-cache read path never updates timestamps (avoiding a write lock on hits); lastAccess is refreshed only on writes and re-validation. Batched MoveToFront updates apply to the result cache (internal/cache.go), not this cache
+3. **Timing Safety**: The validation-cache read path never updates stamps (avoiding a write lock on hits); entries carry a monotonic insertOrder stamped only at insertion and never refreshed. Batched MoveToFront updates apply to the result cache (internal/cache.go), not this cache
 
 ### Optimized Security Scanning
 

@@ -16,8 +16,7 @@ import (
 	"unicode/utf8"
 )
 
-// Lazy-initialized regex patterns for schema validation PERFORMANCE:
-// Using sync.OnceValue to defer compilation until first use This avoids init-time overhead when schema validation isn't needed
+// Lazy-initialized regex patterns for schema validation PERFORMANCE: Using sync.OnceValue to defer compilation until first use This avoids init-time overhead when schema validation isn't needed
 var (
 	// emailLocalRegex validates local part of email addresses
 	emailLocalRegex = sync.OnceValue(func() *regexp.Regexp {
@@ -35,7 +34,8 @@ var (
 
 // ValidateSchema validates JSON data against a schema.
 //
-// Schema violations are reported as the returned []ValidationError slice; the error return value is non-nil only for parse or setup failures.
+// Schema violations are reported as the returned []ValidationError slice;
+// the error return value is non-nil only for parse or setup failures.
 //
 // Errors:
 // - ErrProcessorClosed: processor has been closed
@@ -104,8 +104,9 @@ func (p *Processor) ValidateSchema(jsonStr string, schema *Schema, cfg ...Config
 	return errors, nil
 }
 
-// validateValue validates a value against a schema with improved performance. depth bounds the schema recursion:
-// Schema is a recursive type, so a self-referential schema (s.Items = s) would otherwise recurse until the goroutine stack is exhausted —
+// validateValue validates a value against a schema with improved performance.
+// depth bounds the schema recursion: Schema is a recursive type,
+// so a self-referential schema (s.Items = s) would otherwise recurse until the goroutine stack is exhausted —
 // a fatal, unrecoverable crash. maxDepth is the effective per-call cap (see ValidateSchema).
 func (p *Processor) validateValue(value any, schema *Schema, path string, errors *[]ValidationError, depth int, maxDepth int) {
 	if schema == nil {
@@ -125,7 +126,7 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 		if !p.valuesEqual(value, schema.Const) {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
-				Message: fmt.Sprintf("value must be constant: %v", schema.Const),
+				Message: fmt.Sprintf("value must be constant: %s", truncateString(fmt.Sprintf("%v", schema.Const), errDisplayMaxLen)),
 			})
 			return
 		}
@@ -141,9 +142,14 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 			}
 		}
 		if !found {
+			// VALUE REDACTION (errDisplayMaxLen policy, CWE-209 parity with JsonsError.Error()):
+			// the document value can carry secrets or raw newlines — cap both the value and the
+			// enum list render so ValidationError.Message stays log-safe when callers print it.
 			*errors = append(*errors, ValidationError{
-				Path:    path,
-				Message: fmt.Sprintf("value '%v' is not in allowed enum values: %v", value, schema.Enum),
+				Path: path,
+				Message: fmt.Sprintf("value '%s' is not in allowed enum values: %s",
+					truncateString(fmt.Sprintf("%v", value), errDisplayMaxLen),
+					truncateString(fmt.Sprintf("%v", schema.Enum), errDisplayMaxLen)),
 			})
 			return
 		}
@@ -321,7 +327,7 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 			if dup {
 				*errors = append(*errors, ValidationError{
 					Path:    fmt.Sprintf("%s[%d]", path, i),
-					Message: fmt.Sprintf("duplicate item found: %v", item),
+					Message: fmt.Sprintf("duplicate item found: %s", truncateString(fmt.Sprintf("%v", item), errDisplayMaxLen)),
 				})
 			}
 		}
@@ -368,12 +374,14 @@ func (p *Processor) validateString(str string, schema *Schema, path string, erro
 			// the format gate for every string under this schema node.
 			*errors = append(*errors, ValidationError{
 				Path:    path,
-				Message: fmt.Sprintf("invalid pattern '%s': %v", schema.Pattern, schema.patternErr),
+				Message: fmt.Sprintf("invalid pattern '%s': %v", truncateString(schema.Pattern, errDisplayMaxLen), schema.patternErr),
 			})
 		} else if !schema.compiledPattern.MatchString(str) {
+			// VALUE REDACTION: the failing string may be a secret — cap the embed at the
+			// library-wide display limit (see the enum message above).
 			*errors = append(*errors, ValidationError{
 				Path:    path,
-				Message: fmt.Sprintf("string '%s' does not match pattern '%s'", str, schema.Pattern),
+				Message: fmt.Sprintf("string '%s' does not match pattern '%s'", truncateString(str, errDisplayMaxLen), truncateString(schema.Pattern, errDisplayMaxLen)),
 			})
 		}
 	}
@@ -505,7 +513,8 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	}
 }
 
-// validateStringFormat validates string format (email, date, etc.). Void signature — the whole family reports violations by appending to *errors.
+// validateStringFormat validates string format (email, date, etc.). Void signature —
+// the whole family reports violations by appending to *errors.
 func (p *Processor) validateStringFormat(str, format, path string, errors *[]ValidationError) {
 	switch format {
 	case "email":
@@ -530,14 +539,14 @@ func (p *Processor) validateStringFormat(str, format, path string, errors *[]Val
 	}
 }
 
-// validateEmailFormat validates email format with improved security Prevents consecutive dots,
-// limits length, and validates proper structure
+// validateEmailFormat validates email format with improved security Prevents consecutive dots, limits length,
+// and validates proper structure
 func (p *Processor) validateEmailFormat(email, path string, errors *[]ValidationError) {
 	// Length validation to prevent DoS
 	if len(email) > 254 { // RFC 5321 limit
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' exceeds maximum email length of 254 characters", email),
+			Message: fmt.Sprintf("'%s' exceeds maximum email length of 254 characters", truncateString(email, errDisplayMaxLen)),
 		})
 		return
 	}
@@ -632,7 +641,7 @@ func (p *Processor) validateDateFormat(date, path string, errors *[]ValidationEr
 	if err != nil {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid date format (expected YYYY-MM-DD)", date),
+			Message: fmt.Sprintf("'%s' is not a valid date format (expected YYYY-MM-DD)", truncateString(date, errDisplayMaxLen)),
 		})
 	}
 }
@@ -643,13 +652,13 @@ func (p *Processor) validateDateTimeFormat(datetime, path string, errors *[]Vali
 	if err != nil {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid date-time format (expected RFC3339)", datetime),
+			Message: fmt.Sprintf("'%s' is not a valid date-time format (expected RFC3339)", truncateString(datetime, errDisplayMaxLen)),
 		})
 	}
 }
 
-// validateTimeFormat validates time format: a bare HH:MM:SS or an RFC 3339 full-time ("12:00:00Z",
-// "12:00:00.5+01:00") — the JSON Schema "time" vocabulary. The bare form is kept for backward compatibility with the original HH:MM:SS-only contract;
+// validateTimeFormat validates time format: a bare HH:MM:SS or an RFC 3339 full-time ("12:00:00Z", "12:00:00.5+01:00") —
+// the JSON Schema "time" vocabulary. The bare form is kept for backward compatibility with the original HH:MM:SS-only contract;
 // the full-time form closes the gap where a spec-valid full time was rejected while the sibling date-time validator accepted its RFC 3339 layout.
 func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]ValidationError) {
 	if _, err := time.Parse("15:04:05Z07:00", timeStr); err == nil {
@@ -658,25 +667,38 @@ func (p *Processor) validateTimeFormat(timeStr, path string, errors *[]Validatio
 	if _, err := time.Parse("15:04:05", timeStr); err != nil {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid time format (expected HH:MM:SS or an RFC 3339 full-time like 12:00:00Z)", timeStr),
+			Message: fmt.Sprintf("'%s' is not a valid time format (expected HH:MM:SS or an RFC 3339 full-time like 12:00:00Z)", truncateString(timeStr, errDisplayMaxLen)),
 		})
 	}
 }
 
 // validateURIFormat validates URI format: an RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )),
-// a non-empty remainder after the scheme colon, and no whitespace or control characters anywhere in the URI.
-// Splitting at the FIRST COLON (not "://") keeps scheme-bearing non-hierarchical forms ("mailto:user@host") and paths containing "://" ("a:b://c" —
-// scheme a, path b://c) conformant, which the old Contains("://") check and its first-"://" rewrite both rejected;
+// a non-empty remainder after the scheme colon, and no whitespace or control characters anywhere in the URI
+// (space, C0 controls, DEL — RFC 3986 excludes them all).
+// Splitting at the FIRST COLON (not "://") keeps scheme-bearing non-hierarchical forms ("mailto:user@host") and paths containing "://" ("a:b://c" — scheme a, path b://c) conformant,
+// which the old Contains("://") check and its first-"://" rewrite both rejected;
 // the scheme grammar still rejects junk like "a b://c" and "1abc://x".
 func (p *Processor) validateURIFormat(uri, path string, errors *[]ValidationError) {
 	colon := strings.Index(uri, ":")
-	if colon <= 0 || !validURIScheme(uri[:colon]) || colon == len(uri)-1 ||
-		strings.ContainsAny(uri, " \t\n\r\v\f\x00") {
+	if colon <= 0 || !validURIScheme(uri[:colon]) || colon == len(uri)-1 || hasURIForbiddenByte(uri) {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid URI format", uri),
+			Message: fmt.Sprintf("'%s' is not a valid URI format", truncateString(uri, errDisplayMaxLen)),
 		})
 	}
+}
+
+// hasURIForbiddenByte reports whether uri carries a byte RFC 3986 excludes from URIs:
+// space (0x20), any C0 control (0x00-0x1F), or DEL (0x7F). The byte loop replaces the
+// former ContainsAny set that listed only 7 of the 33 excluded bytes while the doc
+// promised all of them; non-ASCII bytes remain out of scope (percent-encoding is their URI mechanism).
+func hasURIForbiddenByte(uri string) bool {
+	for i := 0; i < len(uri); i++ {
+		if uri[i] <= 0x20 || uri[i] == 0x7F {
+			return true
+		}
+	}
+	return false
 }
 
 // validURIScheme reports whether s matches the RFC 3986 scheme grammar: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
@@ -703,7 +725,7 @@ func (p *Processor) validateUUIDFormat(uuid, path string, errors *[]ValidationEr
 	if !uuidRegex().MatchString(uuid) {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid UUID format", uuid),
+			Message: fmt.Sprintf("'%s' is not a valid UUID format", truncateString(uuid, errDisplayMaxLen)),
 		})
 	}
 }
@@ -714,7 +736,7 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 	if len(parts) != 4 {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
+			Message: fmt.Sprintf("'%s' is not a valid IPv4 format", truncateString(ip, errDisplayMaxLen)),
 		})
 		return
 	}
@@ -727,7 +749,7 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 		if len(part) > 1 && (part[0] == '0' || part[0] == '-' || part[0] == '+') {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
-				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
+				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", truncateString(ip, errDisplayMaxLen)),
 			})
 			return
 		}
@@ -735,7 +757,7 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 		if err != nil || num < 0 || num > 255 {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
-				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", ip),
+				Message: fmt.Sprintf("'%s' is not a valid IPv4 format", truncateString(ip, errDisplayMaxLen)),
 			})
 			return
 		}
@@ -743,23 +765,25 @@ func (p *Processor) validateIPv4Format(ip, path string, errors *[]ValidationErro
 }
 
 // validateIPv6Format validates IPv6 format. Delegates to the standard library so every legal form —
-// including zero-compression ("::"), e.g. "fe80::1" or "2001:db8::1" — is accepted, while IPv4 and non-IP strings are rejected.
-// IPv4-mapped forms ("::ffff:1.2.3.4", RFC 4291 §2.5.5) are accepted too. The colon requirement keeps pure IPv4 strings in the IPv4 format's domain.
+// including zero-compression ("::"), e.g. "fe80::1" or "2001:db8::1" — is accepted,
+// while IPv4 and non-IP strings are rejected. IPv4-mapped forms ("::ffff:1.2.3.4", RFC 4291 §2.5.5) are accepted too.
+// The colon requirement keeps pure IPv4 strings in the IPv4 format's domain.
 func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationError) {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || !strings.Contains(ip, ":") {
 		*errors = append(*errors, ValidationError{
 			Path:    path,
-			Message: fmt.Sprintf("'%s' is not a valid IPv6 format", ip),
+			Message: fmt.Sprintf("'%s' is not a valid IPv6 format", truncateString(ip, errDisplayMaxLen)),
 		})
 	}
 }
 
 // valuesEqual compares two values for equality.
 //
-// Const/Enum constraints are `any` and routinely hold objects or arrays, so a bare `a == b` is unsafe:
-// comparing two interface values with identical non-comparable dynamic types (e.g. two map[string]any) panics at runtime.
-// Primitives are compared with == only when both sides are comparably typed; everything else falls through to a structural comparison.
+// Const/Enum constraints are `any` and routinely hold objects or arrays,
+// so a bare `a == b` is unsafe: comparing two interface values with identical non-comparable dynamic types (e.g. two map[string]any) panics at runtime.
+// Primitives are compared with == only when both sides are comparably typed;
+// everything else falls through to a structural comparison.
 func (p *Processor) valuesEqual(a, b any) bool {
 	// Handle nil cases
 	if a == nil && b == nil {
@@ -827,8 +851,7 @@ func numericAsFloat(v any) (float64, bool) {
 	return 0, false
 }
 
-// isComparableValue reports whether v's dynamic type supports == without a runtime panic (maps, slices,
-// and funcs are not comparable).
+// isComparableValue reports whether v's dynamic type supports == without a runtime panic (maps, slices, and funcs are not comparable).
 func isComparableValue(v any) bool {
 	switch v.(type) {
 	case map[string]any, []any:

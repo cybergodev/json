@@ -23,7 +23,7 @@ import (
 func BenchmarkConvertToFloat64(b *testing.B) {
 	input := 3.14
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToFloat64(input)
 	}
 }
@@ -31,7 +31,7 @@ func BenchmarkConvertToFloat64(b *testing.B) {
 func BenchmarkConvertToInt(b *testing.B) {
 	input := 42
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToInt(input)
 	}
 }
@@ -39,7 +39,7 @@ func BenchmarkConvertToInt(b *testing.B) {
 func BenchmarkConvertToInt64(b *testing.B) {
 	input := int64(42)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToInt64(input)
 	}
 }
@@ -47,7 +47,7 @@ func BenchmarkConvertToInt64(b *testing.B) {
 func BenchmarkPathSegmentSlicePool(b *testing.B) {
 	b.Run("reuse-empty", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			seg := internal.GetPathSegmentSlice(8)
 			internal.PutPathSegmentSlice(seg)
 		}
@@ -55,7 +55,7 @@ func BenchmarkPathSegmentSlicePool(b *testing.B) {
 
 	b.Run("reuse-with-append", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			seg := internal.GetPathSegmentSlice(8)
 			*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
 			internal.PutPathSegmentSlice(seg)
@@ -66,7 +66,7 @@ func BenchmarkPathSegmentSlicePool(b *testing.B) {
 func BenchmarkUnifiedTypeConversion(b *testing.B) {
 	input := 42
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = unifiedTypeConversion[int64](input)
 	}
 }
@@ -1044,7 +1044,7 @@ func TestErrorScenarios(t *testing.T) {
 
 		t.Run("GetAsNull", func(t *testing.T) {
 			// GetTyped returns the default for a JSON null
-			result := GetTyped[string](testData, "null_value", "")
+			result := GetTyped(testData, "null_value", "")
 			if result != "" {
 				t.Errorf("GetTyped on null = %q, want the default", result)
 			}
@@ -1127,7 +1127,7 @@ func TestInvalidUnmarshalError(t *testing.T) {
 	}
 
 	// Test non-pointer type
-	strType := reflect.TypeOf("")
+	strType := reflect.TypeFor[string]()
 	err2 := &InvalidUnmarshalError{Type: strType}
 	if err2.Error() != "json: Unmarshal(non-pointer string)" {
 		t.Errorf("Error() with non-pointer = %q, want %q", err2.Error(), "json: Unmarshal(non-pointer string)")
@@ -1135,7 +1135,7 @@ func TestInvalidUnmarshalError(t *testing.T) {
 
 	// Test nil pointer
 	type MyStruct struct{ Field int }
-	ptrType := reflect.TypeOf(&MyStruct{})
+	ptrType := reflect.TypeFor[*MyStruct]()
 	err3 := &InvalidUnmarshalError{Type: ptrType}
 	if err3.Error() != "json: Unmarshal(nil *json.MyStruct)" {
 		t.Errorf("Error() with nil pointer = %q, want %q", err3.Error(), "json: Unmarshal(nil *json.MyStruct)")
@@ -1145,7 +1145,7 @@ func TestInvalidUnmarshalError(t *testing.T) {
 // TestMarshalerError pins the MarshalerError message and Unwrap chain.
 func TestMarshalerError(t *testing.T) {
 	type TestType struct{}
-	testType := reflect.TypeOf(TestType{})
+	testType := reflect.TypeFor[TestType]()
 	wrappedErr := errors.New("marshal failed")
 
 	err1 := &MarshalerError{
@@ -1365,11 +1365,11 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 		t.Run("Mixedoperations", func(t *testing.T) {
 			baseJSON := `{"data": {"counter": 0}, "array": [1, 2, 3]}`
-			var operations int64
+			var operations atomic.Int64
 
 			concurrencyTester := newConcurrencyTester(t, 15, 100)
 			concurrencyTester.run(func(workerID, iteration int) error {
-				atomic.AddInt64(&operations, 1)
+				operations.Add(1)
 				switch iteration % 3 {
 				case 0:
 					_, err := Get(baseJSON, "data.counter")
@@ -1384,7 +1384,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 				return nil
 			})
 
-			helper.AssertTrue(atomic.LoadInt64(&operations) > 0)
+			helper.AssertTrue(operations.Load() > 0)
 		})
 
 		t.Run("SharedProcessor", func(t *testing.T) {
@@ -1413,28 +1413,26 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 			jsonStr := `{"test": "value", "number": 42}`
 			var wg sync.WaitGroup
-			var totalOps, totalErrors int64
+			var totalOps, totalErrors atomic.Int64
 
-			for i := 0; i < numProcessors; i++ {
-				wg.Add(1)
-				go func(processorID int) {
-					defer wg.Done()
+			for range numProcessors {
+				wg.Go(func() {
 					processor, _ := New()
 					defer processor.Close()
 
-					for j := 0; j < operationsPerProcessor; j++ {
-						atomic.AddInt64(&totalOps, 1)
+					for range operationsPerProcessor {
+						totalOps.Add(1)
 						_, err := processor.Get(jsonStr, "test")
 						if err != nil {
-							atomic.AddInt64(&totalErrors, 1)
+							totalErrors.Add(1)
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
-			helper.AssertEqual(int64(numProcessors*operationsPerProcessor), atomic.LoadInt64(&totalOps))
-			helper.AssertEqual(int64(0), atomic.LoadInt64(&totalErrors))
+			helper.AssertEqual(int64(numProcessors*operationsPerProcessor), totalOps.Load())
+			helper.AssertEqual(int64(0), totalErrors.Load())
 		})
 
 		t.Run("CacheThreadSafety", func(t *testing.T) {
@@ -1450,18 +1448,16 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			const operationsPerWorker = 100
 
 			var wg sync.WaitGroup
-			for i := 0; i < numWorkers; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := 0; j < operationsPerWorker; j++ {
+			for range numWorkers {
+				wg.Go(func() {
+					for j := range operationsPerWorker {
 						if j%2 == 0 {
 							processor.Get(jsonStr, "cached")
 						} else {
 							processor.Get(jsonStr, fmt.Sprintf("dynamic_%d", j))
 						}
 					}
-				}()
+				})
 			}
 
 			wg.Wait()
@@ -1484,17 +1480,15 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			var wg sync.WaitGroup
 			errors := make(chan error, concurrency*iterations)
 
-			for i := 0; i < concurrency; i++ {
-				wg.Add(1)
-				go func(workerID int) {
-					defer wg.Done()
-					for j := 0; j < iterations; j++ {
+			for range concurrency {
+				wg.Go(func() {
+					for j := range iterations {
 						_, err := proc.Get(testData, fmt.Sprintf("users[%d]", j%100))
 						if err != nil {
 							errors <- err
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
@@ -1514,17 +1508,15 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			var wg sync.WaitGroup
 			results := make(chan string, concurrency*iterations)
 
-			for i := 0; i < concurrency; i++ {
-				wg.Add(1)
-				go func(workerID int) {
-					defer wg.Done()
-					for j := 0; j < iterations; j++ {
-						result, err := Set(testData, "counter", workerID*iterations+j)
+			for i := range concurrency {
+				wg.Go(func() {
+					for j := range iterations {
+						result, err := Set(testData, "counter", i*iterations+j)
 						if err == nil {
 							results <- result
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
@@ -2297,7 +2289,7 @@ func TestUnmarshalTypeError(t *testing.T) {
 	// Test without Struct/Field
 	err1 := &UnmarshalTypeError{
 		Value:  "number",
-		Type:   reflect.TypeOf(0),
+		Type:   reflect.TypeFor[int](),
 		Offset: 10,
 	}
 	expectedMsg1 := "json: cannot unmarshal number into Go value of type int"
@@ -2308,7 +2300,7 @@ func TestUnmarshalTypeError(t *testing.T) {
 	// Test with Struct and Field
 	err2 := &UnmarshalTypeError{
 		Value:  "string",
-		Type:   reflect.TypeOf(0),
+		Type:   reflect.TypeFor[int](),
 		Offset: 20,
 		Struct: "MyStruct",
 		Field:  "Field",
@@ -2327,7 +2319,7 @@ func TestUnmarshalTypeError(t *testing.T) {
 	wrappedErr := errors.New("wrapped error")
 	err3 := &UnmarshalTypeError{
 		Value:  "bool",
-		Type:   reflect.TypeOf(""),
+		Type:   reflect.TypeFor[string](),
 		Offset: 5,
 		Err:    wrappedErr,
 	}
@@ -3117,5 +3109,32 @@ func (op operation) String() string {
 		return opNameDelete
 	default:
 		return "unknown"
+	}
+}
+
+// TestDefaultSchemaConfig pins the DefaultSchemaConfig constructor: the additional-properties default is a
+// pointer to true, and the returned config is accepted by NewSchema unchanged.
+func TestDefaultSchemaConfig(t *testing.T) {
+	cfg := DefaultSchemaConfig()
+	if cfg.AdditionalProperties == nil {
+		t.Fatal("AdditionalProperties = nil, want pointer to true")
+	}
+	if !*cfg.AdditionalProperties {
+		t.Errorf("*AdditionalProperties = false, want true")
+	}
+
+	// Exercise the schema built from the default config through the public validation funnel.
+	schema := NewSchema(cfg)
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer p.Close()
+	violations, err := p.ValidateSchema(`{"name":"x"}`, schema)
+	if err != nil {
+		t.Fatalf("ValidateSchema = %v, want success", err)
+	}
+	if len(violations) != 0 {
+		t.Errorf("violations = %v, want none (additionalProperties defaults to allowed)", violations)
 	}
 }

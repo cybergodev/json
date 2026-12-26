@@ -3,6 +3,7 @@ package json
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -4493,4 +4494,64 @@ func hasPrefixIgnoreCase(s, prefix string) bool {
 		}
 	}
 	return true
+}
+
+// TestSetFromParsed_PlantedTreeGuard pins guardParsedTreeCritical and its verdict helpers (checkPlantedText,
+// scanPlantedEncodedCritical, encodePlantedSubtree, securityPatternDetail): every shape a planted Go value can
+// take must receive the read funnel's enforced-pattern verdict before it enters the parsed tree.
+type panickingTreeMarshaler struct{}
+
+// MarshalJSON always panics; the planted-tree guard must treat the encode failure as fail-open.
+func (panickingTreeMarshaler) MarshalJSON() ([]byte, error) { panic("boom") }
+
+type failingTreeMarshaler struct{}
+
+// MarshalJSON always errors; the planted-tree guard must treat the encode failure as fail-open.
+func (failingTreeMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("no encode") }
+
+func TestSetFromParsed_PlantedTreeGuard(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   any
+		wantErr string // empty = plant must succeed
+	}{
+		{"criticalStringValue", "__proto__", "prototype pollution"},
+		{"criticalMapKey", map[string]any{"__proto__": 1}, "prototype pollution"},
+		{"enforcedStringValue", "eval(x)", "dynamic code execution"},
+		{"nestedSliceValue", []any{"ok", []any{"__proto__"}}, "prototype pollution"},
+		{"numberLiteralPlain", Number("__proto__"), "prototype pollution"},
+		{"numberLiteralEscaped", Number(`\u005f\u005fproto__`), "prototype pollution"},
+		{"marshalerEmitsPattern", json.RawMessage(`"eval(x)"`), "dynamic code execution"},
+		{"marshalerPanicsFailOpen", panickingTreeMarshaler{}, ""},
+		{"marshalerErrorsFailOpen", failingTreeMarshaler{}, ""},
+		{"cleanScalar", 42, ""},
+		{"nilValue", nil, ""},
+		{"typedNilMap", map[string]any(nil), ""},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			pj, err := PreParse(`{"existing":1}`)
+			if err != nil {
+				t.Fatalf("PreParse: %v", err)
+			}
+			defer pj.Release()
+
+			out, err := SetFromParsed(pj, "payload", tt.value)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("SetFromParsed = %v, want success (fail-open or clean value)", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("SetFromParsed = success, want error containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("SetFromParsed error = %v, want containing %q", err, tt.wantErr)
+			}
+			if out != nil {
+				t.Errorf("SetFromParsed out = %v, want nil on rejection", out)
+			}
+		})
+	}
 }

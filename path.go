@@ -10,8 +10,9 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// Parse parses a JSON string into the target variable, supporting both standard and number-preserving modes (Config.PreserveNumbers).
-// target must be a non-nil pointer to the destination; the optional trailing Config supplies parsing options.
+// Parse parses a JSON string into the target variable,
+// supporting both standard and number-preserving modes (Config.PreserveNumbers). target must be a non-nil pointer to the destination;
+// the optional trailing Config supplies parsing options.
 //
 // Errors:
 // - ErrProcessorClosed: processor has been closed
@@ -150,16 +151,16 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 
 // decodePreservingTyped decodes jsonStr into target with number preservation (json.Number survives),
 // UNGOVERNED: no beginGovernedOp and no input validation —
-// callers run their own governance and validation funnels before reaching this (Parse validates ahead of the call;
-// the JSONL stream engines hold a stream-level slot and apply the shared per-line gates).
+// callers run their own governance and validation funnels before reaching this
+// (Parse validates ahead of the call; the JSONL stream engines hold a stream-level slot
+// and apply the shared per-line gates).
 // This is the shared body of Parse's preserve branch and StreamLinesIntoWithProcessor's per-line decode;
 // splitting it out keeps the stream engine from nesting Parse's governed acquire under the slot it already holds (a MaxConcurrency=1 processor would reject every line).
 func decodePreservingTyped(jsonStr string, target any, disallowUnknown bool) error {
 	return decodePreservingTypedBytes(stringToBytes(jsonStr), target, disallowUnknown)
 }
 
-// decodePreservingTypedBytes is decodePreservingTyped for byte-slice input (same ungoverned contract —
-// see decodePreservingTyped's comment above).
+// decodePreservingTypedBytes is decodePreservingTyped for byte-slice input (same ungoverned contract — see decodePreservingTyped's comment above).
 func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) error {
 	// Use numberPreservingDecoder to keep json.Number as-is
 	decoded, err := newNumberPreservingDecoder(true).decodeToAnyBytes(data)
@@ -257,8 +258,9 @@ func (p *Processor) ParseAny(jsonStr string, cfg ...Config) (any, error) {
 }
 
 // Valid fully parses and materializes the document tree via the number-preserving decoder,
-// so it is far heavier than encoding/json.Valid's pure syntax scan; the cost buys this package's security-limit and error-detail behavior.
-// Returns (true, nil) if valid, (false, error) if invalid, with the error describing what makes the JSON invalid.
+// so it is far heavier than encoding/json.Valid's pure syntax scan;
+// the cost buys this package's security-limit and error-detail behavior. Returns (true, nil) if valid,
+// (false, error) if invalid, with the error describing what makes the JSON invalid.
 //
 // Errors:
 // - ErrProcessorClosed: processor has been closed
@@ -328,14 +330,25 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 	}
 
 	// Cache result if enabled
-	p.setCachedResult(cacheKey, true, options)
+	p.setCachedResult(cacheKey, true, options, 0)
 
 	return true, nil
 }
 
 // ValidBytes validates JSON format from byte slice (matches encoding/json.Valid signature).
 // The conversion is zero-copy (unsafe string view — Valid only reads). SEMANTICS: unlike encoding/json.Valid,
-// this runs the processor's full validation funnel (security limits + governance), so it is considerably heavier than a pure syntax scan.
+// this runs the processor's full validation funnel (security limits + governance),
+// so it is considerably heavier than a pure syntax scan.
+//
+// RETENTION DISCLOSURE: a successful validation stores the input in the shared validation
+// cache as the exact-input collision defense — for this entry the stored string is the
+// zero-copy VIEW, so the CALLER's buffer stays pinned (aliased) inside the cache until
+// entry eviction (bounded by the cache's 32MB byte budget / 8000-entry watermark) and the
+// buffer must not be reused with different content while it can be aliased there.
+// Callers recycling buffers immediately after the call should pass a string copy
+// (json.Valid(string(data))) or accept the disclosure; for the common buffer-per-call
+// workload the buffer is unreachable garbage from the caller's perspective and the pin is
+// invisible — the cache keeps it alive longer than the caller's own reference would.
 func (p *Processor) ValidBytes(data []byte) bool {
 	valid, err := p.Valid(internal.BytesToString(data))
 	return err == nil && valid
@@ -343,8 +356,9 @@ func (p *Processor) ValidBytes(data []byte) bool {
 
 // stringToBytes converts string to []byte without copying. It delegates to internal.StringToBytes,
 // which reinterprets the string's backing array via unsafe — see that function for the TOCTOU contract.
-// SAFETY: the returned slice MUST NOT be mutated; all callers in this package pass it to read-only consumers (io.Writer.Write,
-// json.Unmarshal, escape scanners). Prefer []byte(s) when mutation is required.
+// SAFETY: the returned slice MUST NOT be mutated;
+// all callers in this package pass it to read-only consumers (io.Writer.Write, json.Unmarshal, escape scanners).
+// Prefer []byte(s) when mutation is required.
 func stringToBytes(s string) []byte {
 	return internal.StringToBytes(s)
 }
@@ -358,16 +372,19 @@ func parsePathGuarded(parser PathParser, path string) (segments []internal.PathS
 	defer func() {
 		if r := recover(); r != nil {
 			segments = nil
-			err = fmt.Errorf("custom path parser panicked: %v", r)
+			// callbackPanic classifies like every other recover net (errInternalPanic) so
+			// SafeError renders the static "internal error" instead of the raw panic value,
+			// which can embed the path under parsing. Error text is unchanged.
+			err = callbackPanic("custom path parser", r)
 		}
 	}()
 	return parser.ParsePath(path)
 }
 
 // splitPath splits a path into segments for the segment-based walkers (Set's operation path, Delete's dot notation).
-// The standard branch delegates to the single canonical parser (internal.ParsePath).
-// When Config.CustomPathParser is installed it replaces the standard splitter entirely —
-// its dot/bracket assumptions do not hold for custom syntaxes, and the caller-provided scratch slice is not reused (custom parsers return their own storage).
+// The standard branch delegates to the single canonical parser (internal.ParsePath). When Config.CustomPathParser is installed it replaces the standard splitter entirely —
+// its dot/bracket assumptions do not hold for custom syntaxes,
+// and the caller-provided scratch slice is not reused (custom parsers return their own storage).
 func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]internal.PathSegment, error) {
 	if p.config.CustomPathParser != nil {
 		segments, err := parsePathGuarded(p.config.CustomPathParser, path)
@@ -394,8 +411,9 @@ func (p *Processor) splitPath(path string, segments []internal.PathSegment) ([]i
 	return out, nil
 }
 
-// parsePath splits a path into string segments. Non-complex (pure dot notation) paths — the only kind Delete's dot-notation walker routes here —
-// are split escape-aware with empty parts dropped, so "a\.b" resolves to the literal key "a.b" like Get and Set do.
+// parsePath splits a path into string segments. Non-complex (pure dot notation) paths —
+// the only kind Delete's dot-notation walker routes here — are split escape-aware with empty parts dropped,
+// so "a\.b" resolves to the literal key "a.b" like Get and Set do.
 // Complex paths use the segment.String() rendering for direct callers.
 func (p *Processor) parsePath(path string) ([]string, error) {
 	if path == "" {
@@ -516,7 +534,8 @@ var (
 	decoderPreserve   = &numberPreservingDecoder{preserveNumbers: true}
 )
 
-// newNumberPreservingDecoder returns a decoder for the given number preservation setting. Returns pre-allocated instances for the two common cases to avoid heap allocation.
+// newNumberPreservingDecoder returns a decoder for the given number preservation setting.
+// Returns pre-allocated instances for the two common cases to avoid heap allocation.
 func newNumberPreservingDecoder(preserveNumbers bool) *numberPreservingDecoder {
 	if preserveNumbers {
 		return decoderPreserve
@@ -533,7 +552,9 @@ func decodeSingleValue(decoder *json.Decoder, v any) (err error) {
 	// re-panics those on json/v2 toolchains; convert to an error.
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("json: error decoding into %T: panic: %v", v, r)
+			// newClassifiedPanicError: same classification as the encode pair — a user
+			// UnmarshalJSON panic value can embed caller data (Error() text unchanged).
+			err = newClassifiedPanicError(fmt.Sprintf("json: error decoding into %T: panic: %v", v, r))
 		}
 	}()
 	if err := decoder.Decode(v); err != nil {
@@ -609,7 +630,8 @@ func (d *numberPreservingDecoder) decodeToAnyBytes(data []byte) (any, error) {
 }
 
 // convertNumbersWithLeaf is the shared recursive skeleton of the two number converters:
-// the map/slice walk is identical and only the json.Number leaf differs (std JSON → Number type vs numeric conversion with precision handling).
+// the map/slice walk is identical and only the json.Number leaf differs
+// (std JSON → Number type vs numeric conversion with precision handling).
 // One skeleton keeps the type cases in sync.
 func (d *numberPreservingDecoder) convertNumbersWithLeaf(value any, leaf func(json.Number) any) any {
 	switch v := value.(type) {
@@ -634,7 +656,8 @@ func (d *numberPreservingDecoder) convertNumbersWithLeaf(value any, leaf func(js
 	}
 }
 
-// convertStdJSONNumbers converts standard library json.Number to our Number type. This preserves the original number representation for UseNumber() compatibility.
+// convertStdJSONNumbers converts standard library json.Number to our Number type.
+// This preserves the original number representation for UseNumber() compatibility.
 func (d *numberPreservingDecoder) convertStdJSONNumbers(value any) any {
 	return d.convertNumbersWithLeaf(value, func(n json.Number) any { return Number(string(n)) })
 }
@@ -645,8 +668,7 @@ func (d *numberPreservingDecoder) convertNumbers(value any) any {
 	return d.convertNumbersWithLeaf(value, d.convertJSONNumber)
 }
 
-// convertNumbersInPlace is convertNumbers for trees THIS package just decoded (freshly built, shared with nobody):
-// number leaves are replaced in place and containers are kept instead of rebuilt,
+// convertNumbersInPlace is convertNumbers for trees THIS package just decoded (freshly built, shared with nobody): number leaves are replaced in place and containers are kept instead of rebuilt,
 // so one walk serves the map/slice shortcut of decodePreservingTypedBytes without the encode+re-decode round trip it replaces.
 // Accepts both number leaf flavors — root Number from the fast decode path, json.Number from stdlib UseNumber.
 func (d *numberPreservingDecoder) convertNumbersInPlace(value any) any {
@@ -675,7 +697,7 @@ func (d *numberPreservingDecoder) convertJSONNumber(num json.Number) any {
 	numStr := string(num)
 	numLen := len(numStr)
 
-	// Ultra-fast path for single digits
+	// Fast path for single digits
 	if numLen == 1 {
 		c := numStr[0]
 		if c >= '0' && c <= '9' {
@@ -788,9 +810,10 @@ func (d *numberPreservingDecoder) convertJSONNumber(num json.Number) any {
 	return Number(numStr)
 }
 
-// preservingUnmarshal unmarshals JSON with number preservation OPTIMIZED: Uses single-pass decoding with json.Number,
-// then direct type conversion to avoid the overhead of marshal/unmarshal cycle for target types that support it.
-// When disallowUnknown is set, struct destinations reject unknown input keys, matching encoding/json Decoder.DisallowUnknownFields semantics.
+// preservingUnmarshal unmarshals JSON with number preservation,
+// single-pass decoding into json.Number followed by direct type conversion for target types that support it (skipping a marshal/unmarshal round trip).
+// When disallowUnknown is set, struct destinations reject unknown input keys,
+// matching encoding/json Decoder.DisallowUnknownFields semantics.
 func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnknown bool) error {
 	if !preserveNumbers {
 		if disallowUnknown {
@@ -810,7 +833,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 
-	// OPTIMIZED: Try direct decoding for *any type to avoid double conversion
+	// Direct decoding for *any avoids a double conversion
 	if anyPtr, ok := v.(*any); ok {
 		var temp any
 		// See decodeSingleValue — reject trailing content.
@@ -833,8 +856,7 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	// Convert numbers and then marshal/unmarshal to target type
 	converted := decoderPreserve.convertNumbers(temp)
 
-	// OPTIMIZED: For map[string]any and []any targets, use direct type assertion
-	// to avoid the marshal/unmarshal overhead
+	// For map[string]any and []any targets, direct type assertion avoids the marshal/unmarshal overhead
 	switch target := v.(type) {
 	case *map[string]any:
 		if m, ok := converted.(map[string]any); ok {
@@ -868,7 +890,9 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 func decodeStdSafe(decoder *json.Decoder, v any) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("json: error decoding into %T: panic: %v", v, r)
+			// newClassifiedPanicError: same classification as the encode pair — a user
+			// UnmarshalJSON panic value can embed caller data (Error() text unchanged).
+			err = newClassifiedPanicError(fmt.Sprintf("json: error decoding into %T: panic: %v", v, r))
 		}
 	}()
 	return decoder.Decode(v)

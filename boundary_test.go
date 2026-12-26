@@ -21,6 +21,15 @@ import (
 // Each test targets functions that coverage showed at <80%.
 // ============================================================================
 
+// validateJSONInputEssential is the test-only production seam this file exercises: production
+// uses the package-level validateEssentialLimits via validateInputEssentialFor, so the
+// spec-shaped wrapper lives beside its only caller (the relocation convention the registry
+// helpers set in security.go).
+func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
+	return validateEssentialLimits(jsonStr, sv.maxJSONSize, sv.maxNestingDepth,
+		sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
+}
+
 // Test_validateJSONInputEssential_Boundaries covers every failure branch
 // of validateJSONInputEssential via a validator with tiny limits: size limit, empty input,
 // nesting depth, and per-container counts.

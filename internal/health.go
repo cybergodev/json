@@ -7,11 +7,10 @@ import (
 	"time"
 )
 
-// fallbackMemStats throttles checkMemoryUsage's direct ReadMemStats fallback:
-// the HealthChecker is built fresh per GetHealthStatus call, so per-checker state cannot carry
-// the throttle; a package-level sample shared under fallbackMemStatsMu bounds the STW pause to
-// one per interval for ALL fallback callers. Staleness parity: the collector-cached path
-// already accepts a 5-second-old sample.
+// fallbackMemStats throttles checkMemoryUsage's direct ReadMemStats fallback: the HealthChecker is built fresh per GetHealthStatus call,
+// so per-checker state cannot carry the throttle;
+// a package-level sample shared under fallbackMemStatsMu bounds the STW pause to one per interval for ALL fallback callers.
+// Staleness parity: the collector-cached path already accepts a 5-second-old sample.
 var (
 	fallbackMemStatsMu     sync.Mutex
 	fallbackMemStatsSample runtime.MemStats
@@ -40,8 +39,9 @@ type HealthCheckerConfig struct {
 	MaxErrorRatePercent float64
 }
 
-// NewHealthChecker creates a new health checker with optional custom thresholds. Invalid thresholds are silently replaced by the defaults —
-// MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes, and MaxErrorRatePercent outside (0, 100] falls back to defaultMaxErrorRatePercent.
+// NewHealthChecker creates a new health checker with optional custom thresholds.
+// Invalid thresholds are silently replaced by the defaults — MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes,
+// and MaxErrorRatePercent outside (0, 100] falls back to defaultMaxErrorRatePercent.
 // The caller cannot distinguish "configured" from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
 	maxMemory := uint64(defaultMaxMemoryBytes)

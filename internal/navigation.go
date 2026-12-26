@@ -1,9 +1,8 @@
 package internal
 
-// navigation.go holds the two path-shape helpers consumed by the mutation
-// routing and cleanup paths. Path PARSING lives in internal/path.go:
-// ParsePath is the single canonical parser on both layers — root splitPath
-// delegates to it directly.
+// navigation.go holds the two path-shape helpers consumed by the mutation routing and cleanup paths.
+// Path PARSING lives in internal/path.go: ParsePath is the single canonical parser on both layers —
+// root splitPath delegates to it directly.
 
 // IsComplexPath checks if a path contains complex patterns. Single scan instead of multiple Contains calls.
 func IsComplexPath(path string) bool {

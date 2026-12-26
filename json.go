@@ -1,5 +1,4 @@
-// The package documentation lives in doc.go. This header is a plain comment
-// (not a doc comment) so godoc does not concatenate two package comments.
+// The package documentation lives in doc.go. This header is a plain comment (not a doc comment) so godoc does not concatenate two package comments.
 
 package json
 
@@ -22,7 +21,8 @@ var (
 	fallbackProcessor  atomic.Pointer[Processor] // SAFETY: fallback for error recovery
 )
 
-// init initializes the fallback processor at package load time. SAFETY: Ensures a fallback processor is always available for error recovery.
+// init initializes the fallback processor at package load time.
+// SAFETY: Ensures a fallback processor is always available for error recovery.
 func init() {
 	// Align internal error sentinels with root package so that errors.Is(err,
 	// json.ErrPathNotFound) works across package boundaries.
@@ -32,9 +32,9 @@ func init() {
 }
 
 // newFallbackProcessor builds the minimal fallback processor — the panic-safety net used when default processor creation fails.
-// Derived from DefaultConfig() with only the heavy features disabled (cache/metrics/health):
-// the former hand-copied literal silently missed FloatPrecision, so future default fields are inherited instead of hand-synced.
-// Returns nil (with a stderr warning) on construction failure — callers must handle nil gracefully.
+// Derived from DefaultConfig() with only the heavy features disabled (cache/metrics/health): the former hand-copied literal silently missed FloatPrecision,
+// so future default fields are inherited instead of hand-synced. Returns nil (with a stderr warning) on construction failure —
+// callers must handle nil gracefully.
 func newFallbackProcessor() *Processor {
 	fallbackCfg := DefaultConfig()
 	fallbackCfg.EnableCache = false
@@ -48,7 +48,8 @@ func newFallbackProcessor() *Processor {
 	return p
 }
 
-// getDefaultProcessor returns the default processor in a panic-safe manner. SAFETY: Never panics - returns fallback processor on error.
+// getDefaultProcessor returns the default processor in a panic-safe manner.
+// SAFETY: Never panics - returns fallback processor on error.
 // IMPORTANT: Callers MUST check for nil return value and handle appropriately.
 func getDefaultProcessor() *Processor {
 	// Fast path: check if processor exists and is not closed
@@ -80,10 +81,10 @@ func getDefaultProcessor() *Processor {
 	return p
 }
 
-// SetGlobalProcessor sets a custom global processor for package-level operations. The processor is used by all package-level functions (Get,
-// Set, Delete, Marshal, etc.). Passing nil is a no-op. The swap happens first. The previous processor is closed afterwards (outside the lock,
-// best-effort): a goroutine that fetched the old processor, just before the swap, can observe one transient ErrProcessorClosed on its next call.
-// Thread-safe.
+// SetGlobalProcessor sets a custom global processor for package-level operations.
+// The processor is used by all package-level functions (Get, Set, Delete, Marshal, etc.). Passing nil is a no-op.
+// The swap happens first. The previous processor is closed afterwards (outside the lock, best-effort): a goroutine that fetched the old processor,
+// just before the swap, can observe one transient ErrProcessorClosed on its next call. Thread-safe.
 //
 // Example:
 //
@@ -116,8 +117,9 @@ func SetGlobalProcessor(processor *Processor) {
 	_ = old.Close() // best-effort: the old processor is discarded either way
 }
 
-// ShutdownGlobalProcessor closes and removes the global processor. After it returns, package-level operations create a new default processor on first use.
-// Call this for clean shutdown in long-running services. Thread-safe.
+// ShutdownGlobalProcessor closes and removes the global processor. After it returns,
+// package-level operations create a new default processor on first use. Call this for clean shutdown in long-running services.
+// Thread-safe.
 //
 // Example:
 //
@@ -189,20 +191,20 @@ func ShutdownGlobalProcessor() {
 // - encoding.go : Encoding/decoding implementation details
 // - file.go : File I/O operations
 // - helpers.go : Type conversion utilities PLUS the Compare/Merge family
-// (CompareJSON/MergeJSON/MergeMany package-level wrappers and their Processor mirrors —
-// declared here so they are findable; a future cleanup may move them to api.go)
+//   (CompareJSON/MergeJSON/MergeMany package-level wrappers and their Processor mirrors —
+//   declared here so they are findable; a future cleanup may move them to api.go)
 // - processor.go : Core Processor implementation
 //
 // All functions remain in package json and maintain 100% API compatibility.
 
 // ============================================================================
 // JSONL (JSON LINES) SUPPORT
-// Efficient processing for line-delimited JSON format
-// Commonly used for: logs, data pipelines, streaming data
+// Efficient processing for line-delimited JSON format Commonly used for: logs, data pipelines, streaming data
 // ============================================================================
 
-// shouldSkipJSONLLineFromConfig checks if a line should be skipped based on Config. Uses the unified Config struct with JSONL* fields.
-// Whitespace-only lines are NOT handled here — skipJSONLLine (the production caller) always skips them before this runs,
+// shouldSkipJSONLLineFromConfig checks if a line should be skipped based on Config.
+// Uses the unified Config struct with JSONL* fields. Whitespace-only lines are NOT handled here —
+// skipJSONLLine (the production caller) always skips them before this runs,
 // because a blank line can never decode as a JSONL record. Only the comment knob below is live.
 func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 	// Skip comments if configured
@@ -215,8 +217,9 @@ func shouldSkipJSONLLineFromConfig(line []byte, cfg *Config) bool {
 	return false
 }
 
-// StreamLinesInto processes JSONL data into a slice of typed values. It is the package-level form of StreamLinesIntoWithProcessor:
-// with no cfg it uses the default/global processor (so SetGlobalProcessor applies), with a cfg it selects a config-cached processor.
+// StreamLinesInto processes JSONL data into a slice of typed values.
+// It is the package-level form of StreamLinesIntoWithProcessor: with no cfg it uses the default/global processor (so SetGlobalProcessor applies),
+// with a cfg it selects a config-cached processor.
 //
 // Example:
 //
@@ -411,8 +414,7 @@ type JSONLWriter struct {
 	nilWriter bool
 }
 
-// NewJSONLWriter creates a new JSONL writer that writes to the provided io.Writer. HTML escaping is controlled by Config.EscapeHTML (default:
-// true, matching DefaultConfig).
+// NewJSONLWriter creates a new JSONL writer that writes to the provided io.Writer. HTML escaping is controlled by Config.EscapeHTML (default: true, matching DefaultConfig).
 //
 // PERFORMANCE: Write emits each line as ONE Write call on the underlying writer; when targeting a bare *os.File,
 // wrap it in a bufio.Writer (and flush before closing) to batch the syscalls further.
@@ -443,8 +445,9 @@ func NewJSONLWriter(writer io.Writer, cfg ...Config) *JSONLWriter {
 	}
 }
 
-// jsonNewline is the single shared newline byte slice used to terminate every JSONL line. io.Writer.Write is documented to not modify its input,
-// so a single read-only slice is shared across all Write calls — avoiding a heap allocation of []byte{'\n'} per written line.
+// jsonNewline is the single shared newline byte slice used to terminate every JSONL line.
+// io.Writer.Write is documented to not modify its input, so a single read-only slice is shared across all Write calls —
+// avoiding a heap allocation of []byte{'\n'} per written line.
 var jsonNewline = []byte{'\n'}
 
 // Write writes a single JSON value as a line to the underlying writer. Each value is followed by a newline character.
@@ -553,7 +556,8 @@ func (w *JSONLWriter) WriteAll(data []any) error {
 //
 //	writer.WriteRaw([]byte(`{"pre":"encoded"}`))
 //
-// Errors: any error returned by writing to the underlying writer. Once an error occurs it is cached on the writer and returned by subsequent calls.
+// Errors: any error returned by writing to the underlying writer.
+// Once an error occurs it is cached on the writer and returned by subsequent calls.
 func (w *JSONLWriter) WriteRaw(line []byte) (err error) {
 	if w == nil {
 		return &JsonsError{Op: "jsonl_write_raw", Message: "nil JSONLWriter"}
@@ -623,7 +627,8 @@ func (w *JSONLWriter) Stats() JSONLStats {
 // UTILITY FUNCTIONS
 // ============================================================================
 
-// ParseJSONL parses JSONL data from a byte slice. Uses Config.JSONLSkipComments and Config.JSONLContinueOnErr for processing options.
+// ParseJSONL parses JSONL data from a byte slice.
+// Uses Config.JSONLSkipComments and Config.JSONLContinueOnErr for processing options.
 //
 // Example:
 //
@@ -649,7 +654,8 @@ func ParseJSONL(data []byte, cfg ...Config) ([]any, error) {
 	return p.ParseJSONL(data, cfg...)
 }
 
-// ParseJSONL parses JSONL data from a byte slice using this processor. Uses Config.JSONLSkipComments and Config.JSONLContinueOnErr for processing options —
+// ParseJSONL parses JSONL data from a byte slice using this processor.
+// Uses Config.JSONLSkipComments and Config.JSONLContinueOnErr for processing options —
 // from the optional trailing cfg when supplied, otherwise from the processor's baked configuration.
 // This is the Processor mirror of the package-level json.ParseJSONL.
 //
@@ -716,8 +722,9 @@ func ToJSONL(data []any, cfg ...Config) ([]byte, error) {
 	return p.ToJSONL(data, cfg...)
 }
 
-// ToJSONL converts a slice of values to JSONL format using this processor. Encoding options (Config.EscapeHTML etc.) come from the optional trailing cfg when supplied,
-// otherwise from the processor's baked configuration. This is the Processor mirror of the package-level json.ToJSONL.
+// ToJSONL converts a slice of values to JSONL format using this processor. Encoding options (Config.EscapeHTML etc.)
+// come from the optional trailing cfg when supplied, otherwise from the processor's baked configuration.
+// This is the Processor mirror of the package-level json.ToJSONL.
 //
 // Errors:
 // - ErrProcessorClosed: the processor has been closed
@@ -776,8 +783,8 @@ func (p *Processor) ToJSONL(data []any, cfg ...Config) (out []byte, err error) {
 	return result, nil
 }
 
-// ToJSONLString converts a slice of values to JSONL format string. Encoding options (Config.EscapeHTML etc.) come from the optional trailing cfg when supplied,
-// matching ToJSONL.
+// ToJSONLString converts a slice of values to JSONL format string. Encoding options (Config.EscapeHTML etc.)
+// come from the optional trailing cfg when supplied, matching ToJSONL.
 //
 // Example:
 //
@@ -801,7 +808,8 @@ func ToJSONLString(data []any, cfg ...Config) (string, error) {
 	return internal.BytesToString(result), nil
 }
 
-// ToJSONLString converts a slice of values to a JSONL format string using this processor. This is the Processor mirror of the package-level json.ToJSONLString.
+// ToJSONLString converts a slice of values to a JSONL format string using this processor.
+// This is the Processor mirror of the package-level json.ToJSONLString.
 //
 // Errors: see ToJSONL.
 func (p *Processor) ToJSONLString(data []any, cfg ...Config) (string, error) {

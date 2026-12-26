@@ -68,16 +68,16 @@ type processorMetrics struct {
 	// Replacing the previous buffered-channel semaphore removes the channel's internal mutex from the hot path —
 	// under high parallelism that lock dominated CPU. This is a SOFT limit: acquire rejects when full (never blocks),
 	// matching the channel's non-blocking select semantics.
-	concurrencyLimit int64 // immutable after construction; 0 = unlimited (defensive only — Config validation maps non-positive MaxConcurrency to the default, so New never produces 0)
-	concurrentOps    int64 // atomic: current in-flight (semaphore-acquired) ops
-	collector        *internal.MetricsCollector
-	enabled          bool // Flag to enable/disable metrics collection
+	concurrencyLimit int64 // immutable after construction;
+	// 0 = unlimited (defensive only — Config validation maps non-positive MaxConcurrency to the default, so New never produces 0)
+	concurrentOps int64 // atomic: current in-flight (semaphore-acquired) ops
+	collector     *internal.MetricsCollector
+	enabled       bool // Flag to enable/disable metrics collection
 }
 
 // New creates a JSON processor from the given configuration, or from DefaultConfig() when none is supplied.
-// Invalid values are silently clamped to valid ranges (see Config.Validate — the validate-and-clamp authority;
-// it never errors on a value config), so the returned error is a forward-compatibility guard:
-// always check it. Always call Close() when done to release resources.
+// Invalid values are silently clamped to valid ranges (see Config.Validate — the validate-and-clamp authority; it never errors on a value config),
+// so the returned error is a forward-compatibility guard: always check it. Always call Close() when done to release resources.
 //
 // Example:
 //
@@ -112,6 +112,17 @@ func New(cfg ...Config) (*Processor, error) {
 	// Validate configuration and apply corrections for invalid values
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	// Resolve an unset cache size on the BAKED copy so stats/derived readers report the
+	// size actually in effect (GetStats().MaxCacheSize): a zero MaxCacheSize with
+	// EnableCache on builds a default-sized cache (internal defaultCacheEntrySize, 128),
+	// and reporting 0 against a 128-entry cache misleads capacity planning. Validate
+	// deliberately keeps the zero (the "minimal default-sized cache" contract — no
+	// warning); this normalization is post-Validate, processor-private. The 128 mirrors
+	// defaultCacheSize and internal.defaultCacheEntrySize — keep the three in step.
+	if config.EnableCache && config.MaxCacheSize <= 0 {
+		config.MaxCacheSize = defaultCacheSize
 	}
 
 	p := &Processor{
@@ -206,8 +217,8 @@ func (p *Processor) prepareOptions(cfg ...Config) (*Config, error) {
 }
 
 // mergeOptionsWithOverride creates a new Config with overrides applied. When opts is supplied it clones opts[0];
-// otherwise it starts from the processor's own configuration, so the convenience wrappers (SetCreate, SetMultipleCreate,
-// DeleteClean) preserve the processor's baked-in limits and security settings instead of silently replacing them with DefaultConfig.
+// otherwise it starts from the processor's own configuration,
+// so the convenience wrappers (SetCreate, SetMultipleCreate, DeleteClean) preserve the processor's baked-in limits and security settings instead of silently replacing them with DefaultConfig.
 func (p *Processor) mergeOptionsWithOverride(opts []Config, override func(*Config)) Config {
 	var result Config
 	if len(opts) > 0 {
@@ -228,10 +239,12 @@ func resolveBoolOption(hasCfg bool, perCall, baked bool) bool {
 	return baked
 }
 
-// acquireSemaphore reserves a concurrency slot. Returns nil on success. Returns ErrConcurrencyLimit when MaxConcurrency concurrent operations are running.
+// acquireSemaphore reserves a concurrency slot. Returns nil on success.
+// Returns ErrConcurrencyLimit when MaxConcurrency concurrent operations are running.
 //
-// PERFORMANCE: implemented as an atomic counter rather than a buffered channel. The channel's internal lock contended heavily under parallel load;
-// atomics avoid it. This is a non-blocking (soft) limit: reject immediately when at capacity.
+// PERFORMANCE: implemented as an atomic counter rather than a buffered channel.
+// The channel's internal lock contended heavily under parallel load; atomics avoid it.
+// This is a non-blocking (soft) limit: reject immediately when at capacity.
 func (p *Processor) acquireSemaphore() error {
 	if p == nil || p.metrics == nil {
 		return nil
@@ -273,7 +286,8 @@ func (p *Processor) releaseSemaphore() {
 // and any failure path after the increment backs the counter out.
 // This lets Close() never observe a false "zero in-flight" while an operation that will still proceed is mid-registration.
 //
-// PERFORMANCE: split into a begin/end pair rather than returning a closure. A returned func() escapes on every call (one heap allocation per governed op);
+// PERFORMANCE: split into a begin/end pair rather than returning a closure.
+// A returned func() escapes on every call (one heap allocation per governed op);
 // deferring the bound method p.endGovernedOp() instead is open-coded by the compiler — allocation-free on the hot path.
 func (p *Processor) beginGovernedOp() error {
 	// Pre-check closed state before claiming an in-flight slot.
@@ -308,23 +322,27 @@ func (p *Processor) endGovernedOp() {
 
 // abandonGovernedOp backs out an in-flight-op registration that failed inside beginGovernedOp before reaching its defer endGovernedOp point.
 // The teardown tail mirrors endGovernedOp: a bare -1 here could strand the LAST phantom count while state is already CloseTimedOut —
-// Close's single post-timeout recheck would then never observe the zero crossing, and releaseProcessorResources (cache cleanup goroutine,
-// validation cache) would stay alive until process exit. deferredTeardownOnce keeps the extra trigger idempotent.
+// Close's single post-timeout recheck would then never observe the zero crossing,
+// and releaseProcessorResources (cache cleanup goroutine, validation cache) would stay alive until process exit.
+// deferredTeardownOnce keeps the extra trigger idempotent.
 func (p *Processor) abandonGovernedOp() {
 	if atomic.AddInt64(&p.activeOps, -1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
 		p.finishDeferredTeardown()
 	}
 }
 
-// prepareOperation prepares, governs, and validates a single-path operation. It acquires concurrency governance (in-flight registration + semaphore via beginGovernedOp),
+// prepareOperation prepares, governs, and validates a single-path operation.
+// It acquires concurrency governance (in-flight registration + semaphore via beginGovernedOp),
 // prepares and validates options, then validates input and path via the shared helper (handles SkipValidation).
 //
-// On success it returns the prepared options and the document's identity hash when the result cache is enabled (computed ONCE here,
-// shared with the validation prehash — validation skips its internal full-document scan —
-// and reused by the mutation callers for cache invalidation instead of re-hashing there). The hash is 0 when EnableCache is off;
-// callers must not use it in that case. The caller MUST defer p.endGovernedOp() and releaseConfig(options) —
-// in that registration order, so they unwind in the correct reverse-acquire sequence (the LAST registered defer runs FIRST:
-// options are released before the governance slot). On failure every acquired resource is released here and a non-nil error is returned.
+// On success it returns the prepared options and the document's identity hash
+// when the result cache is enabled (computed ONCE here, shared with the validation prehash —
+// validation skips its internal full-document scan —
+// and reused by the mutation callers for cache invalidation instead of re-hashing there).
+// The hash is 0 when EnableCache is off; callers must not use it in that case.
+// The caller MUST defer p.endGovernedOp() and releaseConfig(options) — in that registration order,
+// so they unwind in the correct reverse-acquire sequence (the LAST registered defer runs FIRST: options are released before the governance slot).
+// On failure every acquired resource is released here and a non-nil error is returned.
 // Replaces the previous closure-returning form so no cleanup closure escapes to the heap.
 func (p *Processor) prepareOperation(jsonStr, path string, cfg ...Config) (*Config, uint64, error) {
 	if err := p.beginGovernedOp(); err != nil {
@@ -357,8 +375,8 @@ func (p *Processor) prepareOperation(jsonStr, path string, cfg ...Config) (*Conf
 	return options, jsonHash, nil
 }
 
-// effectiveSkipValidation reports whether validation should be skipped for an operation running under options:
-// either the per-call cfg asked for it, or no cfg was supplied and the processor's own baked configuration did.
+// effectiveSkipValidation reports whether validation should be skipped for an operation running under options: either the per-call cfg asked for it,
+// or no cfg was supplied and the processor's own baked configuration did.
 func (p *Processor) effectiveSkipValidation(options *Config) bool {
 	return options.SkipValidation ||
 		(options == &defaultConfigSingleton && p.config.SkipValidation)
@@ -371,8 +389,8 @@ type opMetrics struct {
 	startTime time.Time
 }
 
-// beginOpMetrics snapshots the collector and opens a concurrent operation. Returns nil (allocation-free) when metrics are disabled;
-// the epilogue closure should be registered only on a non-nil result.
+// beginOpMetrics snapshots the collector and opens a concurrent operation.
+// Returns nil (allocation-free) when metrics are disabled; the epilogue closure should be registered only on a non-nil result.
 func (p *Processor) beginOpMetrics() *opMetrics {
 	if p.metrics == nil || !p.metrics.enabled {
 		return nil
@@ -385,9 +403,10 @@ func (p *Processor) beginOpMetrics() *opMetrics {
 	return &opMetrics{collector: c, startTime: time.Now()}
 }
 
-// endOpMetrics closes the concurrent operation, records latency/outcome, and emits the slow-operation log (Debug normally,
-// Warn past slowOperationThreshold) — the shared epilogue of the five governed path operations.
-// failed reports whether the operation returned an error. Callers pass err through a closure (defer arguments evaluate at registration).
+// endOpMetrics closes the concurrent operation, records latency/outcome,
+// and emits the slow-operation log (Debug normally, Warn past slowOperationThreshold) —
+// the shared epilogue of the five governed path operations. failed reports whether the operation returned an error.
+// Callers pass err through a closure (defer arguments evaluate at registration).
 // The log intentionally runs after RecordOperation: it reads only the elapsed duration.
 func (m *opMetrics) endOpMetrics(p *Processor, op, path string, failed bool) {
 	if m == nil {
@@ -399,15 +418,13 @@ func (m *opMetrics) endOpMetrics(p *Processor, op, path string, failed bool) {
 	p.logOperation(context.Background(), op, path, duration)
 }
 
-// mutationResultString is the shared re-encode tail of the mutation operations (Set/SetMultiple/Delete/ForeachReturn):
-// FastMarshal the modified tree honoring the effective EscapeHTML option.
+// mutationResultString is the shared re-encode tail of the mutation operations (Set/SetMultiple/Delete/ForeachReturn): FastMarshal the modified tree honoring the effective EscapeHTML option.
 // With escaping on (the default) the HTML escape is FUSED into the encode pass (FastMarshalToStringHTMLEscaped) rather than a separate scan-and-escape post-pass;
 // with escaping off, raw output. <style escapes already present in the input stay escaped (parse → tree → encode re-emits them as \u00XX).
 // Size gating stays with the callers so the limit sees the final bytes, matching the encode funnel.
 //
 // maxDepth is the effective MaxNestingDepthSecurity scan cap: the re-encode must not emit a document deeper than the library's own read-back gate would accept,
-// so the encoder cap is clamped to the caller's configured scan cap (they coincide at the default 200;
-// a tightened cap without this clamp let Set emit documents Get then rejects with ErrDepthLimit).
+// so the encoder cap is clamped to the caller's configured scan cap (they coincide at the default 200; a tightened cap without this clamp let Set emit documents Get then rejects with ErrDepthLimit).
 func mutationResultString(data any, escapeHTML bool, maxDepth int) (string, error) {
 	// Both internal calls surface the fast encoder's NaN/±Inf marker directly (no funnel
 	// fallback) — map it to the documented library type, see unsupportedValueErrorFrom.
@@ -419,8 +436,8 @@ func mutationResultString(data any, escapeHTML bool, maxDepth int) (string, erro
 	return s, unsupportedValueErrorFrom(err)
 }
 
-// effectiveMutationEncodeDepth reports the scan-cap-derived encode depth for mutation results:
-// the validated MaxNestingDepthSecurity when set, otherwise the package default.
+// effectiveMutationEncodeDepth reports the scan-cap-derived encode depth for mutation results: the validated MaxNestingDepthSecurity when set,
+// otherwise the package default.
 func (p *Processor) effectiveMutationEncodeDepth() int {
 	if p.config.MaxNestingDepthSecurity > 0 {
 		return p.config.MaxNestingDepthSecurity
@@ -428,10 +445,9 @@ func (p *Processor) effectiveMutationEncodeDepth() int {
 	return DefaultMaxNestingDepth
 }
 
-// effectiveMaxBatchSize resolves the batch ceiling: a per-call cfg REPLACES the processor's
-// baked MaxBatchSize, no cfg keeps the baked value — the same resolution the four guarded
-// operations (ProcessBatch/GetMultiple/SetMultiple/WarmupCache) previously hand-copied
-// .
+// effectiveMaxBatchSize resolves the batch ceiling: a per-call cfg REPLACES the processor's baked MaxBatchSize,
+// no cfg keeps the baked value —
+// the same resolution the four guarded operations (ProcessBatch/GetMultiple/SetMultiple/WarmupCache) previously hand-copied .
 func (p *Processor) effectiveMaxBatchSize(options *Config, hasCfg bool) int {
 	if hasCfg {
 		return options.MaxBatchSize
@@ -439,13 +455,11 @@ func (p *Processor) effectiveMaxBatchSize(options *Config, hasCfg bool) int {
 	return p.config.MaxBatchSize
 }
 
-// guardMutationOutput is the shared output tail of the mutation family: the
-// encode-funnel size gate plus the critical-pattern result guard, each with the error
-// count the hand-copied tails kept. Consolidated from five copies (Set/SetMultiple/Delete×2/
-// ForeachReturn) whose divergence was already visible: the Delete fast path bypassed
-// mutationOutputMaxSize with p.config.MaxJSONSize — equivalent only while that path requires
-// len(cfg)==0, an invariant the helper makes irrelevant. countErrors carries the one real
-// divergence the copies had: ForeachReturn deliberately does NOT count these failures.
+// guardMutationOutput is the shared output tail of the mutation family: the encode-funnel size gate plus the critical-pattern result guard,
+// each with the error count the hand-copied tails kept.
+// Consolidated from five copies (Set/SetMultiple/Delete×2/ ForeachReturn) whose divergence was already visible: the Delete fast path bypassed mutationOutputMaxSize with p.config.MaxJSONSize —
+// equivalent only while that path requires len(cfg)==0, an invariant the helper makes irrelevant.
+// countErrors carries the one real divergence the copies had: ForeachReturn deliberately does NOT count these failures.
 func (p *Processor) guardMutationOutput(op, path, result string, options *Config, hasCfg bool, countErrors bool) error {
 	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, hasCfg), op, path); err != nil {
 		if countErrors {
@@ -470,7 +484,7 @@ func (p *Processor) guardMutationOutput(op, path, result string, options *Config
 	return nil
 }
 
-// sharedOpTail carries the handles the shared governed-op tail (delegation check → operation count → metrics → hooks) produces for Get/GetMultiple/SetMultiple,
+// sharedOpTail carries the handles the shared governed-op tail (delegation check → operation count → metrics → hooks) produces for Get/GetMultiple/Set/SetMultiple/Delete,
 // so the four steps cannot drift apart across the hand-rolled prologues.
 type sharedOpTail struct {
 	// delegate is non-nil when the operation must be handed to the per-call CustomPathParser processor:
@@ -489,7 +503,8 @@ type sharedOpTail struct {
 // rate limiting, operation count, metrics begin, and hooks collection + executeBefore.
 // Call it AFTER governance and prepareOptions with releaseConfig already deferred — rate limiting runs INSIDE,
 // right after the delegation check (a delegated op consumes neither this processor's rate window nor its stats).
-// Error paths increment the error counter EXCEPT the rate-limit rejection, which is a governance rejection and stays uncounted (like ErrConcurrencyLimit);
+// Error paths increment the error counter EXCEPT the rate-limit rejection,
+// which is a governance rejection and stays uncounted (like ErrConcurrencyLimit);
 // the caller returns immediately without registering further defers.
 //
 // On success the caller registers, in order: the delegate return+Close when delegate is non-nil (skipping the two defers below),
@@ -564,25 +579,44 @@ func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, valu
 	return tail, nil
 }
 
-// opEpilogue returns the single epilogue closure for the caller to defer, replacing the five hand-registered metrics/hook defer pairs (M17 —
-// the copies had already drifted: a label literal vs the opName* constant, and a batch label formatted twice).
-// Inside the closure, hooks apply FIRST and see the raw result (applyAfter mutates the caller's named returns;
-// nil when hooks are absent), then metrics record the FINAL error flag — reproducing the historical unwind order (hooks → metrics) exactly.
+// opEpilogue returns the single epilogue closure for the caller to defer,
+// replacing the five hand-registered metrics/hook defer pairs (M17 — the copies had already drifted: a label literal vs the opName* constant, and a batch label formatted twice).
+// Inside the closure, hooks apply FIRST and see the raw result (applyAfter mutates the caller's named returns; nil when hooks are absent),
+// then metrics record the FINAL error flag — reproducing the historical unwind order (hooks → metrics) exactly.
+//
+// PANIC ACCURACY: this closure registers AFTER the caller's recover net, so on a panic
+// unwind it runs FIRST — at that moment the named returns still hold their pre-panic
+// values (err == nil), and without conversion the epilogue would record a SUCCESS
+// metrics sample for a failed operation and After hooks would observe a clean run.
+// The closure therefore converts the in-flight panic with recover() FIRST (failedNow),
+// lets hooks/metrics observe it as a failure, and RE-PANICS the same value so the
+// caller's recover net still converts it to the documented error unchanged. On the
+// normal path recover() returns nil and the closure behaves exactly as before.
 func (p *Processor) opEpilogue(tail *sharedOpTail, operation, label string, failed func() bool, applyAfter func()) func() {
 	return func() {
+		// recover() is effective here: during unwind this closure IS a deferred function
+		// of the panicking frame. panic(nil) is a *runtime.PanicNilError since Go 1.21,
+		// so a non-nil recover unambiguously means an in-flight panic.
+		panicVal := recover()
+		failedNow := panicVal != nil
 		if applyAfter != nil {
 			applyAfter()
 		}
 		if tail.metrics != nil {
-			tail.metrics.endOpMetrics(p, operation, label, failed())
+			tail.metrics.endOpMetrics(p, operation, label, failed() || failedNow)
+		}
+		if failedNow {
+			// Restore the unwind: the caller's recover net (registered first, runs last)
+			// converts the same value to recoverInternalPanic — the caller-visible error
+			// is byte-identical to the no-epilogue path.
+			panic(panicVal)
 		}
 	}
 }
 
 // parseWithDocumentCache is the single lookup→parse→sensitive-gate→store funnel shared by Get,
-// PreParse and GetCompiled — previously hand-copied at three sites whose
-// comments cross-referenced "the Get funnel", the exact drift-prone pattern this closes.
-// The copies had already diverged in three inobservable-but-real ways, resolved here:
+// PreParse and GetCompiled — previously hand-copied at three sites whose comments cross-referenced "the Get funnel",
+// the exact drift-prone pattern this closes. The copies had already diverged in three inobservable-but-real ways, resolved here:
 //   - the sensitive-data scan is gated on EnableCache (PreParse's shape): with the cache off
 //
 // the store would no-op anyway, so Get's old always-scan form paid a tree walk for nothing;
@@ -617,9 +651,9 @@ func (p *Processor) parseWithDocumentCache(jsonStr, parseOp, parsePath string, o
 	return data, nil
 }
 
-// validateOperationInputHashed validates JSON input and path for an operation. Handles the SkipValidation flag:
-// when true, only essential size/depth checks run. It reuses a caller-held document hash:
-// callers that already computed hashStringToUint64(jsonStr) for cache keys hand it here so the input is identity-hashed once instead of twice per operation.
+// validateOperationInputHashed validates JSON input and path for an operation. Handles the SkipValidation flag: when true,
+// only essential size/depth checks run.
+// It reuses a caller-held document hash: callers that already computed hashStringToUint64(jsonStr) for cache keys hand it here so the input is identity-hashed once instead of twice per operation.
 // hasHash reports whether jsonHash was computed — with false the validation paths hash internally.
 func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *Config, jsonHash uint64, hasHash bool) error {
 	if !p.effectiveSkipValidation(options) {
@@ -657,8 +691,10 @@ func (p *Processor) validateOperationInputHashed(jsonStr, path string, options *
 	return nil
 }
 
-// parseJSON parses a JSON string into a Go value using the appropriate path. The fast json.Unmarshal path keys off pointer-identity with the shared default singleton:
-// when `options == &defaultConfigSingleton` the caller passed no per-call config (prepareOptions/prepareOperation return the singleton exactly when len(cfg)==0).
+// parseJSON parses a JSON string into a Go value using the appropriate path.
+// The fast json.Unmarshal path keys off pointer-identity with the shared default singleton:
+// when `options == &defaultConfigSingleton` the caller passed no per-call config
+// (prepareOptions/prepareOperation return the singleton exactly when len(cfg)==0).
 //
 // Number preservation follows the field-resolution rule — a per-call cfg REPLACES the setting,
 // and with no cfg the processor's baked configuration applies. All callers validate input first (validateOperationInput),
@@ -712,10 +748,8 @@ func (p *Processor) parseJSON(jsonStr, op, path string, options *Config) (any, e
 	return data, nil
 }
 
-// parseFastLineAny is the fast-line decode shared by parseJSON and unmarshalRootObject
-// : the reflection-free line parser when it can guarantee exact stdlib parity
-// (pinned by FuzzFastLineParity); ok=false reports a bail to the caller's stdlib fallback,
-// which then produces the exact historical verdict and error text.
+// parseFastLineAny is the fast-line decode shared by parseJSON and unmarshalRootObject : the reflection-free line parser when it can guarantee exact stdlib parity (pinned by FuzzFastLineParity);
+// ok=false reports a bail to the caller's stdlib fallback, which then produces the exact historical verdict and error text.
 func parseFastLineAny(jsonStr string) (v any, ok bool) {
 	fp := internal.GetFastLineParser()
 	data, parsed := fp.ParseLineAny(internal.StringToBytes(jsonStr))

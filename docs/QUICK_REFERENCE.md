@@ -619,7 +619,8 @@ err = json.StreamJSONLParallelFileSegmented(ctx, "huge.jsonl", 4, func(lineNum i
     return nil
 })
 
-// Untrusted streams: opt in to per-line pattern + UTF-8 scanning (default off)
+// Untrusted streams: UTF-8 is rejected per line by default (SkipValidation opts out);
+// opt in to the per-line dangerous-pattern scan
 cfg := json.DefaultConfig()
 cfg.JSONLLineSecurityScan = true
 err = json.StreamJSONL(reader, func(lineNum int, item *json.IterableValue) error {

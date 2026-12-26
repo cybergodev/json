@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // Primary errors for common cases.
@@ -55,7 +57,8 @@ var (
 	// MaxDepth can be raised up to 1000.
 	ErrDepthLimit = errors.New("depth limit exceeded")
 
-	// ErrConcurrencyLimit indicates that the concurrent operation count exceeds the limit. Increase MaxConcurrency in Config for high-concurrency scenarios.
+	// ErrConcurrencyLimit indicates that the concurrent operation count exceeds the limit.
+	// Increase MaxConcurrency in Config for high-concurrency scenarios.
 	// Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached.
 	ErrConcurrencyLimit = errors.New("concurrency limit exceeded")
 
@@ -64,7 +67,8 @@ var (
 	// Leave MaxOperationsPerSecond at 0 (the default) to disable rate limiting.
 	ErrRateLimit = errors.New("rate limit exceeded")
 
-	// ErrSecurityViolation indicates that potentially dangerous content was detected. This includes prototype pollution patterns and other security risks.
+	// ErrSecurityViolation indicates that potentially dangerous content was detected.
+	// This includes prototype pollution patterns and other security risks.
 	ErrSecurityViolation = errors.New("security violation detected")
 
 	// ErrDuplicateKey indicates that an input object contains a repeated key. Only returned when Config.DetectDuplicateKeys is enabled;
@@ -78,7 +82,8 @@ var (
 
 // errDisplayMaxLen caps caller-supplied data embedded in Error() text,
 // so a multi-megabyte duplicate key or a maximal-length path cannot bloat logs or create a log-injection surface.
-// Only the rendered text is capped: the structured fields keep the full values, so errors.Is matching and JSON serialization are unaffected.
+// Only the rendered text is capped: the structured fields keep the full values,
+// so errors.Is matching and JSON serialization are unaffected.
 const errDisplayMaxLen = 256
 
 // JsonsError represents a JSON processing error with essential context
@@ -124,8 +129,8 @@ func (e *JsonsError) Unwrap() error {
 }
 
 // Is implements error matching for Go 1.13+ error handling. Compares the Op and Path fields,
-// and the Err fields via errors.Is (a plain == on interface values panics, when both hold the same uncomparable dynamic type;
-// chain matching subsumes equality for comparable values). Note: Message is intentionally excluded as it's derived from other fields.
+// and the Err fields via errors.Is (a plain == on interface values panics, when both hold the same uncomparable dynamic type; chain matching subsumes equality for comparable values).
+// Note: Message is intentionally excluded as it's derived from other fields.
 func (e *JsonsError) Is(target error) bool {
 	if e == nil {
 		return target == nil
@@ -143,10 +148,11 @@ func (e *JsonsError) Is(target error) bool {
 	return errors.Is(e.Err, target)
 }
 
-// SafeError returns a client-safe error message that omits internal details. Use this when returning errors to external clients (HTTP responses,
-// APIs). The full Error() output may include path names and internal structure, which should not be exposed to clients (CWE-209):
-// a JsonsError renders as its allowlisted sentinel's static message, its Message, or a static op-based fallback —
-// never the raw Error() text.
+// SafeError returns a client-safe error message that omits internal details.
+// Use this when returning errors to external clients (HTTP responses, APIs).
+// The full Error() output may include path names and internal structure,
+// which should not be exposed to clients (CWE-209): a JsonsError renders as its allowlisted sentinel's static message,
+// its Message, or a static op-based fallback — never the raw Error() text.
 //
 // Example:
 //
@@ -158,17 +164,20 @@ func (e *JsonsError) Is(target error) bool {
 //	}
 //
 // safeErrorSentinels is the allowlist of exported, caller-actionable sentinels whose static messages SafeError may pass through.
-// Any other cause renders per the chain in SafeError: a JsonsError shows its Message, or —
-// with no Message — a static op-based string, never the raw Error() text (paths + internal chains, CWE-209);
-// a non-JsonsError goes through safeFallbackError, where OS-shaped errors are replaced statically and anything else (parse transcripts,
-// internal panic markers, plain fmt.Errorf wraps) passes through verbatim. The full Error() output remains the operator-facing channel.
+// Any other cause renders per the chain in SafeError: a JsonsError shows its Message, or — with no Message —
+// a static op-based string, never the raw Error() text (paths + internal chains, CWE-209);
+// a non-JsonsError goes through safeFallbackError,
+// where OS-shaped errors and internal-panic errors (arbitrary recovered panic values —
+// a hook/callback panic can embed document fragments) are replaced statically and the rest (parse transcripts, plain fmt.Errorf wraps) passes through verbatim.
+// The full Error() output remains the operator-facing channel.
 var safeErrorSentinels = []error{
 	ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath,
 	ErrProcessorClosed, ErrSizeLimit, ErrDepthLimit, ErrConcurrencyLimit,
 	ErrRateLimit, ErrSecurityViolation, ErrDuplicateKey,
 }
 
-// safeSentinelCause returns the allowlisted sentinel matching err's chain, if any. The sentinel's own static message is returned rather than the wrapped chain text,
+// safeSentinelCause returns the allowlisted sentinel matching err's chain, if any.
+// The sentinel's own static message is returned rather than the wrapped chain text,
 // so context an intermediate layer added cannot leak through a sentinel match.
 func safeSentinelCause(err error) error {
 	for _, s := range safeErrorSentinels {
@@ -179,37 +188,57 @@ func safeSentinelCause(err error) error {
 	return nil
 }
 
-// safeFallbackError renders err for SafeError's final fallback. OS-shaped errors whose TEXT embeds filesystem paths (*fs.PathError,
-// *fs.LinkError, *os.LinkError) — including ones the JSONL engines wrap in plain fmt.Errorf rather than JsonsError —
-// are replaced with a static string; everything else passes through verbatim. The full Error() output remains the operator-facing channel.
+// safeFallbackError renders err for SafeError's final fallback.
+// OS-shaped errors whose TEXT embeds filesystem paths (*fs.PathError, *fs.LinkError, *os.LinkError) —
+// including ones the JSONL engines wrap in plain fmt.Errorf rather than JsonsError — are replaced with a static string;
+// internal-panic errors (recoverInternalPanic's marker and callbackPanicError, both carrying an
+// arbitrary recovered panic value via %v — a user hook/callback panic can embed document
+// fragments) are replaced with a static string on the same CWE-209 logic the log sites apply.
+// Everything else passes through verbatim. The full Error() output remains the operator-facing channel.
 func safeFallbackError(err error) string {
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) {
+	if _, ok := errors.AsType[*fs.PathError](err); ok {
 		return "file operation failed"
 	}
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) {
+	if _, ok := errors.AsType[*os.LinkError](err); ok {
 		return "file operation failed"
+	}
+	// callbackPanicError Unwraps to errInternalPanic, so one errors.Is covers both classes;
+	// internal.ErrInternalPanic covers the internal package's classified nets (compiled-path
+	// navigation, fast marshal, stdlib marshaler panics) — same redaction, one class.
+	if isInternalPanicClass(err) {
+		return "internal error"
 	}
 	return err.Error()
 }
 
-// SafeError renders err as a caller-safe string, hardened against internal-detail leakage (CWE-209):
-// the wrapped sentinel's text, else the truncated Message, else a static "<op> operation failed" —
-// non-JsonsError errors pass through safeFallbackError, which replaces path-embedding OS error text.
-// Nil-safe: a nil err returns "". The full operator-facing detail remains on Error.
+// isInternalPanicClass reports whether err's chain carries an internal-panic marker —
+// the root package's errInternalPanic (recoverInternalPanic / callbackPanicError) or
+// internal.ErrInternalPanic (the internal package's classified recover nets).
+func isInternalPanicClass(err error) bool {
+	return errors.Is(err, errInternalPanic) || errors.Is(err, internal.ErrInternalPanic)
+}
+
+// SafeError renders err as a caller-safe string, hardened against internal-detail leakage (CWE-209): the wrapped sentinel's text,
+// else the truncated Message, else a static "<op> operation failed" — non-JsonsError errors pass through safeFallbackError,
+// which replaces path-embedding OS error text. Nil-safe: a nil err returns "". The full operator-facing detail remains on Error.
 func SafeError(err error) string {
 	if err == nil {
 		return ""
 	}
-	var jsErr *JsonsError
-	if errors.As(err, &jsErr) {
+	if jsErr, ok := errors.AsType[*JsonsError](err); ok {
 		// SAFETY: errors.As also matches a typed-nil *JsonsError; deref only when non-nil
 		// (err.Error() on the typed-nil is safe via Error's own nil-receiver guard).
 		if jsErr != nil {
 			if jsErr.Err != nil {
 				if s := safeSentinelCause(jsErr.Err); s != nil {
 					return s.Error()
+				}
+				// The internal-panic class renders statically even when the wrap site interpolated
+				// the cause into Message (Message: err.Error() — the path-parse wrappers do):
+				// a recovered panic value can embed document fragments, so the interpolated
+				// Message must not carry them to the client-safe channel verbatim.
+				if isInternalPanicClass(jsErr.Err) {
+					return "internal error"
 				}
 			}
 			if jsErr.Message != "" {
@@ -234,22 +263,43 @@ func newOperationError(operation, message string, err error) error {
 	return &JsonsError{Op: operation, Message: message, Err: err}
 }
 
-// callbackPanicError is the JSONL/foreach engines' panic-net error: the
-// family's historical "<label> panicked: <value>" text, with errInternalPanic in the unwrap
-// chain so errors.Is classification matches every other recover net in the library. These nets
-// previously used a bare fmt.Errorf and were the only unclassified panic errors, so a caller
-// with uniform panic telemetry saw the same event classify differently per engine.
+// callbackPanicError is the JSONL/foreach engines' panic-net error: the family's historical "<label> panicked: <value>" text,
+// with errInternalPanic in the unwrap chain so errors.Is classification matches every other recover net in the library.
+// These nets previously used a bare fmt.Errorf and were the only unclassified panic errors,
+// so a caller with uniform panic telemetry saw the same event classify differently per engine.
 type callbackPanicError struct {
 	label string
 	value any
 }
 
+// Error renders the family's historical "<label> panicked: <value>" message text.
 func (e *callbackPanicError) Error() string { return fmt.Sprintf("%s panicked: %v", e.label, e.value) }
+
+// Unwrap exposes errInternalPanic so errors.Is classifies these panics like every other recover net.
 func (e *callbackPanicError) Unwrap() error { return errInternalPanic }
 
 // callbackPanic builds the engines' panic-net error (see callbackPanicError).
 func callbackPanic(label string, r any) error {
 	return &callbackPanicError{label: label, value: r}
+}
+
+// classifiedPanicError carries a recover net's historical message text with errInternalPanic
+// in the unwrap chain — for nets whose text is not the "<label> panicked:" family shape
+// (callMarshalerSafe, unmarshalStdSafe, the path decoders) but whose cause is still a
+// recovered panic value. SafeError renders the class statically; Error() text is unchanged.
+type classifiedPanicError struct {
+	msg string
+}
+
+// Error renders the net's historical message text verbatim.
+func (e *classifiedPanicError) Error() string { return e.msg }
+
+// Unwrap exposes errInternalPanic so errors.Is classifies these panics like every other net.
+func (e *classifiedPanicError) Unwrap() error { return errInternalPanic }
+
+// newClassifiedPanicError builds the classified error with the net's historical text.
+func newClassifiedPanicError(msg string) error {
+	return &classifiedPanicError{msg: msg}
 }
 
 // newPathError creates a JsonsError for path-related errors
@@ -262,8 +312,8 @@ func newOperationPathError(operation, path, message string, err error) error {
 	return &JsonsError{Op: operation, Path: path, Message: message, Err: err}
 }
 
-// sizeLimitMessage is the single ErrSizeLimit message source — every oversize rejection (input gates,
-// encode funnels, mutation output gates, Encoder fast path) carries the same subject-neutral text so callers can grep and alert on one string.
+// sizeLimitMessage is the single ErrSizeLimit message source —
+// every oversize rejection (input gates, encode funnels, mutation output gates, Encoder fast path) carries the same subject-neutral text so callers can grep and alert on one string.
 // The neutral "JSON size" subject is deliberate: the input gates measure raw input/file size (nothing encoded yet),
 // while the output gates measure encoded bytes — one string stays accurate for both.
 func sizeLimitMessage(actual, limit int64) string {
@@ -280,11 +330,10 @@ func newSecurityError(operation, message string) error {
 	return &JsonsError{Op: operation, Message: message, Err: ErrSecurityViolation}
 }
 
-// RedactedPath returns a redacted version of a path for safe inclusion in error messages. SECURITY:
-// Prevents path content from leaking into logs or error responses.
+// RedactedPath returns a redacted version of a path for safe inclusion in error messages.
+// SECURITY: Prevents path content from leaking into logs or error responses.
 //
-// Every non-empty path is fully masked to "***" so no segment — including the boundary characters of long paths —
-// can leak.
+// Every non-empty path is fully masked to "***" so no segment — including the boundary characters of long paths — can leak.
 func RedactedPath(path string) string {
 	if path == "" {
 		return ""

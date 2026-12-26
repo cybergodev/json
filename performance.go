@@ -2,8 +2,7 @@ package json
 
 // ============================================================================
 // PERFORMANCE OPTIMIZATION MODULE
-// Fast-path detection that lets the most common Get/Set/Delete operations
-// bypass the recursive processor:
+// Fast-path detection that lets the most common Get/Set/Delete operations bypass the recursive processor:
 // - Simple single-level property-access detection (lookup-table based).
 // ============================================================================
 
@@ -32,8 +31,8 @@ var simpleFirstCharTable = [256]bool{
 	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
 }
 
-// isSimplePropertyAccess checks if path is a simple single-level property access. PERFORMANCE:
-// Uses lookup tables instead of 4-range branch per byte. Benchmarks show ~40% improvement over the range-check version.
+// isSimplePropertyAccess checks if path is a simple single-level property access.
+// PERFORMANCE: Uses lookup tables instead of 4-range branch per byte. Benchmarks show ~40% improvement over the range-check version.
 func isSimplePropertyAccess(path string) bool {
 	n := len(path)
 	if n == 0 || n > 64 {

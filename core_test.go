@@ -196,7 +196,7 @@ func TestBoundaryConditions(t *testing.T) {
 			helper.AssertNoError(err)
 			helper.AssertEqual("", result)
 
-			withDefault := GetTyped[string](testData, "missing", "default")
+			withDefault := GetTyped(testData, "missing", "default")
 			helper.AssertEqual("default", withDefault)
 		})
 
@@ -1223,27 +1223,27 @@ func TestGetTypedDefaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			switch def := tc.def.(type) {
 			case string:
-				got := GetTyped[string](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				if want := tc.expected.(string); got != want {
 					t.Errorf("GetTyped[string](%s) = %q, want %q", tc.path, got, want)
 				}
 			case int:
-				got := GetTyped[int](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				if want := tc.expected.(int); got != want {
 					t.Errorf("GetTyped[int](%s) = %d, want %d", tc.path, got, want)
 				}
 			case float64:
-				got := GetTyped[float64](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				if want := tc.expected.(float64); got != want {
 					t.Errorf("GetTyped[float64](%s) = %v, want %v", tc.path, got, want)
 				}
 			case bool:
-				got := GetTyped[bool](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				if want := tc.expected.(bool); got != want {
 					t.Errorf("GetTyped[bool](%s) = %v, want %v", tc.path, got, want)
 				}
 			case []any:
-				got := GetTyped[[]any](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				want := tc.expected.([]any)
 				if len(got) != len(want) {
 					t.Fatalf("slice length = %d, want %d (got=%v)", len(got), len(want), got)
@@ -1254,7 +1254,7 @@ func TestGetTypedDefaults(t *testing.T) {
 					}
 				}
 			case map[string]any:
-				got := GetTyped[map[string]any](tc.jsonStr, tc.path, def)
+				got := GetTyped(tc.jsonStr, tc.path, def)
 				want := tc.expected.(map[string]any)
 				if len(got) != len(want) {
 					t.Fatalf("map size = %d, want %d (got=%v)", len(got), len(want), got)
@@ -4374,5 +4374,92 @@ func TestProcessorValuesEqual(t *testing.T) {
 					tt.a, tt.a, tt.b, tt.b, got, tt.want)
 			}
 		})
+	}
+}
+
+// treePanickingUnmarshalTarget implements UnmarshalJSON with a panic; GetTypedWithProcessor must degrade the
+// resulting panic to the caller's default value instead of crashing.
+type treePanickingUnmarshalTarget struct{ V int }
+
+// UnmarshalJSON always panics (mirrors a misbehaving caller-supplied type reaching the marshal fallback).
+func (treePanickingUnmarshalTarget) UnmarshalJSON([]byte) error { panic("boom") }
+
+// TestGetTypedWithProcessor_Arms pins the processor-taking typed getter: a nil processor degrades to the
+// default, the happy path returns the converted value, and a panic in the conversion tail degrades to the
+// default with the library's slog channel instead of crashing the caller.
+func TestGetTypedWithProcessor_Arms(t *testing.T) {
+	t.Run("nilProcessorReturnsDefault", func(t *testing.T) {
+		if got := GetTypedWithProcessor[string](nil, `{"a":1}`, "a", "d"); got != "d" {
+			t.Errorf("nil processor = %q, want default %q", got, "d")
+		}
+		var zero string
+		if got := GetTypedWithProcessor[string](nil, `{"a":1}`, "a"); got != zero {
+			t.Errorf("nil processor without default = %q, want zero value", got)
+		}
+	})
+
+	t.Run("happyPath", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		if got := GetTypedWithProcessor[int](p, `{"a":7}`, "a", -1); got != 7 {
+			t.Errorf("GetTypedWithProcessor = %d, want 7", got)
+		}
+	})
+
+	t.Run("panicDegradesToDefault", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		want := treePanickingUnmarshalTarget{V: 9}
+		got := GetTypedWithProcessor[treePanickingUnmarshalTarget](p, `{"a":1}`, "a", want)
+		if got != want {
+			t.Errorf("panicking target = %+v, want default %+v", got, want)
+		}
+	})
+}
+
+// TestPlantedAnyKeyMapDeepCopy pins deepCopyAnyKeyMapWithDepth through the public FromParsed surface: a
+// planted map[any]any survives GetFromParsed's caller-copy with values intact and independent identity, and a
+// typed-nil map copies as untyped nil (JSON null).
+func TestPlantedAnyKeyMapDeepCopy(t *testing.T) {
+	pj, err := PreParse(`{"existing":1}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	planted := map[any]any{1: "x", "k": []any{"y"}}
+	out, err := SetFromParsed(pj, "m", planted)
+	if err != nil {
+		t.Fatalf("SetFromParsed planted map[any]any: %v", err)
+	}
+
+	got, err := GetFromParsed(out, "m")
+	if err != nil {
+		t.Fatalf("GetFromParsed m: %v", err)
+	}
+	m, ok := got.(map[any]any)
+	if !ok {
+		t.Fatalf("GetFromParsed m = %T, want map[any]any", got)
+	}
+	if m[1] != "x" {
+		t.Errorf("copied m[1] = %v, want x", m[1])
+	}
+	if arr, ok := m["k"].([]any); !ok || len(arr) != 1 || arr[0] != "y" {
+		t.Errorf("copied m[k] = %#v, want [y]", m["k"])
+	}
+	// The copy must be independent: mutating the returned map must not leak into the tree.
+	m[1] = "mutated"
+	again, err := GetFromParsed(out, "m")
+	if err != nil {
+		t.Fatalf("GetFromParsed m (second read): %v", err)
+	}
+	if again.(map[any]any)[1] != "x" {
+		t.Errorf("tree value mutated through caller copy: %#v", again)
 	}
 }

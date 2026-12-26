@@ -51,3 +51,28 @@ func TestJSONScanTablesMatchStep(t *testing.T) {
 		}
 	}
 }
+
+// TestJSONScanStateDepth pins Depth's tracking: container opens increment, closes decrement, and strings
+// never affect the count.
+func TestJSONScanStateDepth(t *testing.T) {
+	var s JSONScanState
+	input := `{"a":[{"b":1}]}` + `["x{y}"]`
+	for i := 0; i < len(input); i++ {
+		s.Step(input[i])
+	}
+	if got := s.Depth(); got != 0 {
+		t.Errorf("Depth after balanced input = %d, want 0", got)
+	}
+
+	var open JSONScanState
+	for _, c := range []byte(`{"a":[`) {
+		open.Step(c)
+	}
+	if got := open.Depth(); got != 2 {
+		t.Errorf("Depth = %d, want 2 after { and [", got)
+	}
+	open.Step('"')
+	if got := open.Depth(); got != 2 {
+		t.Errorf("Depth in string = %d, want unchanged 2", got)
+	}
+}

@@ -38,14 +38,16 @@ func putIterableValue(iv *IterableValue) {
 	iterableValuePool.Put(iv)
 }
 
-// releaseIterableValues returns a slice of IterableValue objects to the pool. Nil-ing data before the Put avoids pinning the (possibly 1MB) parsed line in the pool.
+// releaseIterableValues returns a slice of IterableValue objects to the pool.
+// Nil-ing data before the Put avoids pinning the (possibly 1MB) parsed line in the pool.
 func releaseIterableValues(items []*IterableValue) {
 	for _, iv := range items {
 		putIterableValue(iv)
 	}
 }
 
-// IterableValue wraps a value to provide convenient access methods during iteration. Used by the Foreach* family of callback functions to provide structured access.
+// IterableValue wraps a value to provide convenient access methods during iteration.
+// Used by the Foreach* family of callback functions to provide structured access.
 // Note: Simplified to avoid resource leaks from holding processor/iterator references.
 //
 // Example:
@@ -102,9 +104,9 @@ func (iv *IterableValue) Get(path string) any {
 // Get collapses both to nil, so consumers that need the distinction (resolveValue/Exists/IsNull) must use lookup.
 // Resolution order and semantics are identical to Get's historical behavior; only the found signal is new.
 // GRAMMAR SCOPE: dot notation and array indices, plus the ROOT-ONLY JSON Pointer form "/".
-// Multi-segment Pointer paths ("/a/b") are NOT Pointer grammar here — '/' is outside
-// isComplexPathIterator's charset, so they resolve as literal keys, diverging from
-// Processor.Get's parseJSONPointer verdicts (see isComplexPathIterator's disclosure).
+// Multi-segment Pointer paths ("/a/b") are NOT Pointer grammar here — '/' is outside isComplexPathIterator's charset,
+// so they resolve as literal keys,
+// diverging from Processor.Get's parseJSONPointer verdicts (see isComplexPathIterator's disclosure).
 func (iv *IterableValue) lookup(path string) (any, bool) {
 	// NIL SAFETY (house convention, see Processor): a nil receiver reports a miss —
 	// guards here cover Get/Exists/IsNull/IsEmpty and the whole typed-accessor family,
@@ -204,11 +206,10 @@ func (iv *IterableValue) lookup(path string) (any, bool) {
 	return current, true
 }
 
-// resolveValue resolves a key or path for the typed-accessor family. Everything routes through iv.lookup():
-// it is the only resolver that handles map keys, canonical array-index parts, and root access under one grammar.
-// Routing "simple" keys to a map-only shortcut silently missed array-root elements Get resolves —
-// a bare "0" returned miss from GetInt/Exists/IsNull while Get resolved it (found now also distinguishes "missing" from "existing JSON null":
-// a null leaf reports found=true).
+// resolveValue resolves a key or path for the typed-accessor family.
+// Everything routes through iv.lookup(): it is the only resolver that handles map keys, canonical array-index parts,
+// and root access under one grammar. Routing "simple" keys to a map-only shortcut silently missed array-root elements Get resolves —
+// a bare "0" returned miss from GetInt/Exists/IsNull while Get resolved it (found now also distinguishes "missing" from "existing JSON null": a null leaf reports found=true).
 func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	if iv == nil {
 		return nil, false
@@ -217,14 +218,13 @@ func (iv *IterableValue) resolveValue(key string) (any, bool) {
 }
 
 // getTypedValue resolves a value and applies a type conversion function. Returns the converted value on success,
-// or the provided zero value on failure. The zero-value special case of getTypedValueWithDefault —
-// one implementation, two names.
+// or the provided zero value on failure. The zero-value special case of getTypedValueWithDefault — one implementation, two names.
 func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
 	return getTypedValueWithDefault(iv, key, convert, zero)
 }
 
-// getTypedValueWithDefault resolves a value and applies a type conversion function. Returns the converted value on success,
-// or the provided default on failure.
+// getTypedValueWithDefault resolves a value and applies a type conversion function.
+// Returns the converted value on success, or the provided default on failure.
 func getTypedValueWithDefault[T any](iv *IterableValue, key string, convert func(any) (T, bool), defaultVal T) T {
 	val, found := iv.resolveValue(key)
 	if !found || val == nil {
@@ -289,7 +289,8 @@ func (iv *IterableValue) GetWithDefault(key string, defaultValue any) any {
 }
 
 // GetStringWithDefault returns a string value by key or path with a default fallback. Conversion is lenient,
-// matching GetString: non-string values (numbers, bools) convert to their string form; the default only applies to missing/null/unconvertible values.
+// matching GetString: non-string values (numbers, bools) convert to their string form;
+// the default only applies to missing/null/unconvertible values.
 func (iv *IterableValue) GetStringWithDefault(key string, defaultValue string) string {
 	return getTypedValueWithDefault(iv, key, func(v any) (string, bool) {
 		return convertToString(v), true
@@ -361,8 +362,9 @@ func (iv *IterableValue) IsEmpty(key string) bool {
 	return isEmptyOrZero(val)
 }
 
-// ForeachNested iterates over nested JSON structures with a path. Resolution uses the same full path grammar as Get (dot keys,
-// numeric dot parts, bracket indices) via lookup; an unresolvable path is a silent zero-invocation return (void semantics).
+// ForeachNested iterates over nested JSON structures with a path.
+// Resolution uses the same full path grammar as Get (dot keys, numeric dot parts, bracket indices) via lookup;
+// an unresolvable path is a silent zero-invocation return (void semantics).
 func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *IterableValue)) {
 	// NIL SAFETY: a nil receiver is a zero-invocation return, matching the
 	// unresolvable-path semantics below.
@@ -382,7 +384,8 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 	foreachNestedOnValue(data, fn)
 }
 
-// Release drops the value's data reference immediately, letting large parsed payloads be garbage-collected before the iteration finishes.
+// Release drops the value's data reference immediately,
+// letting large parsed payloads be garbage-collected before the iteration finishes.
 //
 // WHEN this matters: iterator.go's Foreach family pools every value as soon as its callback returns,
 // and the chunked JSONL APIs (StreamJSONLChunked, ForeachFileChunked) pool after each BATCH callback —
@@ -391,11 +394,13 @@ func (iv *IterableValue) ForeachNested(path string, fn func(key any, item *Itera
 //
 // Release is mark-only — it does NOT return the object to the pool. Under concurrent iteration,
 // a callback's Put could race another goroutine's Get (resetting the pool guard),
-// turning the owning loop's own later put into a second Put of an object in active use. Instead the owning loop alone recycles the value after the callback returns,
-// with the data already cleared. On the non-pooling serial APIs Release is safe too: it clears the caller-owned value's data.
+// turning the owning loop's own later put into a second Put of an object in active use.
+// Instead the owning loop alone recycles the value after the callback returns, with the data already cleared.
+// On the non-pooling serial APIs Release is safe too: it clears the caller-owned value's data.
 //
 // GOROUTINE CONTRACT: Release (like the pools' Put paths) writes iv.data unsynchronized,
-// so call it only from the goroutine that owns the iteration or received the value — never concurrently from another goroutine while the iteration is live.
+// so call it only from the goroutine that owns the iteration or received the value —
+// never concurrently from another goroutine while the iteration is live.
 func (iv *IterableValue) Release() {
 	if iv == nil {
 		return
@@ -405,18 +410,18 @@ func (iv *IterableValue) Release() {
 
 // isComplexPathIterator routes IterableValue paths to the compiled engine. It delegates to internal.IsComplexPath —
 // the SAME grammar-shape predicate the canonical parser side uses — so both layers agree on which shapes the engine owns.
-// It previously recognized only '[' / ']', so a bare `*` wildcard (documented Get syntax,
-// parsed as [*]) fell through to the simple-key loop here and silently MISSED where Get distributes.
+// It previously recognized only '[' / ']',
+// so a bare `*` wildcard (documented Get syntax, parsed as [*]) fell through to the simple-key loop here and silently MISSED where Get distributes.
 // Residual divergences (disclosed, an earlier hardening round):
 //   - `{field}` extraction paths now reach the engine, which REJECTS extraction on this route —
 //
 // IterableValue.Get keeps its dot-notation/array-index grammar.
 //   - JSON Pointer parity is ROOT-ONLY: '/' is not in IsComplexPath's charset, so only the
 //
-// single-slash root form routes to the special case in lookup. Multi-segment Pointer paths
-// ("/a/b", "/a/0", "/a/-1") fall through to the dot loop and resolve as LITERAL keys —
-// lookup looks up the key "/a" — where Processor.Get parses them via parseJSONPointer.
-// Same expression, two verdicts. Documents holding literal "/a/b"-shaped keys rely on this,
+// single-slash root form routes to the special case in lookup.
+// Multi-segment Pointer paths ("/a/b", "/a/0", "/a/-1") fall through to the dot loop and resolve as LITERAL keys —
+// lookup looks up the key "/a" — where Processor.Get parses them via parseJSONPointer. Same expression,
+// two verdicts. Documents holding literal "/a/b"-shaped keys rely on this,
 // so converging the grammar is a behavior change deferred to a major version.
 func isComplexPathIterator(path string) bool {
 	return internal.IsComplexPath(path)

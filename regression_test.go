@@ -1746,7 +1746,7 @@ func TestD002Round8_JSONLMemLimitSentinel(t *testing.T) {
 		t.Fatalf("m2 StreamJSONLChunked err = %v, want ErrSizeLimit", err)
 	}
 
-	_, err = StreamLinesInto[any](strings.NewReader(data), func(int, any) error { return nil }, cfg)
+	_, err = StreamLinesInto(strings.NewReader(data), func(int, any) error { return nil }, cfg)
 	if !errors.Is(err, ErrSizeLimit) {
 		t.Fatalf("m2 StreamLinesInto err = %v, want ErrSizeLimit", err)
 	}
@@ -3356,113 +3356,112 @@ func TestMarshalFloatRandomStdlibParity(t *testing.T) {
 // brackets/braces still splits segments. Paths are built from explicit byte
 // slices — escape sequences must never be spelled literally in source.
 // ============================================================================
-func TestPathEscapeBracketDoesNotSwallowDot(t *testing.T) {
-	// a\[0].a
-	p := string([]byte{97, 92, 91, 48, 93, 46, 97})
+// TestPathEscapeShapes consolidates the five former TestPathEscape* functions into one subtest table; every
+// scenario is preserved (escaped bracket/brace/dot as data, plain-syntax parity, and the additional escape
+// shapes). Paths are built from explicit byte slices — escape sequences must never be spelled literally in
+// source (they are mangled by tooling in transit).
+func TestPathEscapeShapes(t *testing.T) {
+	t.Run("escapedBracketKeepsDotSplit", func(t *testing.T) {
+		// a\[0].a — the escaped bracket is data and the plain dot splits.
+		p := string([]byte{97, 92, 91, 48, 93, 46, 97})
 
-	doc := `{"a[0]":{"a":"SEG"},"a[0].a":"FLAT"}`
-	got, err := Get(doc, p)
-	if err != nil {
-		t.Fatalf("Get(%q) err=%v, want nil", p, err)
-	}
-	if got != "SEG" {
-		t.Fatalf("Get(%q) = %v, want %q (keys a[0] + a)", p, got, "SEG")
-	}
+		doc := `{"a[0]":{"a":"SEG"},"a[0].a":"FLAT"}`
+		got, err := Get(doc, p)
+		if err != nil {
+			t.Fatalf("Get(%q) err=%v, want nil", p, err)
+		}
+		if got != "SEG" {
+			t.Fatalf("Get(%q) = %v, want %q (keys a[0] + a)", p, got, "SEG")
+		}
 
-	out, err := Set(`{}`, p, "W", DefaultConfig())
-	if err != nil {
-		t.Fatalf("Set(%q) err=%v, want nil", p, err)
-	}
-	want := `{"a[0]":{"a":"W"}}`
-	if out != want {
-		t.Fatalf("Set(%q) = %s, want %s", p, out, want)
-	}
-}
+		out, err := Set(`{}`, p, "W", DefaultConfig())
+		if err != nil {
+			t.Fatalf("Set(%q) err=%v, want nil", p, err)
+		}
+		want := `{"a[0]":{"a":"W"}}`
+		if out != want {
+			t.Fatalf("Set(%q) = %s, want %s", p, out, want)
+		}
+	})
 
-func TestPathEscapeBraceDoesNotSwallowDot(t *testing.T) {
-	// a\{b}.c — the escaped \{ exempts the stray '}' (data), and the dot splits.
-	p := string([]byte{97, 92, 123, 98, 125, 46, 99})
+	t.Run("escapedBraceKeepsDotSplit", func(t *testing.T) {
+		// a\{b}.c — the escaped \{ exempts the stray '}' (data), and the dot splits.
+		p := string([]byte{97, 92, 123, 98, 125, 46, 99})
 
-	out, err := Set(`{}`, p, "W", DefaultConfig())
-	if err != nil {
-		t.Fatalf("Set(%q) err=%v, want nil (validator must accept escaped brace)", p, err)
-	}
-	want := `{"a{b}":{"c":"W"}}`
-	if out != want {
-		t.Fatalf("Set(%q) = %s, want %s", p, out, want)
-	}
+		out, err := Set(`{}`, p, "W", DefaultConfig())
+		if err != nil {
+			t.Fatalf("Set(%q) err=%v, want nil (validator must accept escaped brace)", p, err)
+		}
+		want := `{"a{b}":{"c":"W"}}`
+		if out != want {
+			t.Fatalf("Set(%q) = %s, want %s", p, out, want)
+		}
 
-	got, err := Get(want, p)
-	if err != nil || got != "W" {
-		t.Fatalf("Get(%q) = %v err=%v, want %q", p, got, err, "W")
-	}
-}
+		got, err := Get(want, p)
+		if err != nil || got != "W" {
+			t.Fatalf("Get(%q) = %v err=%v, want %q", p, got, err, "W")
+		}
+	})
 
-// TestPathEscapeFullyEscapedBrace and TestPathEscapeDotControlUnchanged were deleted in the
-// the escaped-brace read (a\{b\}) is a strict subset of
-// audit_regression_test.go TestAD002_P0_CR2_EscapedBracketBraceKeysAreAddressable, and the
-// escaped-dot read (a\.b) is pinned 3x over — audit CR2's control row, core_test.go
-// TestPathEscapeIntegration, and the M20 parser-parity corpus.
+	t.Run("escapedDotAndBracketAsData", func(t *testing.T) {
+		// a\.b\[0].c — escaped dot and escaped bracket are data; the plain dot splits.
+		p := string([]byte{97, 92, 46, 98, 92, 91, 48, 93, 46, 99})
 
-func TestPathEscapeMixedDotAndBracket(t *testing.T) {
-	// a\.b\[0].c — escaped dot and escaped bracket are data; the plain dot splits.
-	p := string([]byte{97, 92, 46, 98, 92, 91, 48, 93, 46, 99})
+		out, err := Set(`{}`, p, "W", DefaultConfig())
+		if err != nil {
+			t.Fatalf("Set(%q) err=%v, want nil", p, err)
+		}
+		want := `{"a.b[0]":{"c":"W"}}`
+		if out != want {
+			t.Fatalf("Set(%q) = %s, want %s", p, out, want)
+		}
+	})
 
-	out, err := Set(`{}`, p, "W", DefaultConfig())
-	if err != nil {
-		t.Fatalf("Set(%q) err=%v, want nil", p, err)
-	}
-	want := `{"a.b[0]":{"c":"W"}}`
-	if out != want {
-		t.Fatalf("Set(%q) = %s, want %s", p, out, want)
-	}
-}
+	t.Run("plainSyntaxUnchanged", func(t *testing.T) {
+		// Plain (unescaped) syntax must be byte-identical to the pre-fix engine.
+		got, err := Get(`{"items":[{"n":1},{"n":2}]}`, "items[*].n")
+		if err != nil {
+			t.Fatalf("Get wildcard err=%v", err)
+		}
+		if got == nil {
+			t.Fatalf("Get wildcard = nil")
+		}
+		if s, ok := got.([]any); !ok || len(s) != 2 {
+			t.Fatalf("Get wildcard = %#v, want 2 elements", got)
+		}
 
-func TestPathEscapeBracketsWithinRealArrayUnchanged(t *testing.T) {
-	// Plain (unescaped) syntax must be byte-identical to the pre-fix engine.
-	got, err := Get(`{"items":[{"n":1},{"n":2}]}`, "items[*].n")
-	if err != nil {
-		t.Fatalf("Get wildcard err=%v", err)
-	}
-	if got == nil {
-		t.Fatalf("Get wildcard = nil")
-	}
-	if s, ok := got.([]any); !ok || len(s) != 2 {
-		t.Fatalf("Get wildcard = %#v, want 2 elements", got)
-	}
+		out, err := Set(`{"users":{"alice":1}}`, "users.bob", 2, DefaultConfig())
+		if err != nil || out != `{"users":{"alice":1,"bob":2}}` {
+			t.Fatalf("Set plain = %s err=%v", out, err)
+		}
+	})
 
-	out, err := Set(`{"users":{"alice":1}}`, "users.bob", 2, DefaultConfig())
-	if err != nil || out != `{"users":{"alice":1,"bob":2}}` {
-		t.Fatalf("Set plain = %s err=%v", out, err)
-	}
-}
+	t.Run("additionalEscapeShapes", func(t *testing.T) {
+		// Both brackets escaped + tail: keys "a[0]" + "b".
+		p := string([]byte{97, 92, 91, 48, 92, 93, 46, 98}) // a\[0\].b
+		got, err := Get(`{"a[0]":{"b":"SEG"},"a[0].b":"FLAT"}`, p)
+		if err != nil || got != "SEG" {
+			t.Fatalf("Get(%q) = %q err=%v, want SEG", p, got, err)
+		}
 
-// TestPathEscapeAdditionalShapes pins the recheck follow-ups.
-func TestPathEscapeAdditionalShapes(t *testing.T) {
-	// Both brackets escaped + tail: keys "a[0]" + "b".
-	p := string([]byte{97, 92, 91, 48, 92, 93, 46, 98}) // a\[0\].b
-	got, err := Get(`{"a[0]":{"b":"SEG"},"a[0].b":"FLAT"}`, p)
-	if err != nil || got != "SEG" {
-		t.Fatalf("Get(%q) = %q err=%v, want SEG", p, got, err)
-	}
+		// Escaped open bracket + escaped-dot tail — previously validator-rejected
+		// ("missing closing ']'"); the documented model accepts it: keys "a[" + "b".
+		p2 := string([]byte{97, 92, 91, 46, 98}) // a\[.b
+		out, err := Set(`{}`, p2, "W", DefaultConfig())
+		if err != nil {
+			t.Fatalf("Set(%q) err=%v, want nil (validator must accept)", p2, err)
+		}
+		if out != `{"a[":{"b":"W"}}` {
+			t.Fatalf("Set(%q) = %s, want {\"a[\":{\"b\":\"W\"}}", p2, out)
+		}
 
-	// Escaped open bracket + escaped-dot tail — previously validator-rejected
-	// ("missing closing ']'"); the documented model accepts it: keys "a[" + "b".
-	p2 := string([]byte{97, 92, 91, 46, 98}) // a\[.b
-	out, err := Set(`{}`, p2, "W", DefaultConfig())
-	if err != nil {
-		t.Fatalf("Set(%q) err=%v, want nil (validator must accept)", p2, err)
-	}
-	if out != `{"a[":{"b":"W"}}` {
-		t.Fatalf("Set(%q) = %s, want {\"a[\":{\"b\":\"W\"}}", p2, out)
-	}
-
-	// Escaped brace without closer: single literal key "a{b".
-	p3 := string([]byte{97, 92, 123, 98}) // a\{b
-	got3, err3 := Get(`{"a{b":"V"}`, p3)
-	if err3 != nil || got3 != "V" {
-		t.Fatalf("Get(%q) = %q err=%v, want V", p3, got3, err3)
-	}
+		// Escaped brace without closer: single literal key "a{b".
+		p3 := string([]byte{97, 92, 123, 98}) // a\{b
+		got3, err3 := Get(`{"a{b":"V"}`, p3)
+		if err3 != nil || got3 != "V" {
+			t.Fatalf("Get(%q) = %q err=%v, want V", p3, got3, err3)
+		}
+	})
 }
 
 // TestMutationContractGuards pins explicit-rejection fixes: paths

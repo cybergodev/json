@@ -34,6 +34,15 @@ const (
 	// *FromParsed). Aliases internal.MaxArrayIndex so the two policies cannot silently diverge.
 	maxArrayExtension = internal.MaxArrayIndex
 
+	// maxArrayCreateBudget is the shared per-operation create-path budget: maxArrayExtension
+	// plus ONE element of slack for the index→length conversion (requiredLen = index+1 —
+	// extending to index maxArrayExtension on an EMPTY array charges maxArrayExtension+1 new
+	// elements and is per-site legal, so sizing the budget at exactly maxArrayExtension made
+	// the verdict length-dependent: a[1000000] failed on `{"a":[]}` but succeeded on `{"a":[1]}`).
+	// The aggregate fan-out protection is unchanged: a second maxArrayExtension-sized charge
+	// still exceeds this budget, so wildcard/multi-extension operations remain rejected.
+	maxArrayCreateBudget = maxArrayExtension + 1
+
 	// DefaultMaxConcurrency is the maximum concurrent operations (50). Limits parallel operations to prevent resource exhaustion.
 	// Adjust via Config.MaxConcurrency for high-throughput scenarios.
 	DefaultMaxConcurrency = 50
@@ -43,13 +52,16 @@ const (
 	// an unclamped ceiling would let a large MaxConcurrency spawn unbounded goroutines.
 	maxConcurrencyCeiling = 200
 
-	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000). Objects with more keys are rejected to prevent memory exhaustion.
+	// DefaultMaxObjectKeys is the maximum number of keys in an object (100000).
+	// Objects with more keys are rejected to prevent memory exhaustion.
 	DefaultMaxObjectKeys = 100000
 
-	// DefaultMaxArrayElements is the maximum number of elements in an array (100000). Arrays with more elements are rejected to prevent memory exhaustion.
+	// DefaultMaxArrayElements is the maximum number of elements in an array (100000).
+	// Arrays with more elements are rejected to prevent memory exhaustion.
 	DefaultMaxArrayElements = 100000
 
-	// DefaultMaxBatchSize is the maximum number of operations in a batch (2000). Larger batches are rejected to prevent memory exhaustion.
+	// DefaultMaxBatchSize is the maximum number of operations in a batch (2000).
+	// Larger batches are rejected to prevent memory exhaustion.
 	DefaultMaxBatchSize = 2000
 
 	// DefaultParallelThreshold is the threshold for parallel processing (10). Operations below this count use sequential processing.
@@ -72,7 +84,8 @@ const (
 	validationBOMPrefix = "\uFEFF" // UTF-8 BOM prefix whose presence is rejected (not stripped)
 )
 
-// DefaultConfig returns the default configuration. Creates a new instance each time to allow modifications without affecting other callers.
+// DefaultConfig returns the default configuration.
+// Creates a new instance each time to allow modifications without affecting other callers.
 func DefaultConfig() Config {
 	return Config{
 		// Cache Settings
@@ -149,12 +162,14 @@ func DefaultConfig() Config {
 	}
 }
 
-// cachedDefaultConfigValue is a package-level cached default config value. PERFORMANCE: Avoids DefaultConfig() allocation when no config is provided.
-// This is a value type; callers receive a copy and should not mutate the original.
+// cachedDefaultConfigValue is a package-level cached default config value.
+// PERFORMANCE: Avoids DefaultConfig() allocation when no config is provided. This is a value type;
+// callers receive a copy and should not mutate the original.
 var cachedDefaultConfigValue = DefaultConfig()
 
 // getConfigOrDefault extracts configuration from variadic parameter. Internal helper to reduce code duplication across the codebase.
-// Returns the first config if provided, otherwise returns a cached default. PERFORMANCE: Uses cached value to avoid repeated DefaultConfig() allocation.
+// Returns the first config if provided, otherwise returns a cached default.
+// PERFORMANCE: Uses cached value to avoid repeated DefaultConfig() allocation.
 func getConfigOrDefault(cfg ...Config) Config {
 	if len(cfg) > 0 {
 		return cfg[0]
@@ -201,9 +216,9 @@ func (c *Config) Clone() *Config {
 	return &clone
 }
 
-// Validate validates the configuration and applies corrections in place — the receiver is mutated:
-// invalid values are silently clamped to valid ranges. Returns nil after corrections are applied;
-// use ValidateWithWarnings for visibility into what changed.
+// Validate validates the configuration and applies corrections in place —
+// the receiver is mutated: invalid values are silently clamped to valid ranges. Returns nil after corrections are applied;
+// use ValidateWithWarnings for visibility into what changed. The only error return is a nil receiver.
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config cannot be nil")
@@ -251,8 +266,11 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 
 	// Size and depth limits. The five LIVE acceptance limits treat 0 (unset) as "use
 	// the default"; buffer knobs below keep the minimum-clamp (smaller is safer for resources).
-	checkDefault(&c.MaxJSONSize, DefaultMaxJSONSize, 100*1024*1024, "MaxJSONSize", record)
-	checkDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, 200, "MaxNestingDepthSecurity", record)
+	// Ceiling = the Default* constant itself (not a re-typed literal): the constants alias
+	// internal policy (DefaultMaxNestingDepth aliases internal.MaxNestingDepth), so a policy
+	// change moves the acceptance ceiling with it instead of leaving a silently stale literal.
+	checkDefault(&c.MaxJSONSize, DefaultMaxJSONSize, DefaultMaxJSONSize, "MaxJSONSize", record)
+	checkDefault(&c.MaxNestingDepthSecurity, DefaultMaxNestingDepth, DefaultMaxNestingDepth, "MaxNestingDepthSecurity", record)
 
 	// MaxConcurrency <= 0 means "use the default (50)", not the minimum (1). Zero is the struct
 	// zero value, so the default is the friendly interpretation; explicit [1,200] values
@@ -295,9 +313,9 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		})
 	}
 
-	// Security limits
-	checkDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, 100000, "MaxObjectKeys", record)
-	checkDefault(&c.MaxArrayElements, DefaultMaxArrayElements, 100000, "MaxArrayElements", record)
+	// Security limits (ceiling = the Default* constant, same single-source rule as above)
+	checkDefault(&c.MaxObjectKeys, DefaultMaxObjectKeys, DefaultMaxObjectKeys, "MaxObjectKeys", record)
+	checkDefault(&c.MaxArrayElements, DefaultMaxArrayElements, DefaultMaxArrayElements, "MaxArrayElements", record)
 
 	// Cache settings SEMANTIC: MaxCacheSize uses a < 0 check because 0 is valid: EnableCache
 	// is the on/off switch, and with it on a zero MaxCacheSize keeps a minimal default-sized
@@ -430,6 +448,42 @@ func (c *Config) ValidateWithWarnings() []ConfigWarning {
 		c.SaveFileMode &= 0777
 	}
 
+	// MergeMode: only the three defined modes exist. An out-of-range value (e.g. decoded from
+	// an unvalidated config struct) is not a mode — internal.mergeObjects/mergeArrays return
+	// EMPTY containers for it (silent whole-document data loss in MergeJSON/MergeMany) — so
+	// clamp-and-warn to MergeUnion, the default, instead of letting the merge fail open.
+	if c.MergeMode != internal.MergeUnion && c.MergeMode != internal.MergeIntersection && c.MergeMode != internal.MergeDifference {
+		warnings = append(warnings, ConfigWarning{
+			Field:    "MergeMode",
+			OldValue: int(c.MergeMode),
+			NewValue: int(internal.MergeUnion),
+			Reason:   "unknown merge mode; set to MergeUnion (out-of-range modes make merges return empty containers)",
+		})
+		c.MergeMode = internal.MergeUnion
+	}
+
+	// AdditionalDangerousPatterns: an empty or whitespace-only Pattern can never match —
+	// internal.IndexIgnoreCase returns -1 for an empty needle — so the entry is silently
+	// inert and the caller's intended detection never runs (fail-open on the opt-in security
+	// extension surface). Drop such entries with a warning, mirroring the CustomEscapes
+	// drop-with-warning handling above. Entries with content pass through: pattern scanning
+	// is byte-level case-insensitive, so any non-empty ASCII/UTF-8 string is usable.
+	if len(c.AdditionalDangerousPatterns) > 0 {
+		cleaned := make([]DangerousPattern, 0, len(c.AdditionalDangerousPatterns))
+		for _, dp := range c.AdditionalDangerousPatterns {
+			if len(strings.TrimSpace(dp.Pattern)) == 0 {
+				warnings = append(warnings, ConfigWarning{
+					Field:    "AdditionalDangerousPatterns",
+					OldValue: dp.Name,
+					Reason:   "empty pattern can never match (silently inert); entry dropped",
+				})
+				continue
+			}
+			cleaned = append(cleaned, dp)
+		}
+		c.AdditionalDangerousPatterns = cleaned
+	}
+
 	// CustomEscapes: the escape text is written verbatim into a quoted JSON string, so a mapping
 	// whose KEY is '"' or '\' (or a control rune), or whose VALUE contains '"', a raw control
 	// rune, or a backslash that does not start a complete JSON escape sequence, would silently
@@ -499,8 +553,8 @@ func checkClamp[T configCheckKind](ptr *T, minVal, maxVal T, fieldName string, r
 
 // checkDefault resolves *ptr <= 0 (unset) to defaultVal — the live ACCEPTANCE LIMIT semantics,
 // so a partially-filled Config does not impose surprising minimums — and down-clamps above-maximum values.
-// Explicit positive values are kept as-is, including tight limits well below the default. Shared int/int64 implementation for ValidateWithWarnings;
-// every adjustment is reported through record.
+// Explicit positive values are kept as-is, including tight limits well below the default.
+// Shared int/int64 implementation for ValidateWithWarnings; every adjustment is reported through record.
 func checkDefault[T configCheckKind](ptr *T, defaultVal, maxVal T, fieldName string, record func(ConfigWarning)) {
 	original := *ptr
 	switch {
@@ -523,19 +577,20 @@ func checkDefault[T configCheckKind](ptr *T, defaultVal, maxVal T, fieldName str
 	}
 }
 
-// isControlRune reports whether r is a C0 control character (< 0x20). Replacement text carrying one would be written verbatim into a quoted JSON string,
-// which RFC 8259 forbids.
+// isControlRune reports whether r is a C0 control character (< 0x20).
+// Replacement text carrying one would be written verbatim into a quoted JSON string, which RFC 8259 forbids.
 func isControlRune(r rune) bool {
 	return r < 0x20
 }
 
 // validEscapeReplacement is the SINGLE write-time predicate for CustomEscapes replacement text,
 // shared by Config.ValidateWithWarnings's drop list and the encoder's session-level filter (newCustomEncoder).
-// A replacement failing it would either produce invalid JSON (quote, control rune, stray backslash,
-// invalid UTF-8) or bypass the output safety contract (HTML-significant '<', '>' or '&' defeats EscapeHTML's embedding guarantee;
-// raw U+2028/U+2029 defeats the unconditional line-separator escaping). \uXXXX escape text is allowed:
-// it is valid JSON whose payload only materializes after parsing. The final scan rejects replacement text carrying a critical prototype-pollution pattern:
-// a mapping like 'é'→"__proto__" would MINT pattern occurrences from benign data at encode time,
+// A replacement failing it would either produce invalid JSON
+// (quote, control rune, stray backslash, invalid UTF-8) or bypass the output safety contract
+// (HTML-significant '<', '>' or '&' defeats EscapeHTML's embedding guarantee;
+// raw U+2028/U+2029 defeats the unconditional line-separator escaping).
+// \uXXXX escape text is allowed: it is valid JSON whose payload only materializes after parsing.
+// The final scan rejects replacement text carrying a critical prototype-pollution pattern: a mapping like 'é'→"__proto__" would MINT pattern occurrences from benign data at encode time,
 // letting a later Encode produce a document the read gate refuses —
 // a route around every write gate (the tree guard encodes under the default config and cannot anticipate per-call escape configs).
 // Normalization and case rules match the read gate exactly.

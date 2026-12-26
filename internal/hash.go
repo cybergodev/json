@@ -11,9 +11,9 @@ const (
 	FNVPrime uint64 = 1099511628211
 )
 
-// identityHashSeed is the process-wide memhash seed. Identity hashes serve only as in-process cache/validation keys (never serialized,
-// persisted, or shared across processes), so cross-process value stability is not a contract;
-// a random per-run seed is fine.
+// identityHashSeed is the process-wide memhash seed.
+// Identity hashes serve only as in-process cache/validation keys (never serialized, persisted, or shared across processes),
+// so cross-process value stability is not a contract; a random per-run seed is fine.
 var identityHashSeed = maphash.MakeSeed()
 
 // HashStringIdentity computes the in-process identity hash used for cache and validation keys.
@@ -24,8 +24,8 @@ var identityHashSeed = maphash.MakeSeed()
 //
 // Non-cryptographic 64-bit hash with FNV-equivalent collision semantics: a result-cache key collision serves a wrong in-process result;
 // a validation-cache key collision costs one redundant re-validation — validationCache.lookup always re-checks the exact string,
-// so a colliding entry is never trusted. The value is never serialized across processes; if the algorithm ever changes,
-// switch every identity call site (hashStringToUint64, validationCacheKeyFor, validateJSONInputPrehashed) in the same change —
+// so a colliding entry is never trusted. The value is never serialized across processes;
+// if the algorithm ever changes, switch every identity call site (hashStringToUint64, validationCacheKeyFor, validateJSONInputPrehashed) in the same change —
 // never just one side.
 func HashStringIdentity(s string) uint64 {
 	return maphash.String(identityHashSeed, s)
@@ -37,14 +37,16 @@ func loadUint64LE(s string, i int) uint64 {
 		uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
 }
 
-// HashUint64 mixes a uint64 value into the hash using FNV-1a algorithm. This is the core mixing function for building composite hashes.
+// HashUint64 mixes a uint64 value into the hash using FNV-1a algorithm.
+// This is the core mixing function for building composite hashes.
 func HashUint64(h, v uint64) uint64 {
 	h ^= v
 	h *= FNVPrime
 	return h
 }
 
-// HashBool mixes a bool value into the hash using FNV-1a algorithm. Both true and false produce distinct hash changes to prevent collisions.
+// HashBool mixes a bool value into the hash using FNV-1a algorithm.
+// Both true and false produce distinct hash changes to prevent collisions.
 func HashBool(h uint64, v bool) uint64 {
 	if v {
 		h ^= 1
@@ -65,7 +67,8 @@ func HashInt64(h uint64, v int64) uint64 {
 	return HashUint64(h, uint64(v))
 }
 
-// HashString mixes a string value into the hash using FNV-1a algorithm. The length is included to prevent collisions between short/long strings.
+// HashString mixes a string value into the hash using FNV-1a algorithm.
+// The length is included to prevent collisions between short/long strings.
 func HashString(h uint64, s string) uint64 {
 	h = HashUint64(h, uint64(len(s)))
 	for i := 0; i < len(s); i++ {
@@ -76,11 +79,10 @@ func HashString(h uint64, s string) uint64 {
 }
 
 // HashStringFNV1a computes a hash for a string (full scan). Strings <16 bytes get true FNV-1a;
-// longer strings get an 8-byte-word XOR/prime variant — NOT byte-wise FNV-1a. The two branches are individually deterministic but mutually INCOMPATIBLE:
-// different values for the same input across the length boundary. Any persisted hash must pin one path.
-// Shard selection and in-process keys are unaffected; the byte-wise FNV-1a reference
-// implementation lives in hash_test.go (hashBytesFNV1aTestRef) with parity tests pinning
-// the two branches.
+// longer strings get an 8-byte-word XOR/prime variant — NOT byte-wise FNV-1a.
+// The two branches are individually deterministic but mutually INCOMPATIBLE: different values for the same input across the length boundary.
+// Any persisted hash must pin one path. Shard selection and in-process keys are unaffected;
+// the byte-wise FNV-1a reference implementation lives in hash_test.go (hashBytesFNV1aTestRef) with parity tests pinning the two branches.
 // PERFORMANCE: Optimized with small-string fast path and improved loop structure.
 func HashStringFNV1a(s string) uint64 {
 	h := FNVOffsetBasis

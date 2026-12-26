@@ -30,7 +30,8 @@ type Config struct {
 	// CacheTTL is how long cached entries stay valid. Zero or negative resolves to DefaultCacheTTL (5m).
 	CacheTTL time.Duration `json:"cache_ttl"`
 
-	// EnableCache turns on the result/parse caches. SECURITY NOTE: cache identity is a 64-bit hash of the input document keyed by a per-process random seed,
+	// EnableCache turns on the result/parse caches.
+	// SECURITY NOTE: cache identity is a 64-bit hash of the input document keyed by a per-process random seed,
 	// so collisions cannot be precomputed by an attacker. A collision would still serve one document's cached result for another;
 	// accidental collisions remain astronomically unlikely. The result cache additionally keys on a 64-bit FNV hash of the effective Config (plus path and operation);
 	// that hash is non-cryptographic and carries the same collision class, so treat cached results as best-effort rather than an exact-input memo —
@@ -112,7 +113,8 @@ type Config struct {
 	// and empty strings "" and empty containers [] / {} are dropped as well. Values that must survive a Delete-with-CleanupNulls have to be non-empty.
 	CleanupNulls bool `json:"cleanup_nulls"`
 
-	// CompactArrays, when true, closes the gaps that deleted elements leave in arrays instead of keeping null placeholders (DeleteClean forces it on).
+	// CompactArrays, when true,
+	// closes the gaps that deleted elements leave in arrays instead of keeping null placeholders (DeleteClean forces it on).
 	CompactArrays bool `json:"compact_arrays"`
 
 	// ContinueOnError lets SetMultiple keep applying the remaining path-value pairs after one path fails;
@@ -270,18 +272,22 @@ type Config struct {
 
 	// JSONLLineSecurityScan enables per-line security validation for the JSONL streaming engines (StreamJSONL / Parallel / Chunked,
 	// StreamJSONLFile and StreamJSONLFileSegmented, StreamLinesInto). Default false: streaming lines are stream elements,
-	// not documents — the size, memory, and nesting-depth gates always apply,
-	// but the dangerous-pattern and strict UTF-8 scans that document entry points run are opt-in here because they cost a full scan of every line (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences).
-	// When true, each non-skipped line is strict-UTF-8 checked (failure: ErrInvalidJSON) and pattern-scanned (failure:
-	// ErrSecurityViolation) after the BOM/memory/depth gates and before decode, honoring DisableDefaultPatterns,
+	// not documents — the size, memory, nesting-depth, and strict-UTF-8 gates always apply
+	// (the UTF-8 check matches the document entry points' default; SkipValidation opts out),
+	// but the dangerous-pattern scan that document entry points run
+	// is opt-in here, because it costs a full scan of every line
+	// (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences).
+	// When true, each non-skipped line is pattern-scanned (failure:
+	// ErrSecurityViolation) after the BOM/memory/depth/UTF-8 gates and before decode, honoring DisableDefaultPatterns,
 	// AdditionalDangerousPatterns, and FullSecurityScan from the same Config. SkipValidation=true wins (the scan is off).
-	// JSONLContinueOnErr downgrades scan failures to skips, matching the depth gate. Errors carry the physical line number.
+	// JSONLContinueOnErr downgrades UTF-8 and scan failures to skips, matching the depth gate. Errors carry the physical line number.
 	JSONLLineSecurityScan bool `json:"jsonl_line_security_scan"`
 
 	// MergeMode controls how JSON documents are merged by MergeJSON and MergeMany. Default: MergeUnion (combine all keys/elements)
 	MergeMode MergeMode `json:"merge_mode"`
 
-	// AllowedFileDirs restricts file operations to the listed directories. When non-empty, every path passed to the path-based file APIs —
+	// AllowedFileDirs restricts file operations to the listed directories. When non-empty,
+	// every path passed to the path-based file APIs —
 	// LoadFromFile, UnmarshalFromFile, SaveToFile, MarshalToFile, the ForeachFile* family, and StreamJSONLFile —
 	// must resolve (after symlink resolution) inside one of these directories; anything else is rejected with ErrSecurityViolation.
 	// This allowlist is stricter than (and applied in addition to) the built-in platform blocklists.
@@ -352,8 +358,9 @@ type ParsedJSON struct {
 
 // Data returns the underlying parsed data.
 //
-// CONTRACT: the returned tree is shared with the processor's parse cache, and may be read concurrently by other PreParse/GetFromParsed callers.
-// It MUST NOT be mutated — doing so poisons the cache for every reader (a data race under -race, silent corruption otherwise).
+// CONTRACT: the returned tree is shared with the processor's parse cache,
+// and may be read concurrently by other PreParse/GetFromParsed callers. It MUST NOT be mutated —
+// doing so poisons the cache for every reader (a data race under -race, silent corruption otherwise).
 // Copy the parts you need to change, or use GetFromParsed/Get, which return safe copies of extracted values by default.
 func (p *ParsedJSON) Data() any {
 	if p == nil {
@@ -363,9 +370,11 @@ func (p *ParsedJSON) Data() any {
 }
 
 // Release releases resources held by ParsedJSON. After calling Release, Data() returns nil.
-// Call this when finished with a pre-parsed JSON document, so the parsed tree can be garbage-collected even while the ParsedJSON itself is still referenced.
-// Release is not synchronized against a concurrent GetFromParsed on the SAME handle — the CONTRACT on Data covers concurrent readers of the tree,
-// not Release racing a read on the handle itself. Ensure no in-flight GetFromParsed on this *ParsedJSON when Release runs.
+// Call this when finished with a pre-parsed JSON document,
+// so the parsed tree can be garbage-collected even while the ParsedJSON itself is still referenced.
+// Release is not synchronized against a concurrent GetFromParsed on the SAME handle —
+// the CONTRACT on Data covers concurrent readers of the tree, not Release racing a read on the handle itself.
+// Ensure no in-flight GetFromParsed on this *ParsedJSON when Release runs.
 func (p *ParsedJSON) Release() {
 	if p == nil {
 		return
@@ -566,7 +575,8 @@ type UnmarshalTypeError struct {
 	Err error
 }
 
-// Error returns a human-readable description of the type mismatch. Safe on a nil receiver and on a nil Type field (user-constructed values).
+// Error returns a human-readable description of the type mismatch.
+// Safe on a nil receiver and on a nil Type field (user-constructed values).
 func (e *UnmarshalTypeError) Error() string {
 	if e == nil {
 		return "json: cannot unmarshal into nil target"
@@ -595,7 +605,8 @@ type UnsupportedTypeError struct {
 	Type reflect.Type
 }
 
-// Error returns a human-readable description of the unsupported type. Safe on a nil receiver and on a nil Type field (user-constructed values).
+// Error returns a human-readable description of the unsupported type.
+// Safe on a nil receiver and on a nil Type field (user-constructed values).
 func (e *UnsupportedTypeError) Error() string {
 	if e == nil {
 		return "json: unsupported type: nil"
@@ -632,7 +643,8 @@ type MarshalerError struct {
 	sourceFunc string
 }
 
-// Error returns a human-readable description of the marshaler failure. Safe on a nil receiver and on nil Type/Err fields (user-constructed values).
+// Error returns a human-readable description of the marshaler failure.
+// Safe on a nil receiver and on nil Type/Err fields (user-constructed values).
 func (e *MarshalerError) Error() string {
 	if e == nil {
 		return "json: nil marshaler error"
@@ -688,14 +700,12 @@ type propertyAccessResult struct {
 
 // ============================================================================
 // INTERNAL ERROR TYPES
-// These are unexported types used internally for control flow during operations.
-// They should not be used directly by external code.
+// These are unexported types used internally for control flow during operations. They should not be used directly by external code.
 // ============================================================================
 
 // Schema represents a JSON schema for validation. Supports a subset of JSON Schema Draft 7 for validating JSON structures.
 //
-// Build schemas with NewSchema(SchemaConfig{...}): the six range constraints (MinLength, MaxLength, Minimum,
-// Maximum, MinItems, MaxItems) are gated by internal has* flags that ONLY NewSchema sets —
+// Build schemas with NewSchema(SchemaConfig{...}): the six range constraints (MinLength, MaxLength, Minimum, Maximum, MinItems, MaxItems) are gated by internal has* flags that ONLY NewSchema sets —
 // a hand-written struct literal silently ignores those six fields (its other fields DO apply, which makes the gap easy to miss).
 // The example below teaches the working form:
 //
@@ -807,7 +817,8 @@ type Schema struct {
 	hasMinItems  bool
 	hasMaxItems  bool
 
-	// compiledPattern is the lazily pre-compiled regex for Pattern. patternOnce serializes the one-time compile so a shared *Schema is safe for concurrent validation;
+	// compiledPattern is the lazily pre-compiled regex for Pattern.
+	// patternOnce serializes the one-time compile so a shared *Schema is safe for concurrent validation;
 	// patternErr caches a compile failure so it can be re-reported on every validation. (*regexp.Regexp).MatchString is itself goroutine-safe,
 	// so only the compile step needs guarding.
 	compiledPattern *regexp.Regexp
@@ -817,8 +828,8 @@ type Schema struct {
 
 // ValidationError represents a schema validation error. It includes the path where the error occurred and a descriptive message.
 //
-// ValidateSchema reports violations as its returned []ValidationError slice; its error return carries only parse/setup failures.
-// Inspect the slice, not the error:
+// ValidateSchema reports violations as its returned []ValidationError slice;
+// its error return carries only parse/setup failures. Inspect the slice, not the error:
 //
 //	violations, err := processor.ValidateSchema(jsonStr, schema)
 //	if err != nil {
@@ -851,8 +862,8 @@ func (ve *ValidationError) Error() string {
 // Unified Result Type - Result[T]
 // =============================================================================
 
-// Result represents a type-safe operation result. It is a general-purpose result type:
-// callers construct it from any operation to get Ok / Unwrap / UnwrapOr ergonomics.
+// Result represents a type-safe operation result.
+// It is a general-purpose result type: callers construct it from any operation to get Ok / Unwrap / UnwrapOr ergonomics.
 //
 // Example:
 //
@@ -863,8 +874,7 @@ func (ve *ValidationError) Error() string {
 //	// With default
 //	name = r.UnwrapOr("unknown")
 //
-// For the library's built-in typed getter — which returns T directly with a default-value fallback —
-// see GetTyped:
+// For the library's built-in typed getter — which returns T directly with a default-value fallback — see GetTyped:
 //
 //	name := json.GetTyped[string](data, "user.name", "unknown")
 type Result[T any] struct {
@@ -876,13 +886,15 @@ type Result[T any] struct {
 	Error error
 }
 
-// Ok returns true if the result is valid (no error and exists). NOTE: AccessResult.Ok uses a DIFFERENT predicate (Exists only —
-// it carries no Error field); when migrating between the two result types, re-check Ok call sites.
+// Ok returns true if the result is valid (no error and exists).
+// NOTE: AccessResult.Ok uses a DIFFERENT predicate (Exists only — it carries no Error field);
+// when migrating between the two result types, re-check Ok call sites.
 func (r Result[T]) Ok() bool { return r.Error == nil && r.Exists }
 
-// Unwrap returns the value or zero value if there's an error or value doesn't exist. It never panics:
-// on error or missing path it returns the zero value of T. To distinguish a genuine zero value from a missing/error case,
-// inspect the Error and Exists fields directly, or use UnwrapOr to supply a default.
+// Unwrap returns the value or zero value if there's an error or value doesn't exist.
+// It never panics: on error or missing path it returns the zero value of T.
+// To distinguish a genuine zero value from a missing/error case, inspect the Error and Exists fields directly,
+// or use UnwrapOr to supply a default.
 func (r Result[T]) Unwrap() T {
 	if r.Error != nil || !r.Exists {
 		var zero T
@@ -903,7 +915,8 @@ func (r Result[T]) UnwrapOr(defaultValue T) T {
 // AccessResult - For dynamic type access with conversion methods
 // =============================================================================
 
-// AccessResult represents the result of a dynamic access operation. It extends Result[any] with type conversion methods for safe type handling.
+// AccessResult represents the result of a dynamic access operation.
+// It extends Result[any] with type conversion methods for safe type handling.
 //
 // Example:
 //
@@ -919,8 +932,7 @@ type AccessResult struct {
 	Type string
 }
 
-// Ok returns true if the value exists. NOTE: unlike Result[T].Ok, there is no Error field here —
-// this predicate is Exists alone.
+// Ok returns true if the value exists. NOTE: unlike Result[T].Ok, there is no Error field here — this predicate is Exists alone.
 func (r AccessResult) Ok() bool { return r.Exists }
 
 // Unwrap returns the value or nil if it doesn't exist.
@@ -953,8 +965,9 @@ func (r AccessResult) AsString() (string, error) {
 	return "", fmt.Errorf("%w: cannot convert %T to string", ErrTypeMismatch, r.Value)
 }
 
-// AsStringConverted converts the result to string using fmt.Sprintf formatting. Use this when you explicitly want string representation of any type.
-// For strict type checking, use AsString() instead.
+// AsStringConverted converts the result to string using fmt.Sprintf formatting.
+// Use this when you explicitly want string representation of any type. For strict type checking,
+// use AsString() instead. Returns ErrPathNotFound when the result is missing and ErrTypeMismatch for non-string values.
 func (r AccessResult) AsStringConverted() (string, error) {
 	if !r.Exists {
 		return "", ErrPathNotFound
@@ -1008,10 +1021,10 @@ func (r AccessResult) AsFloat64() (float64, error) {
 	return result, nil
 }
 
-// AsBool safely converts the result to bool. Unlike the package-level conversion helpers, this method is stricter and only accepts bool and string values;
-// numeric "truthiness" is not coerced here. For more permissive conversion (e.g., int to bool),
-// use GetTyped[bool] on the source document, or parse the string form of the value yourself (strconv.ParseBool).
-// Conversion failures wrap ErrTypeMismatch so errors.Is works (matching AsString).
+// AsBool safely converts the result to bool. Unlike the package-level conversion helpers,
+// this method is stricter and only accepts bool and string values; numeric "truthiness" is not coerced here.
+// For more permissive conversion (e.g., int to bool), use GetTyped[bool] on the source document,
+// or parse the string form of the value yourself (strconv.ParseBool). Conversion failures wrap ErrTypeMismatch so errors.Is works (matching AsString).
 func (r AccessResult) AsBool() (bool, error) {
 	if !r.Exists {
 		return false, ErrPathNotFound
@@ -1040,8 +1053,7 @@ func (r AccessResult) AsBool() (bool, error) {
 	}
 }
 
-// DefaultSchema returns a default schema configuration. All zero values are omitted for brevity;
-// only non-zero defaults are set.
+// DefaultSchema returns a default schema configuration. All zero values are omitted for brevity; only non-zero defaults are set.
 func DefaultSchema() *Schema {
 	return &Schema{
 		Properties:           make(map[string]*Schema),
@@ -1126,7 +1138,8 @@ type SchemaConfig struct {
 	Examples []any
 }
 
-// DefaultSchemaConfig returns the default configuration for creating a Schema. This follows the unified Config pattern as required by the design guidelines.
+// DefaultSchemaConfig returns the default configuration for creating a Schema.
+// This follows the unified Config pattern as required by the design guidelines.
 //
 // Example:
 //
@@ -1237,7 +1250,8 @@ type CompiledPath = internal.CompiledPath
 // Configuration types for JSON merge operations with union/intersection/difference modes.
 // ============================================================================
 
-// MergeMode defines the merge strategy for combining JSON objects and arrays. This is a type alias to internal.MergeMode to ensure consistency across the codebase.
+// MergeMode defines the merge strategy for combining JSON objects and arrays.
+// This is a type alias to internal.MergeMode to ensure consistency across the codebase.
 type MergeMode = internal.MergeMode
 
 // Merge mode constants - re-exported from internal package for public API

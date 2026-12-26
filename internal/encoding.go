@@ -25,18 +25,22 @@ func marshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 // On json/v2-backed toolchains stdlib RE-PANICS a panic raised inside such a method,
 // so without this guard a misbehaving implementation crashes the caller through the public API.
 // The root package delegates to this single implementation (encoding.go's marshalStdSafe) —
-// keep them wired together.
+// keep them wired together. err reports the encoding failure, with marshaler panics converted to errors.
 func MarshalStdSafe(v any) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+			// NewClassifiedPanicError (not bare fmt.Errorf): a marshaler panic value can embed
+			// arbitrary caller data — classify with the internal-panic marker so the root's
+			// SafeError renders statically (Error() text unchanged).
+			data, err = nil, NewClassifiedPanicError(fmt.Sprintf("json: error encoding type %T: panic: %v", v, r))
 		}
 	}()
 	return json.Marshal(v)
 }
 
-// MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing. PERFORMANCE:
-// Returns []byte directly to avoid string conversion when caller needs bytes. SECURITY: user marshaler panics are converted to errors (see MarshalStdSafe).
+// MarshalJSONToBytes marshals a value to JSON bytes with optional pretty printing.
+// PERFORMANCE: Returns []byte directly to avoid string conversion when caller needs bytes.
+// SECURITY: user marshaler panics are converted to errors (see MarshalStdSafe).
 func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, error) {
 	if pretty {
 		return MarshalIndentStdSafe(value, prefix, indent)
@@ -96,8 +100,8 @@ func PutEncoderBuffer(buf *bytes.Buffer) {
 // StringToBytes converts a string to a byte slice without allocation. The returned slice shares memory with the input string.
 //
 // SECURITY WARNING: The returned []byte MUST NOT be modified. Writing to it corrupts the original string,
-// violating Go's string immutability guarantee. This can cause data integrity violations and security bypasses (e.g.,
-// modifying a validated JSON string after validation passes — TOCTOU).
+// violating Go's string immutability guarantee.
+// This can cause data integrity violations and security bypasses (e.g., modifying a validated JSON string after validation passes — TOCTOU).
 func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
@@ -106,14 +110,14 @@ func StringToBytes(s string) []byte {
 // The returned string shares memory with the input.
 //
 // SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards. Mutating the backing array mutates the "immutable" string,
-// and reintroduces the same TOCTOU window StringToBytes documents (validate-then-mutate). Only pass buffers the caller does not write to again.
+// and reintroduces the same TOCTOU window StringToBytes documents (validate-then-mutate).
+// Only pass buffers the caller does not write to again.
 func BytesToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 // ParseIntFast parses a string as an integer without using strconv. PERFORMANCE: Avoids strconv.Atoi allocation for common cases.
-// SECURITY: Proper overflow detection for both 32-bit and 64-bit systems. Returns (value, true) if successful,
-// (0, false) otherwise.
+// SECURITY: Proper overflow detection for both 32-bit and 64-bit systems. Returns (value, true) if successful, (0, false) otherwise.
 func ParseIntFast(s string) (int, bool) {
 	if len(s) == 0 {
 		return 0, false
@@ -196,8 +200,7 @@ func ParseIntFast(s string) (int, bool) {
 	return converted, true
 }
 
-// smallIntStrings contains pre-computed string representations for integers 0-99 PERFORMANCE:
-// Avoids strconv.Itoa allocations for common values
+// smallIntStrings contains pre-computed string representations for integers 0-99 PERFORMANCE: Avoids strconv.Itoa allocations for common values
 var smallIntStrings = [100]string{
 	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
 	"10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
@@ -211,7 +214,8 @@ var smallIntStrings = [100]string{
 	"90", "91", "92", "93", "94", "95", "96", "97", "98", "99",
 }
 
-// IntToStringFast converts an integer to string using pre-computed values. PERFORMANCE: Avoids strconv.Itoa allocations for values 0-99.
+// IntToStringFast converts an integer to string using pre-computed values.
+// PERFORMANCE: Avoids strconv.Itoa allocations for values 0-99.
 func IntToStringFast(n int) string {
 	if n >= 0 && n < 100 {
 		return smallIntStrings[n]
@@ -219,7 +223,8 @@ func IntToStringFast(n int) string {
 	return strconv.Itoa(n)
 }
 
-// HexDigits contains the lowercase hex alphabet for escape sequences. Single source of truth shared with the root package's Unicode escape writer.
+// HexDigits contains the lowercase hex alphabet for escape sequences.
+// Single source of truth shared with the root package's Unicode escape writer.
 var HexDigits = [16]byte{
 	'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 }

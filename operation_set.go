@@ -172,8 +172,9 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	return true
 }
 
-// countUnescaped counts occurrences of target that are not escaped by a preceding backslash (the documented \.
-// \\ \[ \] \{ \} escape model — a backslash escapes the next byte only when that byte is itself escapable syntax).
+// countUnescaped counts occurrences of target that are not escaped by a preceding backslash
+// (the documented \. \\ \[ \] \{ \} escape model —
+// a backslash escapes the next byte only when that byte is itself escapable syntax).
 func countUnescaped(path string, target byte) int {
 	count := 0
 	for i := 0; i < len(path); i++ {
@@ -189,7 +190,8 @@ func countUnescaped(path string, target byte) int {
 }
 
 // errExtensionOutOfRange reports a user-supplied index/slice end outside [0, maxArrayExtension] —
-// the extend helpers' bound. kind is the bounded quantity's label; the message bytes are the single source for every site so the wording cannot drift.
+// the extend helpers' bound. kind is the bounded quantity's label;
+// the message bytes are the single source for every site so the wording cannot drift.
 func errExtensionOutOfRange(kind string, v int) error {
 	return &JsonsError{
 		Op:      "array_extension",
@@ -200,9 +202,8 @@ func errExtensionOutOfRange(kind string, v int) error {
 
 // errExtensionExceeded reports a value beyond maxArrayExtension on the create-path funnels.
 // path carries the failing segment when the branch knows it ("" omits the field).
-// Op LABEL SPLIT (documented): callers pass "create_path" (the FromParsed route)
-// or "array_extension" (the walker route) for the same underlying bound — classify by
-// errors.Is(err, ErrSizeLimit), never by Op, if both routes must match one handler.
+// Op LABEL SPLIT (documented): callers pass "create_path" (the FromParsed route) or "array_extension" (the walker route) for the same underlying bound —
+// classify by errors.Is(err, ErrSizeLimit), never by Op, if both routes must match one handler.
 func errExtensionExceeded(op, kind string, v int, path string) error {
 	return &JsonsError{
 		Op:      op,
@@ -279,8 +280,7 @@ func (p *Processor) handleAppendOperation(data any, segments []internal.PathSegm
 // mapParentArrayKey resolves the map key a container segment addresses in a map parent: an ArrayIndexSegment addresses the digit-string key —
 // exactly the fallback navigation (operation_array's digit-key read) uses — while a property/extract segment addresses its Key.
 // The canonical parser leaves ArrayIndexSegment.Key empty,
-// so a raw Key write here silently created a phantom "" key instead of updating the addressed element (any other segment type cannot address a map slot:
-// fail loudly like the array-parent branch).
+// so a raw Key write here silently created a phantom "" key instead of updating the addressed element (any other segment type cannot address a map slot: fail loudly like the array-parent branch).
 func mapParentArrayKey(segment internal.PathSegment, op string) (string, error) {
 	switch segment.Type {
 	case internal.ArrayIndexSegment:
@@ -412,7 +412,6 @@ func (p *Processor) setValueForArrayIndexWithExtension(current any, segment inte
 }
 
 func (p *Processor) setValueForArrayIndexWithAutoExtension(current any, segment internal.PathSegment, value any, rootData any, segments []internal.PathSegment, budget *int64) error {
-	// Get the array index from the segment
 	index := segment.Index
 
 	switch v := current.(type) {
@@ -543,10 +542,10 @@ func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength
 	return start, end, step, nil
 }
 
-// extendParentArrayContainer is the shared engine of extendArrayAndSetValue / extendArrayAndSetSliceValue:
-// one root-navigation, one parent-container switch, one budget charge, and one make/copy per branch,
-// with the index-vs-slice difference converged into requiredLen + the fill callback. The three previously hand-copied blocks drifted once already —
-// the step-wrap clamp existed in only one of the three fill loops.
+// extendParentArrayContainer is the shared engine of extendArrayAndSetValue / extendArrayAndSetSliceValue: one root-navigation,
+// one parent-container switch, one budget charge, and one make/copy per branch,
+// with the index-vs-slice difference converged into requiredLen + the fill callback.
+// The three previously hand-copied blocks drifted once already — the step-wrap clamp existed in only one of the three fill loops.
 // requiredLen must be pre-validated by the caller (the caller's error text names the raw index/slice end);
 // the bound below is defense-in-depth only.
 func (p *Processor) extendParentArrayContainer(rootData any, segments []internal.PathSegment, requiredLen int, fill func(arr []any), budget *int64) error {
@@ -844,7 +843,6 @@ func (p *Processor) navigateToExtraction(current any, segment internal.PathSegme
 			return value, nil
 		}
 		if createPaths {
-			// Create the field if it doesn't exist
 			newContainer, err := p.createContainerForNextSegment(allSegments, currentIndex, budget)
 			if err != nil {
 				return nil, err

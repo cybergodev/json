@@ -19,7 +19,8 @@ type MetricsCollector struct {
 	minProcessingTime    int64
 	totalMemoryAllocated int64
 	peakMemoryUsage      int64
-	// cumulativeMemoryUsage tracks total memory allocated (never decreases). Exposed as CurrentMemoryUsage in the Metrics struct for API compatibility.
+	// cumulativeMemoryUsage tracks total memory allocated (never decreases).
+	// Exposed as CurrentMemoryUsage in the Metrics struct for API compatibility.
 	cumulativeMemoryUsage int64
 	activeConcurrentOps   int64
 	maxConcurrentOps      int64
@@ -27,7 +28,8 @@ type MetricsCollector struct {
 	startTime             time.Time
 	// errorsMu protects errorsByType during Reset to prevent data race Uses RWMutex so RecordError (RLock) and Reset (Lock) are properly synchronized
 	errorsMu sync.RWMutex
-	// Cached runtime memory stats to avoid STW on every GetMetrics call. Refreshed lazily in maybeRefreshMemStats with a minimum interval.
+	// Cached runtime memory stats to avoid STW on every GetMetrics call.
+	// Refreshed lazily in maybeRefreshMemStats with a minimum interval.
 	lastMemStats   atomic.Int64 // unix nano of last refresh
 	cachedMemStats atomic.Pointer[runtime.MemStats]
 }
@@ -41,7 +43,8 @@ func NewMetricsCollector() *MetricsCollector {
 	}
 }
 
-// memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls. This avoids frequent STW pauses while still providing reasonably fresh data.
+// memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls.
+// This avoids frequent STW pauses while still providing reasonably fresh data.
 const memStatsRefreshInterval = int64(5 * time.Second)
 
 // RecordOperation records a completed operation
@@ -122,9 +125,8 @@ func (mc *MetricsCollector) EndConcurrentOperation() {
 }
 
 // RecordError records an error by type. Uses RLock to synchronize with Reset() which replaces the entire map.
-// Currently TEST-ONLY: no production path calls a recording variant (see processor_logging.go's
-// disclosure), so Metrics.ErrorsByType is empty in production; wire incrementErrorCount here if
-// that ever changes.
+// Currently TEST-ONLY: no production path calls a recording variant (see processor_logging.go's disclosure),
+// so Metrics.ErrorsByType is empty in production; wire incrementErrorCount here if that ever changes.
 func (mc *MetricsCollector) RecordError(errorType string) {
 	mc.errorsMu.RLock()
 	defer mc.errorsMu.RUnlock()
@@ -268,8 +270,7 @@ type Metrics struct {
 	ErrorsByType map[string]int64 `json:"errors_by_type"`
 }
 
-// minProcessingTimeToDuration converts the stored min value to time.Duration. Returns 0 if no operations have been recorded yet (sentinel:
-// -1).
+// minProcessingTimeToDuration converts the stored min value to time.Duration. Returns 0 if no operations have been recorded yet (sentinel: -1).
 func minProcessingTimeToDuration(val int64) time.Duration {
 	if val < 0 {
 		return 0
@@ -287,7 +288,8 @@ func updateMax(target *int64, value int64) {
 	}
 }
 
-// updateMin atomically updates target to value if value is smaller. Handles sentinel value -1 (meaning "not yet recorded") by always updating.
+// updateMin atomically updates target to value if value is smaller.
+// Handles sentinel value -1 (meaning "not yet recorded") by always updating.
 func updateMin(target *int64, value int64) {
 	for {
 		current := atomic.LoadInt64(target)

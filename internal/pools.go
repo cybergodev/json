@@ -18,8 +18,10 @@ const (
 // SORTED KEYS POOL - For SortedEntries' multi-key collect-and-sort path
 // ----------------------------------------------------------------------------
 
-// smallKeysBufSize is the map width below which SortedEntries collects keys into a fixed-size stack array instead of the pool:
-// small maps dominate real JSON (nested two/three-key objects), a stack array is deterministically allocation-free,
+// smallKeysBufSize is the map width below which SortedEntries collects (key,value) pairs
+// into a fixed-size stack array instead of the pool: small maps dominate real JSON
+// (nested two/three-key objects),
+// a stack array is deterministically allocation-free,
 // and pool Get/defer/Put traffic per nested map costs more than the allocation it avoids (see SortedEntries).
 const smallKeysBufSize = 8
 
@@ -152,34 +154,36 @@ func PutPathSegmentSlice(s *[]PathSegment) {
 // ----------------------------------------------------------------------------
 
 // fastLineParserCacheClearBound bounds the key cache a pooled FastLineParser may retain between checkouts.
-// JSONL streams keep their own long-lived parser (the cache stays warm across lines); whole-document checkouts serve ONE value per Get,
-// so a cache grown past the bound by a previous wide document would pin stale keys for the pool's lifetime —
-// cleared on Put instead.
+// JSONL streams keep their own long-lived parser (the cache stays warm across lines);
+// whole-document checkouts serve ONE value per Get,
+// so a cache grown past the bound by a previous wide document would pin stale keys for the pool's lifetime — cleared on Put instead.
 const fastLineParserCacheClearBound = 256
 
 // fastLineParserScratchCapBound bounds the escape-decode workspace a pooled FastLineParser retains between checkouts.
 // scratch grows to the largest escaped string chunk of the widest line seen (up to JSONLMaxLineSize, default 1MB);
-// without a bound one wide line pins that capacity in the pool until a GC pool clear. Above the bound the workspace is dropped —
-// the next checkout regrows it lazily from nil (nil[:0] is a valid empty slice).
+// without a bound one wide line pins that capacity in the pool until a GC pool clear.
+// Above the bound the workspace is dropped — the next checkout regrows it lazily from nil (nil[:0] is a valid empty slice).
 const fastLineParserScratchCapBound = 32768 // MaxPoolBufferSize
 
-// fastLineParserPool pools FastLineParser instances for whole-document decode callers (decodeToAnyBytes' preserve fast path):
-// one parser struct + warmed key map per checkout instead of per call. Parsers are single-goroutine artifacts;
-// each Get hands out an exclusive instance until Put.
+// fastLineParserPool pools FastLineParser instances for whole-document decode callers (decodeToAnyBytes' preserve fast path): one parser struct + warmed key map per checkout instead of per call.
+// Parsers are single-goroutine artifacts; each Get hands out an exclusive instance until Put.
 var fastLineParserPool = sync.Pool{
 	New: func() any {
 		return NewFastLineParser()
 	},
 }
 
-// GetFastLineParser retrieves a pooled parser for exclusive single-goroutine use. The caller MUST PutFastLineParser it when done (defer is fine).
+// GetFastLineParser retrieves a pooled parser for exclusive single-goroutine use.
+// The caller MUST PutFastLineParser it when done (defer is fine).
 func GetFastLineParser() *FastLineParser {
 	return fastLineParserPool.Get().(*FastLineParser)
 }
 
 // PutFastLineParser returns a parser to the pool. Parsers with an oversized key cache are cleared first (see fastLineParserCacheClearBound).
-// The numberLeaf hook is cleared HERE rather than relying on ParseLineAnyPreserving's post-call reset:
-// a future caller pooling from a defer while a panic unwinds through the preserving parse would otherwise leave the hook installed,
+// The numberLeaf hook is cleared HERE,
+// rather than relying on ParseLineAnyPreserving's post-call reset:
+// a future caller pooling from a defer while a panic unwinds through the preserving parse
+// would otherwise leave the hook installed,
 // and the next checkout would inherit a stale hook targeting the previous caller's closure.
 func PutFastLineParser(p *FastLineParser) {
 	if p == nil {

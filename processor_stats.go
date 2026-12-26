@@ -12,7 +12,8 @@ import (
 //
 // Lifecycle: the batch holds no governed slot across its operations — each Get/Set/Delete registers its own slot,
 // so a concurrent Close interleaving between two operations surfaces as per-operation ErrProcessorClosed entries inside BatchResult.Error,
-// not as a batch-level error. Long-lived callers that park a batch mid-run should inspect per-op errors to distinguish a teardown from data failures.
+// not as a batch-level error.
+// Long-lived callers that park a batch mid-run should inspect per-op errors to distinguish a teardown from data failures.
 func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (results []BatchResult, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -84,7 +85,9 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 	return results, nil
 }
 
-// WarmupCache pre-loads commonly used paths into cache to improve first-access performance
+// WarmupCache pre-loads commonly used paths into cache to improve first-access performance.
+// err reports processor-level failures (closed processor, invalid input);
+// per-path outcomes are counted in the returned WarmupResult.
 func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (result *WarmupResult, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -104,16 +107,6 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 			Message: "cache is disabled, cannot warmup cache",
 			Err:     errCacheDisabled,
 		}
-	}
-
-	if len(paths) == 0 {
-		return &WarmupResult{
-			TotalPaths:  0,
-			Successful:  0,
-			Failed:      0,
-			SuccessRate: 100.0,
-			FailedPaths: nil,
-		}, nil // Nothing to warmup
 	}
 
 	// Prepare options
@@ -210,6 +203,19 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 
+	// Empty path list: nothing to warm up. Checked AFTER cfg and input validation so this
+	// path cannot accept invalid JSON or an invalid cfg just because it carries no paths —
+	// the same ordering rule GetMultiple/SetMultiple document for their no-op lists.
+	if len(paths) == 0 {
+		return &WarmupResult{
+			TotalPaths:  0,
+			Successful:  0,
+			Failed:      0,
+			SuccessRate: 100.0,
+			FailedPaths: nil,
+		}, nil // Nothing to warmup
+	}
+
 	// Preload each path into cache
 	for _, path := range validPaths {
 		// Try to get the value (this will cache it if successful). Forward the caller's cfg ONLY
@@ -272,12 +278,16 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 
 // GetStats returns processor performance statistics.
 //
-// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple, Set, SetMultiple,
-// Delete, the StreamJSONL family). The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing),
-// and StreamJSONL counts per stream, not per line. The parsed-document family — PreParse/ GetFromParsed/SetFromParsed/GetCompiled —
-// is governed (they take a drain slot) but NOT counted: they deliberately skip the operation bookkeeping (see GetFromParsed's governance exemption;
-// GetCompiled's parse runs through the Get/PreParse funnel — Parse itself on the cache-disabled fallback —
-// none of which does bookkeeping either). Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
+// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple, Set, SetMultiple, Delete, the StreamJSONL family).
+// The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing),
+// and StreamJSONL counts per stream, not per line. The parsed-document family —
+// PreParse/ GetFromParsed/SetFromParsed/GetCompiled —
+// is governed (they take a drain slot) but NOT counted:
+// they deliberately skip the operation bookkeeping
+// (see GetFromParsed's governance exemption;
+// GetCompiled's parse runs through the Get/PreParse funnel —
+// Parse itself on the cache-disabled fallback — none of which does bookkeeping either).
+// Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
 // Context cancellation (context.Canceled/DeadlineExceeded) is not counted as an operation error by any counted family —
 // it is a lifecycle rejection.
 func (p *Processor) GetStats() Stats {

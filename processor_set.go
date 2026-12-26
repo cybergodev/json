@@ -16,8 +16,11 @@ import (
 // including intermediate segments. An out-of-range negative index still errors.
 //
 // Write-through-null divergence: on this dot-notation route,
-// writing through an EXISTING key whose value is JSON null fails with a type error unless CreatePaths is set;
-// SetFromParsed (recursive engine) materializes the container and succeeds without it. Use CreatePaths for uniform write-through-null behavior.
+// writing through an EXISTING key whose value is JSON null fails with a type error —
+// on EVERY Set route and regardless of CreatePaths (the pre-existing null-navigation contract,
+// pinned by the C6 regression test). Only SetFromParsed materializes the container and
+// writes through null. The remedial route for null intermediates is Delete of the null key
+// first (or SetCreate-style container replacement at the null key itself).
 //
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
 // a supplied cfg's value replaces the setting, otherwise the processor's baked value applies (default true),
@@ -30,7 +33,9 @@ import (
 func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Set error contract), never
-	// as a process crash. Registered first so the whole method is covered.
+	// as a process crash. Registered first so the whole method is covered; the
+	// opEpilogue below converts an in-flight panic for hooks/metrics before this
+	// net re-converts it (see opEpilogue's panic-accuracy note).
 	defer func() {
 		if r := recover(); r != nil {
 			result = jsonStr
@@ -130,7 +135,8 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		// One shared create-path budget per Set call — the same aggregate cap the recursive
 		// engine applies per operation (reserveCreateBudget). Per-site maxArrayExtension caps
 		// bound one allocation; the budget bounds their SUM across a multi-extension path.
-		budget := int64(maxArrayExtension)
+		// maxArrayCreateBudget carries the +1 index→length slack (see its doc).
+		budget := int64(maxArrayCreateBudget)
 		err = p.setValueAtPathWithOptions(data, path, value, createPaths, &budget)
 	}
 	if err != nil {
@@ -166,30 +172,17 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 	}
 
-	// Output size gate on the final (already HTML-escaped) bytes.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "set", path); err != nil {
-		p.incrementErrorCount()
+	// Shared mutation output tail: the size gate on the final (already HTML-escaped) bytes
+	// plus the critical-pattern result re-gate, each with error accounting.
+	if err := p.guardMutationOutput("set", path, result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
-	}
-
-	// re-gate the mutation RESULT on the read funnel's full enforced-pattern
-	// verdict (guardMutationResultCritical). Input validation already rejected the document,
-	// so only this call's path, value, or root-replace can introduce a pattern into the
-	// output; without the gate Set could emit a document the library itself refuses to read
-	// back. The SkipValidation opt-out skips the guard exactly like the input-side scan;
-	// DisableDefaultPatterns keeps the critical tier enforced (input-funnel parity).
-	if !p.effectiveSkipValidation(options) {
-		if guardErr := p.securityValidatorFor(options).guardMutationResultCritical("set", path, result); guardErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, guardErr
-		}
 	}
 
 	return result, nil
 }
 
-// SetMultiple sets multiple values in JSON using a map of path-value pairs. Unlike Set, a root path ("",
-// ".", "/") is not supported here and still errors — replacing the document is a single-value operation;
+// SetMultiple sets multiple values in JSON using a map of path-value pairs. Unlike Set,
+// a root path ("", ".", "/") is not supported here and still errors — replacing the document is a single-value operation;
 // use Set. Returns:
 // - On success: modified JSON string and nil error
 // - On failure: original unmodified JSON string and error information
@@ -219,13 +212,10 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	}
 	defer releaseConfig(options)
 
-	// Batch size bound, matching ProcessBatch: an unbounded updates map is the same
-	// memory-exhaustion vector MaxBatchSize exists for. No-cfg honors the processor's baked
-	// MaxBatchSize, matching ProcessBatch.
-	maxBatchSize := p.config.MaxBatchSize
-	if len(cfg) > 0 {
-		maxBatchSize = options.MaxBatchSize
-	}
+	// Batch size bound (effectiveMaxBatchSize — the same resolution ProcessBatch/GetMultiple/
+	// WarmupCache use): an unbounded updates map is the same memory-exhaustion vector
+	// MaxBatchSize exists for. No-cfg honors the processor's baked MaxBatchSize.
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(updates) > maxBatchSize {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{
@@ -365,8 +355,9 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// N per-site-legal updates — e.g. 2000 × "k[i][999999]" — allocates N × 16MB before the
 	// output-size gate fires; measured 2.14GB from a 50-update rejected batch). The budget is
 	// charged by reserveCreateBudget at every walker extension/creation site and inside the
-	// recursive engine, so the batch cannot allocate more than maxArrayExtension elements total.
-	batchBudget := int64(maxArrayExtension)
+	// recursive engine, so the batch cannot allocate more than maxArrayCreateBudget elements
+	// total (the +1 slack covers the index→length conversion — see its doc).
+	batchBudget := int64(maxArrayCreateBudget)
 	for _, path := range sortedPaths {
 		value := normalizeJSONNullContainers(updates[path])
 		err := p.setValueAtPathWithOptions(data, path, value, createPaths, &batchBudget)
@@ -419,21 +410,13 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}
 	}
 
-	// See Set — the size gate on the final (already HTML-escaped) bytes.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "set_multiple", ""); err != nil {
-		p.incrementErrorCount()
+	// Shared mutation output tail (guardMutationOutput — the size gate plus the critical-pattern
+	// result re-gate, each with error accounting). Placed BEFORE the partial-failure return so a
+	// ContinueOnError batch whose landed updates introduced a pattern returns the ORIGINAL
+	// document plus the guard error — emitting the modified result would ship the poisoned
+	// document and drop the security signal.
+	if err := p.guardMutationOutput("set_multiple", "", result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
-	}
-
-	// same full-pattern result guard as Set (guardMutationResultCritical). Placed
-	// BEFORE the partial-failure return so a ContinueOnError batch whose landed updates
-	// introduced a pattern returns the ORIGINAL document plus the guard error — emitting the
-	// modified result would ship the poisoned document and drop the security signal.
-	if !p.effectiveSkipValidation(options) {
-		if guardErr := p.securityValidatorFor(options).guardMutationResultCritical("set_multiple", "", result); guardErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, guardErr
-		}
 	}
 
 	// Partial failure under ContinueOnError: successes were applied, so the modified document
@@ -447,8 +430,9 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	return result, nil
 }
 
-// SetCreate sets a value at the specified path, creating intermediate paths as needed. It is a convenience wrapper:
-// SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'), where cfg' is cfg with CreatePaths forced to true.
+// SetCreate sets a value at the specified path, creating intermediate paths as needed.
+// It is a convenience wrapper: SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'),
+// where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //
@@ -467,8 +451,9 @@ func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (s
 	return p.Set(jsonStr, path, value, addOpts)
 }
 
-// SetMultipleCreate sets multiple values, creating intermediate paths as needed. It is a convenience wrapper:
-// SetMultipleCreate(s, u, cfg) is exactly SetMultiple(s, u, cfg'), where cfg' is cfg with CreatePaths forced to true.
+// SetMultipleCreate sets multiple values, creating intermediate paths as needed.
+// It is a convenience wrapper: SetMultipleCreate(s, u, cfg) is exactly SetMultiple(s, u, cfg'),
+// where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //

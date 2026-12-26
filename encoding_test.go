@@ -4843,3 +4843,83 @@ func TestDecoder_TokenGateResetAcrossDecode(t *testing.T) {
 		}
 	}
 }
+
+// TestDecoder_UseNumberObjectIntoMap pins mergeUseNumberMap: a JSON object decoded with UseNumber into a
+// map[string]any target merges with stdlib Decode semantics — input keys overwrite, pre-existing keys survive,
+// a nil map is allocated, and the decoded numbers stay Number literals instead of collapsing to float64.
+func TestDecoder_UseNumberObjectIntoMap(t *testing.T) {
+	t.Run("nilMapAllocated", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`{"n":42,"s":"x"}`))
+		dec.UseNumber()
+		var m map[string]any
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if m["s"] != "x" {
+			t.Errorf("s = %v, want x", m["s"])
+		}
+		num, ok := m["n"].(Number)
+		if !ok || num.String() != "42" {
+			t.Errorf("n = %#v, want Number 42", m["n"])
+		}
+	})
+
+	t.Run("prefilledMapMerges", func(t *testing.T) {
+		dec := NewDecoder(strings.NewReader(`{"keep":"kept","over":"new","nul":null}`))
+		dec.UseNumber()
+		m := map[string]any{"keep": "old", "over": "old", "gone": "old"}
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if m["keep"] != "kept" {
+			t.Errorf("keep = %v, want kept (pre-existing key survives)", m["keep"])
+		}
+		if m["over"] != "new" {
+			t.Errorf("over = %v, want new (input key overwrites)", m["over"])
+		}
+		if _, ok := m["gone"]; !ok {
+			t.Errorf("gone missing; keys absent from the input object must survive a merge")
+		}
+	})
+}
+
+// TestIndent_ConfigArms pins package-level Indent's per-call Config path: the governed cfg branch, the
+// SkipValidation shortcut inside it, the invalid-input error with cfg, and the processor nil-dst contract.
+func TestIndent_ConfigArms(t *testing.T) {
+	src := []byte(`{"a":1,"b":[true,null]}`)
+	want := "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}"
+
+	t.Run("withCfgHappy", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := Indent(&buf, src, "", "  ", DefaultConfig()); err != nil {
+			t.Fatalf("Indent with cfg: %v", err)
+		}
+		if buf.String() != want {
+			t.Errorf("Indent = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("withCfgSkipValidation", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+		var buf bytes.Buffer
+		if err := Indent(&buf, src, "", "  ", cfg); err != nil {
+			t.Fatalf("Indent SkipValidation: %v", err)
+		}
+		if buf.String() != want {
+			t.Errorf("Indent = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("withCfgInvalidJSON", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := Indent(&buf, []byte(`{invalid`), "", "  ", DefaultConfig())
+		if err == nil {
+			t.Fatal("Indent invalid JSON with cfg = nil error, want ErrInvalidJSON")
+		}
+		var je *JsonsError
+		if !errors.As(err, &je) || je.Err != ErrInvalidJSON {
+			t.Errorf("Indent invalid JSON error = %v, want ErrInvalidJSON chain", err)
+		}
+	})
+}

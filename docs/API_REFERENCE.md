@@ -1181,13 +1181,14 @@ AllowedFileDirs); wrapped `os.Open` errors; any StreamJSONL per-line error
 (`ErrInvalidJSON`, `ErrSizeLimit`, `ErrDepthLimit`, `ErrSecurityViolation`)
 with physical line numbers.
 
-**Config:** `Config.JSONLLineSecurityScan` (default false) opts each JSONL
-streaming engine into per-line strict-UTF-8 (`ErrInvalidJSON`) and
-dangerous-pattern (`ErrSecurityViolation`) scanning after the
-size/memory/depth gates, honoring `DisableDefaultPatterns`,
-`AdditionalDangerousPatterns`, and `FullSecurityScan`. `SkipValidation`
-wins; `JSONLContinueOnErr` downgrades failures to skips. See
-docs/COMPATIBILITY.md, Streaming / JSONL Divergences.
+**Config:** per-line strict-UTF-8 checking (`ErrInvalidJSON`) is part of the
+default JSONL gates (matching the document entry points; `SkipValidation`
+opts out). `Config.JSONLLineSecurityScan` (default false) additionally opts
+each JSONL streaming engine into per-line dangerous-pattern
+(`ErrSecurityViolation`) scanning after the size/memory/depth gates,
+honoring `DisableDefaultPatterns`, `AdditionalDangerousPatterns`, and
+`FullSecurityScan`. `SkipValidation` wins; `JSONLContinueOnErr` downgrades
+failures to skips. See docs/COMPATIBILITY.md, Streaming / JSONL Divergences.
 
 ---
 

@@ -2163,3 +2163,196 @@ func TestFastEncoderReflectKinds(t *testing.T) {
 		t.Errorf("nil pointer = %s, want null", got)
 	}
 }
+
+// TestFastEncoder_FloatAndRawArms pins the non-finite rejection, sign and integer-float arms of EncodeFloat,
+// the raw-literal validation of json.Number and json.RawMessage, and the Error surface of UnsupportedFloatError.
+func TestFastEncoder_FloatAndRawArms(t *testing.T) {
+	newEnc := func() *FastEncoder { return &FastEncoder{buf: make([]byte, 0, 256)} }
+
+	t.Run("floatSignAndRejectArms", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			n      float64
+			bits   int
+			want   string
+			wantEr bool
+		}{
+			{"positiveZero", 0, 64, "0", false},
+			{"negativeZero", math.Copysign(0, -1), 64, "-0", false},
+			{"negativeIntegerFloat", -42, 64, "-42", false},
+			{"smallIntFloat", 7, 64, "7", false},
+			{"float32PrecisionEdge", float64(float32(16777217)), 32, "16777216", false},
+			{"nan", math.NaN(), 64, "", true},
+			{"inf", math.Inf(1), 64, "", true},
+			{"negInf", math.Inf(-1), 64, "", true},
+		}
+		for _, tt := range cases {
+			e := newEnc()
+			err := e.EncodeFloat(tt.n, tt.bits)
+			if tt.wantEr {
+				if err == nil {
+					t.Errorf("%s: EncodeFloat(%v) = nil error, want unsupported", tt.name, tt.n)
+				} else if !strings.Contains(err.Error(), "unsupported value") {
+					t.Errorf("%s: error = %v, want unsupported-value message", tt.name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s: EncodeFloat(%v): %v", tt.name, tt.n, err)
+				continue
+			}
+			if got := string(e.Bytes()); got != tt.want {
+				t.Errorf("%s: EncodeFloat(%v) = %q, want %q", tt.name, tt.n, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("unsupportedFloatErrorMessage", func(t *testing.T) {
+		err := errUnsupportedFloat(math.Inf(1), 64)
+		if !strings.Contains(err.Error(), "+Inf") {
+			t.Errorf("Error() = %q, want +Inf text", err.Error())
+		}
+	})
+
+	t.Run("invalidJSONNumberRejected", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue(json.Number("1.2.3")); err == nil {
+			t.Error("invalid json.Number accepted")
+		}
+	})
+
+	t.Run("rawMessageArms", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue(json.RawMessage(`{"ok":1}`)); err != nil {
+			t.Errorf("valid RawMessage: %v", err)
+		}
+		if err := e.EncodeValue(json.RawMessage(nil)); err != nil {
+			t.Errorf("nil RawMessage: %v", err)
+		}
+		if err := e.EncodeValue(json.RawMessage(`{bad`)); err == nil {
+			t.Error("invalid RawMessage accepted")
+		}
+		if err := e.EncodeValue(json.RawMessage{}); err == nil {
+			t.Error("empty non-nil RawMessage accepted")
+		}
+	})
+
+	t.Run("sliceArms", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue([]any(nil)); err != nil {
+			t.Errorf("nil []any: %v", err)
+		}
+		e2 := newEnc()
+		if err := e2.EncodeValue([]int(nil)); err != nil {
+			t.Errorf("nil []int: %v", err)
+		}
+		// The pre-grow arms (>8 elements) and the error propagation of non-finite floats.
+		big := make([]int, 20)
+		for i := range big {
+			big[i] = i
+		}
+		e3 := newEnc()
+		e3.EncodeIntSlice(big)
+		if got := string(e3.Bytes()); !strings.HasPrefix(got, "[0,1,2") || !strings.HasSuffix(got, ",19]") {
+			t.Errorf("EncodeIntSlice big = %q", got)
+		}
+
+		bigF := make([]float64, 20)
+		for i := range bigF {
+			bigF[i] = float64(i)
+		}
+		e4 := newEnc()
+		if err := e4.EncodeFloatSlice(bigF); err != nil {
+			t.Errorf("EncodeFloatSlice big: %v", err)
+		}
+		if got := string(e4.Bytes()); !strings.HasPrefix(got, "[0,1,2") {
+			t.Errorf("EncodeFloatSlice big = %q", got)
+		}
+
+		e5 := newEnc()
+		if err := e5.EncodeFloatSlice([]float64{1, math.NaN()}); err == nil {
+			t.Error("EncodeFloatSlice NaN accepted")
+		}
+
+		bigS := make([]string, 12)
+		for i := range bigS {
+			bigS[i] = "v"
+		}
+		e6 := newEnc()
+		e6.EncodeStringSlice(bigS)
+		if got := string(e6.Bytes()); !strings.HasPrefix(got, `["v","v"`) {
+			t.Errorf("EncodeStringSlice big = %q", got)
+		}
+
+		bigAny := make([]any, 12)
+		for i := range bigAny {
+			bigAny[i] = i
+		}
+		e7 := newEnc()
+		if err := e7.EncodeArray(bigAny); err != nil {
+			t.Errorf("EncodeArray big: %v", err)
+		}
+		e8 := newEnc()
+		if err := e8.EncodeArray([]any{1, math.Inf(-1)}); err == nil {
+			t.Error("EncodeArray Inf element accepted")
+		}
+	})
+}
+
+// TestSortedEntries_Tiers pins the four SortedEntries collection tiers and yield-early-stop on every one:
+// len<=1 passthrough, the fixed 2-key buffer with swap, the 8-key stack buffer, and the pooled large tier.
+func TestSortedEntries_Tiers(t *testing.T) {
+	collect := func(m map[string]int, stopAfter int) []string {
+		var out []string
+		i := 0
+		for k := range SortedEntries(m) {
+			out = append(out, k)
+			i++
+			if i >= stopAfter {
+				break
+			}
+		}
+		return out
+	}
+
+	t.Run("emptyAndSingle", func(t *testing.T) {
+		if got := collect(map[string]int{}, 10); got != nil {
+			t.Errorf("empty map = %v, want none", got)
+		}
+		if got := collect(map[string]int{"a": 1}, 10); len(got) != 1 || got[0] != "a" {
+			t.Errorf("single key = %v, want [a]", got)
+		}
+	})
+
+	t.Run("twoKeyBufferSorted", func(t *testing.T) {
+		got := collect(map[string]int{"b": 1, "a": 2}, 10)
+		if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+			t.Errorf("two keys = %v, want [a b]", got)
+		}
+		if got := collect(map[string]int{"b": 1, "a": 2}, 1); len(got) != 1 || got[0] != "a" {
+			t.Errorf("two keys early stop = %v, want [a]", got)
+		}
+	})
+
+	t.Run("smallBufferSorted", func(t *testing.T) {
+		m := map[string]int{"d": 1, "b": 2, "a": 3, "c": 4}
+		got := collect(m, 10)
+		if len(got) != 4 || got[0] != "a" || got[3] != "d" {
+			t.Errorf("four keys = %v, want [a b c d]", got)
+		}
+		if got := collect(m, 2); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+			t.Errorf("four keys early stop = %v, want [a b]", got)
+		}
+	})
+
+	t.Run("largePooledSorted", func(t *testing.T) {
+		m := make(map[string]int, 40)
+		for i := range 40 {
+			m[fmt.Sprintf("k%02d", 39-i)] = i
+		}
+		got := collect(m, 10)
+		if len(got) != 10 || got[0] != "k00" || got[9] != "k09" {
+			t.Errorf("pooled tier prefix = %v, want k00..k09", got)
+		}
+	})
+}
