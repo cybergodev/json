@@ -253,9 +253,9 @@ func StreamLinesInto[T any](reader io.Reader, fn func(lineNum int, data T) error
 // Errors:
 //   - ErrProcessorClosed: the processor has been closed
 //   - cfg fails Config.Validate
-//   - ErrInvalidJSON / UnmarshalTypeError: a line cannot be unmarshaled into T (wrapped with the line number,
-//
-// unless JSONLContinueOnErr is set)
+//   - ErrInvalidJSON / UnmarshalTypeError:
+//     a line cannot be unmarshaled into T (wrapped with the line number,
+//     unless JSONLContinueOnErr is set)
 //   - ErrSizeLimit: cumulative lines exceed JSONLMaxMemory (falling back to MaxMemory)
 //   - any error returned by fn, or while reading reader (including bufio.ErrTooLong when a line exceeds JSONLMaxLineSize)
 func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func(lineNum int, data T) error, cfg ...Config) (results []T, err error) {
@@ -722,8 +722,9 @@ func ToJSONL(data []any, cfg ...Config) ([]byte, error) {
 	return p.ToJSONL(data, cfg...)
 }
 
-// ToJSONL converts a slice of values to JSONL format using this processor. Encoding options (Config.EscapeHTML etc.)
-// come from the optional trailing cfg when supplied, otherwise from the processor's baked configuration.
+// ToJSONL converts a slice of values to JSONL format using this processor.
+// Encoding options (Config.EscapeHTML etc.) come from the optional trailing cfg when supplied,
+// otherwise from the processor's baked configuration.
 // This is the Processor mirror of the package-level json.ToJSONL.
 //
 // Errors:
@@ -768,11 +769,12 @@ func (p *Processor) ToJSONL(data []any, cfg ...Config) (out []byte, err error) {
 	buf := internal.GetEncoderBuffer()
 	defer internal.PutEncoderBuffer(buf)
 
+	cfgVal := *opts
 	for _, item := range data {
 		// PERFORMANCE: encode straight into the shared output buffer — the per-item []byte
 		// that encodeWithConfigToBytes would clone out of the pooled encoder (one allocation +
 		// copy per item) is skipped entirely.
-		if err := p.encodeConfiguredToBuffer(item, *opts, buf); err != nil {
+		if err := p.encodeConfiguredToBuffer(item, cfgVal, buf); err != nil {
 			return nil, err
 		}
 		buf.WriteByte('\n')
@@ -783,8 +785,9 @@ func (p *Processor) ToJSONL(data []any, cfg ...Config) (out []byte, err error) {
 	return result, nil
 }
 
-// ToJSONLString converts a slice of values to JSONL format string. Encoding options (Config.EscapeHTML etc.)
-// come from the optional trailing cfg when supplied, matching ToJSONL.
+// ToJSONLString converts a slice of values to JSONL format string.
+// Encoding options (Config.EscapeHTML etc.) come from the optional trailing cfg when supplied,
+// matching ToJSONL.
 //
 // Example:
 //

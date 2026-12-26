@@ -45,7 +45,8 @@ func NewMetricsCollector() *MetricsCollector {
 
 // memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls.
 // This avoids frequent STW pauses while still providing reasonably fresh data.
-const memStatsRefreshInterval = int64(5 * time.Second)
+// Aliases the shared throttle (constants.go) — staleness parity with health.go's fallback sampler is structural.
+const memStatsRefreshInterval = int64(memStatsThrottleInterval)
 
 // RecordOperation records a completed operation
 func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool, memoryUsed int64) {

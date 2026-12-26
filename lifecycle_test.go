@@ -1060,6 +1060,77 @@ func TestParallelIteratorContextContract(t *testing.T) {
 	}
 }
 
+// TestResourceLeak_AsyncCloseChurnGoroutinesSettle bounds the goroutine population after
+// config-processor-cache churn — the one production path that spawns DETACHED goroutines
+// (asyncCloseProcessor, one per retired processor) and one-shot backstop timers
+// (evictionLeaseFallbackDelay) as a side effect of public API calls. Neither may leak:
+// every async close terminates within closeOperationTimeout and every backstop fires
+// within evictionLeaseFallbackDelay, so after churn the population must return to baseline.
+//
+// SSP-003 resource-leak verification; pairs with the table-driven TestGoroutineLeakHygiene
+// rows (which cover Close/ForEach/JSONL/cleanup-worker paths) by pinning the churn path
+// they do not exercise.
+func TestResourceLeak_AsyncCloseChurnGoroutinesSettle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("settle-based leak bounds need wall-clock waits")
+	}
+	// Shorten the retiree backstop for a fast settle (precedent: api_test.go's
+	// FallbackTimerClosesLeakedLease). Safe here: the churn holds each lease only for
+	// the handout instant, so retirees are drained and close immediately — the timer
+	// only covers a lease whose release has not run yet, and none outlive wg.Wait().
+	origDelay := evictionLeaseFallbackDelay
+	evictionLeaseFallbackDelay = 200 * time.Millisecond
+	defer func() { evictionLeaseFallbackDelay = origDelay }()
+
+	before := countGoroutines()
+
+	// Churn the config cache past its limit (distinct configs > configProcessorCacheLimit,
+	// 64): every eviction retires a processor whose close runs detached. Same shape as
+	// TestConfigProcessorCacheChurn, without the per-call Get (liveness is pinned there).
+	const distinctConfigs = 80
+	const callsPerGoroutine = 20
+	cfgs := make([]Config, distinctConfigs)
+	for i := range cfgs {
+		cfgs[i] = DefaultConfig()
+		cfgs[i].MaxCacheSize = 9000 + i
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range callsPerGoroutine {
+				idx := (g*callsPerGoroutine + i) % distinctConfigs
+				p, err := getProcessorWithConfig(cfgs[idx])
+				if err != nil {
+					t.Errorf("getProcessorWithConfig(config %d): %v", idx, err)
+					return
+				}
+				releaseProcessorLease(p)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Settle bound: each retired processor contributes at most one async-close goroutine
+	// plus at most one backstop timer WHILE in flight; both are one-shot. A per-call
+	// goroutine leak would grow the population proportionally to the 160 handout calls and
+	// never return to baseline. Poll until the population returns to baseline (+tolerance
+	// for test infrastructure) or fail after the deadline.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		now := countGoroutines()
+		if now <= before+2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines did not settle after config-cache churn: baseline %d, still %d after 5s (asyncCloseProcessor or backstop timer leak)", before, now)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // ============================================================================
 // PARALLEL ITERATOR CLOSE TESTS
 // ============================================================================

@@ -467,19 +467,15 @@ func (p *Processor) setValueForArraySliceWithAutoExtension(current any, segment 
 
 	// Set values within bounds. Slot independence: the first written slot stores the
 	// caller's value by reference, every later slot a budget-charged deep copy
-	// (fanOutSlotCopy) — a slice fill is a fan-out like the wildcard terminal.
-	firstWrite := true
+	// (fanOutSlot) — a slice fill is a fan-out like the wildcard terminal.
+	slotIdx := 0
 	for i := start; i < end; i += step {
 		if i >= 0 && i < len(arr) {
-			slot := value
-			if !firstWrite {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-				}
-				slot = sv
+			slot, serr := fanOutSlot(slotIdx, value, budget)
+			if serr != nil {
+				return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 			}
-			firstWrite = false
+			slotIdx++
 			arr[i] = slot
 		}
 	}
@@ -675,27 +671,23 @@ func (p *Processor) extendArrayAndSetSliceValue(rootData any, segments []interna
 	}
 
 	// Slot independence: the first written slot stores the caller's value by reference,
-	// every later slot a budget-charged deep copy (fanOutSlotCopy). The fill closure has no
+	// every later slot a budget-charged deep copy (fanOutSlot). The fill closure has no
 	// error channel, so a copy failure is captured and surfaced after the extend returns;
 	// writes stop at the first failure (the tree is discarded on error anyway).
 	copyErr := error(nil)
-	firstWrite := true
+	slotIdx := 0
 	extendErr := p.extendParentArrayContainer(rootData, segments, end, func(arr []any) {
 		if copyErr != nil {
 			return
 		}
 		for i := start; i < end; i += step {
 			if i >= 0 && i < len(arr) {
-				slot := value
-				if !firstWrite {
-					sv, serr := fanOutSlotCopy(value, budget)
-					if serr != nil {
-						copyErr = serr
-						return
-					}
-					slot = sv
+				slot, serr := fanOutSlot(slotIdx, value, budget)
+				if serr != nil {
+					copyErr = serr
+					return
 				}
-				firstWrite = false
+				slotIdx++
 				arr[i] = slot
 			}
 		}
@@ -955,20 +947,14 @@ func (p *Processor) setValueForExtract(current any, segment internal.PathSegment
 func (p *Processor) setValueForArrayExtract(arr []any, extractKey string, value any, budget *int64) error {
 	// Slot independence (the fan-out contract used by every other multi-slot write): the
 	// first written slot keeps the caller's reference, every later slot a budget-charged
-	// deep copy. Reachable only through a CustomPathParser emitting a terminal extract
-	// segment over an array — the built-in grammar routes extraction sets to the recursive
-	// engine's fan-out.
-	firstWrite := true
+	// deep copy (fanOutSlot). Reachable only through a CustomPathParser emitting a terminal
+	// extract segment over an array — the built-in grammar routes extraction sets to the
+	// recursive engine's fan-out.
 	for i, item := range arr {
-		slot := value
-		if !firstWrite {
-			sv, serr := fanOutSlotCopy(value, budget)
-			if serr != nil {
-				return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-			}
-			slot = sv
+		slot, serr := fanOutSlot(i, value, budget)
+		if serr != nil {
+			return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 		}
-		firstWrite = false
 		if obj, ok := item.(map[string]any); ok {
 			obj[extractKey] = slot
 		} else {
@@ -984,18 +970,12 @@ func (p *Processor) setValueForArrayExtractFlat(arr []any, extractKey string, va
 	// For flat extraction, we need to handle nested arrays.
 	// Slot independence: same fan-out contract as setValueForArrayExtract — every arr
 	// element after the first works on a per-slot deep copy of the caller's value, so the
-	// appended/stored references never alias across slots.
-	firstWrite := true
+	// appended/stored references never alias across slots (fanOutSlot).
 	for i, item := range arr {
-		slot := value
-		if !firstWrite {
-			sv, serr := fanOutSlotCopy(value, budget)
-			if serr != nil {
-				return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-			}
-			slot = sv
+		slot, serr := fanOutSlot(i, value, budget)
+		if serr != nil {
+			return serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 		}
-		firstWrite = false
 		if obj, ok := item.(map[string]any); ok {
 			// Check if the field contains an array that should be flattened
 			if existingValue, exists := obj[extractKey]; exists {

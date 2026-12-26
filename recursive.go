@@ -222,12 +222,21 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		// A distributed op is needed when we have nested arrays that need individual processing
 		shouldUseDistributed := urp.shouldUseDistributedArrayOp(container)
 
-		// Compiled-engine parity: a path-LEADING index segment reads plainly (m[0] =
-		// the first inner array), not distributed across the inner arrays (the former
-		// quiet [{id:1},{id:2}] collection). Distribution stays for deeper segments —
-		// the tail position of wildcard/extract/slice routes, whose per-element reads
-		// the distributed read serves — and for Set/Delete fan-out writes.
-		if shouldUseDistributed && (op != opGet || segmentIndex > 0) {
+		// PARITY (path-shape gate): distribution serves the COLLECTION routes — a
+		// wildcard/extract/slice/recursive/filter segment elsewhere in the path synthesizes
+		// the row collection this segment fans across (the compiled navigator distributes
+		// such tails itself at its wildcard arm). A PURE property/index path has no such
+		// producer, and the former shape-only heuristic fired on plain nested documents
+		// (array-of-arrays data): Get returned distributed rows where GetCompiled returned
+		// the plain element (g[0] over [[{x:1}],[{x:2}]] → [{x:1},{x:2}] vs [{x:1}]; OOB
+		// read → silently [] vs ErrPathNotFound), and SetFromParsed fanned a simple index
+		// write across every inner array where Set replaced the outer slot ([[9],[9]] vs
+		// [9,…]). Pure paths therefore never distribute — reads follow the navigator (the
+		// pinned read-composition contract, TestSliceChain_SetDeleteBracketTailFanOut),
+		// writes follow the walker's simple-index semantics (pinned,
+		// TestRecursiveProcessor_DistributedArrayIndex). Collection paths keep the
+		// distribution below unchanged.
+		if shouldUseDistributed && (op != opGet || segmentIndex > 0) && pathHasCollectionSegment(segments) {
 			// For distributed ops, apply the index to each element in the container.
 			// opGet-only pre-allocation: opSet/opDelete never read `results` (in-place mutation).
 			var results []any
@@ -237,19 +246,13 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 			var errs []error
 
 			// opSet fans one value out to N slots (one per element array): pass the caller's
-			// value to the first, a budget-charged deep copy to every later one
-			// (fanOutSlotCopy) — see the wildcard descent arm.
-			chargeComputed := false
-			for _, item := range container {
-				slotValue := value
-				if op == opSet && chargeComputed {
-					sv, serr := fanOutSlotCopy(value, budget)
-					if serr != nil {
-						return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-					}
-					slotValue = sv
+			// value to the first, a budget-charged deep copy to every later one — see
+			// fanOutSlot. Copy failure fails fast.
+			for i, item := range container {
+				slotValue, serr := fanOutSlot(i, value, budget)
+				if serr != nil {
+					return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 				}
-				chargeComputed = true
 				// Find the actual target array for distributed op
 				targetArray := urp.findTargetArrayForDistributedOp(item, 0)
 				if targetArray != nil {
@@ -382,20 +385,14 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		// Deterministic order: map iteration order is randomized per iteration,
 		// so collect values in sorted key order (see sortedMapKeys).
 		// opSet fans one value out to N slots (one per map value): pass the caller's
-		// value to the first, a budget-charged deep copy to every later one
-		// (fanOutSlotCopy) — see the wildcard descent arm. Copy failure fails fast.
-		chargeComputed := false
-		for _, key := range sortedMapKeys(container) {
+		// value to the first, a budget-charged deep copy to every later one — see
+		// fanOutSlot. Copy failure fails fast.
+		for i, key := range sortedMapKeys(container) {
 			mapValue := container[key]
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr
-				}
-				slotValue = sv
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr
 			}
-			chargeComputed = true
 			if _, err := urp.handleArrayIndexSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1); err != nil {
 				// Set/Delete distribution keeps error aggregation: a write that silently
 				// lands nowhere is the silent-loss class.
@@ -592,20 +589,14 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 		}
 		// Apply property write access to each array element recursively.
 		// opSet fans one value out to N slots (one per element): pass the caller's value
-		// to the first, a budget-charged deep copy to every later one (fanOutSlotCopy) —
-		// see the wildcard descent arm. Copy failure fails fast.
+		// to the first, a budget-charged deep copy to every later one — see fanOutSlot.
+		// Copy failure fails fast.
 		var errs []error
-		chargeComputed := false
-		for _, item := range container {
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr
-				}
-				slotValue = sv
+		for i, item := range container {
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr
 			}
-			chargeComputed = true
 			if _, err := urp.handlePropertySegmentUnified(item, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1); err != nil {
 				errs = append(errs, err)
 			}
@@ -667,6 +658,23 @@ func fanOutSlotCopy(value any, budget *int64) (any, error) {
 		}
 	}
 	return deepCopyValueWithDepth(value, 0)
+}
+
+// fanOutSlot returns the value for slot slotIdx of a fan-out write: slot 0 is the caller's
+// live reference (the single-slot Set convention), every later slot a budget-charged deep
+// copy (fanOutSlotCopy). The slot-index form replaces the per-site flag idioms (firstWrite
+// / chargeComputed / i > 0) whose hand copies drifted once already — one function owns the
+// WHICH-SLOT-GETS-WHAT semantics while each site keeps its own loop and write shape.
+// A copy failure fails fast (the budget is exhausted; every remaining slot would repeat
+// the same error).
+// INVARIANT the sites rely on: only opSet arms pass a non-nil value — Get/Delete descent
+// arms pass value=nil, and fanOutSlot(nil) is a no-charge passthrough
+// (isImmutablePrimitive), which is why the per-site op==opSet guards could be dropped.
+func fanOutSlot(slotIdx int, value any, budget *int64) (any, error) {
+	if slotIdx == 0 {
+		return value, nil
+	}
+	return fanOutSlotCopy(value, budget)
 }
 
 // sliceSegmentIndices returns the array indices that the given slice segment resolves to on container,
@@ -851,18 +859,12 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 					return nil, fmt.Errorf("array slice [%d:%d] matches no elements in array of length %d", startVal, endVal, len(container))
 				}
 				// Slot independence: the first written slot stores the caller's value by
-				// reference, every later slot a budget-charged deep copy (fanOutSlotCopy).
-				firstWrite := true
-				for _, i := range indices {
-					slot := value
-					if !firstWrite {
-						sv, serr := fanOutSlotCopy(value, budget)
-						if serr != nil {
-							return nil, serr
-						}
-						slot = sv
+				// reference, every later slot a budget-charged deep copy (fanOutSlot).
+				for n, i := range indices {
+					slot, serr := fanOutSlot(n, value, budget)
+					if serr != nil {
+						return nil, serr
 					}
-					firstWrite = false
 					container[i] = slot
 				}
 				return value, nil
@@ -941,20 +943,14 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		var errs []error
 
 		// opSet fans one value out to N slots (one per sliced element): pass the caller's
-		// value to the first, a budget-charged deep copy to every later one
-		// (fanOutSlotCopy) — see the wildcard descent arm. Copy failure fails fast (the
-		// budget is exhausted; every remaining slot would repeat the same error).
-		chargeComputed := false
-		for _, item := range slicedContainer {
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr
-				}
-				slotValue = sv
+		// value to the first, a budget-charged deep copy to every later one — see
+		// fanOutSlot. Copy failure fails fast (the budget is exhausted; every remaining
+		// slot would repeat the same error).
+		for i, item := range slicedContainer {
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr
 			}
-			chargeComputed = true
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, slotValue, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
@@ -1000,20 +996,14 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		// opSet fans one value out to N slots (one per map value): pass the caller's
-		// value to the first, a budget-charged deep copy to every later one
-		// (fanOutSlotCopy) — see the wildcard descent arm. Copy failure fails fast.
-		chargeComputed := false
-		for _, key := range sortedMapKeys(container) {
+		// value to the first, a budget-charged deep copy to every later one — see
+		// fanOutSlot. Copy failure fails fast.
+		for i, key := range sortedMapKeys(container) {
 			mapValue := container[key]
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr
-				}
-				slotValue = sv
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr
 			}
-			chargeComputed = true
 			result, err := urp.handleArraySliceSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1)
 			if err != nil {
 				errs = append(errs, err)
@@ -1086,21 +1076,15 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 		var errs []error
 
 		// opSet fans one value out to N slots (one per element map): pass the caller's value
-		// to the first, a budget-charged deep copy to every later one (fanOutSlotCopy) —
-		// the terminal write AND the non-last recursion below both use slotValue. Copy
-		// failure fails fast (the budget is exhausted; every remaining slot would repeat
-		// the same error).
-		chargeComputed := false
-		for _, item := range container {
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr
-				}
-				slotValue = sv
+		// to the first, a budget-charged deep copy to every later one — the terminal write
+		// AND the non-last recursion below both use slotValue. See fanOutSlot. Copy failure
+		// fails fast (the budget is exhausted; every remaining slot would repeat the same
+		// error).
+		for i, item := range container {
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr
 			}
-			chargeComputed = true
 			if itemMap, ok := item.(map[string]any); ok {
 				if isLastSegment {
 					switch op {
@@ -1336,9 +1320,12 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 
 		// Recursively process extracted value
 		if extractedValue, exists := container[actualKey]; exists {
-			// exists-but-null materializes for opSet: the same contract as the property arm
-			// (SetFromParsed's write-through-null SEMANTIC NOTE covers the extract syntax too —
-			// a{b}.c must not diverge from a.b.c on the identical exists-but-null shape).
+			// exists-but-null materializes for opSet on this extract-tail route: SetFromParsed's
+			// write-through-null SEMANTIC NOTE covers the extract syntax. AUDIT-003 disclosure:
+			// this is a ROUTE SPLIT, not a uniform contract — the property/index routes (walker
+			// fast path, engine property/index arms) REJECT the identical exists-but-null shape
+			// with a type error (see Set's write-through-null divergence note); only the
+			// collection-tail routes (wildcard fan-out, this extract form) materialize.
 			if op == opSet && isNullJSONContainer(extractedValue) {
 				newContainer, cerr := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 				if cerr != nil {
@@ -1354,6 +1341,12 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 		// silent-loss policy as the property handler (a silent success here would report a
 		// write that never landed, e.g. "a{b}[0]" against {"a":{}}). Delete stays idempotent
 		// and Get stays tolerant, matching the terminal-extract arms above.
+		// AUDIT-003 DISCLOSURE (Get arm below): the tolerant Get miss returns (nil, nil)
+		// WITHOUT running the remaining segments — a{nope}[0] answers nil with no error,
+		// indistinguishable from a real JSON null at that path, while the property arm's
+		// equivalent miss (a.nope[0]) errors and the array-input extract form yields an
+		// empty collection. This is the deliberate Get-tolerant posture for the extract
+		// form, not an executed tail on a defined empty result.
 		if op == opSet {
 			if !createPaths {
 				return nil, fmt.Errorf("path not found: %s: %w", actualKey, ErrPathNotFound)
@@ -1445,7 +1438,9 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 				return nil, fmt.Errorf("cannot set fields on JSON null: %w", ErrTypeMismatch)
 			}
 			// Slot independence: the first element stores the caller's field values by
-			// reference, later elements get budget-charged deep copies (fanOutSlotCopy).
+			// reference, later elements get budget-charged deep copies (fanOutSlot — the
+			// slot ordinal is the ELEMENT index, so the first element's every field keeps
+			// its live reference).
 			// A typed-nil map element (planted JSON null) has no writable frame — reject
 			// into errs like every other per-element failure; non-object elements keep
 			// their silent skip (distribution parity).
@@ -1461,13 +1456,9 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 				}
 				for _, f := range fields {
 					if v, exists := valueMap[f]; exists {
-						slot := v
-						if j > 0 {
-							sv, serr := fanOutSlotCopy(v, budget)
-							if serr != nil {
-								return nil, serr
-							}
-							slot = sv
+						slot, serr := fanOutSlot(j, v, budget)
+						if serr != nil {
+							return nil, serr
 						}
 						itemMap[f] = slot
 					}
@@ -1505,8 +1496,14 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 			}
 		}
 
-		// If not last segment, continue processing
-		if !isLastSegment && len(results) > 0 {
+		// If not last segment, continue processing — ALWAYS, including on an empty
+		// extraction: the map branch below runs the tail on its empty extraction (a trailing
+		// segment still surfaces its verdict), and the former len(results) > 0 guard dropped
+		// the tail only on array input — same shape, container-dependent tail semantics
+		// (AUDIT-003 alignment). The tail's collection semantics define the result: an
+		// executed tail over an empty extraction yields the tail's own empty verdict instead
+		// of the silent pre-tail [].
+		if !isLastSegment {
 			return urp.processRecursivelyAtSegmentsWithOptions(results, segments, segmentIndex+1, op, value, createPaths, budget)
 		}
 
@@ -1722,11 +1719,12 @@ func (urp *recursiveProcessor) handleExtractThenSliceApply(data any, extractSegm
 func (urp *recursiveProcessor) handleExtractThenSliceSet(data any, extractSegment, sliceSegment internal.PathSegment, value any, createPaths bool, budget *int64) (any, error) {
 	// Slot independence across the whole fan-out: applyTo runs once per extracted array and
 	// once per slice index within it — the FIRST write overall stores the caller's value by
-	// reference, every later write a budget-charged deep copy (fanOutSlotCopy). applyTo has
-	// no error channel, so a copy failure is captured and surfaced after the apply pass;
-	// writes stop at the first failure (the tree is discarded on error anyway).
+	// reference, every later write a budget-charged deep copy (fanOutSlot). The slot index
+	// is a counter across applyTo invocations. applyTo has no error channel, so a copy
+	// failure is captured and surfaced after the apply pass; writes stop at the first
+	// failure (the tree is discarded on error anyway).
 	copyErr := error(nil)
-	firstWrite := true
+	slotIdx := 0
 	applyTo := func(arr []any) {
 		if copyErr != nil {
 			return
@@ -1734,16 +1732,12 @@ func (urp *recursiveProcessor) handleExtractThenSliceSet(data any, extractSegmen
 		startVal := sliceSegment.Index // valid only when HasStart
 		endVal := sliceSegment.End     // valid only when HasEnd
 		for _, i := range sliceSegmentIndices(arr, sliceSegment, startVal, endVal) {
-			slot := value
-			if !firstWrite {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					copyErr = serr
-					return
-				}
-				slot = sv
+			slot, serr := fanOutSlot(slotIdx, value, budget)
+			if serr != nil {
+				copyErr = serr
+				return
 			}
-			firstWrite = false
+			slotIdx++
 			arr[i] = slot
 		}
 	}
@@ -1808,18 +1802,14 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 				// success while writing NOTHING — silent data loss on batch updates; error
 				// explicitly, matching the slice-Set arm's "matches no elements" contract.
 				// Slot 0 stores the caller's value by reference; every additional slot gets a
-				// budget-charged deep copy (fanOutSlotCopy) so the slots stay independent.
+				// budget-charged deep copy (fanOutSlot) so the slots stay independent.
 				if len(container) == 0 {
 					return nil, fmt.Errorf("wildcard [*] matches no elements in empty array")
 				}
 				for i := range container {
-					slot := value
-					if i > 0 {
-						sv, serr := fanOutSlotCopy(value, budget)
-						if serr != nil {
-							return nil, serr
-						}
-						slot = sv
+					slot, serr := fanOutSlot(i, value, budget)
+					if serr != nil {
+						return nil, serr
 					}
 					container[i] = slot
 				}
@@ -1842,10 +1832,9 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 		var errs []error
 
 		// opSet fans one value out to N slots: pass the caller's value to the first element,
-		// a budget-charged deep copy to every later one (fanOutSlotCopy), so slots stay
+		// a budget-charged deep copy to every later one (fanOutSlot), so slots stay
 		// independent under SetMultiple's sequential batch application.
-		chargeComputed := false
-		for _, item := range container {
+		for i, item := range container {
 			// Compiled-engine parity (the navigator's nilSlotForScalar rule): a
 			// non-container element keeps a positional NIL SLOT when the tail starts with
 			// a property/slice/wildcard segment. The recursive handlers now error on
@@ -1863,15 +1852,10 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 					}
 				}
 			}
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-				}
-				slotValue = sv
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 			}
-			chargeComputed = true
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, slotValue, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
@@ -1915,23 +1899,17 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 				// Set value to all map entries. An empty object would otherwise return
 				// success while writing NOTHING — error explicitly like the array arm.
 				// Slot 0 stores the caller's value by reference; every additional slot gets a
-				// budget-charged deep copy (fanOutSlotCopy) so the slots stay independent.
+				// budget-charged deep copy (fanOutSlot) so the slots stay independent.
 				if len(container) == 0 {
 					return nil, fmt.Errorf("wildcard [*] matches no entries in empty object")
 				}
-				first := true
 				// Deterministic order: iterate in sorted key order (see sortedMapKeys) so WHICH
 				// entry keeps the caller's live reference vs a deep copy is stable across runs.
-				for _, key := range sortedMapKeys(container) {
-					slot := value
-					if !first {
-						sv, serr := fanOutSlotCopy(value, budget)
-						if serr != nil {
-							return nil, serr
-						}
-						slot = sv
+				for i, key := range sortedMapKeys(container) {
+					slot, serr := fanOutSlot(i, value, budget)
+					if serr != nil {
+						return nil, serr
 					}
-					first = false
 					container[key] = slot
 				}
 				return value, nil
@@ -1954,9 +1932,8 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		// opSet fans one value out to N slots: pass the caller's value to the first entry,
-		// a budget-charged deep copy to every later one (fanOutSlotCopy) — see the array arm.
-		chargeComputed := false
-		for _, key := range sortedMapKeys(container) {
+		// a budget-charged deep copy to every later one (fanOutSlot) — see the array arm.
+		for i, key := range sortedMapKeys(container) {
 			mapValue := container[key]
 			// Compiled-engine parity: the same non-container NIL SLOT rule as the array
 			// wildcard arm above (nilSlotForScalar — property/slice/wildcard tails keep
@@ -1972,15 +1949,10 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 					}
 				}
 			}
-			slotValue := value
-			if op == opSet && chargeComputed {
-				sv, serr := fanOutSlotCopy(value, budget)
-				if serr != nil {
-					return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
-				}
-				slotValue = sv
+			slotValue, serr := fanOutSlot(i, value, budget)
+			if serr != nil {
+				return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 			}
-			chargeComputed = true
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(mapValue, segments, segmentIndex+1, op, slotValue, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
@@ -2200,4 +2172,21 @@ func (urp *recursiveProcessor) shouldUseDistributedArrayOp(container []any) bool
 
 	// Only use distributed op if ALL elements are arrays AND all contain objects
 	return allArrays && allContainObjects
+}
+
+// pathHasCollectionSegment reports whether any segment in the path is a collection producer —
+// wildcard, extract ({…}, both plain and flat), slice, recursive descent (..) or filter —
+// whose per-row semantics the distributed index arm serves. A path of only property/index
+// segments never synthesizes a row collection, so its index reads/writes must stay plain
+// (the gate that consumes this is handleArrayIndexSegmentUnified's PARITY comment).
+// O(path depth) per call, reached only when the container-shape heuristic has already fired.
+func pathHasCollectionSegment(segments []internal.PathSegment) bool {
+	for i := range segments {
+		switch segments[i].Type {
+		case internal.WildcardSegment, internal.ExtractSegment, internal.ArraySliceSegment,
+			internal.RecursiveSegment, internal.FilterSegment:
+			return true
+		}
+	}
+	return false
 }

@@ -340,15 +340,16 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 // this runs the processor's full validation funnel (security limits + governance),
 // so it is considerably heavier than a pure syntax scan.
 //
-// RETENTION DISCLOSURE: a successful validation stores the input in the shared validation
-// cache as the exact-input collision defense — for this entry the stored string is the
-// zero-copy VIEW, so the CALLER's buffer stays pinned (aliased) inside the cache until
-// entry eviction (bounded by the cache's 32MB byte budget / 8000-entry watermark) and the
-// buffer must not be reused with different content while it can be aliased there.
-// Callers recycling buffers immediately after the call should pass a string copy
-// (json.Valid(string(data))) or accept the disclosure; for the common buffer-per-call
-// workload the buffer is unreachable garbage from the caller's perspective and the pin is
-// invisible — the cache keeps it alive longer than the caller's own reference would.
+// RETENTION DISCLOSURE:
+// a successful validation stores the input in the shared validation cache as the exact-input collision defense —
+// for this entry the stored string is the zero-copy VIEW,
+// so the CALLER's buffer stays pinned (aliased)
+// inside the cache until entry eviction (bounded by the cache's 32MB byte budget / 8000-entry watermark)
+// and the buffer must not be reused with different content while it can be aliased there.
+// Callers recycling buffers immediately after the call should pass a string copy (json.Valid(string(data)))
+// or accept the disclosure;
+// for the common buffer-per-call workload the buffer is unreachable garbage from the caller's perspective and the pin is invisible —
+// the cache keeps it alive longer than the caller's own reference would.
 func (p *Processor) ValidBytes(data []byte) bool {
 	valid, err := p.Valid(internal.BytesToString(data))
 	return err == nil && valid

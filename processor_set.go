@@ -15,12 +15,13 @@ import (
 // the same token Get and Delete resolve ("/arr/-1" is the last element on every operation),
 // including intermediate segments. An out-of-range negative index still errors.
 //
-// Write-through-null divergence: on this dot-notation route,
-// writing through an EXISTING key whose value is JSON null fails with a type error —
-// on EVERY Set route and regardless of CreatePaths (the pre-existing null-navigation contract,
-// pinned by the C6 regression test). Only SetFromParsed materializes the container and
-// writes through null. The remedial route for null intermediates is Delete of the null key
-// first (or SetCreate-style container replacement at the null key itself).
+// Write-through-null divergence (route-dependent, AUDIT-003 disclosure):
+// writing through an EXISTING key whose value is JSON null fails with a type error on the property/index routes (Set's walker fast path and the engine's property/index arms — the pre-existing null-navigation contract,
+// pinned by the C6 regression test). The COLLECTION-tail routes —
+// a wildcard fan-out like items[*].b.c or an extract form like a{b}.c —
+// MATERIALIZE the null and write through it.
+// The former "on EVERY Set route" claim covered only the property/index family.
+// The remedial route for null intermediates on the rejecting routes is Delete of the null key first (or SetCreate-style container replacement at the null key itself).
 //
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
 // a supplied cfg's value replaces the setting, otherwise the processor's baked value applies (default true),

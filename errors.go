@@ -86,6 +86,12 @@ var (
 // so errors.Is matching and JSON serialization are unaffected.
 const errDisplayMaxLen = 256
 
+// errTokenEchoMaxLen caps a malformed TOKEN echoed inside a parse-error message.
+// The streaming decoder accumulates primitives until the next delimiter (bounded only by
+// the stream size limit), so an uncapped %q would copy attacker-controlled megabytes into
+// the error text — and through it into every log sink and the SafeError fallback channel.
+const errTokenEchoMaxLen = 64
+
 // JsonsError represents a JSON processing error with essential context
 type JsonsError struct {
 	// Op is the operation that failed.
@@ -168,8 +174,9 @@ func (e *JsonsError) Is(target error) bool {
 // a static op-based string, never the raw Error() text (paths + internal chains, CWE-209);
 // a non-JsonsError goes through safeFallbackError,
 // where OS-shaped errors and internal-panic errors (arbitrary recovered panic values —
-// a hook/callback panic can embed document fragments) are replaced statically and the rest (parse transcripts, plain fmt.Errorf wraps) passes through verbatim.
-// The full Error() output remains the operator-facing channel.
+// a hook/callback panic can embed document fragments) are replaced statically and the rest
+// (parse transcripts, plain fmt.Errorf wraps) passes through quoted-span masking and the
+// display cap. The full Error() output remains the operator-facing channel.
 var safeErrorSentinels = []error{
 	ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, ErrInvalidPath,
 	ErrProcessorClosed, ErrSizeLimit, ErrDepthLimit, ErrConcurrencyLimit,
@@ -194,7 +201,10 @@ func safeSentinelCause(err error) error {
 // internal-panic errors (recoverInternalPanic's marker and callbackPanicError, both carrying an
 // arbitrary recovered panic value via %v — a user hook/callback panic can embed document
 // fragments) are replaced with a static string on the same CWE-209 logic the log sites apply.
-// Everything else passes through verbatim. The full Error() output remains the operator-facing channel.
+// AUDIT-003: everything else passes through the SAME display discipline the JsonsError
+// channel applies — quoted spans masked, render capped at errDisplayMaxLen — because a
+// non-JsonsError can still carry caller-controlled content (a streaming parse error echoes
+// the malformed token it accumulated). The full Error() output remains the operator-facing channel.
 func safeFallbackError(err error) string {
 	if _, ok := errors.AsType[*fs.PathError](err); ok {
 		return "file operation failed"
@@ -208,7 +218,7 @@ func safeFallbackError(err error) string {
 	if isInternalPanicClass(err) {
 		return "internal error"
 	}
-	return err.Error()
+	return truncateString(maskQuotedSpans(err.Error()), errDisplayMaxLen)
 }
 
 // isInternalPanicClass reports whether err's chain carries an internal-panic marker —

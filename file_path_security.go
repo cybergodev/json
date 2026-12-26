@@ -62,7 +62,7 @@ func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 	}
 
 	// Step 7: File size validation (against the effective per-call limit)
-	return p.validatePathFileSize(absPath, info, p.effectiveReadMaxSize(cfg...))
+	return p.validatePathFileSize(info, p.effectiveReadMaxSize(cfg...))
 }
 
 // validateFilePathForWrite validates a path that is about to be written.
@@ -216,7 +216,7 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 // so the validate-time size check does NOT run for reads through a leaf symlink;
 // the read-time io.LimitReader in readValidatedFileOp enforces the cap there.
 // nil info also covers a not-yet-existing path (no size check).
-func (p *Processor) validatePathFileSize(_ string, info os.FileInfo, maxSize int64) error {
+func (p *Processor) validatePathFileSize(info os.FileInfo, maxSize int64) error {
 	if info != nil && info.Size() > maxSize {
 		return newSizeLimitError("validate_file_path", info.Size(), maxSize)
 	}
@@ -449,14 +449,17 @@ func validateWindowsPath(absPath string) error {
 				return newSecurityError("validate_windows_path", "alternate data streams not allowed")
 			}
 			// Valid drive letter - both "C:\path" and "C:path" (drive-relative) are allowed.
-			// This is NOT an ADS. NOTE (audit finding, deliberately NOT changed): a drive-relative
-			// form resolves against the PER-DRIVE current directory, which filepath.Abs does NOT
-			// anchor (IsAbs("C:cfg.json") is true → Abs returns the input unchanged), so the
-			// CWD-anchor invariant never pins it. TestFilePath_PlatformRejections
-			// ("driveRelativePassesValidation") pins drive-relative paths as VALID — the
-			// accept-and-resolve-on-that-drive semantics are a documented contract, and the
-			// allowlist's physical re-resolution still governs the destination. Callers wanting
-			// strict cwd confinement should pass absolute paths (or configure AllowedFileDirs).
+			// This is NOT an ADS. NOTE (documented contract, deliberately NOT changed): on modern
+			// toolchains IsAbs("C:cfg.json") is FALSE and filepath.Abs anchors a drive-relative
+			// form to the NAMED DRIVE ("C:cfg.json" with CWD on C: anchors to C:'s working
+			// directory; with CWD on another drive it anchors to the C: root — never to the
+			// other drive), so validation and the allowlist run on the
+			// anchored path — the Chdir hazard is covered by that anchoring, not skipped.
+			// TestFilePath_PlatformRejections ("driveRelativePassesValidation") pins
+			// drive-relative paths as VALID — the accept-and-resolve-on-that-drive semantics are
+			// a documented contract, and the allowlist's physical re-resolution still governs the
+			// destination. Callers wanting strict cwd confinement should pass absolute paths (or
+			// configure AllowedFileDirs).
 		} else if colonIdx == 0 {
 			// Colon at position 0 is invalid (e.g., ":stream")
 			return newSecurityError("validate_windows_path", "alternate data streams not allowed")
@@ -513,7 +516,7 @@ func validateWindowsPath(absPath string) error {
 		}
 	}
 
-	// Check COM0-9 and LPT0-9 (expanded range with proper validation)
+	// Check COM/LPT device names: COM0-9/LPT0-9 and the expanded COM10-99/LPT10-99 range are all rejected
 	if len(filename) >= 4 && len(filename) <= 5 {
 		prefix := filename[:3]
 		suffix := filename[3:]
@@ -523,7 +526,7 @@ func validateWindowsPath(absPath string) error {
 			if len(suffix) == 1 && suffix[0] >= '0' && suffix[0] <= '9' {
 				validDevice = true
 			} else if len(suffix) == 2 {
-				// Allow COM10-COM99, LPT10-LPT99
+				// COM10-COM99, LPT10-LPT99 are reserved too — rejected like the single-digit range
 				if (suffix[0] >= '1' && suffix[0] <= '9') && (suffix[1] >= '0' && suffix[1] <= '9') {
 					validDevice = true
 				}

@@ -1541,3 +1541,31 @@ func BenchmarkGetCompiled_RepeatedAccess(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkCompact_EscapeDense measures Compact on a document whose string body is one long
+// escaped-backslash run: the adversarial input class for the string bulk-copy scan (each escape
+// must not force a rescan of the string tail — the pass must stay linear in the input size).
+func BenchmarkCompact_EscapeDense(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := `{"a":"` + strings.Repeat(`\\`, 100000) + `"}`
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Compact(doc)
+	}
+}
+
+// BenchmarkCompact_CleanString is the control row: same body size, no escapes.
+func BenchmarkCompact_CleanString(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := `{"a":"` + strings.Repeat("x", 200000) + `"}`
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Compact(doc)
+	}
+}

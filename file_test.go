@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1235,14 +1236,14 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 			t.Fatal("validatePathSymlinks must return nil FileInfo for a leaf symlink")
 		}
 		// Nil info (as production supplies it for a leaf symlink) skips the check entirely.
-		if err := proc.validatePathFileSize(link, nil, max); err != nil {
+		if err := proc.validatePathFileSize(nil, max); err != nil {
 			t.Fatalf("nil info must skip the size check, got %v", err)
 		}
 	})
 
 	t.Run("oversizedRegularFileErrors", func(t *testing.T) {
 		info := fakeFileInfo{name: "big.json", size: 999, mode: 0}
-		err := proc.validatePathFileSize("irrelevant", info, max)
+		err := proc.validatePathFileSize(info, max)
 		if !errors.Is(err, ErrSizeLimit) {
 			t.Fatalf("err = %v, want ErrSizeLimit", err)
 		}
@@ -1250,7 +1251,7 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 
 	t.Run("withinLimitPasses", func(t *testing.T) {
 		info := fakeFileInfo{name: "ok.json", size: 4, mode: 0}
-		if err := proc.validatePathFileSize("irrelevant", info, max); err != nil {
+		if err := proc.validatePathFileSize(info, max); err != nil {
 			t.Fatalf("within-limit file must pass, got %v", err)
 		}
 	})
@@ -1352,4 +1353,221 @@ func TestSaveFileModeResolutionRules(t *testing.T) {
 			t.Fatalf("created file mode: got %o, want bits within 0644", got)
 		}
 	})
+}
+
+// ============================================================================
+// Path-security unit and integration arms (file.go / file_path_security.go)
+// ============================================================================
+
+// TestPathWithinDir_Table pins the allowlist prefix match's boundary arms as pure units:
+// empty dir, length gate, case sensitivity per platform, exact match, filesystem-root
+// allowlist entries and the missing-separator rejection.
+func TestPathWithinDir_Table(t *testing.T) {
+	onWindows := runtime.GOOS == "windows"
+	base := `C:\base` // case variants exercise the platform arm on Windows
+	if !onWindows {
+		base = "/base"
+	}
+
+	tests := []struct {
+		name string
+		path string
+		dir  string
+		want bool
+	}{
+		{"emptyDirFailClosed", base + "/f.json", "", false},
+		{"pathShorterThanDir", base, base + "/sub", false},
+		{"prefixMismatchRejected", base + "x/f.json", base, false},
+		{"exactDirMatchAccepted", base, base, true},
+		{"nestedInsideAccepted", base + "/sub/f.json", base, true},
+		{"siblingPrefixRejected", base + "other/f.json", base, false},
+		{"rootWithTrailingSepAcceptsAll", base + string(os.PathSeparator) + "sub/f.json", base + string(os.PathSeparator), true},
+		{"forwardSlashContinuationAccepted", base + "/x.json", base, true},
+		{"platformSeparatorAccepted", base + string(os.PathSeparator) + "x.json", base, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pathWithinDir(tt.path, tt.dir); got != tt.want {
+				t.Errorf("pathWithinDir(%q, %q) = %v, want %v", tt.path, tt.dir, got, tt.want)
+			}
+		})
+	}
+	if onWindows {
+		// Windows compares case-insensitively (matching its filesystem).
+		if !pathWithinDir(`c:\BASE\f.json`, `C:\base`) {
+			t.Error("Windows must match case-insensitively")
+		}
+	}
+}
+
+// TestNormalizeAllowedDirs_Units pins the per-call allowlist normalization: empty entries
+// drop, every survivor resolves to an absolute cleaned path.
+func TestNormalizeAllowedDirs_Units(t *testing.T) {
+	got := normalizeAllowedDirs([]string{"", "  ", "rel/dir"})
+	if len(got) != 1 {
+		t.Fatalf("normalizeAllowedDirs = %v, want one survivor", got)
+	}
+	if !filepath.IsAbs(got[0]) {
+		t.Errorf("survivor %q is not absolute", got[0])
+	}
+	if normalizeAllowedDirs(nil) != nil && len(normalizeAllowedDirs(nil)) != 0 {
+		t.Error("nil input must yield an empty result")
+	}
+}
+
+// TestIsWindowsSharingViolation_Units pins the sharing-violation classifier: errnos 5
+// (ACCESS_DENIED) and 32 (SHARING_VIOLATION) classify on Windows; other errnos and
+// non-errno errors do not; non-Windows platforms always report false.
+func TestIsWindowsSharingViolation_Units(t *testing.T) {
+	onWindows := runtime.GOOS == "windows"
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"errnoAccessDenied", fmt.Errorf("wrap: %w", syscall.Errno(5)), true},
+		{"errnoSharingViolation", fmt.Errorf("wrap: %w", syscall.Errno(32)), true},
+		{"errnoOther", fmt.Errorf("wrap: %w", syscall.Errno(1)), false},
+		{"plainError", errors.New("access is denied"), false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isWindowsSharingViolation(tt.err); got != tt.want && onWindows {
+				t.Errorf("isWindowsSharingViolation = %v, want %v", got, tt.want)
+			}
+			if !onWindows && isWindowsSharingViolation(tt.err) {
+				t.Errorf("non-Windows must report false for %v", tt.err)
+			}
+		})
+	}
+}
+
+// TestFilePath_SecurityArms pins the fail-closed arms of the read/write pipeline that the
+// happy-path tests cannot reach: unresolvable physical locations (a path under an existing
+// FILE), the reader guards, the directory-as-document gates on both directions, the
+// write probe over an unwritable target, and the per-call size-limit clamps.
+func TestFilePath_SecurityArms(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// An existing FILE used as a parent directory: every pipeline stage that must resolve
+	// or inspect the physical location fails closed on it. The exact failure wording is
+	// platform-specific (POSIX hits the resolve stage, Windows the open stage), so these
+	// pin the fail-closed contract itself.
+	fileAsParent := filepath.Join(dir, "blocker.json")
+	if err := os.WriteFile(fileAsParent, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	underFile := filepath.Join(fileAsParent, "child.json")
+
+	t.Run("readUnderFileFailsClosed", func(t *testing.T) {
+		if _, err := p.LoadFromFile(underFile); err == nil {
+			t.Error("LoadFromFile under a file-parent must fail")
+		}
+	})
+	t.Run("writeUnderFileFailsClosed", func(t *testing.T) {
+		if err := p.SaveToFile(underFile, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile under a file-parent must fail")
+		}
+	})
+	t.Run("allowlistUnderFileFailsClosed", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.AllowedFileDirs = []string{dir}
+		pa, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pa.Close()
+		if err := pa.SaveToFile(underFile, map[string]any{"a": 1}); err == nil {
+			t.Error("allowlisted SaveToFile under a file-parent must fail")
+		}
+	})
+	t.Run("symlinkLoopParentFailsClosed", func(t *testing.T) {
+		// A self-referential parent symlink makes the parent's EvalSymlinks fail with a
+		// non-NotExist error: validation must reject with the parent-resolution wording
+		// instead of letting the open proceed on an unverifiable location.
+		loop := filepath.Join(dir, "loop")
+		if err := os.Symlink(loop, loop); err != nil {
+			t.Skipf("symlink not permitted on this environment: %v", err)
+		}
+		_, err := p.LoadFromFile(filepath.Join(loop, "child.json"))
+		if err == nil || !strings.Contains(err.Error(), "parent resolution failed") {
+			t.Errorf("LoadFromFile under a symlink-loop parent err = %v, want the parent-resolution rejection", err)
+		}
+	})
+
+	t.Run("nilReaderRejected", func(t *testing.T) {
+		if _, err := p.LoadFromReader(nil); err == nil || !strings.Contains(err.Error(), "reader cannot be nil") {
+			t.Errorf("LoadFromReader(nil) err = %v, want the nil-reader error", err)
+		}
+	})
+	t.Run("failingReaderWrapped", func(t *testing.T) {
+		_, err := p.LoadFromReader(&errReaderAt{})
+		if err == nil || !strings.Contains(err.Error(), "failed to read") {
+			t.Errorf("LoadFromReader(errReader) err = %v, want a read failure", err)
+		}
+	})
+	t.Run("directoryAsDocumentRejectedOnRead", func(t *testing.T) {
+		_, err := p.LoadFromFile(dir)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("LoadFromFile(dir) err = %v, want the regular-file gate", err)
+		}
+	})
+
+	t.Run("saveOverUnwritableTargetRejected", func(t *testing.T) {
+		// os.WriteFile parity: an existing target the process cannot open for writing
+		// must fail at the probe, not be silently replaced by the rename.
+		target := filepath.Join(dir, "readonly.json")
+		if err := os.WriteFile(target, []byte(`{}`), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SaveToFile(target, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile over a read-only file must error")
+		}
+	})
+	t.Run("saveOntoExistingDirectoryRejected", func(t *testing.T) {
+		sub := filepath.Join(dir, "adir")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SaveToFile(sub, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile onto an existing directory must error")
+		}
+	})
+
+	t.Run("perCallSizeLimitTightensRead", func(t *testing.T) {
+		path := filepath.Join(dir, "small.json")
+		if err := os.WriteFile(path, []byte(`"`+strings.Repeat("x", 64)+`"`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tight := DefaultConfig()
+		tight.MaxJSONSize = 16
+		if _, err := p.LoadFromFile(path, tight); !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("per-call tight limit err = %v, want ErrSizeLimit", err)
+		}
+	})
+	t.Run("perCallSizeLimitAboveCeilingClamps", func(t *testing.T) {
+		// The per-call value caps at DefaultMaxJSONSize (the Validate ceiling); a small file
+		// must still load — the clamp runs on the read layer exactly as on validation.
+		path := filepath.Join(dir, "clamp.json")
+		if err := os.WriteFile(path, []byte(`{"a":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loose := DefaultConfig()
+		loose.MaxJSONSize = int64(DefaultMaxJSONSize) + 1
+		if _, err := p.LoadFromFile(path, loose); err != nil {
+			t.Errorf("clamped per-call limit load err = %v, want nil", err)
+		}
+	})
+}
+
+// errReaderAt fails on the first read, exercising readValidatedReader's I/O-error wrap.
+type errReaderAt struct{}
+
+func (e *errReaderAt) Read([]byte) (int, error) {
+	return 0, errors.New("simulated reader failure")
 }

@@ -52,7 +52,10 @@ func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, 
 func MarshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+			// NewClassifiedPanicError (not bare fmt.Errorf): same classification as MarshalStdSafe —
+			// the pretty path reaches the same root SafeError net, and a bare error would let a
+			// marshaler-panic value render verbatim (Error() text unchanged).
+			data, err = nil, NewClassifiedPanicError(fmt.Sprintf("json: error encoding type %T: panic: %v", v, r))
 		}
 	}()
 	return json.MarshalIndent(v, prefix, indent)

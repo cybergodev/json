@@ -1895,8 +1895,8 @@ func TestEncodeTimeAppendFormatParity(t *testing.T) {
 	}
 }
 
-// BenchmarkFastEncoder_WideMap100 covers the >8-key SortedEntries branch with a 100-key map:
-// pooled key buffer + sort.Strings on every encode.
+// BenchmarkFastEncoder_WideMap100 covers the >8-key wide-map tier of encodeSortedMap with a
+// 100-key map: pooled key buffer + slices.Sort on every encode.
 func BenchmarkFastEncoder_WideMap100(b *testing.B) {
 	e := GetEncoder()
 	defer PutEncoder(e)
@@ -2299,49 +2299,36 @@ func TestFastEncoder_FloatAndRawArms(t *testing.T) {
 	})
 }
 
-// TestSortedEntries_Tiers pins the four SortedEntries collection tiers and yield-early-stop on every one:
-// len<=1 passthrough, the fixed 2-key buffer with swap, the 8-key stack buffer, and the pooled large tier.
-func TestSortedEntries_Tiers(t *testing.T) {
-	collect := func(m map[string]int, stopAfter int) []string {
-		var out []string
-		i := 0
-		for k := range SortedEntries(m) {
-			out = append(out, k)
-			i++
-			if i >= stopAfter {
-				break
-			}
+// TestEncodeSortedMap_Tiers pins the sorted-output tiers of encodeSortedMap through EncodeMap:
+// len<=1 direct range (no separator), the 8-key stack buffer, and the pooled large tier. The
+// tiers replaced the SortedEntries iterator; key order (sorted, encoding/json-compatible) is
+// the contract every tier must keep.
+func TestEncodeSortedMap_Tiers(t *testing.T) {
+	encodeKeys := func(m map[string]int) string {
+		e := GetEncoder()
+		defer PutEncoder(e)
+		if err := e.EncodeMap(toAnyMap(m)); err != nil {
+			t.Fatalf("EncodeMap: %v", err)
 		}
-		return out
+		return string(e.Bytes())
 	}
 
 	t.Run("emptyAndSingle", func(t *testing.T) {
-		if got := collect(map[string]int{}, 10); got != nil {
-			t.Errorf("empty map = %v, want none", got)
+		if got := encodeKeys(map[string]int{}); got != "{}" {
+			t.Errorf("empty map = %q, want {}", got)
 		}
-		if got := collect(map[string]int{"a": 1}, 10); len(got) != 1 || got[0] != "a" {
-			t.Errorf("single key = %v, want [a]", got)
-		}
-	})
-
-	t.Run("twoKeyBufferSorted", func(t *testing.T) {
-		got := collect(map[string]int{"b": 1, "a": 2}, 10)
-		if len(got) != 2 || got[0] != "a" || got[1] != "b" {
-			t.Errorf("two keys = %v, want [a b]", got)
-		}
-		if got := collect(map[string]int{"b": 1, "a": 2}, 1); len(got) != 1 || got[0] != "a" {
-			t.Errorf("two keys early stop = %v, want [a]", got)
+		if got := encodeKeys(map[string]int{"a": 1}); got != `{"a":1}` {
+			t.Errorf("single key = %q, want {\"a\":1}", got)
 		}
 	})
 
-	t.Run("smallBufferSorted", func(t *testing.T) {
-		m := map[string]int{"d": 1, "b": 2, "a": 3, "c": 4}
-		got := collect(m, 10)
-		if len(got) != 4 || got[0] != "a" || got[3] != "d" {
-			t.Errorf("four keys = %v, want [a b c d]", got)
+	t.Run("stackTierSorted", func(t *testing.T) {
+		got := encodeKeys(map[string]int{"b": 1, "a": 2})
+		if got != `{"a":2,"b":1}` {
+			t.Errorf("two keys = %q, want {\"a\":2,\"b\":1}", got)
 		}
-		if got := collect(m, 2); len(got) != 2 || got[0] != "a" || got[1] != "b" {
-			t.Errorf("four keys early stop = %v, want [a b]", got)
+		if got := encodeKeys(map[string]int{"d": 1, "b": 2, "a": 3, "c": 4}); got != `{"a":3,"b":2,"c":4,"d":1}` {
+			t.Errorf("four keys = %q", got)
 		}
 	})
 
@@ -2350,9 +2337,25 @@ func TestSortedEntries_Tiers(t *testing.T) {
 		for i := range 40 {
 			m[fmt.Sprintf("k%02d", 39-i)] = i
 		}
-		got := collect(m, 10)
-		if len(got) != 10 || got[0] != "k00" || got[9] != "k09" {
-			t.Errorf("pooled tier prefix = %v, want k00..k09", got)
+		want := `{`
+		for i := range 40 {
+			if i > 0 {
+				want += ","
+			}
+			want += fmt.Sprintf(`"k%02d":%d`, i, 39-i)
+		}
+		want += `}`
+		if got := encodeKeys(m); got != want {
+			t.Errorf("pooled tier = %q, want sorted k00..k39", got)
 		}
 	})
+}
+
+// toAnyMap widens map[string]int to map[string]any for EncodeMap.
+func toAnyMap(m map[string]int) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

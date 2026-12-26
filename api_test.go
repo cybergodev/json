@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -2897,6 +2899,347 @@ func TestConfigProcessorLeaseContracts(t *testing.T) {
 		retireOrCloseCacheProcessor(p)
 		if !waitClosed(t, p, 3*time.Second) {
 			t.Fatal("fallback timer must close a retired processor whose lease never drains")
+		}
+	})
+}
+
+// ============================================================================
+// Governance, mutation guards, and iterator entry arms
+// ============================================================================
+
+// TestSetGlobalProcessor_SamePointerReinstallNoop pins the same-pointer reinstall guard:
+// reinstalling the processor that is already global must NOT close it (an earlier form
+// closed the processor the call had just reinstalled, leaving global operations dead).
+func TestSetGlobalProcessor_SamePointerReinstallNoop(t *testing.T) {
+	p := getDefaultProcessor()
+	if p == nil {
+		t.Fatal("default processor unavailable")
+	}
+	SetGlobalProcessor(p)
+	if p.IsClosed() {
+		t.Fatal("SetGlobalProcessor(same pointer) closed the live global processor")
+	}
+	if getDefaultProcessor() != p {
+		t.Error("global processor must still resolve to the same instance")
+	}
+}
+
+// TestProcessor_GovernanceCloseTimedOutTeardown pins the deferred-teardown trigger that
+// fires when the LAST in-flight op drains while the processor is in the CloseTimedOut
+// state — the protocol Close's drain relies on when it gives up waiting. endGovernedOp
+// and abandonGovernedOp both own the trigger; the white-box state flip mirrors
+// TestProcessorCloseDrainTimeout (a real 5s drain is skipped there for speed).
+func TestProcessor_GovernanceCloseTimedOutTeardown(t *testing.T) {
+	t.Run("endGovernedOpTriggersTeardown", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.beginGovernedOp(); err != nil {
+			t.Fatalf("beginGovernedOp: %v", err)
+		}
+		atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+		p.endGovernedOp()
+		if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+			t.Errorf("state after last-op drain = %d, want processorStateClosed (deferred teardown must run)", got)
+		}
+	})
+	t.Run("abandonGovernedOpTriggersTeardown", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.beginGovernedOp(); err != nil {
+			t.Fatalf("beginGovernedOp: %v", err)
+		}
+		atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+		p.abandonGovernedOp()
+		if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+			t.Errorf("state after abandon = %d, want processorStateClosed (abandon must mirror the teardown tail)", got)
+		}
+	})
+}
+
+// TestSet_MutationGuardArms pins guardMutationOutput's two inner arms on the Set route
+// (countErrors=true): the encode-funnel size gate over an oversized mutation result, and
+// the critical-pattern re-gate over a planted __proto__ key.
+func TestSet_MutationGuardArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	t.Run("oversizedMutationResultRejected", func(t *testing.T) {
+		_, err := p.Set(`{"a":{"x":"value"}}`, "a.b", strings.Repeat("v", 200), Config{MaxJSONSize: 32})
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized mutation err = %v, want the size gate", err)
+		}
+	})
+	t.Run("plantedCriticalPatternRejected", func(t *testing.T) {
+		_, err := p.Set(`{"a":{}}`, "a.b", map[string]any{"__proto__": 1})
+		if err == nil {
+			t.Fatal("Set planting a __proto__ key must be rejected by the output guard")
+		}
+	})
+}
+
+// TestProcessor_CompilePath_CustomParserArms pins the custom-parser branch of
+// CompilePath: the shared length bound applies to custom syntaxes, a parser error
+// propagates, and a successful custom parse builds a working CompiledPath.
+func TestProcessor_CompilePath_CustomParserArms(t *testing.T) {
+	p, err := New(Config{CustomPathParser: passthroughPathParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	long := strings.Repeat("a.", internal.MaxPathLength/2+10)
+	if _, err := p.CompilePath(long); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("CompilePath overlong custom path err = %v, want the length bound", err)
+	}
+
+	cp, err := p.CompilePath("a.b")
+	if err != nil {
+		t.Fatalf("CompilePath happy path: %v", err)
+	}
+	defer cp.Release()
+	out, err := p.GetCompiled(`{"a":{"b":42}}`, cp)
+	if err != nil {
+		t.Fatalf("GetCompiled: %v", err)
+	}
+	if out.(float64) != 42 {
+		t.Errorf("GetCompiled = %v, want 42", out)
+	}
+}
+
+// TestProcessor_GetCompiled_ErrorArms pins GetCompiled's error arms: a closed processor
+// rejects before validation, and invalid JSON surfaces from the parse funnel.
+func TestProcessor_GetCompiled_ErrorArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := p.CompilePath("a")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	t.Run("closedProcessorRejected", func(t *testing.T) {
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := p.GetCompiled(`{"a":1}`, cp); err == nil {
+			t.Error("GetCompiled on a closed processor must error")
+		}
+	})
+
+	p2, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	t.Run("invalidJSONRejected", func(t *testing.T) {
+		if _, err := p2.GetCompiled(`{invalid`, cp); err == nil {
+			t.Error("GetCompiled over invalid JSON must error")
+		}
+	})
+}
+
+// TestProcessor_Foreach_EntryArms pins iterRoot's entry arms (via ForeachWithPath, the
+// family's error-returning form): a closed processor rejects at the check, and a Get
+// failure propagates to the caller without invoking the callback.
+func TestProcessor_Foreach_EntryArms(t *testing.T) {
+	t.Run("closedProcessorRejected", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		called := false
+		err = p.ForeachWithPath(`{"a":1}`, "a", func(_ any, _ *IterableValue) { called = true })
+		if err == nil {
+			t.Error("ForeachWithPath on a closed processor must error")
+		}
+		if called {
+			t.Error("callback must not run on a closed processor")
+		}
+	})
+	t.Run("getFailurePropagates", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		called := false
+		err = p.ForeachWithPath(`{"a":1}`, "missing", func(_ any, _ *IterableValue) { called = true })
+		if err == nil {
+			t.Error("ForeachWithPath over a missing path must surface the Get error")
+		}
+		if called {
+			t.Error("callback must not run when the root cannot be resolved")
+		}
+	})
+}
+
+// TestStreamIterator_ConfigClampsAndTruncation pins newStreamDecoder's hand-built-config
+// clamps (buffer floor/ceiling, stream size ceiling — this entry bypasses Config.Validate)
+// and the truncated-array epilogue: consumeContainerCloser must propagate the closing
+// token's decode error instead of ending clean.
+func TestStreamIterator_ConfigClampsAndTruncation(t *testing.T) {
+	t.Run("oversizeCfgClampedStillIterates", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1 << 40 // above the ceiling — clamped to DefaultMaxJSONSize
+		cfg.BufferSize = 1 << 30  // above the 1MB buffer ceiling
+		iter := NewStreamIterator(strings.NewReader(`[1,2,3]`), cfg)
+		n := 0
+		for iter.Next() {
+			n++
+		}
+		if err := iter.Err(); err != nil {
+			t.Errorf("clamped-cfg iteration err = %v", err)
+		}
+		if n != 3 {
+			t.Errorf("iterated %d elements, want 3", n)
+		}
+	})
+	t.Run("tinyBufferClampedUp", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.BufferSize = 100 // below the 4KB floor — clamped up
+		iter := NewStreamIterator(strings.NewReader(`[{"a":1}]`), cfg)
+		n := 0
+		for iter.Next() {
+			n++
+		}
+		if err := iter.Err(); err != nil {
+			t.Errorf("small-buffer iteration err = %v", err)
+		}
+		if n != 1 {
+			t.Errorf("iterated %d elements, want 1", n)
+		}
+	})
+	t.Run("truncatedArraySurfacesError", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(`[1,2`))
+		for iter.Next() {
+		}
+		if iter.Err() == nil {
+			t.Error("truncated array must surface the closer's decode error, not a clean end")
+		}
+	})
+	t.Run("emptyStreamCleanEnd", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(``))
+		if iter.Next() {
+			t.Error("empty stream must report no elements")
+		}
+		if iter.Err() != nil {
+			t.Errorf("empty stream err = %v, want a clean end", iter.Err())
+		}
+	})
+	t.Run("singleScalarYieldsOneElement", func(t *testing.T) {
+		// Documented tolerance: a non-array document is yielded as a one-element stream
+		// (the array start token check accepts any first token as the single value).
+		iter := NewStreamIterator(strings.NewReader(`42`))
+		if !iter.Next() {
+			t.Error("single scalar stream must yield one element")
+		}
+		if iter.Next() {
+			t.Error("single scalar stream must end after one element")
+		}
+		if iter.Err() != nil {
+			t.Errorf("single scalar stream err = %v, want nil", iter.Err())
+		}
+	})
+	t.Run("objectIteratorRejectsNonObject", func(t *testing.T) {
+		iter := NewStreamObjectIterator(strings.NewReader(`42`))
+		if iter.Next() {
+			t.Error("non-object document must yield no elements")
+		}
+		if iter.Err() == nil {
+			t.Error("non-object document must end with an error")
+		}
+	})
+}
+
+// TestHTMLEscape_NilDestination pins the package-level nil-tolerance convention:
+// HTMLEscape(nil, ...) is a no-op rather than a nil-pointer panic, while a real
+// destination still escapes (a positive control keeping the nil arm from hiding a
+// dead function).
+func TestHTMLEscape_NilDestination(t *testing.T) {
+	HTMLEscape(nil, []byte(`{"url":"<script>"}`)) // must not panic
+
+	var buf bytes.Buffer
+	HTMLEscape(&buf, []byte(`{"url":"<script>"}`))
+	if !strings.Contains(buf.String(), `\u003c`) {
+		t.Errorf("HTMLEscape output %q does not escape '<'", buf.String())
+	}
+}
+
+// TestSetFromParsed_GuardArms pins the SetFromParsed pre-flight guard arms the happy-path
+// FromParsed tests never reach: per-call custom-parser delegation, the planted-cycle
+// depth rejection, path- and value-side critical patterns, and the engine-error wrap.
+func TestSetFromParsed_GuardArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	pj, err := p.PreParse(`{"a":{"b":0}}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	t.Run("nilHandleRejected", func(t *testing.T) {
+		if _, err := SetFromParsed(nil, "a", 1); err == nil || !strings.Contains(err.Error(), "parsed JSON is nil") {
+			t.Errorf("SetFromParsed(nil) err = %v, want the nil-handle error", err)
+		}
+		if _, err := GetFromParsed(nil, "a"); err == nil {
+			t.Error("GetFromParsed(nil) must error")
+		}
+	})
+	t.Run("perCallParserDelegates", func(t *testing.T) {
+		out, err := p.SetFromParsed(pj, "a.b", 2, Config{CustomPathParser: passthroughPathParser{}})
+		if err != nil {
+			t.Fatalf("delegated SetFromParsed: %v", err)
+		}
+		got, err := GetFromParsed(out, "a.b", Config{CustomPathParser: passthroughPathParser{}})
+		if err != nil {
+			t.Fatalf("delegated GetFromParsed: %v", err)
+		}
+		if got != 2 {
+			t.Errorf("delegated read = %v, want 2", got)
+		}
+	})
+	t.Run("plantedCycleRejected", func(t *testing.T) {
+		cycle := map[string]any{}
+		cycle["self"] = cycle
+		_, err := p.SetFromParsed(pj, "a.b", cycle)
+		if err == nil || !strings.Contains(err.Error(), "planted value rejected") {
+			t.Fatalf("planted cycle err = %v, want the depth/cycle rejection", err)
+		}
+	})
+	t.Run("criticalPathRejected", func(t *testing.T) {
+		_, err := p.SetFromParsed(pj, "user.__proto__.isAdmin", true)
+		if err == nil || !strings.Contains(err.Error(), "dangerous pattern") {
+			t.Fatalf("critical path err = %v, want the pattern rejection", err)
+		}
+	})
+	t.Run("criticalPlantedValueRejected", func(t *testing.T) {
+		_, err := p.SetFromParsed(pj, "a.b", map[string]any{"__proto__": map[string]any{"x": 1}})
+		if err == nil {
+			t.Fatal("planted __proto__ key must be rejected at the tree gate")
+		}
+	})
+	t.Run("engineErrorWrapped", func(t *testing.T) {
+		noCreate := DefaultConfig()
+		noCreate.CreatePaths = false
+		_, err := p.SetFromParsed(pj, "missing.deep", 1, noCreate)
+		if err == nil || !strings.Contains(err.Error(), "path not found") {
+			t.Fatalf("missing-path SetFromParsed err = %v, want the wrapped engine error", err)
 		}
 	})
 }

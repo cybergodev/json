@@ -65,8 +65,8 @@ The legacy surface is the `pre-refactor` tag (2026-03-03). Options moved from
 | `CompactBuffer(dst, src, opts...)` | `Compact(dst, src, cfg ...Config)` | Renamed to the encoding/json-compatible name |
 | `IndentBuffer(dst, src, prefix, indent, opts...)` | `Indent(dst, src, prefix, indent, cfg...)` | Renamed |
 | `HTMLEscapeBuffer(dst, src, opts...)` | `HTMLEscape(dst, src, cfg ...Config)` | Renamed |
-| `Marshal(v)` / `Unmarshal(data, v)` / `MarshalIndent(v, p, i)` / `Valid(data)` | Same signatures + optional trailing `cfg ...Config` | encoding/json drop-ins kept byte-compatible |
-| `NewSchemaWithConfig(cfg SchemaConfig)` | `NewSchema(cfg SchemaConfig)` | Deprecated alias removed — use `NewSchema(cfg)` |
+| `Marshal(v)` / `Unmarshal(data, v)` / `MarshalIndent(v, p, i)` / `Valid(data)` | Same signatures + optional trailing `cfg ...Config` | Signature-compatible encoding/json drop-ins; byte-compat holds with the divergences documented in doc.go / COMPATIBILITY.md (RawMessage whitespace, Number normalization, embedded-struct edge cases) |
+| `NewSchemaWithConfig(cfg SchemaConfig)` | `NewSchema(cfg SchemaConfig)` | Deprecated alias removed — use `NewSchema(cfg)`; not part of the `pre-refactor` tag (added post-tag, deprecated in v1.5.0) |
 
 ### 2.4 Files / batch / JSONL / streaming
 
@@ -126,7 +126,7 @@ check. (Their removal predates this audit; recorded for completeness.)
 |---|---|
 | `ProcessorOptions` (11 fields, per-op pointer) | `Config` processing/input sections |
 | `EncodeConfig` (17 fields) + `NewPrettyConfig` etc. | `Config` encoding section + presets |
-| `StreamIteratorConfig` / `JSONLConfig` / `CacheConfig` / `ParallelConfig` / `HealthCheckerConfig` / `LargeFileConfig` | `Config` (BufferSize / JSONL* / MaxCacheSize / MaxConcurrency / observability / MaxMemory sections) |
+| `StreamIteratorConfig` / `JSONLConfig` / `LargeFileConfig`; `CacheConfig` / `ParallelConfig` / `HealthCheckerConfig` (internal types) | `Config` (BufferSize / JSONL* / MaxCacheSize / MaxConcurrency / observability / MaxMemory sections) |
 
 Infrastructure constructors (`NewSecurityValidator`, `NewHealthChecker`,
 `NewMetricsCollector`, `NewCacheManager`, worker pools, lazy parsers, chunkers,
@@ -138,7 +138,7 @@ legacy census lives in git history under the `pre-refactor` tag.
 
 ## 3. Old → New: Deprecated symbols
 
-The deprecated aliases below marked **Removed** were retired on 2026-12-24 by
+The deprecated aliases below marked **Removed** were retired on 2026-12-25 by
 maintainer decision; the void `Foreach` / `ForeachNested` forms were
 un-deprecated and stay as supported convenience wrappers.
 
@@ -192,7 +192,7 @@ Known asymmetries (deliberate or pending — see Phase 3):
 | Valid family: `json.Valid([]byte)` ↔ `p.ValidBytes([]byte)`; `json.ValidWithConfig(string)` ↔ `p.Valid(string)` | both | Name/type split inherited from the encoding/json drop-in; no `ValidWithConfig` method on Processor |
 | IterableValue getters keep pre-refactor naming: `GetFloat64`, `GetXxxWithDefault(key, def)`, `GetWithDefault` | IterableValue | Diverges from root `GetFloat` + variadic-default style (a rename would be breaking; none planned for v1) |
 | `SetGlobalProcessor` / `ShutdownGlobalProcessor` | package only | By design (global lifecycle) |
-| Lifecycle/utility helpers — Processor-only: `AddHook` / `SetLogger` / `IsClosed` / `GetConfig` / `Close`; package-only: `RedactedPath` / `SafeError` / `RegisterDangerousPattern` / `UnregisterDangerousPattern` / `ListDangerousPatterns` and the 4 hook constructors (`LoggingHook` / `TimingHook` / `ErrorHook` / `ValidationHook`) | single layer | By design (not data operations) |
+| Lifecycle/utility helpers — Processor methods: `AddHook` / `SetLogger` / `IsClosed` / `GetConfig` / `Close` (no package-level functions; `AddHook` also exists on `Config`); package-only: `RedactedPath` / `SafeError` / `RegisterDangerousPattern` / `UnregisterDangerousPattern` / `ListDangerousPatterns` and the 4 hook constructors (`LoggingHook` / `TimingHook` / `ErrorHook` / `ValidationHook`) | single layer | By design (not data operations) |
 | `JSONLWriter` | standalone | By design; honors only `EscapeHTML` (documented) |
 | `NewIterator` cfg | ignored | Documented "reserved"; no field affects Iterator |
 | `Encoder.SetEscapeHTML` / `SetIndent` | mutator methods | encoding/json-compatible API kept alongside cfg |
@@ -440,7 +440,7 @@ cfg.MaxJSONSize = 64 // kept as-is
 | 3.2 | ✅ Done (2026-11-30): package-level `PreParse` / `GetFromParsed` / `SetFromParsed` / `CompilePath` / `GetCompiled` added as thin wrappers over the default processor; `GetCompiled(jsonStr, cp)` mirrors the method's no-per-call-cfg contract | API addition | Low |
 | 3.3 | ✅ Done (2026-11-30, option A): the five live acceptance limits (`MaxJSONSize`, `MaxObjectKeys`, `MaxArrayElements`, `MaxBatchSize`, `MaxNestingDepthSecurity`) treat 0 as "unset → default". `MaxNestingDepthSecurity` was added beyond the originally-listed four — its old clamp-to-10 would reject ordinary nesting. Explicit positive values are kept as-is (incl. tight limits); above-maximum still down-clamps; buffer knobs keep the minimum clamp. Locked by `TestD005Phase3_LimitFieldsZeroUsesDefault` | Behavior change | Medium |
 | 3.4 | Keep this MIGRATION.md in sync. Verified during audit: [API_REFERENCE.md](API_REFERENCE.md) and README already label every deprecated symbol correctly — the README MIGRATION.md link landed with this doc; remaining work is periodic drift checks only | Docs | None |
-| 3.5 | ✅ Done (2026-12-24): in-repo callers of the removed deprecated names migrated to canonical names (`Encode` in benchmarks/tests; the NDJSON lock tests deleted with their API) | Internal | None |
+| 3.5 | ✅ Done (2026-12-25): in-repo callers of the removed deprecated names migrated to canonical names (`Encode` in benchmarks/tests; the NDJSON lock tests deleted with their API) | Internal | None |
 | 3.6 | Ship release notes: publish this doc's §2/§3 tables in `CHANGES.md` at the next release (per release process) | Docs | None |
 
 ### Phase 4 — parked (would require a major version; none currently planned)
@@ -451,8 +451,8 @@ change and none is scheduled.
 
 | # | Item | Rationale |
 |---|---|---|
-| 4.1 | ✅ Partially done early (2026-12-24, deliberate breaking change within v1.x): removed `EncodeWithConfig` (package + method), `NewSchemaWithConfig`, the `NDJSONProcessor` family, and `Config.AddValidator`; the void `Foreach` / `ForeachNested` forms were un-deprecated and stay as supported wrappers (§3) | Early API slimming, maintainer decision (v1 remains the maintained line) |
-| 4.2 | ✅ Done (2026-12-24, deliberate breaking change within v1.x): removed the dead `Config` fields (13), the dead extension fields (3) and the `CustomEncoder` / `TypeEncoder` / `Validator` interfaces, plus constants `DefaultMaxPathDepth` / `DefaultMaxSecuritySize` (§3) | Never wired; slims the Config struct, maintainer decision |
+| 4.1 | ✅ Partially done early (2026-12-25, deliberate breaking change within v1.x): removed `EncodeWithConfig` (package + method), `NewSchemaWithConfig`, the `NDJSONProcessor` family, and `Config.AddValidator`; the void `Foreach` / `ForeachNested` forms were un-deprecated and stay as supported wrappers (§3) | Early API slimming, maintainer decision (v1 remains the maintained line) |
+| 4.2 | ✅ Done (2026-12-25, deliberate breaking change within v1.x): removed the dead `Config` fields (13), the dead extension fields (3) and the `CustomEncoder` / `TypeEncoder` / `Validator` interfaces, plus constants `DefaultMaxPathDepth` / `DefaultMaxSecuritySize` (§3) | Never wired; slims the Config struct, maintainer decision |
 | 4.3 | — (dropped: the 3.3(A) zero-value alignment landed in v1.x on 2026-11-30) | — |
 | 4.4 | Naming alignment: remove `Processor.Compact` (string form — `Processor.CompactString`, the same-named mirror of `json.CompactString`, currently delegates to it) — the residual `json.Compact` ↔ `p.CompactBuffer` buffer crossover is structural (stdlib name lock + Go's no-overloading) and stays documented; no rename can eliminate it | Simplifies the Compact surface; crossover permanent by design |
 | 4.5 | Re-review the iterator cfg contract (`NewIterator` reserved param): either wire a relevant option or drop the parameter (breaking; parked) | API honesty |
@@ -461,7 +461,7 @@ change and none is scheduled.
 Constraints honored throughout: package-level
 and Processor behavior stay mirrored (D-006/D-007 tests are the gate); every
 API addition lands with godoc, tests, and README/[API_REFERENCE.md](API_REFERENCE.md)
-sync per the repository documentation rules. Exception: the 2026-12-24 removal
+sync per the repository documentation rules. Exception: the 2026-12-25 removal
 of §3's **Removed** rows is a deliberate breaking change within v1.x
 (maintainer decision) — downstream callers must migrate to the canonical
 names listed in §6.2.

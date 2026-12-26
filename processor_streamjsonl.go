@@ -161,8 +161,9 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 	// parser bails on the invalid span and the stdlib fallback decodes it with U+FFFD
 	// substitution, silently mutating the callback's data and bypassing the byte-level gate
 	// a Parse-validated pipeline relies on. Gate the raw line bytes directly (utf8.Valid —
-	// no copy needed on this default path); the lineScan block below re-checks its copied
-	// string only when the opt-in scan is on. SkipValidation opts out, matching the document
+	// no copy needed on this default path); the opt-in scan path needs no re-check (its
+	// lineScan is non-nil only when !SkipValidation, so this gate already covered it).
+	// SkipValidation opts out, matching the document
 	// family's stdlib-exact opt-out; JSONLContinueOnErr downgrades like the sibling gates.
 	if !opts.SkipValidation && !utf8.Valid(line) {
 		if opts.JSONLContinueOnErr {
@@ -177,18 +178,10 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 
 	if lineScan != nil {
 		// Plain copy, no unsafe view of the scanner buffer (TOCTOU) — the copy is accepted
-		// on this explicitly opt-in, per-line-cost path.
+		// on this explicitly opt-in, per-line-cost path. No UTF-8 re-check here: lineScan is
+		// non-nil only when !SkipValidation (newJSONLLineValidator), so the unconditional
+		// gate above already rejected invalid UTF-8 on these same bytes.
 		lineStr := string(line)
-		if !utf8.ValidString(lineStr) {
-			if opts.JSONLContinueOnErr {
-				return jsonlLineSkip, nil
-			}
-			return 0, &JsonsError{
-				Op:      op,
-				Message: fmt.Sprintf("line %d: JSON contains invalid UTF-8 sequences", lineNum),
-				Err:     ErrInvalidJSON,
-			}
-		}
 		if serr := lineScan.validateJSONSecurity(lineStr); serr != nil {
 			if opts.JSONLContinueOnErr {
 				return jsonlLineSkip, nil
@@ -319,10 +312,11 @@ func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 // For a FILE larger than the effective limit use StreamJSONLFileSegmented, which processes it in line-aligned,
 // per-segment-budgeted segments.
 //
-// CONCURRENCY GOVERNANCE: the whole stream holds ONE governed slot for its entire run, so a callback invoking
-// Get/Set/Delete (any governed operation) on the SAME processor acquires a second slot and fails with
-// ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself — relevant only on processors
-// with a small explicit MaxConcurrency (the default is 50; WarmupCache releases its slot for this same reason).
+// CONCURRENCY GOVERNANCE: the whole stream holds ONE governed slot for its entire run,
+// so a callback invoking Get/Set/Delete (any governed operation)
+// on the SAME processor acquires a second slot and fails with ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself —
+// relevant only on processors with a small explicit MaxConcurrency (the default is 50;
+// WarmupCache releases its slot for this same reason).
 //
 // The optional trailing Config overrides the processor's JSONL settings (buffer/line sizes, memory limit, nesting cap, JSONLSkipComments, JSONLContinueOnErr) for this call only;
 // omitted, the baked configuration applies.
@@ -548,10 +542,11 @@ func (p *Processor) StreamJSONLParallel(reader io.Reader, workers int, fn func(l
 // "no callbacks after the error decision" holds for the serial engine, not this one. The returned error is unaffected;
 // only side effects inside fn must tolerate those in-flight lines.
 //
-// CONCURRENCY GOVERNANCE: the scanner goroutine holds ONE governed slot for the whole run (workers register nothing),
-// so a callback invoking Get/Set/Delete (any governed operation) on the SAME processor acquires a second slot and
-// fails with ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself — relevant only on
-// processors with a small explicit MaxConcurrency (the default is 50).
+// CONCURRENCY GOVERNANCE:
+// the scanner goroutine holds ONE governed slot for the whole run (workers register nothing),
+// so a callback invoking Get/Set/Delete (any governed operation)
+// on the SAME processor acquires a second slot and fails with ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself —
+// relevant only on processors with a small explicit MaxConcurrency (the default is 50).
 //
 // Example:
 //
@@ -647,6 +642,24 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 	var droppedLines atomic.Int64
 	var wg sync.WaitGroup
 
+	// Feed jobs — respect context cancellation during scan.
+	// SAFETY (ordering): all fallible setup precedes the worker spawn below. The only statement
+	// between the spawn loop and the join defer further down is `cancelled := false`, which
+	// cannot panic — a panic in that window would unwind into runJSONLOp's recover (governance
+	// slot released) while every worker stays blocked on `range jobs` forever: a per-call
+	// goroutine leak with no recovery path.
+	lineNum := baseLine
+	parBufSize, parMaxToken := jsonlScanLimits(opts)
+	// Total-bytes cap and depth cap via the shared helpers. The feed loop parses each line
+	// before dispatching to workers, so the depth check belongs here (the overflow would happen
+	// in this goroutine).
+	memLimit := jsonlMemLimit(opts)
+	var totalBytes int64
+	maxDepth := jsonlMaxDepth(opts)
+	lineScan := newJSONLLineValidator(opts)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, parBufSize), parMaxToken)
+
 	// Start workers
 	for range workers {
 		wg.Go(func() {
@@ -665,6 +678,14 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 					if errCount.CompareAndSwap(0, 1) {
 						e := callbackPanic("jsonl worker", r)
 						firstErr.Store(&e)
+					} else {
+						// This panic lost the first-error race to a concurrent worker error and is
+						// deliberately NOT overwritten (first-error-wins). A callback panic is
+						// typically the more interesting signal (a bug in fn), so it is logged
+						// redacted rather than dropped silently — the same discipline the join
+						// defer below applies to a worker error superseded by the feed's choice.
+						slog.Error("jsonl worker panic superseded by a concurrent worker error",
+							slog.String("error", sanitizeError(callbackPanic("jsonl worker", r))))
 					}
 				}
 			}()
@@ -720,19 +741,6 @@ func streamJSONLParallelCore(ctx context.Context, reader io.Reader, workers int,
 			}
 		})
 	}
-
-	// Feed jobs — respect context cancellation during scan
-	lineNum := baseLine
-	parBufSize, parMaxToken := jsonlScanLimits(opts)
-	// Total-bytes cap and depth cap via the shared helpers. The feed loop parses each line
-	// before dispatching to workers, so the depth check belongs here (the overflow would happen
-	// in this goroutine).
-	memLimit := jsonlMemLimit(opts)
-	var totalBytes int64
-	maxDepth := jsonlMaxDepth(opts)
-	lineScan := newJSONLLineValidator(opts)
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, parBufSize), parMaxToken)
 
 	// cancelled records that THIS call's feed exited via ctx.Done (top-of-loop or send-select) —
 	// one input to the deferred "did the cancellation actually drop work" decision below.
@@ -874,10 +882,10 @@ feedLoop:
 // Returning item.Break() from fn stops iteration cleanly (nil error), at the end of the current chunk —
 // same contract as the serial and parallel engines.
 //
-// CONCURRENCY GOVERNANCE: the whole stream holds ONE governed slot for its entire run, so a callback invoking
-// Get/Set/Delete (any governed operation) on the SAME processor acquires a second slot and fails with
-// ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself — relevant only on processors
-// with a small explicit MaxConcurrency (the default is 50).
+// CONCURRENCY GOVERNANCE: the whole stream holds ONE governed slot for its entire run,
+// so a callback invoking Get/Set/Delete (any governed operation)
+// on the SAME processor acquires a second slot and fails with ErrConcurrencyLimit once MaxConcurrency slots are exhausted by the stream itself —
+// relevant only on processors with a small explicit MaxConcurrency (the default is 50).
 //
 // The optional trailing Config overrides the processor's JSONL settings for this call only; omitted,
 // the baked configuration applies.
@@ -1299,6 +1307,7 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 // - ErrInvalidJSON: a line is not valid JSON
 // - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
+// - ErrSecurityViolation: JSONLLineSecurityScan is enabled and a line fails the pattern scan
 // - ctx.Err() (e.g. context.Canceled): the context is cancelled
 // - any error returned by fn
 func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {

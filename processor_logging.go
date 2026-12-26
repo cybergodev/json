@@ -44,8 +44,7 @@ func (p *Processor) logErrorExcluded(ctx context.Context, operation, path string
 
 // logOperation logs a successful operation with structured logging and performance warnings
 func (p *Processor) logOperation(ctx context.Context, operation, path string, duration time.Duration) {
-	// getLogger never returns nil (see logErrorExcluded) — no nil guard here, matching it
-	//.
+	// getLogger never returns nil (see logErrorExcluded) — no nil guard here, matching it.
 	logger := p.getLogger()
 
 	// Use modern structured logging with typed attributes. The path is sanitized exactly

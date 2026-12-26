@@ -589,7 +589,7 @@ func BenchmarkDeepMergeWithMode(b *testing.B) {
 // merge paths where ArrayItemKey JSON-encodes
 // every container element to build dedup keys (C1), CleanupNullValues rebuild
 // cost on unchanged vs changed trees (C2), and the wide-map encode steady
-// state of SortedEntries (B1/B2).
+// state of encodeSortedMap (B1/B2).
 
 // BenchmarkArrayMerge_Union_Objects measures union merging over arrays of map elements — the path
 // where ArrayItemKey checks out an encoder and JSON-encodes each element into a dedup key string.

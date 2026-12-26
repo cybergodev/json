@@ -3716,3 +3716,411 @@ func TestSet_CustomParserDelegationPaths(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit002_TerminalWildcardSetSlotDeterminism pins the fan-out slot contract of a
+// TERMINAL wildcard Set over an object: slot 0 is the FIRST SORTED key and keeps the
+// caller's LIVE REFERENCE (a post-Set mutation of the caller's value is visible there),
+// every later slot holds a budget-charged deep copy (independent of the caller's value and
+// of each other). Sorted order is what makes WHICH slot keeps the reference stable across
+// runs — an unsorted map walk would make the live-reference slot nondeterministic.
+func TestAudit002_TerminalWildcardSetSlotDeterminism(t *testing.T) {
+	pj, err := PreParse(`{"c":{"n":0},"a":{"n":0},"b":{"n":0}}`) // insertion order NOT sorted
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	val := map[string]any{"m": 1}
+	out, err := SetFromParsed(pj, "*", val)
+	if err != nil {
+		t.Fatalf("SetFromParsed(*): %v", err)
+	}
+
+	// Mutate the caller's value AFTER the Set: only the live-reference slot sees it.
+	val["m"] = 99
+
+	got, err := GetFromParsed(out, "a.m")
+	if err != nil {
+		t.Fatalf("GetFromParsed a.m: %v", err)
+	}
+	if fmt.Sprint(got) != "99" {
+		t.Errorf("first sorted key 'a' must hold the caller's live reference, got %v, want 99", got)
+	}
+	for _, k := range []string{"b", "c"} {
+		got, err := GetFromParsed(out, k+".m")
+		if err != nil {
+			t.Fatalf("GetFromParsed %s.m: %v", k, err)
+		}
+		if fmt.Sprint(got) != "1" {
+			t.Errorf("later slot %q must hold an independent deep copy, got %v, want 1", k, got)
+		}
+	}
+
+	// Slot independence at TREE level: the default-config getter above copies every read,
+	// so returned-subtree mutations there cannot reach the tree (a vacuous check). With
+	// CacheSharedResults the getter returns LIVE references — mutating the b subtree
+	// writes through, and c must still hold its own distinct deep copy.
+	pShared, err := New(Config{CacheSharedResults: true})
+	if err != nil {
+		t.Fatalf("New(shared): %v", err)
+	}
+	defer pShared.Close()
+	pj2, err := pShared.PreParse(`{"c":{"n":0},"a":{"n":0},"b":{"n":0}}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj2.Release()
+	out2, err := pShared.SetFromParsed(pj2, "*", map[string]any{"m": 1})
+	if err != nil {
+		t.Fatalf("SetFromParsed(*): %v", err)
+	}
+	bLive, err := pShared.GetFromParsed(out2, "b")
+	if err != nil {
+		t.Fatalf("GetFromParsed b: %v", err)
+	}
+	bMap, ok := bLive.(map[string]any)
+	if !ok {
+		t.Fatalf("slot b = %T, want map[string]any", bLive)
+	}
+	bMap["m"] = 77 // live write-through to the tree's b slot
+	gotC, err := pShared.GetFromParsed(out2, "c.m")
+	if err != nil {
+		t.Fatalf("GetFromParsed c.m: %v", err)
+	}
+	if fmt.Sprint(gotC) != "1" {
+		t.Errorf("slots must be independent in the tree: mutating b changed c (%v)", gotC)
+	}
+}
+
+// ============================================================================
+// Walker / JSON-Pointer / delete fast-path boundary arms (white-box reachable
+// arms that the public happy-path tables never hit)
+// ============================================================================
+
+// TestSet_WalkerAppendArms pins the [+] walker's dispatch and error arms: digit-key and
+// extract intermediates, the splitPath failure, and the slice/wildcard/non-array rejections.
+func TestSet_WalkerAppendArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		want    string
+		wantErr string
+	}{
+		{"digitKeyIntermediate", `{"a":{"0":[1]}}`, "a.0[+]", 2, `{"a":{"0":[1,2]}}`, ""},
+		{"extractIntermediate", `{"a":[1]}`, "{a}[+]", 2, `{"a":[1,2]}`, ""},
+		{"extractIntermediateCreates", `{}`, "{a}[+]", 2, `{"a":[2]}`, ""},
+		{"appendOnRootPath", `{"a":[1]}`, "[+]", 2, "", "append operation requires a parent path"},
+		{"appendToNonArray", `{"a":42}`, "a[+]", 2, "", "cannot append to non-array type"},
+		{"splitPathErrorSurfaces", `{}`, "a[+][0", 2, "", "missing closing ']'"},
+		{"sliceIntermediateRejected", `{"a":[[1]]}`, "a[0:2][+]", 2, "", "array slice not supported as intermediate path segment"},
+		{"wildcardIntermediateRejected", `{"a":[[1]]}`, "a[*][+]", 2, "", "unsupported segment type: wildcard"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := p.Set(tt.doc, tt.path, tt.value)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Set(%q) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%q): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, out)
+		})
+	}
+}
+
+// TestSet_WalkerNavigationArms pins navigateToArrayIndexWithNegative's arms as reached by
+// the dot-notation walker: the digit-string map fallback, the scalar rejection, and the
+// negative-index range errors.
+func TestSet_WalkerNavigationArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		want    string
+		wantErr string
+	}{
+		{"digitKeyMapNavigateAndSet", `{"a":{"0":{"b":1}}}`, "a[0].b", 2, `{"a":{"0":{"b":2}}}`, ""},
+		{"scalarContainerRejected", `{"a":42}`, "a[0].b", 9, "", "cannot access array index 0 on type float64"},
+		{"negativeIndexOutOfRange", `{"a":[1]}`, "a[-9].b", 9, "", "array index -9 (normalized -8) out of range for length 1"},
+		{"mapDigitIndexWrite", `{"a":{"0":1}}`, "a[1]", 9, `{"a":{"0":1,"1":9}}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := p.Set(tt.doc, tt.path, tt.value)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Set(%q) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%q): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, out)
+		})
+	}
+}
+
+// TestSet_NoCreateWalkerArms pins the CreatePaths=false arms of the walker's final-segment
+// dispatch: index, negative-normalized slice bounds, and the scalar/non-array rejections.
+func TestSet_NoCreateWalkerArms(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.CreatePaths = false
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		want    string
+		wantErr string
+	}{
+		{"indexSegmentWrites", `{"a":[1]}`, "a[0]", 9, `{"a":[9]}`, ""},
+		{"negativeSliceStartNormalizes", `{"a":[1,2,3]}`, "a[-3:-1]", 9, `{"a":[9,9,3]}`, ""},
+		{"negativeSliceStartClamps", `{"a":[1,2,3]}`, "a[-9:-1]", 9, `{"a":[9,9,3]}`, ""},
+		{"propertyOnScalarRejected", `{"a":42}`, "a.b", 9, "", "cannot set property 'b' on type float64"},
+		{"sliceOnNonArrayRejected", `{"a":{"k":1}}`, "a[0:2]", 9, "", "cannot perform slice operation on type map"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := p.Set(tt.doc, tt.path, tt.value)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Set(%q) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%q): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, out)
+		})
+	}
+}
+
+// TestSet_JSONPointerCreationArms pins the JSON Pointer Set arms the happy-path tables miss:
+// the overflow token parse error, missing-intermediate refusal without CreatePaths, nested
+// map creation, and negative-index range errors on both navigation and the final write.
+func TestSet_JSONPointerCreationArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	noCreate := DefaultConfig()
+	noCreate.CreatePaths = false
+
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		cfg     *Config
+		want    string
+		wantErr string
+	}{
+		{"overflowTokenRejected", `{"a":1}`, "/a/99999999999999999999", 1, nil, "", "invalid array index"},
+		{"missingIntermediateWithoutCreatePaths", `{}`, "/a/b", 5, &noCreate, "", "property 'a' not found"},
+		{"createsNestedMap", `{"x":1}`, "/a/b", 5, nil, `{"a":{"b":5},"x":1}`, ""},
+		{"negativeNavOutOfRange", `{"m":[[1]]}`, "/m/-5/0", 1, nil, "", "invalid array index for JSON Pointer: -5"},
+		{"negativeFinalOutOfRange", `{"m":[1]}`, "/m/-5", 1, nil, "", "invalid array index: -5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out string
+			var err error
+			if tt.cfg != nil {
+				out, err = p.Set(tt.doc, tt.path, tt.value, *tt.cfg)
+			} else {
+				out, err = p.Set(tt.doc, tt.path, tt.value)
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Set(%q) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%q): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, out)
+		})
+	}
+
+	// "/" is intercepted as a root replacement before the Pointer branch (Processor.Set's
+	// prologue), so the guard inside the Pointer implementation is reachable only directly.
+	t.Run("pointerRootGuardDirect", func(t *testing.T) {
+		if err := p.setValueJSONPointerWithCreation(map[string]any{}, "/", 1, true); err == nil || !strings.Contains(err.Error(), "cannot set root value") {
+			t.Errorf("pointer root err = %v, want %q", err, "cannot set root value")
+		}
+	})
+}
+
+// TestSetMultiple_BudgetExhausted pins the shared create-path budget: two large extensions
+// in one batch trip the aggregated allocation cap, the whole batch fails, and the document
+// is returned unchanged (no partial application).
+func TestSetMultiple_BudgetExhausted(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Each path's extension reserves its index+1 elements; the second reserve blows the
+	// batch budget (maxArrayCreateBudget = MaxArrayIndex+1).
+	doc := `{"a":[1],"b":[1]}`
+	vals := map[string]any{"a[900000]": 1, "b[900000]": 2}
+	out, err := p.SetMultiple(doc, vals)
+	if err == nil {
+		t.Fatal("SetMultiple over-budget must error")
+	}
+	if !errors.Is(err, ErrSizeLimit) {
+		t.Errorf("err = %v, want ErrSizeLimit in chain", err)
+	}
+	if !strings.Contains(err.Error(), "exceeds the operation budget") {
+		t.Errorf("err = %v, want the budget wording", err)
+	}
+	assertJSONEqual(t, doc, out)
+}
+
+// TestSet_ExtendAndAppendGuardArms pins the guard arms of the extend/append write-back
+// helpers that standard routing cannot produce (a wildcard/slice segment in the parent
+// slot, an out-of-range parent index) — the exact shapes a CustomPathParser could supply.
+func TestSet_ExtendAndAppendGuardArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	budget := int64(1000)
+	wildThenIndex := []internal.PathSegment{{Type: internal.WildcardSegment}, {Type: internal.ArrayIndexSegment, Index: 3}}
+	indexThenNeg := []internal.PathSegment{{Type: internal.ArrayIndexSegment, Index: -9}, {Type: internal.ArrayIndexSegment, Index: 3}}
+	sliceSeg := internal.PathSegment{Type: internal.ArraySliceSegment}
+
+	t.Run("extend wildcard in map parent slot", func(t *testing.T) {
+		err := p.extendArrayAndSetValue(map[string]any{"a": []any{1}}, wildThenIndex, 3, 1, &budget)
+		if err == nil || !strings.Contains(err.Error(), "invalid segment type wildcard for map parent") {
+			t.Errorf("err = %v, want the map-parent guard", err)
+		}
+	})
+	t.Run("extend wildcard in array parent slot", func(t *testing.T) {
+		err := p.extendArrayAndSetValue([]any{[]any{1}}, wildThenIndex, 3, 1, &budget)
+		if err == nil || !strings.Contains(err.Error(), "invalid segment type wildcard for array parent") {
+			t.Errorf("err = %v, want the array-parent guard", err)
+		}
+	})
+	t.Run("extend nested array with out-of-range parent index", func(t *testing.T) {
+		err := p.extendArrayAndSetValue([]any{[]any{1}}, indexThenNeg, 3, 1, &budget)
+		if err == nil || !strings.Contains(err.Error(), "cannot extend nested array") {
+			t.Errorf("err = %v, want the nested-range guard", err)
+		}
+	})
+	t.Run("extend nested array happy path", func(t *testing.T) {
+		root := []any{[]any{1}}
+		segs := []internal.PathSegment{{Type: internal.ArrayIndexSegment, Index: 0}, {Type: internal.ArrayIndexSegment, Index: 3}}
+		if err := p.extendArrayAndSetValue(root, segs, 3, 9, &budget); err != nil {
+			t.Fatalf("extend nested: %v", err)
+		}
+		got := root[0].([]any)
+		if len(got) != 4 || got[3] != 9 || got[1] != nil {
+			t.Errorf("extended = %v, want [1 nil nil 9]", got)
+		}
+	})
+	t.Run("extend bound rejects over-range length", func(t *testing.T) {
+		segs := []internal.PathSegment{{Type: internal.PropertySegment, Key: "a"}, {Type: internal.ArrayIndexSegment, Index: 2}}
+		err := p.extendParentArrayContainer(map[string]any{}, segs, internal.MaxArrayIndex+2, func([]any) {}, &budget)
+		if !errors.Is(err, ErrSizeLimit) || !strings.Contains(err.Error(), "out of allowed range") {
+			t.Errorf("err = %v, want the range bound", err)
+		}
+	})
+	t.Run("extend without segments", func(t *testing.T) {
+		err := p.extendParentArrayContainer(map[string]any{}, []internal.PathSegment{}, 5, func([]any) {}, &budget)
+		if err == nil || !strings.Contains(err.Error(), "no segments provided") {
+			t.Errorf("err = %v, want the no-segments guard", err)
+		}
+	})
+
+	t.Run("append wildcard segment in map parent slot", func(t *testing.T) {
+		err := p.appendAndSetParent(map[string]any{"a": []any{1}}, internal.PathSegment{Type: internal.WildcardSegment}, []any{1}, 2)
+		if err == nil || !strings.Contains(err.Error(), "invalid segment type wildcard for map parent in append operation") {
+			t.Errorf("err = %v, want the append map-parent guard", err)
+		}
+	})
+	t.Run("append slice segment in any-key map parent slot", func(t *testing.T) {
+		err := p.appendAndSetParent(map[any]any{"a": []any{1}}, sliceSeg, []any{1}, 2)
+		if err == nil || !strings.Contains(err.Error(), "invalid segment type slice for map parent in append operation") {
+			t.Errorf("err = %v, want the append any-map guard", err)
+		}
+	})
+	t.Run("append out-of-range parent index", func(t *testing.T) {
+		err := p.appendAndSetParent([]any{[]any{1}}, internal.PathSegment{Type: internal.ArrayIndexSegment, Index: -9}, []any{1}, 2)
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Errorf("err = %v, want the parent-index range guard", err)
+		}
+	})
+	t.Run("append into scalar parent", func(t *testing.T) {
+		err := p.appendAndSetParent(42, internal.PathSegment{Type: internal.PropertySegment, Key: "a"}, []any{1}, 2)
+		if err == nil || !strings.Contains(err.Error(), "cannot update array in parent type int") {
+			t.Errorf("err = %v, want the scalar-parent guard", err)
+		}
+	})
+}
+
+// TestDelete_FastPathArms pins the Delete router's classification and error arms: the
+// precise-complex pre-check failing on a parse error, the property-broadcast rejection,
+// and the JSON Pointer tokenizer overflow.
+func TestDelete_FastPathArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{"parseFailSkipsPrecisePrecheck", `{"a":1}`, "a{b", `{"a":1}`, "missing closing brace"},
+		{"unclosedBracketIsComplex", `{"a":1}`, "a[0", `{"a":1}`, "invalid path format"},
+		{"propertyBroadcastOverArrayRejected", `{"a":[1,2]}`, "a.name", `{"a":[1,2]}`, "invalid array index: name"},
+		{"pointerOverflowTokenRejected", `{"m":[1]}`, "/m/99999999999999999999", `{"m":[1]}`, "invalid array index"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := p.Delete(tt.doc, tt.path)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Delete(%q) err = %v, want containing %q", tt.path, err, tt.wantErr)
+			}
+			assertJSONEqual(t, tt.want, out)
+		})
+	}
+}

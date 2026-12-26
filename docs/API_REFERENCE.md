@@ -52,7 +52,7 @@ Encodes a Go value to JSON. Signature-compatible with `encoding/json.Marshal`
 and byte-compatible for typical values, with two documented divergences:
 the encoded output is capped at `Config.MaxJSONSize` (default 100MB)
 and returns `ErrSizeLimit` instead of succeeding — stdlib has no such cap;
-(2) the default fast path writes `json.RawMessage` content verbatim (internal
+(2) the default fast path writes `encoding/json.RawMessage` content verbatim (internal
 whitespace preserved) where stdlib compacts it. See the package documentation
 ("Byte-Level Compatibility Notes") for the full list.
 
@@ -156,7 +156,7 @@ func (enc *Encoder) SetEscapeHTML(on bool)
 func (enc *Encoder) SetIndent(prefix, indent string)
 ```
 
-Writes JSON values to an output stream. Compatible with `encoding/json.Encoder` (byte-identical output for typical values), with two deliberate differences: the encoded output is capped at `Config.MaxJSONSize` (default 100MB) and returns `ErrSizeLimit` instead of succeeding, and the default fast path writes `json.RawMessage` content verbatim (internal whitespace preserved) where stdlib compacts it. The optional `cfg` parameter allows customization of encoding behavior (e.g., `EscapeHTML`, `Pretty`, `Prefix`, `Indent`).
+Writes JSON values to an output stream. Compatible with `encoding/json.Encoder` (byte-identical output for typical values), with two deliberate differences: the encoded output is capped at `Config.MaxJSONSize` (default 100MB) and returns `ErrSizeLimit` instead of succeeding, and the default fast path writes `encoding/json.RawMessage` content verbatim (internal whitespace preserved) where stdlib compacts it. The optional `cfg` parameter allows customization of encoding behavior (e.g., `EscapeHTML`, `Pretty`, `Prefix`, `Indent`).
 
 **Example:**
 ```go
@@ -187,7 +187,7 @@ func (dec *Decoder) More() bool
 func (dec *Decoder) Token() (Token, error)
 ```
 
-Reads and decodes JSON values from an input stream. Compatible with `encoding/json.Decoder` (see [Security-Hardening Differences](../COMPATIBILITY.md) in the compatibility guide for `Unmarshal`-level input checks). `DisallowUnknownFields()` (and cfg `DisallowUnknown`) rejects unknown struct fields on both the `UseNumber()` and default decode paths — matching `encoding/json` semantics (struct targets only; interface/map targets are unaffected). The optional `cfg` parameter allows customization of decoding behavior (e.g., `MaxNestingDepthSecurity`, `MaxJSONSize`).
+Reads and decodes JSON values from an input stream. Compatible with `encoding/json.Decoder` (see [Security-Hardening Differences](./COMPATIBILITY.md) in the compatibility guide for `Unmarshal`-level input checks). `DisallowUnknownFields()` (and cfg `DisallowUnknown`) rejects unknown struct fields on both the `UseNumber()` and default decode paths — matching `encoding/json` semantics (struct targets only; interface/map targets are unaffected). The optional `cfg` parameter allows customization of decoding behavior (e.g., `MaxNestingDepthSecurity`, `MaxJSONSize`).
 
 **Example:**
 ```go
@@ -671,7 +671,7 @@ result, err := json.EncodeBatch(map[string]any{"name": "Alice", "age": 30})
 func EncodeFields(value any, fields []string, cfg ...Config) (string, error)
 ```
 
-Encodes only the specified fields of a struct to JSON. Fields are matched against the serialized JSON key names (i.e. `json` tag names), not Go struct field names; a tagged struct must pass the tag names.
+Encodes only the specified fields of a struct to JSON. Fields are matched against the serialized JSON key names — the `json` tag name when a tag is present, otherwise the Go struct field name; a tagged struct must pass the tag names.
 
 **Example:**
 ```go
@@ -1277,7 +1277,7 @@ data, err := json.ParseJSONL(jsonlBytes)
 cfg := json.DefaultConfig()
 cfg.JSONLSkipComments = true
 cfg.JSONLContinueOnErr = true
-data, err := json.ParseJSONL(jsonlBytes, cfg)
+data, err = json.ParseJSONL(jsonlBytes, cfg)
 ```
 
 ---
@@ -1299,7 +1299,7 @@ jsonl, err := json.ToJSONL(data)
 // With config
 cfg := json.DefaultConfig()
 cfg.EscapeHTML = true
-jsonl, err := json.ToJSONL(data, cfg)
+jsonl, err = json.ToJSONL(data, cfg)
 ```
 
 ---
@@ -1336,11 +1336,11 @@ Validates JSON data against a schema.
 
 **Example:**
 ```go
-// Build schemas with NewSchema: length/range constraints (MinLength, MaxLength, Minimum, Maximum,
-// MinItems, MaxItems) are enforced only via its pointer fields — a struct literal cannot set
-// the internal "constraint present" flags, so such constraints are silently skipped. MultipleOf
-// is the exception: it is a plain non-pointer field, enabled by any non-zero value (MultipleOf >
-// 0) — no pointer construction needed.
+// Build schemas with NewSchema: constraints (MinLength, MaxLength, Minimum, Maximum, MinItems,
+// MaxItems, MultipleOf) are enforced only via SchemaConfig's pointer fields — a struct literal
+// cannot set the internal "constraint present" flags, so such constraints are silently skipped.
+// Pass each value by pointer (e.g. MultipleOf: &multipleOf). The plain non-pointer form
+// (MultipleOf > 0) applies only to a hand-written Schema literal, not to SchemaConfig.
 minLen, zero := 1, 0.0
 schema := json.NewSchema(json.SchemaConfig{
     Type: "object",
@@ -1441,11 +1441,11 @@ result, err := json.MergeJSON(a, b)
 // Intersection merge (only common keys)
 cfg := json.DefaultConfig()
 cfg.MergeMode = json.MergeIntersection
-result, err := json.MergeJSON(a, b, cfg)
+result, err = json.MergeJSON(a, b, cfg)
 
 // Difference merge (keys only in first)
 cfg.MergeMode = json.MergeDifference
-result, err := json.MergeJSON(a, b, cfg)
+result, err = json.MergeJSON(a, b, cfg)
 ```
 
 ---
@@ -1468,7 +1468,7 @@ result, err := json.MergeMany([]string{config1, config2, config3})
 // Intersection merge with config
 cfg := json.DefaultConfig()
 cfg.MergeMode = json.MergeIntersection
-result, err := json.MergeMany([]string{config1, config2, config3}, cfg)
+result, err = json.MergeMany([]string{config1, config2, config3}, cfg)
 ```
 
 ---
@@ -1518,7 +1518,7 @@ fmt.Printf("Warmed %d/%d paths\n", result.Successful, result.TotalPaths)
 func ClearCache()
 ```
 
-Clears the default processor's internal result cache (does not touch the config-processor cache).
+Clears the default processor's internal cache (both cached results and parsed-document entries; does not touch the config-processor cache).
 
 ---
 
@@ -1946,6 +1946,7 @@ var ErrDuplicateKey      = errors.New("duplicate object key")          // Return
 var ErrInvalidPath       = errors.New("invalid path format")
 var ErrProcessorClosed   = errors.New("processor is closed")
 var ErrConcurrencyLimit  = errors.New("concurrency limit exceeded")  // Returned by governed operations (Get/Set/Delete/...) when MaxConcurrency is reached. Increase MaxConcurrency in Config for high-concurrency scenarios.
+var ErrRateLimit         = errors.New("rate limit exceeded")         // Returned by governed operations (Get/Set/Delete/...) when MaxOperationsPerSecond is exceeded (0 = rate limiting disabled)
 ```
 
 ---
@@ -2216,7 +2217,16 @@ syntax; `GetCompiled`/`CompiledPath.Get` return the error); use `Get` for
 those.
 
 **Verdict/value parity:** for every path both engines execute, `Get` and
-`GetCompiled` agree on success/failure AND return equal values. Ill-typed access
+`GetCompiled` agree on success/failure AND return equal values — for the PURE
+property/index path family this is guaranteed by construction: since AUDIT-003,
+Get's array-index distribution is gated on a collection producer (wildcard,
+extract, slice, recursive, filter) being present in the path, so plain nested
+documents (`{"g":[[{"x":1}],[{"x":2}]]}` with `g[0]`) read identically on both
+engines and out-of-bounds reads report `ErrPathNotFound` on both (the former
+shape-only heuristic distributed plain reads — flattened rows and silent empty
+results — wherever the data looked like an extraction output). The same gate
+aligns the write routes: `SetFromParsed("g[0]")` now replaces the outer slot
+exactly like `Set("g[0]")`. Ill-typed access
 errors identically on both sides — a property segment over a scalar/array
 (`ErrTypeMismatch`), a bracket index over a map without the matching numeric-string
 key, a slice over a non-array, a wildcard over a scalar — and descent through JSON
@@ -2227,6 +2237,23 @@ they served live on the explicit wildcard forms (`users[*].name`,
 `departments[*].teams`). Set/Delete keep the fan-out write distribution through
 arrays, maps, and slices — a documented write feature with no navigator
 counterpart.
+
+**Residual parity scope (disclosed):** for paths WITH a collection segment whose
+elements are themselves recursively collection-shaped (e.g. `items[*][0]` where
+each row is an array of object-bearing arrays), Get's index tail keeps the
+per-row distributed read while GetCompiled navigates plainly — the two engines
+answer differently for that shape. Direct wildcard/slice tails over plain
+containers (`m[*][0]` with object-array rows) agree. Unifying the recursive
+shape is a deliberate major-version follow-up, not an oversight.
+
+**Bracket index over a map — route-dependent semantics (disclosed):** the same
+final segment (map, numeric index) behaves differently per route: `Set("m[0]",
+v)` on the walker's simple-index fast path unconditionally CREATES the digit key
+`"0"` (a pinned write feature); a multi-segment engine write fans the value out
+over map values per the documented write fan-out; and reads (`Get("m[0]")`,
+`Delete("m[0]")`) report `cannot access index on non-array` (with the
+numeric-string-key fallback for digit-keyed maps). Prefer explicit property
+paths against maps; digit-key creation is addressed by `Set` only.
 
 ---
 
@@ -2379,6 +2406,7 @@ type SchemaConfig struct {
     UniqueItems          bool
     Enum                 []any
     Const                any
+    HasConst             bool // declare {"const": null}: nil Const alone means "unset"
     MultipleOf           *float64
     ExclusiveMinimum     *bool
     ExclusiveMaximum     *bool

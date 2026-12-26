@@ -374,9 +374,9 @@ func foreachWithPathIterableValue(data any, currentPath string, fn func(key any,
 // Errors:
 //   - ErrProcessorClosed: the default processor has been closed
 //   - errors from parsing the root (ErrInvalidJSON, ErrSizeLimit, ErrDepthLimit, ErrSecurityViolation)
-//   - encode errors from re-marshaling the (possibly callback-mutated) value ("failed to marshal modified data"),
-//
-// and ErrSizeLimit / ErrSecurityViolation from the output gates on the re-encoded result
+//   - encode errors from re-marshaling the (possibly callback-mutated)
+//     value ("failed to marshal modified data"),
+//     and ErrSizeLimit / ErrSecurityViolation from the output gates on the re-encoded result
 //   - a panicking fn callback ("iteration callback panicked")
 func ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	// Delegate to the Processor method, which deep-copies the resolved value before iteration

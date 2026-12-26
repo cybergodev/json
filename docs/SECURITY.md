@@ -130,7 +130,7 @@ config := json.DefaultConfig()
 // - MaxConcurrency: 50
 // - ParallelThreshold: 10
 // - MaxBatchSize: 2,000
-// - FullSecurityScan: false (uses optimized sampling for large JSON)
+// - FullSecurityScan: false (uses optimized rolling-window scanning with density sampling for large JSON)
 // Validation always runs unless SkipValidation is set; file-path checks and
 // UTF-8 validation always run as part of it. SkipValidation only skips the
 // content/path security scans — the DoS baseline limits (size, depth,
@@ -156,7 +156,7 @@ defer processor.Close()
 // - MaxArrayElements: 5,000 (fewer elements)
 // - MaxCacheSize: 256 (larger than DefaultConfig's 128)
 // - CacheTTL: 3 minutes (shorter than DefaultConfig's 5 minutes)
-// - FullSecurityScan: true (disables sampling, full scan all JSON)
+// - FullSecurityScan: true (disables the optimized path — full single-pass scan of all JSON)
 
 // SECURITY NOTE: FullSecurityScan=true ensures complete content inspection
 // but adds ~10-30% overhead for JSON >100KB. Use it in these cases:
@@ -265,6 +265,14 @@ Use schema validation for strict data validation:
 // with NewSchema. A plain struct literal cannot set the internal "constraint present" flags,
 // so such constraints are silently skipped — build schemas with NewSchema (pointer fields mark
 // a constraint as explicitly set).
+//
+// Numeric constraints are evaluated EXACTLY for magnitudes at/above 2^53: a hard cap
+// declared as Maximum: 9007199254740992 rejects the literal 9007199254740993 (a PreserveNumbers
+// Number keeps the literal; a planted Go int64 is exact by construction). Under the DEFAULT
+// parse (PreserveNumbers=false) the document literal rounds to float64 BEFORE validation —
+// 2^53+1 cannot be distinguished from 2^53 there, so use PreserveNumbers for exactness at
+// those magnitudes. The const:null shape is expressible via SchemaConfig.HasConst (nil Const
+// alone means "unset").
 minLen, maxLen := 3, 50
 zero, maxAge := 0.0, 150.0
 schema := json.NewSchema(json.SchemaConfig{
@@ -481,7 +489,10 @@ if err != nil {
 ### File Permission Policy
 
 Newly created files default to `0644` (world-readable) — `os.WriteFile` parity. The
-temporary file written by the atomic-write sequence is always `0600` regardless, and on
+temporary file written by the atomic-write sequence is created with mode `0600` and
+stays `0600` while the payload is written; it is chmod'ed to the final mode immediately
+before the rename (so the window in which the temp file holds the final permissions
+ends at the swap, not at creation), and on
 POSIX the process umask is applied to the final mode of new files (existing-file
 permissions are preserved on overwrite). For deployments where the JSON payload is
 sensitive (finance, medical, PII), tighten the mode per processor:
@@ -536,9 +547,9 @@ Cache keys use secure hashing:
 // - Returned as a fixed-size struct (not a formatted string) to avoid a per-op heap allocation
 //   in the hot path.
 // - The identity hash is non-cryptographic and collision-constructible, so a cache hit is NEVER
-//   trusted on the key alone: isValidationCached compares the exact stored input before skipping
-//   any security check. A collision merely causes one redundant revalidation, never
-//   a false "already validated".
+//   trusted on the key alone: the validation-cache lookup (validationCache.lookup) compares the
+//   exact stored input before skipping any security check. A collision merely causes one
+//   redundant revalidation, never a false "already validated".
 // - Processor result-cache keys use the same single identity hash, held in a comparable struct
 //   key CacheKey{Op, JSONHash, Path, OptHash} — no string formatting, no key truncation (OptHash
 //   0 denotes the default config).
@@ -1430,7 +1441,7 @@ Overlap Size = maxPatternLength + 8 bytes
 #### Suspicious Character Density Check
 ```go
 // Characters monitored for density attacks:
-'<', '>', '(', ')', ';', '=', '&'
+'<', '>', '(', ')', '=', '&'
 
 // Thresholds:
 // - Per-region density: > 0.5% triggers full scan
@@ -1455,7 +1466,7 @@ key := validationKey{length: len(json), h1: internal.HashStringIdentity(json)}
 //   cache, not the validation cache)
 // - Proactive eviction removes the oldest-inserted 25% at the watermark
 //   (insertion order, not read-refreshed LRU)
-// - Entry includes last access timestamp and the exact validated input
+// - Entry carries a monotonic insertion-order stamp (never refreshed on lookup) and the exact validated input
 ```
 
 ### Path Traversal Protection
@@ -1485,7 +1496,7 @@ Input Path
 ```
 
 > **Note on NFC scope:** This multi-layer detection applies to **file path**
-> validation (`file.go:containsPathTraversal`), where Layer 1 NFC normalization
+> validation (`file_path_security.go:containsPathTraversal`), where Layer 1 NFC normalization
 > runs unconditionally. The **JSON path** validator (`security.go:validatePathSecurity`)
 > applies NFC only when the path contains non-ASCII characters (a performance
 > optimization that is functionally equivalent for pure-ASCII paths, which are
@@ -1586,7 +1597,7 @@ The library detects all zero-width and invisible Unicode characters:
 ```go
 // Reserved device names blocked:
 "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"
-"COM0"-"COM99", "LPT0"-"LPT99"
+// COM0–COM99 and LPT0–LPT99 (device-name prefixes)
 
 // UNC paths blocked:
 "\\server\share", "//server/share"
@@ -1785,8 +1796,8 @@ The library caches validation results to avoid redundant security scans:
 // validationKey struct {length, h1}. PERFORMANCE: the seeded identity hash replaces the former
 // FNV-1a key (a full software scan of every input). Returning a fixed-size struct (rather
 // than a formatted string) avoids a per-op heap allocation in the hot path. SECURITY: the key
-// alone is never trusted — isValidationCached compares the exact stored input before treating
-// an entry as validated, so a collision merely causes one redundant revalidation, never
+// alone is never trusted — the validation-cache lookup compares the exact stored input before
+// treating an entry as validated, so a collision merely causes one redundant revalidation, never
 // a false "already validated".
 
 // validationCacheKeyFor computes the validation-cache key (internal,
@@ -1855,7 +1866,7 @@ For large JSON (>4KB), the library uses optimized scanning:
 // 2. Middle ((len - 4KB) / 2 to (len - 4KB) / 2 + 4KB)
 // 3. End (len - 4KB to len)
 
-// Suspicious characters: < > ( ) ; = &
+// Suspicious characters: < > ( ) = &
 // Threshold per region: 0.5% density triggers full scan
 
 func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool {
@@ -1907,7 +1918,7 @@ const (
 //    - Null byte detection
 //    - Path traversal detection (../, encoded/overlong variants)
 //    - Zero-width character detection
-//    - Unicode lookalike detection (file-path layer only, file.go; not applied to JSON paths)
+//    - Unicode lookalike detection (file-path layer only, file_path_security.go; not applied to JSON paths)
 //    - Repeated separator detection (:::, [[[, }}})
 ```
 
@@ -1979,8 +1990,7 @@ blockedPaths := []string{
 // Reserved device names:
 reservedDevices := []string{
     "CON", "PRN", "AUX", "NUL",
-    "COM0"-"COM99",
-    "LPT0"-"LPT99",
+    // COM0–COM99 and LPT0–LPT99 (device-name prefixes, 4–5 character names)
     "CONIN$", "CONOUT$", "CLOCK$",
 }
 

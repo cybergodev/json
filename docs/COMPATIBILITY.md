@@ -18,7 +18,7 @@ import "github.com/cybergodev/json"
 
 ### Security-Hardening Differences
 
-The no-config calls to `Unmarshal` and `Valid` (and the output cap in `Marshal`) intentionally differ from `encoding/json` when the input is untrusted:
+The no-config calls to `Unmarshal` and `Valid` (and the output cap in `Marshal` / `MarshalIndent`) intentionally differ from `encoding/json` when the input is untrusted:
 
 - Input larger than `Config.MaxJSONSize` (default 100MB) → `ErrSizeLimit` (`Marshal` output is capped the same way).
 - Dangerous-pattern substrings in string values (e.g. `"__proto__"`, `"<script"`) → security violation; `encoding/json` accepts them as plain data.
@@ -52,10 +52,10 @@ The JSONL streaming engines (`StreamJSONL` / `StreamJSONLParallel` / `StreamJSON
 - A slice over a non-array (maps included) errors with `ErrTypeMismatch` instead of distributing.
 - A path-leading index over nested arrays reads the FIRST inner array plainly (`m[0]`) instead of collecting one element per inner array. The per-row read lives on the wildcard form: `m[*][0]`.
 - Descent through JSON null (`{"a":null}` → `a.b`) errors with `ErrPathNotFound` ("nil value in path") instead of `(nil, nil)`.
-- After a slice segment, index/slice/wildcard/property tails navigate the SLICED ARRAY itself (`list[:][0]` = its first element; `list[0:2].name` errors — use `list[0:2][*].name`).
+- After a slice segment, index/slice/wildcard/property tails navigate the SLICED ARRAY itself (`list[:][0]` = its first element; `list[0:2].name` errors on regular nested arrays — use `list[0:2][*].name`; on extraction-shaped input like `[[{...}],[...]]` the tail collects per element instead, skipping per-element failures and possibly returning an empty result).
 - Wildcard reads keep positional nil slots for primitive/null elements under property/slice/wildcard tails and skip failing container tails — now identical to `GetCompiled` in all compositions.
 
-Unchanged: missing-path tolerance for well-typed navigation, `Set`/`Delete` semantics (including the fan-out write distribution through arrays, maps, and slices — `arr.name = v` still writes every element; after a slice segment the index/slice/wildcard tails fan out over the sliced elements the same way, `m[0:2][0] = v` writes slot 0 of each sliced row, while an out-of-bounds tail index errors instead of extending), and the Get-exclusive extract/append syntax family.
+Unchanged: missing-path tolerance for well-typed navigation, and the mutation family's fan-out write distribution — with one routing split to be aware of. Through the recursive engine (`SetFromParsed`), `arr.name = v` writes every element. Through the public `Set`/`Delete` walkers, a property broadcast over array elements errors with a hint to use explicit element paths (`arr[0].name` / `arr[*].name`). Slice-tail fan-out is unchanged on regular nested arrays (`m[0:2][0] = v` writes slot 0 of each sliced row; an out-of-bounds tail index errors instead of extending); on extraction-shaped input a tail after the distributed slice is rejected. The Get-exclusive extract/append syntax family is likewise unchanged.
 
 ### Extended Signatures (Backward-Compatible)
 
@@ -80,7 +80,7 @@ These are backward-compatible: existing call sites compile without changes. Howe
 |----------------------------------------------------------------------|--------|---------------------------------------|
 | `Marshal(value any, cfg ...Config) ([]byte, error)`                                     | ✅*     | Byte-compatible output for typical values; one deliberate difference: output capped at `Config.MaxJSONSize` (default 100MB) → `ErrSizeLimit` |
 | `Unmarshal(data []byte, value any, cfg ...Config) error`                                | ✅*     | Signature-compatible; the no-config call adds security hardening — see [Security-Hardening Differences](#security-hardening-differences). `SkipValidation: true` for stdlib-exact behavior |
-| `MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error)`        | ✅      | Same formatting rules (extended with optional `Config`)                 |
+| `MarshalIndent(v any, prefix, indent string, cfg ...Config) ([]byte, error)`        | ✅*     | Same formatting rules (extended with optional `Config`); output capped like `Marshal` (`MaxJSONSize` → `ErrSizeLimit`)                 |
 | `Valid(data []byte, cfg ...Config) bool`                                            | ✅*     | Not purely syntactic: syntactically valid JSON that exceeds `MaxJSONSize`, contains invalid UTF-8, or carries a dangerous pattern returns `false`; use `encoding/json.Valid` for syntax-only checks |
 | `Compact(dst *bytes.Buffer, src []byte, cfg ...Config) error`                       | ✅*     | Identical whitespace removal for accepted inputs (byte-verified); no-config form applies the security-hardening input gates, and a `nil` dst returns an error where stdlib panics |
 | `Indent(dst *bytes.Buffer, src []byte, prefix, indent string, cfg ...Config) error` | ✅*     | Same indentation behavior for accepted inputs; no-config form applies the security-hardening input gates, and a `nil` dst returns an error where stdlib panics |
@@ -104,7 +104,7 @@ These are backward-compatible: existing call sites compile without changes. Howe
 | `(*Decoder).UseNumber()`                      | ✅      | Same number handling       |
 | `(*Decoder).DisallowUnknownFields()`          | ✅      | Same unknown-field rejection — enforced on both the `UseNumber()` and default decode paths (struct targets, like `encoding/json`; `Config.DisallowUnknown` flows through `Processor.Unmarshal` → `Parse`) |
 | `(*Decoder).More() bool`                      | ✅      | Same stream state checking |
-| `(*Decoder).Token() (Token, error)`           | ✅*     | Same token vocabulary (`Token`/`Delim`/`Number`), but not stdlib-strict: `]`/`}` are accepted at any position (returned as a `Delim` without container-state validation), any literal is accepted as an object key, and misplaced `,`/`:` or value-after-value return this package's `*SyntaxError` — see the Warning under [Error Handling](#error-handling) |
+| `(*Decoder).Token() (Token, error)`           | ✅*     | Same token vocabulary (`Token`/`Delim`/`Number`), but not stdlib-strict: `]`/`}` are accepted at any position (returned as a `Delim` without container-state validation), any literal is accepted as an object key, and misplaced `,`/`:` or value-after-value inside a container return this package's `*SyntaxError` (top-level value-after-value is intentionally allowed — the next Token returns `io.EOF`) — see the Warning under [Error Handling](#error-handling) |
 | `(*Decoder).Buffered() io.Reader`             | ✅      | Returns an independent snapshot reader — consuming it does not steal bytes from the decoder (stdlib parity) |
 | `(*Decoder).InputOffset() int64`              | ✅      | Same offset tracking       |
 
@@ -216,7 +216,7 @@ if err != nil {
 }
 ```
 
-> **Warning:** Matching decode errors differs by entry point. `Unmarshal` / `Processor.Unmarshal` / `Parse` / `Decoder.Decode` never return this package's `*SyntaxError` — they return `*JsonsError` (precheck failures, and all syntax failures on `Parse`) or the standard library's `*encoding/json.SyntaxError` (syntax errors in input that passes the precheck). **`Decoder.Token()` is the exception:** its syntax failures return this package's `*SyntaxError`, so `errors.As` with `*json.SyntaxError` fails there — match this package's `*SyntaxError` (or inspect `Offset`) for `Token` error handling.
+> **Warning:** Matching decode errors differs by entry point. `Unmarshal` / `Processor.Unmarshal` / `Parse` never return this package's `*SyntaxError` — they return `*JsonsError` (precheck failures, and all syntax failures on `Parse`) or the standard library's `*encoding/json.SyntaxError` (syntax errors in input that passes the precheck), so `errors.As` with this package's `*SyntaxError` fails for them. `Decoder.Decode` behaves the same for regular syntax failures, with one gap: its stream-reading layer returns this package's `*SyntaxError` when a literal is truncated at EOF (e.g. trailing `garbage`). **`Decoder.Token()` is the broader exception:** its syntax failures return this package's `*SyntaxError`, so `errors.As` with the standard library's `*encoding/json.SyntaxError` fails there — match this package's `*SyntaxError` (or inspect `Offset`) for stream error handling.
 
 ## Bonus Features
 
@@ -238,13 +238,13 @@ Beyond standard compatibility, our library also provides:
 We guarantee:
 
 1. **API Compatibility**: All standard `encoding/json` public APIs are present and behave equivalently, with one known gap: **`RawMessage` is not exported by this package** — reference `encoding/json.RawMessage` explicitly where needed (values of that type are still accepted by `Marshal`/`Encode`). Some functions accept an optional `cfg ...Config` trailing parameter (see Extended Signatures above).
-2. **Behavioral Compatibility**: Semantically equivalent output for same input (JSON object key ordering may differ, which is compliant with JSON specification), except for the documented security-hardening differences (see [Security-Hardening Differences](#security-hardening-differences))
+2. **Behavioral Compatibility**: Semantically equivalent output for same input (map keys are serialized in the same sorted order as `encoding/json` on all encode routes; struct fields follow declaration order), except for the documented security-hardening differences (see [Security-Hardening Differences](#security-hardening-differences))
 3. **Error Compatibility**: Same error types; messages are semantically equivalent (minor formatting details may differ). Note that top-level `Unmarshal` returns this package's `*JsonsError` when the structure/security precheck fails, and the standard library's `*encoding/json.SyntaxError` for syntax errors in input that passes the precheck — use `errors.As` with the stdlib types for portable matching. `Marshal` does not produce `SyntaxError` (syntax errors are a decode concern). For encode failures: `errors.As` with the standard library's `*UnsupportedTypeError` / `*MarshalerError` succeeds on every route (this package's same-named types appear only on custom-encoder paths); **`UnsupportedValueError` (NaN/±Inf) is intentionally rewritten so `errors.As` matches this package's `*UnsupportedValueError` on every encode route** — stdlib-type matching fails for those values.
 4. **Performance Compatibility**: Same or better performance
 5. **Version Compatibility**: Requires Go 1.26.0+ (as specified in `go.mod`). Processing untrusted input additionally wants a **patched toolchain, Go 1.27.5+**: GO-2026-7038 (excessive memory consumption from unused JSON errors in `encoding/json` decoding) is fixed there — see [SECURITY.md](SECURITY.md#stdlib-toolchain-advisory)
 
 **Important Notes**:
-- **Key Ordering**: JSON object key ordering is not guaranteed by the JSON specification (RFC 7159). While our library may produce different key ordering than `encoding/json` for map serialization, the output is semantically equivalent and fully compliant with JSON standards.
+- **Key Ordering**: Map keys are serialized in the same sorted order as `encoding/json` (both encode routes sort identically); struct fields follow declaration order. JSON object key ordering itself is not guaranteed by the JSON specification (RFC 7159), so any ordering remains compliant.
 - **Performance**: Our library includes additional features like caching and memory pooling, which may result in slightly different performance characteristics compared to the standard library.
 - **Error Messages**: While error types are identical, some error message details may vary slightly while maintaining the same semantic meaning.
 
@@ -252,7 +252,7 @@ We guarantee:
 
 ### Common Differences (All Semantically Equivalent)
 
-1. **Map Key Ordering**: Our library may serialize map keys in a different order than `encoding/json`. This is compliant with JSON specification and doesn't affect functionality.
+1. **Map Key Ordering**: Map keys are serialized in the same sorted order as `encoding/json`; struct fields follow declaration order. Key ordering is not guaranteed by the JSON specification, so outputs remain fully compliant regardless.
 
 2. **Whitespace Handling**: `Compact` and `Indent` are byte-identical with `encoding/json` for accepted inputs, including the top-level boundary (leading whitespace dropped, trailing whitespace after the root value preserved — e.g. a file's final newline survives re-indenting). A `nil` dst returns an error instead of panicking; `HTMLEscape` treats a nil dst as a documented no-op. Marshal routes are byte-identical for typical values, with three documented divergences (see the package documentation, "Byte-Level Compatibility Notes"): a `Number` literal is written verbatim on the fast path but normalized when a non-default encoding option (e.g. `SortKeys`) routes it through the custom encoder; `RawMessage` internal whitespace is preserved on the fast path instead of compacted; custom-path struct embeddings resolve name conflicts first-wins and drop unexported embedded structs.
 

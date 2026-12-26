@@ -206,9 +206,8 @@ func (vc *validationCache) store(cacheKey validationKey, jsonStr string, generat
 // evictLRU evicts the oldest entries (by insertion order) to enforce the cache limits.
 //
 // One age-ordered pass serves both triggers:
-//   - entry count at securityCacheHighWatermark: remove the oldest 25% (batch removal reduces re-trigger thrashing —
-//
-// evicting one entry at a time would re-qualify on nearly every insert);
+//   - entry count at securityCacheHighWatermark:
+//     remove the oldest 25% (batch removal reduces re-trigger thrashing — evicting one entry at a time would re-qualify on nearly every insert);
 //   - pinned bytes above validationCacheBytesBudget: keep removing the oldest until the budget is respected (stopping earlier would re-qualify on the next insert).
 //
 // The caller (store) must hold mu, so the reused vc.evictBuf is race-free.

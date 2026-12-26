@@ -15,14 +15,14 @@ const (
 )
 
 // ----------------------------------------------------------------------------
-// SORTED KEYS POOL - For SortedEntries' multi-key collect-and-sort path
+// SORTED KEYS POOL - For encodeSortedMap's wide-map collect-and-sort path
 // ----------------------------------------------------------------------------
 
-// smallKeysBufSize is the map width below which SortedEntries collects (key,value) pairs
+// smallKeysBufSize is the map width below which encodeSortedMap collects (key,value) pairs
 // into a fixed-size stack array instead of the pool: small maps dominate real JSON
 // (nested two/three-key objects),
 // a stack array is deterministically allocation-free,
-// and pool Get/defer/Put traffic per nested map costs more than the allocation it avoids (see SortedEntries).
+// and pool Get/defer/Put traffic per nested map costs more than the allocation it avoids (see encodeSortedMap).
 const smallKeysBufSize = 8
 
 // maxPooledKeysCap bounds the key-slice capacity retained by the pool. Wider maps allocate directly and are dropped after use,
@@ -30,7 +30,7 @@ const smallKeysBufSize = 8
 // which keeps even the wide-map steady state (reused exact-cap buffer) inside the pool while bounding pinned memory.
 const maxPooledKeysCap = 256
 
-// sortedKeysPool pools []string buffers used to collect map keys before sorting (SortedEntries' multi-key path).
+// sortedKeysPool pools []string buffers used to collect map keys before sorting (encodeSortedMap's wide-map tier).
 // Profiling showed that allocation was ~30% of ALL allocated objects on the Set/Delete path,
 // where every result encode sorts the keys of a multi-key map.
 //
@@ -179,11 +179,11 @@ func GetFastLineParser() *FastLineParser {
 	return fastLineParserPool.Get().(*FastLineParser)
 }
 
-// PutFastLineParser returns a parser to the pool. Parsers with an oversized key cache are cleared first (see fastLineParserCacheClearBound).
+// PutFastLineParser returns a parser to the pool.
+// Parsers with an oversized key cache are cleared first (see fastLineParserCacheClearBound).
 // The numberLeaf hook is cleared HERE,
 // rather than relying on ParseLineAnyPreserving's post-call reset:
-// a future caller pooling from a defer while a panic unwinds through the preserving parse
-// would otherwise leave the hook installed,
+// a future caller pooling from a defer while a panic unwinds through the preserving parse would otherwise leave the hook installed,
 // and the next checkout would inherit a stale hook targeting the previous caller's closure.
 func PutFastLineParser(p *FastLineParser) {
 	if p == nil {

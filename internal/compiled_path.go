@@ -119,8 +119,15 @@ func newCompiledPathFromSegments(path string, segments []PathSegment) *CompiledP
 // never both on the same ownership. The released guard makes an immediate repeat call a no-op,
 // but Release is NOT idempotent: after the Put, a subsequent pool checkout can reset the guard,
 // and a STALE reference releasing then double-Puts — the same value ends up handed to two owners.
-// This is the standard sync.Pool rule ("after a call to Put, the caller must not touch the value again") and cannot be fixed from inside the pooled type.
+// This is the standard sync.Pool rule ("after a call to Put,
+// the caller must not touch the value again") and cannot be fixed from inside the pooled type.
+// NIL SAFETY (house convention, see Processor): a nil receiver is a no-op — CompilePath returns (nil,
+// err) on invalid paths,
+// so the idiomatic `defer cp.Release()` after an unchecked error must not panic.
 func (cp *CompiledPath) Release() {
+	if cp == nil {
+		return
+	}
 	if cp.released {
 		return
 	}
@@ -134,28 +141,43 @@ func (cp *CompiledPath) Release() {
 	}
 }
 
-// Segments returns the parsed path segments
+// Segments returns the parsed path segments. NIL SAFETY: a nil receiver returns nil.
 func (cp *CompiledPath) Segments() []PathSegment {
+	if cp == nil {
+		return nil
+	}
 	return cp.segments
 }
 
-// Path returns the original path string
+// Path returns the original path string. NIL SAFETY: a nil receiver returns "".
 func (cp *CompiledPath) Path() string {
+	if cp == nil {
+		return ""
+	}
 	return cp.path
 }
 
-// String returns the path string representation
+// String returns the path string representation. NIL SAFETY: a nil receiver returns "".
 func (cp *CompiledPath) String() string {
+	if cp == nil {
+		return ""
+	}
 	return cp.path
 }
 
-// Len returns the number of segments in the path
+// Len returns the number of segments in the path. NIL SAFETY: a nil receiver returns 0.
 func (cp *CompiledPath) Len() int {
+	if cp == nil {
+		return 0
+	}
 	return len(cp.segments)
 }
 
-// IsEmpty returns true if the path has no segments
+// IsEmpty returns true if the path has no segments. NIL SAFETY: a nil receiver returns true.
 func (cp *CompiledPath) IsEmpty() bool {
+	if cp == nil {
+		return true
+	}
 	return len(cp.segments) == 0
 }
 
@@ -166,12 +188,14 @@ func (cp *CompiledPath) IsEmpty() bool {
 
 // Get retrieves a value from parsed JSON data using the compiled path.
 //
-// PARITY: Get and this navigator share one verdict/value contract for every path both engines execute —
-// ill-typed access errors with the same verdicts
-// (ErrTypeMismatch for property-on-non-object, index-on-non-array, slice-on-non-array,
-// wildcard-on-scalar; ErrPathNotFound for descent through null and OOB indexes),
-// and wildcard element rules match (nil slots for primitive elements under property/slice/wildcard tails, failing tails skip).
-// The remaining differences are syntax, not semantics: extract ({a,b}) and append ([+]) segments are Get-exclusive —
+// PARITY:
+// Get and this navigator share one verdict/value contract for every path both engines execute —
+// ill-typed access errors with the same verdicts (ErrTypeMismatch for property-on-non-object,
+// index-on-non-array, slice-on-non-array, wildcard-on-scalar;
+// ErrPathNotFound for descent through null and OOB indexes),
+// and wildcard element rules match (nil slots for primitive elements under property/slice/wildcard tails,
+// failing tails skip). The remaining differences are syntax, not semantics: extract ({a,b})
+// and append ([+]) segments are Get-exclusive —
 // this navigator rejects them with ErrInvalidPath at execution time —
 // and Get's Set/Delete fan-out write distribution has no navigator counterpart.
 func (cp *CompiledPath) Get(data any) (result any, err error) {
@@ -527,7 +551,7 @@ func (c *CompiledPathCache) Get(path string) (*CompiledPath, error) {
 // and FIFO eviction only removes the map entry — it does not return the object to the pool —
 // so the source pointer is never mutated or alias-reused while in the cache.
 // EXCEPTION: Clear() RELEASES every cached entry back to the pool, but under the WRITE lock,
-// which is exclusive with the cloning read lock — the invariant holds under either lock granularity ( the note previously denied the exception outright).
+// which is exclusive with the cloning read lock — the invariant holds under either lock granularity.
 // A read lock is therefore sufficient for concurrent cloning;
 // the lock must be held across the clone so the source fields are observed atomically.
 func cloneCompiledPathLocked(src *CompiledPath) *CompiledPath {

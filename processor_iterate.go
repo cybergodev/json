@@ -11,7 +11,7 @@ import (
 // a freshly parsed tree when the cache is off —
 // so an extra copy is needed only when Get may have handed back the SHARED cached tree itself (EnableCache + CacheSharedResults).
 // In that one mode a copy failure returns an error instead of the original data: handing the cached tree to mutation callbacks would poison it for concurrent readers,
-// mirroring safeCopyResult's error-propagating discipline (never alias the cached tree).
+// mirroring copyResultForCaller's error-propagating discipline (never alias the cached tree).
 func (p *Processor) iterRoot(jsonStr, path string, cfg ...Config) (data any, err error) {
 	// SAFETY: the Foreach* family's shared entry — a panic here would escape
 	// every iterator method; surface it as the family's normal error path
@@ -115,6 +115,12 @@ func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key 
 // PANIC BEHAVIOR: a panicking fn callback aborts the run with an error ("iteration callback panicked") and the document is NOT re-encoded —
 // the returned string is the original input. The void Foreach variants keep the recover-and-log contract instead (indistinguishable from a completed run);
 // use ForeachReturn or ForeachWithError when a partial run must be visible.
+//
+// GOVERNANCE NOTE: only the parse (iterRoot → Get) holds the governed slot.
+// The re-encode and output-guard tail runs after that slot is released —
+// an intentional exception to Close()'s drain model,
+// safe by construction because the tail touches only process-global pools and immutable config;
+// keep that property true when extending the tail.
 func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
 	// prepareOptions resolves the per-call cfg through Config.Validate — the same funnel
 	// Set/SetMultiple/Delete use. The previous hand-parsed reads diverged from the mutation
@@ -362,5 +368,5 @@ func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, e
 	// The parsed tree is SHARED with every other cache consumer: without the copy a caller
 	// mutation of the returned subtree would poison the parse cache for every later
 	// Get/GetCompiled on this document (Get's copyResultForCaller policy, both paths).
-	return p.copyResultForCaller(navigated, "", "get_compiled")
+	return p.copyResultForCaller(navigated, "", "get_compiled", "cache")
 }

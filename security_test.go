@@ -2987,6 +2987,156 @@ func TestSanitizeErrorRedaction(t *testing.T) {
 	})
 }
 
+// -----------------------------------------------------------------------------
+// Recover-net panic classification (CWE-209 redaction)
+// -----------------------------------------------------------------------------
+
+// panickingMarshaler is a leaf whose MarshalJSON panics with a value embedding a
+// caller-document fragment — the CWE-209 shape the classified panic errors exist to redact
+// from the client-safe channel while preserving the text for operators.
+type panickingMarshaler struct{ Name string }
+
+func (p panickingMarshaler) MarshalJSON() ([]byte, error) {
+	panic("marshal boom: SECRET-DOC-FRAGMENT")
+}
+
+// panickingUnmarshaler is the decode-side twin.
+type panickingUnmarshaler struct{ V int }
+
+func (p *panickingUnmarshaler) UnmarshalJSON(data []byte) error {
+	panic("unmarshal boom: SECRET-DOC-FRAGMENT")
+}
+
+// TestAudit002_InternalPanicClassification pins the panic-class wrap shapes the SafeError
+// redaction relies on: both markers are reachable via errors.Is, the historical Error()
+// texts are preserved verbatim, and SafeError renders the class statically — including the
+// interpolated-Message JsonsError shape the path-parse wrappers produce.
+func TestAudit002_InternalPanicClassification(t *testing.T) {
+	t.Run("root_classified_shape", func(t *testing.T) {
+		err := newClassifiedPanicError("custom text: fragment")
+		if err.Error() != "custom text: fragment" {
+			t.Errorf("Error() = %q, want the historical text verbatim", err.Error())
+		}
+		if !errors.Is(err, errInternalPanic) {
+			t.Error("root classified error must unwrap to errInternalPanic")
+		}
+	})
+	t.Run("internal_marker_shape", func(t *testing.T) {
+		err := internal.NewClassifiedPanicError("internal text: fragment")
+		if err.Error() != "internal text: fragment" {
+			t.Errorf("Error() = %q, want the historical text verbatim", err.Error())
+		}
+		if !errors.Is(err, internal.ErrInternalPanic) {
+			t.Error("internal classified error must unwrap to internal.ErrInternalPanic")
+		}
+		family := internal.NewPanicError("fast encode", "value-fragment")
+		if want := "fast encode panicked: value-fragment"; family.Error() != want {
+			t.Errorf("family Error() = %q, want %q", family.Error(), want)
+		}
+		if !errors.Is(family, internal.ErrInternalPanic) {
+			t.Error("family-shape error must unwrap to internal.ErrInternalPanic")
+		}
+	})
+	t.Run("root_recognizes_both_markers", func(t *testing.T) {
+		if !isInternalPanicClass(newClassifiedPanicError("x")) {
+			t.Error("isInternalPanicClass must match the root marker")
+		}
+		if !isInternalPanicClass(internal.NewClassifiedPanicError("x")) {
+			t.Error("isInternalPanicClass must match internal.ErrInternalPanic — internal cannot import the root, so the root must recognize this marker")
+		}
+	})
+	t.Run("safe_error_renders_statically", func(t *testing.T) {
+		// Bare classified error (non-JsonsError fallback path).
+		if got := SafeError(newClassifiedPanicError("fragment-in-text")); got != "internal error" {
+			t.Errorf("SafeError(bare classified) = %q, want the static class text", got)
+		}
+		// The interpolated-Message wrap shape (Message: err.Error()) — the Message carries
+		// the panic text, but a recovered panic value can embed document fragments, so the
+		// client-safe channel must still render statically.
+		classified := newClassifiedPanicError("fragment-in-text")
+		wrapped := &JsonsError{Op: "parse", Message: classified.Error(), Err: classified}
+		if got := SafeError(wrapped); got != "internal error" {
+			t.Errorf("SafeError(interpolated Message wrap) = %q, want the static class text", got)
+		}
+	})
+}
+
+// TestAudit002_UserMarshalerPanicClassification pins the END-TO-END guard behavior: a user
+// MarshalJSON/UnmarshalJSON that panics surfaces as a classified error on every guarded
+// route — the panic text is preserved on the operator-facing Error() channel, the chain
+// carries errInternalPanic, and SafeError renders statically (no fragment leak).
+// The stdlib routes rely on the json/v2-backed toolchain re-panicking marshaler panics
+// (probed on go1.27: json.Marshal re-panics; a v1 toolchain would return a MarshalerError
+// instead and skip the recover net, which is equally safe — no crash either way).
+func TestAudit002_UserMarshalerPanicClassification(t *testing.T) {
+	assertClassified := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected an error from the panicking marshaler, got nil")
+		}
+		if !strings.Contains(err.Error(), "SECRET-DOC-FRAGMENT") {
+			t.Errorf("Error() must preserve the panic text for operators, got %q", err.Error())
+		}
+		if !errors.Is(err, errInternalPanic) {
+			t.Errorf("errors.Is(err, errInternalPanic) = false, want classified; err = %v", err)
+		}
+		if got := SafeError(err); got != "internal error" {
+			t.Errorf("SafeError = %q, want the static class text (fragment leak)", got)
+		}
+	}
+
+	t.Run("custom_encode_route", func(t *testing.T) {
+		// Custom encoder funnel (FloatPrecision >= 0 triggers encodingNeedsCustomBase) —
+		// the user's MarshalJSON is invoked via callMarshalerSafe.
+		_, err := Marshal(panickingMarshaler{Name: "x"}, Config{FloatPrecision: 2})
+		assertClassified(t, err)
+	})
+	t.Run("pretty_route", func(t *testing.T) {
+		// marshalIndentStdSafe (root-level struct, custom opts) — the indented net was the
+		// one unclassified member of the family (bare fmt.Errorf) until this round.
+		_, err := MarshalIndent(panickingMarshaler{Name: "x"}, "", "  ", Config{FloatPrecision: 2})
+		assertClassified(t, err)
+	})
+	t.Run("decode_route", func(t *testing.T) {
+		// Processor.Unmarshal's no-cfg branch routes through unmarshalStdSafe; the stdlib
+		// decoder re-panics the user UnmarshalJSON on this toolchain.
+		var target panickingUnmarshaler
+		err := Unmarshal([]byte(`{"V":1}`), &target)
+		assertClassified(t, err)
+	})
+}
+
+// TestSetFromParsed_PlantedSubtreeEncodePanicFailOpen pins guardParsedTreeCritical's
+// fail-open contract for encode-time-text shapes: a planted value whose MarshalJSON PANICS
+// makes encodePlantedSubtree convert the panic to an error (and drop the encoder from its
+// pool), and the guard treats that as "this value produces no document at read time either"
+// — no gate error, no crash.
+func TestSetFromParsed_PlantedSubtreeEncodePanicFailOpen(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	pj, err := p.PreParse(`{"m":0}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	out, err := p.SetFromParsed(pj, "m", panickingMarshaler{Name: "x"})
+	if err != nil {
+		t.Fatalf("SetFromParsed with a panicking-marshaler value err = %v, want the fail-open nil", err)
+	}
+	if out == nil {
+		t.Fatal("SetFromParsed returned nil output with nil error")
+	}
+	// And the planted value stays inert at read time: reading it back must fail cleanly.
+	if _, err := p.GetFromParsed(out, "m"); err == nil {
+		t.Error("GetFromParsed over a panicking-marshaler value must error at conversion time")
+	}
+}
+
 // TestDuplicateKeyErrorMessageTruncated: a long duplicate key reaches
 // the error text display-capped — detection and the sentinel are unchanged; only the rendered
 // message is bounded.

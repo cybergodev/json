@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"math"
 	"reflect"
 	"slices"
@@ -17,97 +16,11 @@ import (
 	"unicode/utf8"
 )
 
-// sortedEntry is the (key,value) pair SortedEntries' pair-sort tiers collect during the range pass,
+// sortedEntry is the (key,value) pair encodeSortedMap's stack tier collects during the range pass,
 // so the sorted walk needs no per-key map lookup (each lookup re-hashes the key).
 type sortedEntry[V any] struct {
 	k string
 	v V
-}
-
-// SortedEntries iterates the entries of m in lexicographic key order.
-//
-// encoding/json always emits object keys sorted; the fast encoder matches that,
-// so its output is deterministic and byte-compatible with the standard library.
-// (A map[string]any round-trip must not depend on Go's random map iteration order.)
-//
-// PERFORMANCE (profile-driven): four size tiers:
-//   - maps with at most one entry are ranged directly (no key slice needed);
-//   - two-key maps do a single compare + conditional swap in a stack buffer —
-//
-// a general sort call (setup + insertion-sort call chain) costs more than the one comparison a two-key sort performs;
-//   - small maps (<= smallKeysBufSize keys) collect into a fixed-size stack array — deterministic zero-allocation and,
-//
-// crucially, zero pool traffic. Nested small objects are the dominant shape of real JSON;
-//   - larger maps collect into a pooled buffer (see pools.go) —
-//
-// profiling showed that per-encode keys allocation was ~30% of all allocated objects on the Set/Delete path.
-//
-// The two-key and small tiers sort (key,value) PAIRS collected during the range pass instead of sorting keys
-// and then looking each value back up (m[k] re-hashes every key; the hash lookups measured at ~1/3 of encode CPU
-// on object-heavy documents). Ordering is unchanged: strings.Compare is the same bytewise order slices.Sort applies to []string.
-//
-// range-over-func compiles the caller's loop body inline, so each tier costs the same as a plain loop.
-func SortedEntries[V any](m map[string]V) iter.Seq2[string, V] {
-	return func(yield func(string, V) bool) {
-		if len(m) <= 1 {
-			for k, v := range m {
-				if !yield(k, v) {
-					return
-				}
-			}
-			return
-		}
-		if len(m) == 2 {
-			// No "" sentinel for "first key seen": map keys may legitimately
-			// be the empty string, so the fixed buffer collects unconditionally.
-			var buf [2]sortedEntry[V]
-			entries := buf[:0]
-			for k, v := range m {
-				entries = append(entries, sortedEntry[V]{k: k, v: v})
-			}
-			if entries[0].k > entries[1].k {
-				entries[0], entries[1] = entries[1], entries[0]
-			}
-			if !yield(entries[0].k, entries[0].v) {
-				return
-			}
-			if !yield(entries[1].k, entries[1].v) {
-				return
-			}
-			return
-		}
-		if len(m) <= smallKeysBufSize {
-			var buf [smallKeysBufSize]sortedEntry[V]
-			entries := buf[:0]
-			for k, v := range m {
-				entries = append(entries, sortedEntry[V]{k: k, v: v})
-			}
-			slices.SortFunc(entries, func(a, b sortedEntry[V]) int {
-				return strings.Compare(a.k, b.k)
-			})
-			for _, en := range entries {
-				if !yield(en.k, en.v) {
-					return
-				}
-			}
-			return
-		}
-		keysPtr := GetSortedKeysSlice(len(m))
-		defer PutSortedKeysSlice(keysPtr)
-		keys := *keysPtr
-		for k := range m {
-			keys = append(keys, k)
-		}
-		// append may have reallocated; write the final slice back so PutSortedKeysSlice (and
-		// its cap check) sees the buffer we sorted.
-		*keysPtr = keys
-		slices.Sort(keys)
-		for _, k := range keys {
-			if !yield(k, m[k]) {
-				return
-			}
-		}
-	}
 }
 
 // ============================================================================
@@ -1137,6 +1050,15 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 // encodeSortedMap is the shared skeleton of the EncodeMap* family: buffer pre-grow, '{',
 // sorted key iteration (output stays deterministic and encoding/json-compatible), an EncodeString'd key,
 // ':' and the caller's per-value encoder, then '}'.
+//
+// PERFORMANCE (profile-driven): the sorted walk is four DIRECT tier loops, not a range over a
+// sorted iterator: on go1.27 the range-over-func yield chain ran every pair through two
+// indirect closure calls, and the wide-map tier re-looked-up every key after sorting — the
+// closure machinery measured at ~40% of encode-path CPU. Tier structure and byte output are
+// unchanged: <=1 ranges directly (a single member needs no separator), two-key maps do a
+// compare + swap, the stack tier sorts (key,value) pairs (no per-key re-hash), and the wide
+// tier sorts pooled keys. The per-entry body is repeated across tiers on purpose: a shared
+// helper would put a call boundary in the encoder's hottest loop.
 func encodeSortedMap[V any](e *FastEncoder, m map[string]V, bytesPerEntry int, encodeVal func(V) error) error {
 	// PERFORMANCE: Pre-grow buffer to reduce reallocations
 	needed := len(m) * bytesPerEntry
@@ -1145,19 +1067,76 @@ func encodeSortedMap[V any](e *FastEncoder, m map[string]V, bytesPerEntry int, e
 	}
 
 	e.buf = append(e.buf, '{')
-	first := true
 
-	for k, v := range SortedEntries(m) {
-		if !first {
-			e.buf = append(e.buf, ',')
+	switch {
+	case len(m) <= 1:
+		for k, v := range m {
+			e.EncodeString(k)
+			e.buf = append(e.buf, ':')
+			if err := encodeVal(v); err != nil {
+				return err
+			}
 		}
-		first = false
-
-		e.EncodeString(k)
-		e.buf = append(e.buf, ':')
-
-		if err := encodeVal(v); err != nil {
-			return err
+	case len(m) == 2:
+		// Two-key maps are the dominant real shape (nested objects); a single
+		// compare + swap beats a SortFunc call chain.
+		var buf [2]sortedEntry[V]
+		entries := buf[:0]
+		for k, v := range m {
+			entries = append(entries, sortedEntry[V]{k: k, v: v})
+		}
+		if entries[0].k > entries[1].k {
+			entries[0], entries[1] = entries[1], entries[0]
+		}
+		for i, en := range entries {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			e.EncodeString(en.k)
+			e.buf = append(e.buf, ':')
+			if err := encodeVal(en.v); err != nil {
+				return err
+			}
+		}
+	case len(m) <= smallKeysBufSize:
+		var buf [smallKeysBufSize]sortedEntry[V]
+		entries := buf[:0]
+		for k, v := range m {
+			entries = append(entries, sortedEntry[V]{k: k, v: v})
+		}
+		slices.SortFunc(entries, func(a, b sortedEntry[V]) int {
+			return strings.Compare(a.k, b.k)
+		})
+		for i, en := range entries {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			e.EncodeString(en.k)
+			e.buf = append(e.buf, ':')
+			if err := encodeVal(en.v); err != nil {
+				return err
+			}
+		}
+	default:
+		keysPtr := GetSortedKeysSlice(len(m))
+		defer PutSortedKeysSlice(keysPtr)
+		keys := *keysPtr
+		for k := range m {
+			keys = append(keys, k)
+		}
+		// append may have reallocated; write the final slice back so PutSortedKeysSlice (and
+		// its cap check) sees the buffer we sorted.
+		*keysPtr = keys
+		slices.Sort(keys)
+		for i, k := range keys {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			e.EncodeString(k)
+			e.buf = append(e.buf, ':')
+			if err := encodeVal(m[k]); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1395,8 +1374,8 @@ func (e *FastEncoder) EncodeMapStringFloat64(m map[string]float64) error {
 	})
 }
 
-// EncodeInt64Slice encodes a []int64. PERFORMANCE: Pre-allocates buffer for large slices
-// (same pattern as EncodeIntSlice).
+// EncodeInt64Slice encodes a []int64. PERFORMANCE:
+// Pre-allocates buffer for large slices (same pattern as EncodeIntSlice).
 func (e *FastEncoder) EncodeInt64Slice(arr []int64) {
 	// Each int needs at most 20 bytes (max int64 digits + comma)
 	if n := len(arr); n > 8 {
@@ -1418,8 +1397,8 @@ func (e *FastEncoder) EncodeInt64Slice(arr []int64) {
 	e.buf = append(e.buf, ']')
 }
 
-// EncodeUint64Slice encodes a []uint64. PERFORMANCE: Pre-allocates buffer for large slices
-// (same pattern as EncodeIntSlice).
+// EncodeUint64Slice encodes a []uint64. PERFORMANCE:
+// Pre-allocates buffer for large slices (same pattern as EncodeIntSlice).
 func (e *FastEncoder) EncodeUint64Slice(arr []uint64) {
 	// Each uint needs at most 20 bytes (max uint64 digits + comma)
 	if n := len(arr); n > 8 {

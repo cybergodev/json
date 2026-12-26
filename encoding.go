@@ -61,7 +61,9 @@ func (n Number) Int64() (int64, error) {
 // An invalid literal is rejected with an error rather than written verbatim.
 func (n Number) MarshalJSON() ([]byte, error) {
 	if !internal.IsValidJSONNumber(string(n)) {
-		return nil, fmt.Errorf("json: invalid number literal %q", string(n))
+		// Echo cap: a PreserveNumbers literal can be arbitrarily long; only a preview
+		// belongs in the error text (see errTokenEchoMaxLen).
+		return nil, fmt.Errorf("json: invalid number literal %q", truncateString(string(n), errTokenEchoMaxLen))
 	}
 	return []byte(n), nil
 }
@@ -391,10 +393,9 @@ func (enc *Encoder) SetEscapeHTML(on bool) {
 }
 
 // SetIndent instructs the encoder to format each subsequent encoded value,
-// as if indented by the package-level function Indent(dst, src, prefix, indent).
-// Calling SetIndent("", "") disables indentation —
-// including indentation inherited from a constructor cfg or the processor's baked config
-// with Pretty=true (an explicit flag tracks the disabled state,
+// as if indented by the package-level function Indent(dst, src, prefix, indent). Calling SetIndent("",
+// "") disables indentation —
+// including indentation inherited from a constructor cfg or the processor's baked config with Pretty=true (an explicit flag tracks the disabled state,
 // since it is indistinguishable from the initial state on enc.indent/prefix alone).
 func (enc *Encoder) SetIndent(prefix, indent string) {
 	enc.prefix = prefix
@@ -402,12 +403,17 @@ func (enc *Encoder) SetIndent(prefix, indent string) {
 	enc.indentDisabled = prefix == "" && indent == ""
 }
 
-// Decoder reads and decodes JSON values from an input stream, mirroring encoding/json.Decoder's constructor/Decode/More/Token surface.
-// Token() validates separator placement like stdlib: a misplaced ':' or ','
-// (e.g. "[1,,2]", "[1:]", "{,}") or a value without a separating comma returns a SyntaxError instead of streaming through.
-// The documented leniencies are preserved: closing delimiters are still reported at any position where stdlib would return a SyntaxError (no container/nesting validation of closers),
-// and any literal is accepted in object-key position. Token-level nesting is capped at maxNestingDepth.
-// A literal truncated by EOF reports io.ErrUnexpectedEOF like the Decode path. Offsets and Decode error forms match.
+// Decoder reads and decodes JSON values from an input stream,
+// mirroring encoding/json.Decoder's constructor/Decode/More/Token surface. Token()
+// validates separator placement like stdlib:
+// a misplaced ':' or ',' (e.g. "[1,,2]", "[1:]", "{,}")
+// or a value without a separating comma returns a SyntaxError instead of streaming through.
+// The documented leniencies are preserved:
+// closing delimiters are still reported at any position where stdlib would return a SyntaxError (no container/nesting validation of closers),
+// and any literal is accepted in object-key position.
+// Token-level nesting is capped at maxNestingDepth.
+// A literal truncated by EOF reports io.ErrUnexpectedEOF like the Decode path.
+// Offsets and Decode error forms match.
 type Decoder struct {
 	r                     io.Reader
 	buf                   *bufio.Reader
@@ -1018,8 +1024,11 @@ func (dec *Decoder) readPrimitiveValue(buf *bytes.Buffer) ([]byte, error) {
 				return nil, fmt.Errorf("unexpected EOF in JSON literal: %w", io.ErrUnexpectedEOF)
 			}
 			if !internal.IsValidJSONNumber(tok) {
+				// SECURITY (echo cap): tok accumulated until the next delimiter — a malformed
+				// megabyte primitive must not be copied whole into the error text (and through
+				// it into log sinks and the SafeError fallback). Offset keeps the FULL length.
 				return nil, &SyntaxError{
-					msg:    fmt.Sprintf("invalid JSON literal %q", tok),
+					msg:    fmt.Sprintf("invalid JSON literal %q", truncateString(tok, errTokenEchoMaxLen)),
 					Offset: dec.offset - int64(len(tok)),
 				}
 			}
@@ -1162,8 +1171,52 @@ func (dec *Decoder) parseString() (string, error) {
 					Offset: dec.offset - 2,
 				}
 			}
-		} else {
+		} else if b < 0x20 {
+			// RFC 8259 §7: raw control characters are forbidden inside a string literal.
+			// stdlib Token rejects them and this library's own Unmarshal rejects the same
+			// bytes — the former lenient copy made a Token-based relay emit documents every
+			// other surface refuses (AUDIT-003 stdlib-parity hardening, same class as the
+			// separator-gate convergence).
+			return "", &SyntaxError{
+				msg:    fmt.Sprintf("invalid character %q in string literal", b),
+				Offset: dec.offset - 1,
+			}
+		} else if b < utf8.RuneSelf {
 			buf.WriteByte(b)
+		} else {
+			// AUDIT-003 stdlib-parity: decode the multi-byte rune instead of copying raw
+			// bytes — invalid UTF-8 coerces to U+FFFD one byte at a time, exactly
+			// encoding/json's unquote, so decode→encode across surfaces stays consistent
+			// (the encode side emits the literal \ufffd text for the same bytes).
+			if uerr := dec.buf.UnreadByte(); uerr != nil {
+				return "", fmt.Errorf("unread failed: %w", uerr)
+			}
+			peek, _ := dec.buf.Peek(utf8.UTFMax)
+			r, size := utf8.DecodeRune(peek)
+			if r == utf8.RuneError && size == 1 {
+				// Invalid lead (or a tail cut short by EOF-in-string): consume ONE byte,
+				// emit U+FFFD, let the loop re-parse the remainder byte-wise (stdlib's
+				// per-byte coercion; a validly-encoded U+FFFD decodes with size 3 and
+				// takes the branch below unchanged).
+				if _, rerr := dec.buf.ReadByte(); rerr != nil {
+					return "", rerr
+				}
+				dec.offset++
+				buf.WriteRune(utf8.RuneError)
+				continue
+			}
+			for i := 0; i < size; i++ {
+				if _, rerr := dec.buf.ReadByte(); rerr != nil {
+					// Unreachable while Peek returned `size` bytes; keep the EOF convention.
+					if rerr == io.EOF {
+						rerr = fmt.Errorf("unexpected EOF in JSON string: %w", io.ErrUnexpectedEOF)
+					}
+					return "", rerr
+				}
+				dec.offset++
+			}
+			buf.WriteRune(r)
+			continue
 		}
 	}
 }
@@ -1772,10 +1825,11 @@ func (p *Processor) EncodeBatch(pairs map[string]any, cfg ...Config) (string, er
 // NUMBER LITERAL caveat: the number-preserving decode keeps original literals,
 // and the final Encode emits them verbatim ONLY when that encode does NOT take the custom encoder —
 // a final encode whose cfg satisfies needsCustomEncodingOpts (SortKeys, FloatPrecision >= 0,
-// EscapeHTML=false, CustomEscapes, EscapeUnicode, PreserveNumbers, ...) normalizes literals
-// through encodeJSONNumber ("1e3" → 1000, "1.10" → 1.1).
+// EscapeHTML=false, CustomEscapes, EscapeUnicode, PreserveNumbers, ...)
+// normalizes literals through encodeJSONNumber ("1e3" → 1000, "1.10" → 1.1).
 // Pretty ALONE does NOT normalize: it is not part of encodingNeedsCustomBase,
-// so a Pretty-only final encode dispatches to stdlib Marshal, whose MarshalJSON passthrough keeps the literal verbatim.
+// so a Pretty-only final encode dispatches to stdlib Marshal,
+// whose MarshalJSON passthrough keeps the literal verbatim.
 //
 // Example:
 //
@@ -2657,14 +2711,11 @@ func (e *customEncoder) encodeJSONNumber(num json.Number) error {
 
 func (e *customEncoder) encodeFloat(f float64, bits int) error {
 	// Reject non-finite values: NaN/Inf are not representable in JSON. encoding/json
-	// returns UnsupportedValueError for these; emit an error with the same intent
-	// instead of writing an invalid "NaN"/"+Inf" token (truncateFloat in particular
-	// would otherwise produce garbage like "NaN.000000").
+	// returns UnsupportedValueError for these; emit the DOCUMENTED library type directly
+	// so errors.As(&UnsupportedValueError{}) is stable on this route like every other —
+	// and never write an invalid "NaN"/"+Inf" token (truncateFloat in particular would
+	// otherwise produce garbage like "NaN.000000").
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		// encoding/json returns UnsupportedValueError for these; emit the DOCUMENTED library
-		// type directly so errors.As(&UnsupportedValueError{}) is stable on this route like
-		// every other (same intent as before — never write an invalid "NaN"/"+Inf" token;
-		// truncateFloat in particular would otherwise produce garbage like "NaN.000000").
 		return &UnsupportedValueError{
 			Value: reflect.ValueOf(f),
 			Str:   strconv.FormatFloat(f, 'g', -1, bits),
@@ -3149,11 +3200,9 @@ type cField struct {
 // matching encoding/json. Rules applied:
 //   - unexported fields and `json:"-"` fields are skipped;
 //   - an anonymous struct field with NO explicit json name has its exported fields promoted (recursively,
-//
-// through pointer embedding);
-//   - an anonymous field WITH a json name, or an anonymous non-struct (e.g. an embedded named integer type),
-//
-// is treated as an ordinary named field;
+//     through pointer embedding);
+//   - an anonymous field WITH a json name, or an anonymous non-struct (e.g.
+//     an embedded named integer type), is treated as an ordinary named field;
 //   - name conflicts resolve first-wins (a pragmatic approximation of encoding/json's shallowest-depth dominance rule).
 func (e *customEncoder) flattenStructFields(v reflect.Value) []cField {
 	var out []cField

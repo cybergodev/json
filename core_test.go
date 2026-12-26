@@ -4271,6 +4271,114 @@ func TestArrayExtractHandlers(t *testing.T) {
 			}
 		}
 	})
+
+	// NIL-EMBEDDED-POINTER GUARD: reflect's FieldByName PANICS ("indirection through nil
+	// pointer to embedded struct") when the resolved index path crosses a nil *embedded*
+	// pointer — directly or through a non-nil anonymous pointer one level up. The guard
+	// must report not-found for those shapes while leaving legitimate promoted-field
+	// lookups (non-nil chains) working.
+	t.Run("handleStructAccess nil embedded pointer chain", func(t *testing.T) {
+		type auditGuardInner struct{ Deep string }
+		type auditGuardMiddle struct {
+			*auditGuardInner
+			Mid string
+		}
+		type auditGuardOuter struct {
+			*auditGuardMiddle
+			Direct string
+		}
+
+		t.Run("nilDirectEmbedded_noPanic", func(t *testing.T) {
+			// The classic panic shape: Outer{nil} + an Inner-field name.
+			outer := auditGuardOuter{Direct: "d"}
+			if v, ok := p.handleStructAccess(outer, "Deep"); ok || v != nil {
+				t.Errorf("nil embedded pointer + promoted name: got (%v, %v), want not-found", v, ok)
+			}
+			if v, ok := p.handleStructAccess(&outer, "Deep"); ok || v != nil {
+				t.Errorf("pointer receiver form: got (%v, %v), want not-found", v, ok)
+			}
+		})
+		t.Run("nestedNilThroughNonNilPointer_noPanic", func(t *testing.T) {
+			// The regression the guard's recursion exists for: the embedded Middle pointer is
+			// NON-nil (so a shallow guard would pass) but Middle's own embedded Inner pointer
+			// is nil — FieldByName("Deep") traverses through Middle and panics on it.
+			outer := auditGuardOuter{
+				Direct: "d",
+				auditGuardMiddle: &auditGuardMiddle{
+					Mid: "m", // Inner left nil
+				},
+			}
+			if v, ok := p.handleStructAccess(outer, "Deep"); ok || v != nil {
+				t.Errorf("nested nil through non-nil pointer: got (%v, %v), want not-found", v, ok)
+			}
+		})
+		t.Run("validPromotionStillResolves", func(t *testing.T) {
+			// No over-trigger: a fully non-nil chain must still resolve the promoted field
+			// through FieldByName, and direct fields resolve under the guard.
+			outer := auditGuardOuter{
+				Direct: "d",
+				auditGuardMiddle: &auditGuardMiddle{
+					Mid:             "m",
+					auditGuardInner: &auditGuardInner{Deep: "x"},
+				},
+			}
+			if v, ok := p.handleStructAccess(outer, "Deep"); !ok || v != "x" {
+				t.Errorf("promoted field: got (%v, %v), want (x, true)", v, ok)
+			}
+			if v, ok := p.handleStructAccess(outer, "Mid"); !ok || v != "m" {
+				t.Errorf("mid-level promoted field: got (%v, %v), want (m, true)", v, ok)
+			}
+			if v, ok := p.handleStructAccess(outer, "direct"); !ok || v != "d" {
+				t.Errorf("direct field (case-insensitive walk): got (%v, %v), want (d, true)", v, ok)
+			}
+		})
+	})
+}
+
+// TestCompiledPathNilReceiverSafety pins the house NIL SAFETY convention for the
+// CompiledPath method family: every exported method tolerates a nil receiver.
+// CompilePath/Processor.CompilePath return (nil, err) on invalid paths, so the
+// idiomatic `defer cp.Release()` after an unchecked error must not panic.
+func TestCompiledPathNilReceiverSafety(t *testing.T) {
+	var cp *CompiledPath
+
+	cp.Release() // must be a no-op
+
+	if got := cp.Segments(); got != nil {
+		t.Errorf("Segments() on nil receiver = %v, want nil", got)
+	}
+	if got := cp.Path(); got != "" {
+		t.Errorf("Path() on nil receiver = %q, want empty", got)
+	}
+	if got := cp.String(); got != "" {
+		t.Errorf("String() on nil receiver = %q, want empty", got)
+	}
+	if got := cp.Len(); got != 0 {
+		t.Errorf("Len() on nil receiver = %d, want 0", got)
+	}
+	if !cp.IsEmpty() {
+		t.Error("IsEmpty() on nil receiver = false, want true")
+	}
+	// Get/Exists keep their recover-net contract on nil: error / false, never a panic.
+	if _, err := cp.Get(map[string]any{"a": 1}); err == nil {
+		t.Error("Get() on nil receiver returned nil error, want an error")
+	}
+	if cp.Exists(map[string]any{"a": 1}) {
+		t.Error("Exists() on nil receiver = true, want false")
+	}
+}
+
+// TestCompiledPathNilReleaseAfterError covers the realistic idiom end to end:
+// a failed CompilePath followed by a deferred Release on the nil result.
+func TestCompiledPathNilReleaseAfterError(t *testing.T) {
+	bad, err := CompilePath(`{"unclosed`)
+	if err == nil {
+		t.Fatalf("CompilePath({ unclosed) succeeded; want an invalid-path error")
+	}
+	if bad != nil {
+		t.Fatalf("CompilePath error path returned %v, want nil", bad)
+	}
+	bad.Release() // must not panic
 }
 
 // ============================================================================
@@ -4462,4 +4570,413 @@ func TestPlantedAnyKeyMapDeepCopy(t *testing.T) {
 	if again.(map[any]any)[1] != "x" {
 		t.Errorf("tree value mutated through caller copy: %#v", again)
 	}
+}
+
+// ============================================================================
+// Coverage-gap arms: deepCopy family, CompareJSON routes, number-normalization,
+// error-nil arms, splitPath custom-parser branches, conversion helpers
+// ============================================================================
+
+// TestDeepCopyArms pins deepCopy's type-family arms the JSON-tree tests never reach:
+// typed-nil equivalence, typed-slice fast paths with copy independence, the marshal
+// fallback for non-JSON structs, and the per-key/index error wrapping.
+func TestDeepCopyArms(t *testing.T) {
+	t.Run("typedNilContainersStayNull", func(t *testing.T) {
+		got, err := deepCopy(map[string]any{"m": map[string]any(nil), "s": []any(nil)})
+		if err != nil {
+			t.Fatalf("deepCopy: %v", err)
+		}
+		m := got.(map[string]any)
+		// The copy preserves JSON null as a NIL container (typed nil carries through the
+		// named-return type) — the pinned property is that it never becomes empty.
+		if v := m["m"]; !isNilish(v) {
+			t.Errorf("nil map copied as %#v, want a nil container", v)
+		}
+		if v := m["s"]; !isNilish(v) {
+			t.Errorf("nil slice copied as %#v, want a nil container", v)
+		}
+	})
+
+	t.Run("typedSlicesCopyIndependently", func(t *testing.T) {
+		orig := []int{1, 2, 3}
+		got, err := deepCopy(orig)
+		if err != nil {
+			t.Fatalf("deepCopy: %v", err)
+		}
+		copied := got.([]int)
+		copied[0] = 99
+		if orig[0] != 1 {
+			t.Error("[]int copy must be independent")
+		}
+		for _, v := range []any{[]string{"a"}, []float64{1.5}, []bool{true}, map[string]string{"k": "v"}} {
+			c, err := deepCopy(v)
+			if err != nil {
+				t.Fatalf("deepCopy(%T): %v", v, err)
+			}
+			if fmt.Sprint(c) != fmt.Sprint(v) {
+				t.Errorf("deepCopy(%T) = %v, want %v", v, c, v)
+			}
+		}
+	})
+
+	t.Run("marshalFallbackForStructs", func(t *testing.T) {
+		type pt struct {
+			X int `json:"x"`
+		}
+		got, err := deepCopy(pt{X: 7})
+		if err != nil {
+			t.Fatalf("deepCopy: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok {
+			t.Fatalf("struct copy = %T, want map[string]any", got)
+		}
+		if m["x"] != float64(7) {
+			t.Errorf("copied x = %v, want 7", m["x"])
+		}
+	})
+
+	t.Run("unmarshalableValueFailsWithKeyContext", func(t *testing.T) {
+		_, err := deepCopy(map[string]any{"bad": make(chan int)})
+		if err == nil || !strings.Contains(err.Error(), "error copying key 'bad'") {
+			t.Errorf("err = %v, want per-key wrapping", err)
+		}
+		_, err = deepCopy([]any{make(chan int)})
+		if err == nil || !strings.Contains(err.Error(), "error copying index 0") {
+			t.Errorf("err = %v, want per-index wrapping", err)
+		}
+	})
+
+	t.Run("depthLimitErrors", func(t *testing.T) {
+		deep := any(0)
+		for range deepCopyMaxDepth + 2 {
+			deep = []any{deep}
+		}
+		if _, err := deepCopy(deep); err == nil || !strings.Contains(err.Error(), "depth limit exceeded") {
+			t.Errorf("deep chain err = %v, want the depth-limit error", err)
+		}
+	})
+
+	t.Run("normalizeNilContainersMapAnyKeyArm", func(t *testing.T) {
+		// No nil inside: the walk must report (unchanged, false) for map[any]any too.
+		plain := map[any]any{1: "x"}
+		out, changed := normalizeNilContainersAtDepth(plain, 0)
+		if changed || fmt.Sprint(out) != fmt.Sprint(plain) {
+			t.Errorf("changed = %v out = %v, want unchanged copy-free verdict", changed, out)
+		}
+		nested := map[any]any{1: map[any]any{2: []any(nil)}}
+		out, changed = normalizeNilContainersAtDepth(nested, 0)
+		if !changed {
+			t.Fatal("nil container inside must report changed")
+		}
+		if v := out.(map[any]any)[1].(map[any]any)[2]; !isNilish(v) {
+			t.Errorf("nested nil slice = %#v, want nil", v)
+		}
+	})
+}
+
+// TestDeepCopyAnyKeyMapArms pins deepCopyAnyKeyMapWithDepth's own arms: the depth gate,
+// typed-nil input, per-key error wrapping, and verbatim key preservation across key types.
+func TestDeepCopyAnyKeyMapArms(t *testing.T) {
+	t.Run("depthGate", func(t *testing.T) {
+		_, err := deepCopyAnyKeyMapWithDepth(map[any]any{1: "x"}, deepCopyMaxDepth+1)
+		if err == nil || !strings.Contains(err.Error(), "depth limit exceeded") {
+			t.Errorf("err = %v, want the depth-limit error", err)
+		}
+	})
+	t.Run("typedNilCopiesAsNil", func(t *testing.T) {
+		got, err := deepCopyAnyKeyMapWithDepth(nil, 0)
+		if err != nil || got != nil {
+			t.Errorf("got = %v, err = %v, want (nil, nil)", got, err)
+		}
+	})
+	t.Run("keysCopiedVerbatim", func(t *testing.T) {
+		src := map[any]any{1: "i", "s": []any{"v"}, 2.5: map[string]any{"k": 3}}
+		got, err := deepCopyAnyKeyMapWithDepth(src, 0)
+		if err != nil {
+			t.Fatalf("copy: %v", err)
+		}
+		if got[1] != "i" || got["s"] == nil || got[2.5] == nil {
+			t.Fatalf("copied map = %#v, want all keys preserved", got)
+		}
+		// Value containers must be independent of the source.
+		got["s"].([]any)[0] = "mutated"
+		if src["s"].([]any)[0] != "v" {
+			t.Error("copied slice must be independent of the source")
+		}
+	})
+	t.Run("perKeyErrorWrap", func(t *testing.T) {
+		_, err := deepCopyAnyKeyMapWithDepth(map[any]any{"k": make(chan int)}, 0)
+		if err == nil || !strings.Contains(err.Error(), "error copying key k") {
+			t.Errorf("err = %v, want per-key wrapping", err)
+		}
+	})
+}
+
+// TestCompareJSONArms pins the CompareJSON routes the equality tables never reach:
+// the invalid-config error arm, the SkipValidation essential-validation path, the
+// full-validation second-argument error, and the first/second parse-error wraps.
+func TestCompareJSONArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	t.Run("invalidFirstArgument", func(t *testing.T) {
+		if _, err := p.CompareJSON(`{bad`, `{}`); err == nil || !strings.Contains(err.Error(), "invalid JSON in first argument") {
+			t.Errorf("err = %v, want the first-argument wrap", err)
+		}
+	})
+	t.Run("invalidSecondArgument", func(t *testing.T) {
+		if _, err := p.CompareJSON(`{}`, `{bad`); err == nil || !strings.Contains(err.Error(), "invalid JSON in second argument") {
+			t.Errorf("err = %v, want the second-argument wrap", err)
+		}
+	})
+	t.Run("skipValidationStillEssential", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SkipValidation = true
+		if _, err := p.CompareJSON(`{}`, `{"a":}`, cfg); err == nil || !strings.Contains(err.Error(), "invalid JSON in second argument") {
+			t.Errorf("SkipValidation err = %v, want the essential second-argument wrap", err)
+		}
+	})
+	t.Run("numberFormsCompareEqual", func(t *testing.T) {
+		eq, err := CompareJSON(`{"v":1}`, `{"v":1.0}`)
+		if err != nil || !eq {
+			t.Errorf("eq = %v err = %v, want equal (float-form folds)", eq, err)
+		}
+		eq, err = CompareJSON(`{"v":-0}`, `{"v":0}`)
+		if err != nil {
+			t.Fatalf("CompareJSON: %v", err)
+		}
+		if eq {
+			t.Error("-0 vs 0 integer-form literals must stay distinct (documented)")
+		}
+	})
+}
+
+// TestNormalizeNumbersForCompareArms pins the numeric-leaf rules behind CompareJSON:
+// integer-form literals stay exact, float-form folds to float64, unconvertible tokens
+// keep their original, and the shared rebuild walk enforces the depth cap.
+func TestNormalizeNumbersForCompareArms(t *testing.T) {
+	t.Run("integerFormStays", func(t *testing.T) {
+		got, err := normalizeNumbersForCompareDepth(Number("42"), 0)
+		if err != nil || got != Number("42") {
+			t.Errorf("got %v (%T), err %v, want Number(\"42\") verbatim", got, got, err)
+		}
+	})
+	t.Run("floatFormFolds", func(t *testing.T) {
+		got, err := normalizeNumbersForCompareDepth(Number("1.5"), 0)
+		if err != nil || got != 1.5 {
+			t.Errorf("got %v (%T), err %v, want float64 1.5", got, got, err)
+		}
+		got, err = normalizeNumbersForCompareDepth(json.Number("2.25"), 0)
+		if err != nil || got != 2.25 {
+			t.Errorf("got %v (%T), err %v, want float64 2.25", got, got, err)
+		}
+	})
+	t.Run("unconvertibleStaysOriginal", func(t *testing.T) {
+		// An integer-form token is kept verbatim without Float64 round-trip; a float-form
+		// token whose Float64 fails keeps the original (error path).
+		got, err := normalizeNumbersForCompareDepth(json.Number("bad"), 0)
+		if err != nil || got != json.Number("bad") {
+			t.Errorf("got %v, err %v, want the original token", got, err)
+		}
+	})
+	t.Run("depthCapReports", func(t *testing.T) {
+		deep := any(1)
+		for range deepCopyMaxDepth + 2 {
+			deep = []any{deep}
+		}
+		_, err := normalizeNumbersForCompareDepth(deep, 0)
+		if err == nil || !strings.Contains(err.Error(), "number conversion depth limit exceeded") {
+			t.Errorf("err = %v, want the rebuild depth error", err)
+		}
+	})
+	t.Run("integerFormTable", func(t *testing.T) {
+		tests := []struct {
+			in   string
+			want bool
+		}{
+			{"", false}, {"-", false}, {"42", true}, {"-7", true},
+			{"1.5", false}, {"1e2", false}, {"-1a", false}, {"+1", false},
+		}
+		for _, tt := range tests {
+			if got := isIntegerFormNumberLiteral(tt.in); got != tt.want {
+				t.Errorf("isIntegerFormNumberLiteral(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		}
+	})
+}
+
+// TestErrorNilArms pins the nil-receiver contracts of the error types: every *T stored
+// in an error interface must stay printable and unwrap to nil instead of panicking.
+func TestErrorNilArms(t *testing.T) {
+	t.Run("JsonsError", func(t *testing.T) {
+		var e *JsonsError
+		if got := e.Error(); got != "json: nil error" {
+			t.Errorf("Error() = %q, want the nil placeholder", got)
+		}
+		if got := e.Unwrap(); got != nil {
+			t.Errorf("Unwrap() = %v, want nil", got)
+		}
+		if !e.Is(nil) {
+			t.Error("nil JsonsError must Is-match nil")
+		}
+	})
+	t.Run("UnmarshalTypeError", func(t *testing.T) {
+		var e *UnmarshalTypeError
+		if got := e.Error(); got != "json: cannot unmarshal into nil target" {
+			t.Errorf("Error() = %q, want the nil placeholder", got)
+		}
+		if got := e.Unwrap(); got != nil {
+			t.Errorf("Unwrap() = %v, want nil", got)
+		}
+		if got := (&UnmarshalTypeError{Value: "x"}).Error(); got != "json: cannot unmarshal x into Go value of type <nil>" {
+			t.Errorf("nil-Type render = %q", got)
+		}
+	})
+	t.Run("UnsupportedTypeError", func(t *testing.T) {
+		if got := (&UnsupportedTypeError{}).Error(); got != "json: unsupported type: <nil>" {
+			t.Errorf("nil-Type render = %q, want the <nil> placeholder", got)
+		}
+	})
+	t.Run("MarshalerError", func(t *testing.T) {
+		var e *MarshalerError
+		if got := e.Unwrap(); got != nil {
+			t.Errorf("Unwrap() = %v, want nil", got)
+		}
+	})
+	t.Run("ValidationError", func(t *testing.T) {
+		var ve *ValidationError
+		if got := ve.Error(); got != "validation error: nil" {
+			t.Errorf("Error() = %q, want the nil placeholder", got)
+		}
+	})
+	t.Run("safeErrorOpFallback", func(t *testing.T) {
+		// No sentinel, no Message: the static op-based fallback (never the raw chain).
+		if got := SafeError(&JsonsError{Op: "custom", Err: errors.New("boom")}); got != "custom operation failed" {
+			t.Errorf("SafeError = %q, want the op fallback", got)
+		}
+		if got := SafeError(&JsonsError{Err: errors.New("boom")}); got != "operation failed" {
+			t.Errorf("SafeError = %q, want the bare fallback", got)
+		}
+	})
+}
+
+// TestSplitPathCustomParserBranches pins splitPath's custom-parser contract: a parser
+// error surfaces untouched, and a success is cloned into fresh storage (never the
+// parser-owned slice).
+func TestSplitPathCustomParserBranches(t *testing.T) {
+	p, err := New(Config{CustomPathParser: failingPathParser{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	if _, err := p.splitPath("a.b", nil); err == nil || !strings.Contains(err.Error(), "custom parse failed") {
+		t.Errorf("parser error = %v, want it passed through", err)
+	}
+
+	p2, err := New(Config{CustomPathParser: passthroughPathParser{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p2.Close()
+	segs, err := p2.splitPath("a[0]", nil)
+	if err != nil {
+		t.Fatalf("splitPath: %v", err)
+	}
+	if len(segs) != 2 || segs[0].Key != "a" {
+		t.Fatalf("segments = %+v, want [a, 0]", segs)
+	}
+}
+
+// TestConvertHelperArms pins the typed-conversion fallback arms the typed-getter tables
+// never reach: out-of-range fast paths, float round-trips for exponent spellings, and
+// the NaN/Inf rejections shared by json.Number and Number.
+func TestConvertHelperArms(t *testing.T) {
+	t.Run("convertToUint64Arms", func(t *testing.T) {
+		if got, ok := convertToUint64(true); !ok || got != 1 {
+			t.Errorf("convertToUint64(true) = %v, %v, want 1, true", got, ok)
+		}
+		// json.Number above MaxInt64: Int64 fails, ParseUint succeeds.
+		if got, ok := convertToUint64(json.Number("18446744073709551615")); !ok || got != ^uint64(0) {
+			t.Errorf("MaxUint64 token = %v, %v, want exact", got, ok)
+		}
+		if _, ok := convertToUint64(json.Number("-5")); ok {
+			t.Error("negative token must fail")
+		}
+		if got, ok := convertToUint64(Number("1e2")); !ok || got != 100 {
+			t.Errorf("Number(\"1e2\") = %v, %v, want 100", got, ok)
+		}
+	})
+	t.Run("convertToIntArms", func(t *testing.T) {
+		if got, ok := convertToInt(json.Number("42")); !ok || got != 42 {
+			t.Errorf("json.Number 42 = %v, %v", got, ok)
+		}
+		if _, ok := convertToInt(json.Number("1e999")); ok {
+			t.Error("overflowing exponent must fail the bounds")
+		}
+		if got, ok := convertToInt64(Number("1e2")); !ok || got != 100 {
+			t.Errorf("Number(\"1e2\") = %v, %v, want 100", got, ok)
+		}
+	})
+	t.Run("convertToFloat64Arms", func(t *testing.T) {
+		if got, ok := convertToFloat64(json.Number("NaN")); ok {
+			t.Errorf("NaN token = %v, %v, want failure", got, ok)
+		}
+		if got, ok := convertToFloat64(Number("1.25")); !ok || got != 1.25 {
+			t.Errorf("Number 1.25 = %v, %v", got, ok)
+		}
+		if _, ok := convertToFloat64("1_000"); ok {
+			t.Error("underscore separators must be rejected")
+		}
+		if _, ok := convertToFloat64("0x1p4"); ok {
+			t.Error("hex floats must be rejected")
+		}
+	})
+	t.Run("convertToStringArms", func(t *testing.T) {
+		st := stringerValue{"s"}
+		if got := convertToString(st); got != "s" {
+			t.Errorf("Stringer = %q, want s", got)
+		}
+		if got := convertToString([]byte("b")); got != "b" {
+			t.Errorf("[]byte = %q", got)
+		}
+		if !isStringConvertibleScalar(Number("1")) || !isStringConvertibleScalar(int(3)) || isStringConvertibleScalar([]any{1}) {
+			t.Error("scalar set mismatch")
+		}
+	})
+	t.Run("convertValueNilTargetPassesThrough", func(t *testing.T) {
+		got, ok := convertValue(42, nil)
+		if !ok || got != 42 {
+			t.Errorf("convertValue(42, nil) = %v, %v, want the value as-is", got, ok)
+		}
+	})
+}
+
+type stringerValue struct{ s string }
+
+func (sv stringerValue) String() string { return sv.s }
+
+// failingPathParser always errors; it drives the custom-parser failure branch.
+type failingPathParser struct{}
+
+func (failingPathParser) ParsePath(path string) ([]PathSegment, error) {
+	return nil, errors.New("custom parse failed")
+}
+
+// isNilish reports whether v is a nil container/primitive (untyped nil or typed nil) —
+// the "stays JSON null" check for copy/normalize verdicts.
+func isNilish(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+		return rv.IsNil()
+	}
+	return false
 }

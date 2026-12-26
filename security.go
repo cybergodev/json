@@ -184,9 +184,10 @@ var suspiciousDensityTable [256]uint8
 // scanWindowPatterns is the single-pass built-in-pattern scanner behind scanWindowForPatterns, in two modes:
 //
 //   - first == nil: pure EXISTENCE check that returns true at the first hit;
-//   - first != nil (len == len(dangerousPatterns), every entry initialized to -1): scans the whole window recording,
-//
-// for each pattern, the index of its FIRST case-insensitive occurrence, and reports whether any pattern occurred at all.
+//   - first != nil (len == len(dangerousPatterns), every entry initialized to -1):
+//     scans the whole window recording, for each pattern,
+//     the index of its FIRST case-insensitive occurrence,
+//     and reports whether any pattern occurred at all.
 //
 // Recording only the first occurrence per pattern is equivalent to calling fastIndexIgnoreCase once per pattern: the group bucket (folded first byte),
 // the inline second-byte check, and IsMatchPatternIgnoreCase together accept exactly the positions a case-insensitive substring search would report,
@@ -1773,14 +1774,13 @@ func (sv *securityValidator) validateJSONStructure(jsonStr string) error {
 // EQUIVALENCE CONTRACT: behavior is exactly that of running the nesting scan to completion and,
 // only when that returned nil, the container scan:
 //   - a nesting violation ALWAYS wins, even when a container violation occurs earlier in the text:
-//
-// the walk records the first error of each class and resolves nesting-first at the end,
-// aborting early only on a nesting violation, since after one the container scan would never have run;
+//     the walk records the first error of each class and resolves nesting-first at the end,
+//     aborting early only on a nesting violation,
+//     since after one the container scan would never have run;
 //   - within each class the FIRST textual violation wins;
 //   - the end-of-scan unbalanced-bracket check belongs to the nesting class and precedes any container error;
 //   - inputs below securityNestingValidationThreshold use the lighter nesting discipline (no total-bracket / consecutive-open anomaly checks),
-//
-// and container counting is skipped entirely when no container limit is configured and duplicate-key detection is off.
+//     and container counting is skipped entirely when no container limit is configured and duplicate-key detection is off.
 //
 // One deliberate exemption to "exactly like": duplicate-key detection here compares keys AFTER \uXXXX escape normalization (normalizeJSONEscapes),
 // so {"a":1,"a":2} is rejected — production is intentionally stricter than a raw-byte comparison,
@@ -2044,8 +2044,7 @@ const shortStringBodyProbeLen = 16
 // Returns (land, handled):
 //   - a quote with no earlier backslash in the span: (q, true) — the caller lands on the closing quote (the next table step is a StringClose event);
 //   - a backslash earlier than any quote: (bs, true) —
-//
-// the caller lands on the backslash so the escape discipline stays per-byte (the next table step is a Skip event into the escaped phase);
+//     the caller lands on the backslash so the escape discipline stays per-byte (the next table step is a Skip event into the escaped phase);
 //   - neither byte within the span: (0, false) — the caller falls back to the bulk IndexByte path (the quote may lie beyond the span).
 //
 // Equivalence with the bulk path's (quote-then-backslash-within-prefix) search: the probe scans left to right,

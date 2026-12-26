@@ -116,19 +116,15 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 
 	// Assign value to each position in the slice. Slot independence: the first written
 	// slot stores the caller's value by reference, every later slot a budget-charged deep
-	// copy (fanOutSlotCopy) — a slice fill is a fan-out like the wildcard terminal. Copy
+	// copy (fanOutSlot) — a slice fill is a fan-out like the wildcard terminal. Copy
 	// failure fails fast (budget exhausted; every remaining slot repeats the error).
-	firstWrite := true
+	slotIdx := 0
 	for i := start; i < end; i += step {
-		slot := value
-		if !firstWrite {
-			sv, serr := fanOutSlotCopy(value, budget)
-			if serr != nil {
-				return serr
-			}
-			slot = sv
+		slot, serr := fanOutSlot(slotIdx, value, budget)
+		if serr != nil {
+			return serr
 		}
-		firstWrite = false
+		slotIdx++
 		arr[i] = slot
 	}
 
@@ -170,7 +166,7 @@ func containsDeletedMarkerDepth(data any, depth int) bool {
 // cleanupDeletedMarkers rebuilds the tree without deletedMarker placeholders.
 // DEPTH-BOUND like its probe sibling containsDeletedMarkerDepth (deepCopyMaxDepth): beyond the cap the subtree is returned unchanged —
 // the probe reports "no markers" there too,
-// so both walks share the same bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both ( the rebuild previously recursed unbounded, a pure defense-in-depth gap).
+// so both walks share the same bound and the documented caveat (a >200-level planted tree keeps its markers) applies to both.
 func (p *Processor) cleanupDeletedMarkers(data any) any {
 	return p.cleanupDeletedMarkersDepth(data, 0)
 }
@@ -230,14 +226,23 @@ func (p *Processor) handleStructAccess(data any, fieldName string) (any, bool) {
 		return nil, false
 	}
 
-	// Try direct field access first
-	field := v.FieldByName(fieldName)
-	if field.IsValid() && field.CanInterface() {
-		return field.Interface(), true
+	// Try direct field access first. SAFETY: v.FieldByName PANICS ("indirection through nil
+	// pointer to embedded struct") when its resolved index path crosses a nil *embedded*
+	// pointer — type Outer struct{ *Inner }; Outer{} + an Inner field name. The equivalent
+	// below resolves the path on the TYPE (no panic possible), then walks it by hand
+	// (fieldByIndexSafe), so a nil crossing degrades to plain not-found while every
+	// reachable field — including promotions through NON-nil pointer chains, which a
+	// has-nil-anywhere guard would wrongly suppress — resolves exactly as FieldByName does.
+	// The production caller hands in map[string]any (struct branch unreachable today), but
+	// SetFromParsed accepts arbitrary Go values, so the branch is reachable in principle.
+	t := v.Type()
+	if sf, found := t.FieldByName(fieldName); found {
+		if field, ok := fieldByIndexSafe(v, sf.Index); ok && field.CanInterface() {
+			return field.Interface(), true
+		}
 	}
 
 	// Try case-insensitive field access
-	t := v.Type()
 	for i := 0; i < v.NumField(); i++ {
 		structField := t.Field(i)
 		if strings.EqualFold(structField.Name, fieldName) {
@@ -253,4 +258,21 @@ func (p *Processor) handleStructAccess(data any, fieldName string) (any, bool) {
 
 func (p *Processor) isComplexPath(path string) bool {
 	return internal.IsComplexPath(path)
+}
+
+// fieldByIndexSafe is reflect.Value.FieldByIndex minus the panic: nil-pointer steps on the
+// resolved index path report not-found instead of "indirection through nil pointer to
+// embedded struct". The walk mirrors FieldByIndex exactly — deref pointer steps before
+// indexing the next level.
+func fieldByIndexSafe(v reflect.Value, index []int) (reflect.Value, bool) {
+	for i, x := range index {
+		if i > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}, false
+			}
+			v = v.Elem()
+		}
+		v = v.Field(x)
+	}
+	return v, true
 }

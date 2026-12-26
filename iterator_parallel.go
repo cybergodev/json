@@ -87,9 +87,9 @@ const chunkSpread = 4
 //
 // Semantics:
 //   - workers stop early once any error is recorded (hasError gate)
-//   - a ctx cancellation that DROPS work returns ctx.Err() (the feed exited via ctx with unfed items, or workers skipped fed items on their ctx check);
-//
-// a cancellation observed after every item was processed returns nil; iterator Close returns nil
+//   - a ctx cancellation that DROPS work returns ctx.Err() (the feed exited via ctx with unfed items,
+//     or workers skipped fed items on their ctx check);
+//     a cancellation observed after every item was processed returns nil; iterator Close returns nil
 //   - a callback panic is converted to an error instead of crashing
 //
 // DISPATCH: workers drain an index channel from a fixed worker pool, so throughput is bounded by callback cost,
@@ -331,9 +331,9 @@ func (it *ParallelIterator) ForEachBatchWithContext(ctx context.Context, batchSi
 //
 // Errors:
 //   - the first error returned by transform (returned with a nil slice)
-//   - an error when the iterator is closed before every element is transformed: ForEach reports Close as success (Close wins over recorded errors),
-//
-// so Map counts completed transformations itself and refuses to return a partially-filled slice as success
+//   - an error when the iterator is closed before every element is transformed:
+//     ForEach reports Close as success (Close wins over recorded errors),
+//     so Map counts completed transformations itself and refuses to return a partially-filled slice as success
 //   - nil if all elements transform successfully
 func (it *ParallelIterator) Map(transform func(int, any) (any, error)) ([]any, error) {
 	// NIL SAFETY: a nil iterator transforms nothing — (nil, nil) mirrors the empty-input result.

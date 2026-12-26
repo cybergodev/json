@@ -121,6 +121,13 @@ cfg.CreatePaths = true
 result, err = json.SetMultiple(data, updates, cfg)
 ```
 
+### Set with Explicit Create
+
+```go
+// SetCreate always creates missing intermediate paths (ErrPathNotFound never occurs)
+result, err := json.SetCreate(data, "users[0].profile.name", "Alice")
+```
+
 ---
 
 ## 🗑️ Data Deletion (Delete)
@@ -137,6 +144,39 @@ result, err := json.Delete(data, "user.temp")
 cfg := json.DefaultConfig()
 cfg.CleanupNulls = true
 result, err = json.Delete(data, "user.temp", cfg)
+
+// DeleteClean = Delete + CleanupNulls + CompactArrays
+// (null values and empty arrays removed from the result)
+result, err = json.DeleteClean(data, "user.temp")
+```
+
+---
+
+## 📦 Encoding & Parsing
+
+```go
+// Marshal / Unmarshal — encoding/json-compatible entry points
+b, err := json.Marshal(value)
+
+var obj map[string]any
+err = json.Unmarshal(b, &obj)
+
+// Indented output
+b, err = json.MarshalIndent(value, "", "  ")
+
+// Encode returns a string
+s, err := json.Encode(value)
+
+// Parse decodes into a target
+err = json.Parse(jsonString, &obj)
+
+// Pretty-print / compact
+pretty, err := json.Prettify(jsonString)
+compact, err := json.CompactString(jsonString)
+
+// Compare / merge
+equal, err := json.CompareJSON(json1, json2)
+merged, err := json.MergeJSON(json1, json2)
 ```
 
 ---

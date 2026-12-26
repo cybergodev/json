@@ -17,6 +17,19 @@ import (
 func appendCompactJSON(dst, src []byte) []byte {
 	inString := false
 	escaped := false
+	// stringClose remembers this string's closing quote across the escape pairs consumed
+	// after it: -1 = not located yet, >=0 = absolute offset of the close, -2 = scanned and
+	// the tail has none. SECURITY/PERF (linear scan): the close is found ONCE per string —
+	// the first-hit quote cannot be preceded by any quote (escaped or not), so while it is
+	// still ahead of i it stays the valid closer and the per-pair backslash scan is bounded
+	// by the gap to the next escape, whose lengths sum to the body length: every byte is
+	// scanned O(1) times. When a consumed escape pair WAS the remembered quote (an escaped
+	// quote), the offset falls behind i and the scan re-runs — again gap-bounded, so still
+	// linear. The former quote-first order re-ran the quote-to-close scan per escape pair:
+	// correct, but one string of k escapes cost O(k·body), turning a single
+	// Compact/Prettify/Indent call on a ~2MB crafted document into tens of CPU-seconds
+	// (BenchmarkCompact_EscapeDense pins the shape).
+	stringClose := -1
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inString {
@@ -27,23 +40,43 @@ func appendCompactJSON(dst, src []byte) []byte {
 				escaped = false
 				continue
 			}
-			// PERFORMANCE: bulk-copy the string body up to the closing quote or the next escape
-			// (IndexByte memmove-speed scan instead of one append per byte). Landing
-			// on the backslash keeps escape-pair and escaped-quote semantics exact;
-			// an unterminated tail copies the rest.
+			// PERFORMANCE: bulk-copy the string body up to the remembered closing quote or the
+			// next escape (IndexByte memmove-speed scans instead of one append per byte); the
+			// close is located once per string (see stringClose), keeping the pass linear.
 			rem := src[i:]
-			if q := bytes.IndexByte(rem, '"'); q >= 0 {
-				if bs := bytes.IndexByte(rem[:q], '\\'); bs >= 0 {
-					dst = append(dst, rem[:bs+1]...)
-					i += bs
-					escaped = true
-				} else {
-					dst = append(dst, rem[:q+1]...)
-					i += q
-					inString = false
+			closeOff := -1
+			if stringClose >= 0 {
+				if stringClose > i {
+					closeOff = stringClose - i
 				}
+			}
+			if closeOff < 0 && stringClose >= -1 {
+				// Not yet located, or the remembered close was the just-consumed escaped quote.
+				closeOff = bytes.IndexByte(rem, '"')
+				if closeOff >= 0 {
+					stringClose = i + closeOff
+				} else {
+					stringClose = -2 // unterminated tail: never re-scan for the close
+				}
+			}
+			searchLen := len(rem)
+			if closeOff >= 0 {
+				searchLen = closeOff
+			}
+			if bs := bytes.IndexByte(rem[:searchLen], '\\'); bs >= 0 {
+				dst = append(dst, rem[:bs+1]...)
+				i += bs
+				escaped = true
 				continue
 			}
+			if closeOff >= 0 {
+				dst = append(dst, rem[:closeOff+1]...)
+				i += closeOff
+				inString = false
+				stringClose = -1
+				continue
+			}
+			// Unterminated tail (caller-must-validate defensive arm): copy the rest.
 			dst = append(dst, rem...)
 			break
 		}
@@ -81,6 +114,9 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	depth := 0
 	inString := false
 	escaped := false
+	// stringClose: the linear-scan close-tracking described on appendCompactJSON — the same
+	// state machine, plus lineHasContent on the close arm.
+	stringClose := -1
 	// lineHasContent tracks whether anything was emitted since the last newline: a closing
 	// bracket only emits its own newline when the container had members.
 	lineHasContent := false
@@ -106,21 +142,43 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 				escaped = false
 				continue
 			}
-			// PERFORMANCE: bulk-copy the string body (see appendCompactJSON).
+			// PERFORMANCE: bulk-copy the string body (see appendCompactJSON — same
+			// close-tracking linear scan).
 			rem := src[i:]
-			if q := bytes.IndexByte(rem, '"'); q >= 0 {
-				if bs := bytes.IndexByte(rem[:q], '\\'); bs >= 0 {
-					dst = append(dst, rem[:bs+1]...)
-					i += bs
-					escaped = true
-				} else {
-					dst = append(dst, rem[:q+1]...)
-					i += q
-					inString = false
-					lineHasContent = true
+			closeOff := -1
+			if stringClose >= 0 {
+				if stringClose > i {
+					closeOff = stringClose - i
 				}
+			}
+			if closeOff < 0 && stringClose >= -1 {
+				// Not yet located, or the remembered close was the just-consumed escaped quote.
+				closeOff = bytes.IndexByte(rem, '"')
+				if closeOff >= 0 {
+					stringClose = i + closeOff
+				} else {
+					stringClose = -2 // unterminated tail: never re-scan for the close
+				}
+			}
+			searchLen := len(rem)
+			if closeOff >= 0 {
+				searchLen = closeOff
+			}
+			if bs := bytes.IndexByte(rem[:searchLen], '\\'); bs >= 0 {
+				dst = append(dst, rem[:bs+1]...)
+				i += bs
+				escaped = true
 				continue
 			}
+			if closeOff >= 0 {
+				dst = append(dst, rem[:closeOff+1]...)
+				i += closeOff
+				inString = false
+				stringClose = -1
+				lineHasContent = true
+				continue
+			}
+			// Unterminated tail (caller-must-validate defensive arm): copy the rest.
 			dst = append(dst, rem...)
 			break
 		}
@@ -252,8 +310,7 @@ func (p *Processor) runStringFormatOp(opTag, recoverLabel, jsonStr string, cfg [
 
 // Prettify formats a JSON string with indentation,
 // defaulting to 2 spaces and configurable via Config.Indent and Config.Prefix.
-// The re-indented OUTPUT is not size-checked and can exceed MaxJSONSize for inputs near the limit
-// (same disclosure as Indent: each newline gains the indent width's bytes).
+// The re-indented OUTPUT is not size-checked and can exceed MaxJSONSize for inputs near the limit (same disclosure as Indent: each newline gains the indent width's bytes).
 //
 // Errors:
 // - ErrProcessorClosed: processor has been closed

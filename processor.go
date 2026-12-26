@@ -282,20 +282,20 @@ func (p *Processor) releaseSemaphore() {
 // Get/Set/Delete route through it (Set/Delete via prepareOperation);
 // SetMultiple uses it directly because it validates multiple paths and cannot reuse prepareOperation's single-path validation.
 //
-// Registration is race-free without a mutex via a double-check: the closed state is verified both before and after incrementing activeOps,
+// Registration is race-free without a mutex: the closed state is verified AFTER incrementing activeOps,
 // and any failure path after the increment backs the counter out.
 // This lets Close() never observe a false "zero in-flight" while an operation that will still proceed is mid-registration.
+// The former pre-increment checkClosed was redundant with this post-increment check on every
+// operation path (an open processor is the hot case, and the closed processor it rejected early
+// now pays two extra counter RMWs on a cold error path instead) — one shared-line atomic load
+// less per operation.
 //
 // PERFORMANCE: split into a begin/end pair rather than returning a closure.
 // A returned func() escapes on every call (one heap allocation per governed op);
 // deferring the bound method p.endGovernedOp() instead is open-coded by the compiler — allocation-free on the hot path.
 func (p *Processor) beginGovernedOp() error {
-	// Pre-check closed state before claiming an in-flight slot.
-	if err := p.checkClosed(); err != nil {
-		return err
-	}
 	atomic.AddInt64(&p.activeOps, 1)
-	// Re-check after incrementing: back out if Close() has begun in the window.
+	// Check after incrementing: back out if Close() has begun (or already finished) in the window.
 	if err := p.checkClosed(); err != nil {
 		p.abandonGovernedOp()
 		return err
@@ -447,7 +447,7 @@ func (p *Processor) effectiveMutationEncodeDepth() int {
 
 // effectiveMaxBatchSize resolves the batch ceiling: a per-call cfg REPLACES the processor's baked MaxBatchSize,
 // no cfg keeps the baked value —
-// the same resolution the four guarded operations (ProcessBatch/GetMultiple/SetMultiple/WarmupCache) previously hand-copied .
+// the same resolution the four guarded operations (ProcessBatch/GetMultiple/SetMultiple/WarmupCache) previously hand-copied.
 func (p *Processor) effectiveMaxBatchSize(options *Config, hasCfg bool) int {
 	if hasCfg {
 		return options.MaxBatchSize
@@ -617,12 +617,11 @@ func (p *Processor) opEpilogue(tail *sharedOpTail, operation, label string, fail
 // parseWithDocumentCache is the single lookup→parse→sensitive-gate→store funnel shared by Get,
 // PreParse and GetCompiled — previously hand-copied at three sites whose comments cross-referenced "the Get funnel",
 // the exact drift-prone pattern this closes. The copies had already diverged in three inobservable-but-real ways, resolved here:
-//   - the sensitive-data scan is gated on EnableCache (PreParse's shape): with the cache off
-//
-// the store would no-op anyway, so Get's old always-scan form paid a tree walk for nothing;
-//   - countParseErrors reproduces Get's incrementErrorCount on the parse failure — PreParse
-//
-// and GetCompiled never counted;
+//   - the sensitive-data scan is gated on EnableCache (PreParse's shape):
+//     with the cache off the store would no-op anyway,
+//     so Get's old always-scan form paid a tree walk for nothing;
+//   - countParseErrors reproduces Get's incrementErrorCount on the parse failure —
+//     PreParse and GetCompiled never counted;
 //   - parsePath feeds parseJSON's error Path (Get passes the read path; the others "").
 func (p *Processor) parseWithDocumentCache(jsonStr, parseOp, parsePath string, options *Config, key internal.CacheKey, countParseErrors bool) (any, error) {
 	if cachedData, ok := p.getCachedResult(key); ok {

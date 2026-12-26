@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"net"
 	"reflect"
 	"regexp"
@@ -122,7 +123,10 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 	}
 
 	// Constant value validation
-	if schema.Const != nil {
+	// Const: hasConst carries the presence signal (nil Const is ambiguous — AUDIT-003 made
+	// {"const": null} expressible via SchemaConfig.HasConst); a struct-literal non-nil Const
+	// enforces exactly as before.
+	if schema.Const != nil || schema.hasConst {
 		if !p.valuesEqual(value, schema.Const) {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
@@ -453,17 +457,38 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 		return
 	}
 
-	// Range validation - only validate if constraints are explicitly set
+	// Range validation - only validate if constraints are explicitly set.
+	//
+	// AUDIT-003 EXACT BOUNDS: at |value| ≥ 2^53 the float64 coercion of an int64/uint64 or a
+	// PreserveNumbers integer literal ROUNDS (the literal 9007199254740993 materializes as
+	// 2^53), so the plain float comparison admitted values above a declared hard cap —
+	// Maximum: 9007199254740992 accepting the literal 9007199254740993. Where the exact
+	// integer is recoverable (every Go integer kind; a pure-integer Number literal), the
+	// comparison runs on big.Int against the bound's exact big.Rat. float64/float32 values
+	// and fractional literals have no exact form past the parse (the coercion IS the value),
+	// so they keep the float comparison — disclosed here rather than silently imprecise.
+	const floatExactMax = 9007199254740992.0 // 2^53: the last exact integer float64 holds
+	needsExact := num >= floatExactMax || num <= -floatExactMax
+	var exact *big.Int
+	if needsExact {
+		exact, _ = exactIntFromAny(value)
+	}
+
 	if schema.hasMinimum {
+		below, atBoundary := num < schema.Minimum, num == schema.Minimum
+		if exact != nil {
+			c := compareBigIntToFloat(exact, schema.Minimum)
+			below, atBoundary = c < 0, c == 0
+		}
 		if schema.ExclusiveMinimum {
-			if num <= schema.Minimum {
+			if below || atBoundary {
 				*errors = append(*errors, ValidationError{
 					Path:    path,
 					Message: fmt.Sprintf("number %g must be greater than %g (exclusive)", num, schema.Minimum),
 				})
 			}
 		} else {
-			if num < schema.Minimum {
+			if below {
 				*errors = append(*errors, ValidationError{
 					Path:    path,
 					Message: fmt.Sprintf("number %g is less than minimum %g", num, schema.Minimum),
@@ -473,15 +498,20 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	}
 
 	if schema.hasMaximum {
+		above, atBoundary := num > schema.Maximum, num == schema.Maximum
+		if exact != nil {
+			c := compareBigIntToFloat(exact, schema.Maximum)
+			above, atBoundary = c > 0, c == 0
+		}
 		if schema.ExclusiveMaximum {
-			if num >= schema.Maximum {
+			if above || atBoundary {
 				*errors = append(*errors, ValidationError{
 					Path:    path,
 					Message: fmt.Sprintf("number %g must be less than %g (exclusive)", num, schema.Maximum),
 				})
 			}
 		} else {
-			if num > schema.Maximum {
+			if above {
 				*errors = append(*errors, ValidationError{
 					Path:    path,
 					Message: fmt.Sprintf("number %g exceeds maximum %g", num, schema.Maximum),
@@ -492,6 +522,21 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 
 	// Multiple of validation
 	if schema.MultipleOf > 0 {
+		// AUDIT-003 exact path: with an exact integer value and an integral step, the
+		// remainder is integer-exact — the tolerance machinery below absorbs float noise
+		// for the fractional/lossy cases only.
+		if exact != nil {
+			if m, ok := floatToInt64Exact(schema.MultipleOf); ok && m > 0 {
+				rem := new(big.Int).Mod(exact, big.NewInt(m))
+				if rem.Sign() != 0 {
+					*errors = append(*errors, ValidationError{
+						Path:    path,
+						Message: fmt.Sprintf("number %g is not a multiple of %g", num, schema.MultipleOf),
+					})
+				}
+				return
+			}
+		}
 		// Use tolerance-based comparison to handle IEEE 754 floating-point imprecision.
 		// math.Round (not int(q+0.5)) avoids the implementation-defined int(±Inf)
 		// conversion — e.g. num=1e300, MultipleOf=1e-300 produces garbage results —
@@ -511,6 +556,94 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 			})
 		}
 	}
+}
+
+// floatToInt64Exact returns f as int64 when f is an integer exactly representable in int64 —
+// the boundary test keeps 2^63 (which rounds up in float64) out.
+func floatToInt64Exact(f float64) (int64, bool) {
+	if f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+		return int64(f), true
+	}
+	return 0, false
+}
+
+// compareBigIntToFloat compares v exactly against the float64 bound f: big.Rat's float64
+// conversion is exact, and the denominator multiply keeps the comparison in integer
+// arithmetic. Returns -1/0/+1 like big.Int.Cmp.
+func compareBigIntToFloat(v *big.Int, f float64) int {
+	r := new(big.Rat).SetFloat64(f)
+	return new(big.Int).Mul(v, r.Denom()).Cmp(r.Num())
+}
+
+// exactIntFromAny recovers the exact integer behind value for the numeric kinds
+// validateNumber accepts, when one exists: Go integer kinds are exact by construction; a
+// Number/json.Number is exact only when its literal is a pure integer (optional sign, digits
+// only — any fraction or exponent has no exact integer form). A float64/float32 never yields
+// one: its coercion already happened upstream.
+func exactIntFromAny(value any) (*big.Int, bool) {
+	switch v := value.(type) {
+	case int:
+		return big.NewInt(int64(v)), true
+	case int8:
+		return big.NewInt(int64(v)), true
+	case int16:
+		return big.NewInt(int64(v)), true
+	case int32:
+		return big.NewInt(int64(v)), true
+	case int64:
+		return big.NewInt(v), true
+	case uint:
+		n := new(big.Int)
+		n.SetUint64(uint64(v))
+		return n, true
+	case uint8:
+		return big.NewInt(int64(v)), true
+	case uint16:
+		return big.NewInt(int64(v)), true
+	case uint32:
+		n := new(big.Int)
+		n.SetUint64(uint64(v))
+		return n, true
+	case uint64:
+		n := new(big.Int)
+		n.SetUint64(v)
+		return n, true
+	case Number:
+		return exactIntFromLiteral(v.String())
+	case json.Number:
+		return exactIntFromLiteral(v.String())
+	}
+	return nil, false
+}
+
+// exactIntFromLiteral parses a pure-integer JSON number literal exactly (the 2^53+1 class
+// the float64 parse rounds). Non-integer literals report false.
+func exactIntFromLiteral(lit string) (*big.Int, bool) {
+	if lit == "" {
+		return nil, false
+	}
+	body := lit
+	neg := false
+	if body[0] == '-' || body[0] == '+' {
+		neg = body[0] == '-'
+		body = body[1:]
+	}
+	if body == "" {
+		return nil, false
+	}
+	for i := 0; i < len(body); i++ {
+		if body[i] < '0' || body[i] > '9' {
+			return nil, false
+		}
+	}
+	n, ok := new(big.Int).SetString(body, 10)
+	if !ok {
+		return nil, false
+	}
+	if neg {
+		n.Neg(n)
+	}
+	return n, true
 }
 
 // validateStringFormat validates string format (email, date, etc.). Void signature —

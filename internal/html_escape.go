@@ -123,7 +123,7 @@ var htmlEscapeBytesPool = sync.Pool{
 }
 
 // HTMLEscapeBytes performs HTML escaping on a byte slice and returns the escaped result.
-// HTMLEscapeBytes returns data with <, >, &, U+2028 and U+2029 escaped as \u00XX.
+// HTMLEscapeBytes returns data with <, >, & escaped as \u003c/\u003e/\u0026 and U+2028/U+2029 as \u2028/\u2029.
 // PERFORMANCE: works directly on byte slices to avoid string conversion.
 //
 // CONTRACT: callers MUST pre-check NeedsHTMLEscapeBytes and skip this call on clean data. Without a pre-check,

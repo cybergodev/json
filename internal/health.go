@@ -17,7 +17,9 @@ var (
 	fallbackMemStatsAt     time.Time
 )
 
-const fallbackMemStatsInterval = 5 * time.Second
+// fallbackMemStatsInterval aliases the shared ReadMemStats throttle (constants.go) —
+// staleness parity with metrics.go's collector gate is structural, not conventional.
+const fallbackMemStatsInterval = memStatsThrottleInterval
 
 const (
 	defaultMaxMemoryBytes      = 1024 * 1024 * 1024 // 1GB

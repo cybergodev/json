@@ -117,8 +117,10 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) (dat
 	// such as /dev/urandom on POSIX, or a directory) is not a JSON document source. Without
 	// this check a FIFO blocks os.Open/io.ReadAll until a writer appears — a hang-DoS — and a
 	// character device reads unbounded device output up to the size cap. Fail closed with the
-	// same error shape as the size gate's callers expect.
-	if fi, serr := f.Stat(); serr == nil && fi.Mode()&os.ModeType != 0 {
+	// same error shape as the size gate's callers expect — a Stat error on the open fd is a
+	// probe failure, the same fail-closed direction as the parent-pin Lstat checks, not a
+	// pass (AUDIT-003: the former serr==nil precondition silently skipped the gate).
+	if fi, serr := f.Stat(); serr != nil || fi.Mode()&os.ModeType != 0 {
 		return nil, &JsonsError{
 			Op:      op,
 			Message: fmt.Sprintf("not a regular file: %s", RedactedPath(filePath)),

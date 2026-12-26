@@ -73,19 +73,22 @@ func typeName(v any) string {
 // and "//" navigates INTO the empty-key member's own empty key (two segments) — there is no mutation spelling for it.
 // The split is pinned v1 behavior; aligning all operations would be a breaking change and is out of scope for v1.
 //
-// EXTRACT TOLERANCE: extract syntax ("{field}") is batch-shaped — a MISSING single extract
-// field returns (nil, nil), not ErrPathNotFound, matching the multi-field arm (synthesizes an
-// empty map) and the array-of-objects arm (skips elements missing the field). SafeGet
-// therefore reports Exists=true, Type="null" for a missing extract field — indistinguishable
-// from a real JSON null leaf; check the source document's shape when that distinction matters.
+// EXTRACT TOLERANCE: extract syntax ("{field}") is batch-shaped —
+// a MISSING single extract field returns (nil, nil), not ErrPathNotFound,
+// matching the multi-field arm (synthesizes an empty map)
+// and the array-of-objects arm (skips elements missing the field).
+// SafeGet therefore reports Exists=true, Type="null" for a missing extract field —
+// indistinguishable from a real JSON null leaf;
+// check the source document's shape when that distinction matters.
 //
 // Errors:
 //   - ErrInvalidJSON: jsonStr is not valid JSON
 //   - ErrPathNotFound: path does not exist in the JSON structure
 //   - ErrTypeMismatch: a segment's access does not fit the container type (property on a scalar/array,
-//
-// index over a map without the numeric-string key, slice over a non-array, wildcard over a scalar) — parity with GetCompiled
+//     index over a map without the numeric-string key, slice over a non-array, wildcard over a scalar) —
+//     parity with GetCompiled
 //   - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the validation gates
+//   - ErrConcurrencyLimit / ErrRateLimit: governance rejection (MaxConcurrency reached / MaxOperationsPerSecond exceeded, when configured)
 //   - ErrProcessorClosed: processor has been closed
 //
 // Parity: Get and GetCompiled agree on verdict AND value for every path both engines execute;
@@ -173,7 +176,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 	// (which routes to p.Parse and preserves json.Number).
 	if isSimplePropertyAccess(path) && !p.config.EnableCache && !p.config.PreserveNumbers && len(cfg) == 0 &&
 		p.config.CustomPathParser == nil { // custom syntax: never simple
-		m, isObj, parseErr := unmarshalRootObject(jsonStr)
+		obj, isObj, parseErr := unmarshalRootObject(jsonStr)
 		if parseErr != nil {
 			p.incrementErrorCount()
 			// Same Message prefix as the recursive route's parseJSON wrap — one Message
@@ -186,7 +189,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 			}
 		}
 		if isObj {
-			if val, exists := m[path]; exists {
+			if val, exists := obj[path]; exists {
 				return val, nil
 			}
 			// Counted like every other error exit — the recursive path
@@ -240,7 +243,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		// immutable primitives pass through (~60% of Get results), CacheSharedResults
 		// opts into the do-not-mutate contract, everything else is deep-copied so a
 		// caller mutation cannot poison the caches.
-		copied, copyErr := p.copyResultForCaller(cached, path, "get")
+		copied, copyErr := p.copyResultForCaller(cached, path, "get", "cache")
 		if copyErr != nil {
 			p.incrementErrorCount()
 			return nil, copyErr
@@ -292,7 +295,7 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 		floor = len(jsonStr)
 	}
 	p.setCachedResult(cacheKey, result, options, floor)
-	copied, copyErr := p.copyResultForCaller(result, path, "get")
+	copied, copyErr := p.copyResultForCaller(result, path, "get", "cache")
 	if copyErr != nil {
 		p.incrementErrorCount()
 		return nil, copyErr
@@ -303,11 +306,12 @@ func (p *Processor) Get(jsonStr, path string, cfg ...Config) (result any, err er
 // copyResultForCaller returns the value a cache-consuming caller may safely hold: immutable JSON primitives pass through (isImmutablePrimitive),
 // CacheSharedResults opts into sharing the cached reference (the do-not-mutate contract, see Config.CacheSharedResults),
 // anything else is deep-copied so a mutation cannot poison the result/parse caches.
-// Shared by Get's cache-hit and cache-miss paths and GetCompiled (op names the caller's operation in the copy-failure error) —
-// previously two hand-maintained mirrors. Counting NOTE: this helper does NOT touch the error count —
+// Shared by Get's cache-hit and cache-miss paths, GetCompiled, and GetFromParsed (op names the caller's operation in the copy-failure error;
+// msgPrefix supplies the Message's copy subject — "cache" on cache-consuming callers, "result" on GetFromParsed, whose copy protects the
+// caller's parsed tree with no cache involved) — previously three hand-maintained mirrors. Counting NOTE: this helper does NOT touch the error count —
 // GetCompiled shares it and the parsed-document family is count-free by contract (see GetFromParsed's governance exemption);
 // Get's call sites count their own copy failures.
-func (p *Processor) copyResultForCaller(value any, path, op string) (any, error) {
+func (p *Processor) copyResultForCaller(value any, path, op, msgPrefix string) (any, error) {
 	if isImmutablePrimitive(value) {
 		return value, nil
 	}
@@ -316,13 +320,13 @@ func (p *Processor) copyResultForCaller(value any, path, op string) (any, error)
 	}
 	copied, copyErr := deepCopySubtree(value)
 	if copyErr != nil {
-		// ErrDepthLimit is the machine-readable class for the deep-copy limit — GetFromParsed's
-		// identical failure wraps the sentinel explicitly, so Get must too (one condition, one
-		// errors.Is classification on both layers; the detail stays in Message).
+		// ErrDepthLimit is the machine-readable class for the deep-copy limit — every
+		// layer wraps the sentinel explicitly (one condition, one errors.Is
+		// classification on all layers; the detail stays in Message).
 		return nil, &JsonsError{
 			Op:      op,
 			Path:    path,
-			Message: fmt.Sprintf("cache copy failed: %v", copyErr),
+			Message: fmt.Sprintf("%s copy failed: %v", msgPrefix, copyErr),
 			Err:     ErrDepthLimit,
 		}
 	}
@@ -516,29 +520,22 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 		}
 	}
 
-	// Protect cached parsed data from caller mutation.
-	// PERFORMANCE: Skip the copy when CacheSharedResults is enabled (caller has
-	// opted into the "do not mutate" contract — see Config.CacheSharedResults).
-	if !p.config.CacheSharedResults {
-		copied, copyErr := safeCopyResult(result)
-		if copyErr != nil {
-			// Surfacing a copy failure as (nil, nil) would make a real subtree
-			// indistinguishable from a JSON null / missing path. Fail closed: Message
-			// carries the actual cause (depth limit OR an unmarshalable planted leaf),
-			// Err wraps ErrDepthLimit per the copyResultForCaller family contract —
-			// one errors.Is classification for deep-copy failures on every layer.
-			// No incrementErrorCount here: every other error path in this
-			// governance-exempt method is count-free (see the GOVERNANCE EXEMPTION
-			// note on GetFromParsed), so counting only this class would skew ErrorRate.
-			return nil, &JsonsError{
-				Op:      "get_from_parsed",
-				Path:    path,
-				Message: fmt.Sprintf("result copy failed: %v", copyErr),
-				Err:     ErrDepthLimit,
-			}
-		}
-		result = copied
+	// Protect cached parsed data from caller mutation — the copyResultForCaller policy
+	// shared with Get's cache-hit/cache-miss tails and GetCompiled (immutable primitives
+	// pass through, CacheSharedResults opts into the do-not-mutate contract, everything
+	// else is deep-copied). msgPrefix stays "result": nothing is cached in this method
+	// (see the NOTE below), the copy protects the caller's parsed tree.
+	// A copy failure fails closed — surfacing it as (nil, nil) would make a real subtree
+	// indistinguishable from a JSON null / missing path; Err wraps ErrDepthLimit per the
+	// family contract — one errors.Is classification on every layer. No
+	// incrementErrorCount here: every other error path in this governance-exempt method
+	// is count-free (see the GOVERNANCE EXEMPTION note on GetFromParsed), so counting
+	// only this class would skew ErrorRate.
+	copied, copyErr := p.copyResultForCaller(result, path, "get_from_parsed", "result")
+	if copyErr != nil {
+		return nil, copyErr
 	}
+	result = copied
 
 	// NOTE: no cache write here. Processor.Get looks up CacheKey{Op: "get", ...} keys built
 	// from the document hash, but ParsedJSON carries no content hash, so any key built

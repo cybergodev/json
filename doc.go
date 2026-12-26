@@ -59,22 +59,25 @@
 //	v, err = p.Get(data, "user.name")
 //
 // Both accept an optional trailing Config (cfg ...Config),
-// so the encoding/json drop-in signatures (Marshal, Unmarshal, MarshalIndent, Valid) stay byte-compatible while still allowing configuration.
-// When cfg is supplied, its security limits (MaxJSONSize, MaxNestingDepthSecurity, FullSecurityScan) and encoding options take effect on that call;
-// when omitted, the processor's own configuration applies.
-// The JSONL/stream family (StreamJSONL, MapJSONL, ReduceJSONL,
-// StreamJSONLFile/StreamJSONLFileSegmented, ...) follows the same convention on both layers:
+// so the encoding/json drop-in signatures (Marshal, Unmarshal, MarshalIndent, Valid)
+// stay byte-compatible while still allowing configuration. When cfg is supplied,
+// its security limits (MaxJSONSize, MaxNestingDepthSecurity, FullSecurityScan)
+// and encoding options take effect on that call; when omitted,
+// the processor's own configuration applies. The JSONL/stream family (StreamJSONL, MapJSONL,
+// ReduceJSONL, StreamJSONLFile/StreamJSONLFileSegmented, ...)
+// follows the same convention on both layers:
 // the package-level form selects a config-cached processor,
 // the Processor methods take the per-call Config directly.
 //
 // Processor-level configuration fields (MaxConcurrency, MaxOperationsPerSecond, EnableCache,
-// MaxCacheSize, CacheTTL, ParallelThreshold, ...) take effect from a trailing per-call cfg
-// only where that cfg selects its own processor —
+// MaxCacheSize, CacheTTL, ParallelThreshold, ...)
+// take effect from a trailing per-call cfg only where that cfg selects its own processor —
 // today the JSONL/stream family and CompareJSON.
-// The document-family package functions (Get, Set, Delete, Parse, ...) route per-call cfgs
-// through the shared default processor: fields that shape THAT call
-// (security limits, encoding options, behavior flags) apply,
-// while processor-level fields are ignored. Use New(cfg) when a processor-level field must govern document operations.
+// The document-family package functions (Get, Set, Delete, Parse, ...)
+// route per-call cfgs through the shared default processor:
+// fields that shape THAT call (security limits, encoding options, behavior flags) apply,
+// while processor-level fields are ignored. Use New(cfg)
+// when a processor-level field must govern document operations.
 //
 // Canonical names: Encode is the canonical string-returning encoder, NewSchema the schema constructor,
 // and the StreamJSONL family the JSONL streaming layer —
@@ -99,44 +102,41 @@
 //
 // Marshal targets byte compatibility with encoding/json for JSON-native Go data, with three documented divergences:
 //
-//   - Number literal form: the default (fast) path writes a library Number / json.Number literal VERBATIM (Number("1e3") stays "1e3",
-//
-// matching stdlib). A non-default encoding option (SortKeys, FloatPrecision >= 0, IncludeNulls=false, the escaping options, ...) routes the same value through the custom encoder,
-// which normalizes it ("1e3" becomes "1000"). This mirrors stdlib's own fast-vs-custom split for json.Number —
-// but the flip follows unrelated options, so pin the form you depend on (see Number.MarshalJSON).
-//   - json.RawMessage internal whitespace: the fast path appends RawMessage bytes verbatim (`{"a": 1}` keeps its space);
-//
-// the custom encoder path compacts like stdlib (`{"a":1}`). Byte-compat claims hold for whitespace-free RawMessages;
-// decoding the output always yields equal values.
-//   - Custom-path struct approximations: embedded-name conflicts resolve first-wins (stdlib:
-//
-// shallowest depth wins) and unexported embedded structs are dropped (stdlib promotes their exported fields).
-// Both matter only for exotic embed shapes.
+//   - Number literal form: the default (fast)
+//     path writes a library Number / json.Number literal VERBATIM (Number("1e3") stays "1e3",
+//     matching stdlib). A non-default encoding option (SortKeys, FloatPrecision >= 0,
+//     IncludeNulls=false, the escaping options, ...)
+//     routes the same value through the custom encoder, which normalizes it ("1e3" becomes "1000").
+//     This mirrors stdlib's own fast-vs-custom split for json.Number —
+//     but the flip follows unrelated options,
+//     so pin the form you depend on (see Number.MarshalJSON).
+//   - json.RawMessage internal whitespace: the fast path appends RawMessage bytes verbatim
+//     (`{"a": 1}` keeps its space); the custom encoder path compacts like stdlib (`{"a":1}`).
+//     Byte-compat claims hold for whitespace-free RawMessages;
+//     decoding the output always yields equal values.
+//   - Custom-path struct approximations: embedded-name conflicts resolve first-wins
+//     (stdlib: shallowest depth wins) and unexported embedded structs are dropped
+//     (stdlib promotes their exported fields). Both matter only for exotic embed shapes.
 //
 // # Default Security Validation
 //
 // Unlike encoding/json, the default configuration validates input: documents beyond MaxJSONSize,
 // deeper than the nesting cap, with invalid UTF-8,
-// or carrying built-in dangerous content patterns (<script, javascript:, onerror, eval(, ...)
-// anywhere in their text are rejected — Valid returns false for them.
-// This is deliberate hardening for untrusted input, at the cost of rejecting some payloads
-// encoding/json accepts (e.g. JSON that legitimately embeds HTML fragments or code samples).
-// Use Config.SkipValidation for stdlib-exact behavior, or Config.DisableDefaultPatterns to keep
-// the size/depth/UTF-8 limits, while dropping the content patterns (prototype-pollution patterns remain).
-// The critical prototype-pollution patterns are additionally re-gated on Set / SetMultiple /
-// Delete / ForeachReturn RESULTS (and on values planted via SetFromParsed):
-// input validation rejects any input carrying them, so the write path (path, value, or root replace)
-// cannot emit a document whose TEXT carries one of the critical trio;
-// SkipValidation opts out of this gate along with the input scan.
-// The invariant is critical-patterns-only and text-scoped: warning-level patterns
-// (e.g. HTML/script content) and escape-encoded critical keys are caught by this gate too,
-// but a Set whose VALUE is benign HTML (e.g. "<script>sample</script>" as data) produces a result
-// the library's own read gate refuses —
-// write-then-read of such values needs DisableDefaultPatterns or SkipValidation on the read side.
+// or carrying built-in dangerous content patterns (<script, javascript:, onerror, eval(,
+// ...) anywhere in their text are rejected — Valid returns false for them. This is deliberate hardening for untrusted input,
+// at the cost of rejecting some payloads encoding/json accepts (e.g. JSON that legitimately embeds HTML fragments or code samples). Use Config.SkipValidation for stdlib-exact behavior,
+// or Config.DisableDefaultPatterns to keep the size/depth/UTF-8 limits,
+// while dropping the content patterns (prototype-pollution patterns remain). The mutation family re-gates Set / SetMultiple / Delete / ForeachReturn RESULTS (and values planted via SetFromParsed) with the read funnel's FULL enforced-pattern verdict — the same gate the read path applies. Input validation already rejects any input carrying these patterns,
+// so the write path (path, value,
+// or root replace) is the only way a mutation result could carry one;
+// the result gate keeps write-then-read consistent — a mutation can no longer emit a document the library's own read gate refuses. Values the read filter would reject (e.g. event-handler content) are rejected at write time with ErrSecurityViolation;
+// SkipValidation opts out of this gate along with the input scan,
+// while DisableDefaultPatterns keeps critical patterns enforced, matching the input funnel.
 //
 // The Compare/Merge family is a deliberate exception to the blanket statement above:
-// MergeJSON/MergeMany validate their inputs with the essential DoS-floor checks only
-// (size/depth/containers — no dangerous-pattern scan, no critical-pattern result gate),
-// so merged text can carry content the library's own read gate refuses. Treat merge results like untrusted input on the read side,
-// or validate them explicitly. See docs/COMPATIBILITY.md for the full difference list.
+// MergeJSON/MergeMany validate their inputs with the essential DoS-floor checks only (size/depth/containers —
+// no dangerous-pattern scan, no critical-pattern result gate),
+// so merged text can carry content the library's own read gate refuses.
+// Treat merge results like untrusted input on the read side, or validate them explicitly.
+// See docs/COMPATIBILITY.md for the full difference list.
 package json

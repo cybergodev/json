@@ -1,5 +1,7 @@
 package internal
 
+import "time"
+
 // Unified constants for the JSON library These constants are used across multiple files to ensure consistency IMPORTANT: These are the single source of truth - do not duplicate in other packages
 
 const (
@@ -43,4 +45,9 @@ const (
 	// escaping/encoding outputs of the full 32KB are discarded. Tune the per-pool divisors where the pools are defined,
 	// not here.
 	MaxPoolBufferSize = 32768
+
+	// memStatsThrottleInterval is the shared minimum interval between runtime.ReadMemStats calls —
+	// single source for health.Health's fallback sampler (fallbackMemStatsInterval) and GetMetrics'
+	// per-collector CAS gate (memStatsRefreshInterval), so the two staleness windows cannot drift apart.
+	memStatsThrottleInterval = 5 * time.Second
 )

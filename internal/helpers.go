@@ -660,11 +660,12 @@ func cleanupArrayCompactCOW(arr []any, compactArrays bool, depth int) ([]any, bo
 	return result, true
 }
 
-// ErrInternalPanic marks an error produced by an internal recover net: the wrapped panic
-// value can embed arbitrary internal state (document fragments, encoder buffers, type
-// graphs), so the root package's SafeError redaction renders the class statically.
-// internal cannot import the root (import cycle), so the root recognizes THIS marker
-// alongside its own errInternalPanic.
+// ErrInternalPanic marks an error produced by an internal recover net:
+// the wrapped panic value can embed arbitrary internal state (document fragments,
+// encoder buffers, type graphs),
+// so the root package's SafeError redaction renders the class statically.
+// internal cannot import the root (import cycle),
+// so the root recognizes THIS marker alongside its own errInternalPanic.
 var ErrInternalPanic = errors.New("internal panic")
 
 // panicError is internal's classified recover-net error: a historical message text with
@@ -685,8 +686,8 @@ func NewPanicError(label string, r any) error {
 	return &panicError{msg: fmt.Sprintf("%s panicked: %v", label, r)}
 }
 
-// NewClassifiedPanicError builds the classified error for a net whose historical text is not
-// the family shape (MarshalStdSafe) — same marker chain, custom message.
+// NewClassifiedPanicError builds the classified error for a net whose historical text is not the family shape (MarshalStdSafe)
+// — same marker chain, custom message.
 func NewClassifiedPanicError(msg string) error {
 	return &panicError{msg: msg}
 }

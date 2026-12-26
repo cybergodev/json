@@ -918,12 +918,11 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 
 			extractPart := remaining[1:braceEnd]
 
-			// Check if this is a flat extraction
-			isFlat := strings.HasPrefix(extractPart, "flat:")
-			actualExtract := extractPart
-			if isFlat {
-				actualExtract = strings.TrimPrefix(extractPart, "flat:")
-			}
+			// ONE owner for the flat-prefix/flag/Key construction: NewExtractSegment (the
+			// inline copy here was its drift twin). The trimmed Key drives the validation
+			// below; a multi-field rebuild writes back into seg.Key before append.
+			seg := NewExtractSegment(extractPart)
+			actualExtract := seg.Key
 
 			// Validate extraction field name(s)
 			if actualExtract == "" {
@@ -957,15 +956,11 @@ func parseComplexSegment(part string) ([]PathSegment, error) {
 				actualExtract = strings.Join(validatedFields, ",")
 			}
 
-			var flags PathSegmentFlags
-			if isFlat {
-				flags |= FlagIsFlat
-			}
-			segments = append(segments, PathSegment{
-				Type:  ExtractSegment,
-				Key:   actualExtract,
-				Flags: flags,
-			})
+			// Carry the (possibly rebuilt) trimmed field list on the already-constructed
+			// segment — rebuilding via NewExtractSegment here would re-run the flat-prefix
+			// check on text it was stripped from and lose the flag.
+			seg.Key = actualExtract
+			segments = append(segments, seg)
 
 			remaining = remaining[braceEnd+1:]
 			continue

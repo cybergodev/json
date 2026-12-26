@@ -655,7 +655,7 @@ func TestD002R4_NumberPreservedInDeepCopy(t *testing.T) {
 
 	in := `{"big":9007199254740993,"arr":[1,2,3]}`
 
-	// C1: GetFromParsed returns Number (deep-copy path safeCopyResult).
+	// C1: GetFromParsed returns Number (deep-copy path copyResultForCaller).
 	pp, err := p.PreParse(in, cfg)
 	if err != nil {
 		t.Fatal(err)

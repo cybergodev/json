@@ -55,8 +55,7 @@ import (
 //   - ErrSecurityViolation: filename rejected by path validation or the AllowedFileDirs allowlist
 //   - wrapped os.Open errors (e.g. file not found)
 //   - any StreamJSONL per-line error (ErrInvalidJSON, ErrSizeLimit, ErrDepthLimit, ErrSecurityViolation),
-//
-// with physical line numbers
+//     with physical line numbers
 //
 // runJSONLFileSegmented is the shared entry protocol of the two segmented file engines
 // (an earlier consolidation — the wrappers were byte-equivalent copies

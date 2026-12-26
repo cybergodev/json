@@ -460,6 +460,7 @@ func getTypedWithDefault[T any](processor *Processor, jsonStr, path string, defa
 // unifiedTypeConversion provides optimized type conversion with comprehensive support
 func unifiedTypeConversion[T any](value any) (T, bool) {
 	var zero T
+	targetType := reflect.TypeOf(zero)
 
 	// Unwrap single-element arrays when converting to non-slice target types.
 	// This handles distributed property access (e.g., "choices.message.content")
@@ -489,7 +490,6 @@ func unifiedTypeConversion[T any](value any) (T, bool) {
 		}
 
 		arr, ok1 := value.([]any)
-		targetType := reflect.TypeOf(zero)
 		if !ok1 || len(arr) != 1 || targetType == nil || targetType.Kind() == reflect.Slice {
 			break
 		}
@@ -500,7 +500,6 @@ func unifiedTypeConversion[T any](value any) (T, bool) {
 	}
 
 	// Get target type information
-	targetType := reflect.TypeOf(zero)
 	if targetType == nil {
 		return zero, false
 	}
@@ -1042,8 +1041,8 @@ func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
 // - Tier 3: Fallback for non-JSON types
 //
 // isImmutablePrimitive reports whether v is an immutable JSON leaf that never needs a defensive copy.
-// Single source of truth for Get's copy paths and safeCopyResult —
-// the sets previously drifted (safeCopyResult carried Go integers, Get's switches did not),
+// Single source of truth for Get's copy paths (copyResultForCaller) —
+// the sets previously drifted (this set carried Go integers, Get's switches did not),
 // staying equivalent only while parse trees produce no Go ints; carrying the widest set everywhere removes that silent precondition.
 func isImmutablePrimitive(v any) bool {
 	switch v.(type) {
@@ -1051,16 +1050,6 @@ func isImmutablePrimitive(v any) bool {
 		return true
 	}
 	return false
-}
-
-// safeCopyResult returns a safe copy of result for JSON primitives or a deep copy for containers.
-// Prevents callers from corrupting cached data. Copy failures (depth limit, unmarshalable planted leaves) propagate so callers can classify them —
-// collapsing every failure to nil misattributed marshal errors to the depth limit.
-func safeCopyResult(result any) (any, error) {
-	if isImmutablePrimitive(result) {
-		return result, nil
-	}
-	return deepCopySubtree(result)
 }
 
 func deepCopySubtree(data any) (any, error) {
@@ -1386,11 +1375,11 @@ func compareJSONCore(json1, json2 string, marshal func(any) ([]byte, error)) (bo
 //
 // SECURITY SCOPE (documented asymmetry, deliberate): essential DoS limits apply to the INPUTS,
 // and the dangerous-pattern scan applies to NEITHER the inputs nor the merged result —
-// unlike Set/SetMultiple/Delete, the merge output does not run guardMutationResultCritical
-// (merge is a structural utility; enforcing the mutation result gate here would be a
-// behavior change for existing callers). A value carrying e.g. <script> can therefore pass
-// through to the returned document; run the result through Get/Valid when the read funnel's
-// verdict must govern it.
+// unlike Set/SetMultiple/Delete,
+// the merge output does not run guardMutationResultCritical (merge is a structural utility;
+// enforcing the mutation result gate here would be a behavior change for existing callers).
+// A value carrying e.g. <script> can therefore pass through to the returned document;
+// run the result through Get/Valid when the read funnel's verdict must govern it.
 //
 // Example:
 //
@@ -1422,8 +1411,9 @@ func MergeJSON(json1, json2 string, cfg ...Config) (string, error) {
 //
 // It resolves options from cfg (or the processor's own configuration when cfg is omitted),
 // and re-encodes the result with this processor.
-// Essential DoS-floor limits (MaxJSONSize, nesting depth, per-container caps) apply to every input before decoding;
-// the dangerous-pattern scan is not applied, since merge remains a structural utility.
+// Essential DoS-floor limits (MaxJSONSize, nesting depth, per-container caps)
+// apply to every input before decoding; the dangerous-pattern scan is not applied,
+// since merge remains a structural utility.
 // That input-side-only scope extends to the OUTPUT (see the package-level MergeJSON SECURITY SCOPE):
 // the encoded result is not re-scanned by guardMutationResultCritical the way mutation results are,
 // so a pattern-carrying value can pass through to the returned document.
@@ -1662,9 +1652,9 @@ func isIntegerFormNumberLiteral(s string) bool {
 //	cfg.MergeMode = json.MergeIntersection
 //	result, err = json.MergeMany([]string{config1, config2, config3}, cfg)
 //
-// SECURITY SCOPE: the dangerous-pattern scan applies to neither the inputs nor the folded result
-// (see MergeJSON's SECURITY SCOPE — deliberate, documented); pipe the result through Get/Valid
-// when the read funnel's verdict must govern it.
+// SECURITY SCOPE:
+// the dangerous-pattern scan applies to neither the inputs nor the folded result (see MergeJSON's SECURITY SCOPE — deliberate,
+// documented); pipe the result through Get/Valid when the read funnel's verdict must govern it.
 //
 // Errors:
 // - an error if fewer than 2 JSON strings are provided
@@ -1677,9 +1667,10 @@ func MergeMany(jsons []string, cfg ...Config) (string, error) {
 }
 
 // MergeMany is the Processor method equivalent of the package-level MergeMany.
-// It folds the slice left-to-right IN MEMORY (pairwise DeepMergeWithMode under Config.MergeMode, with per-step Number→float64 normalization) and encodes the result once.
-// SECURITY SCOPE: the dangerous-pattern scan applies to neither the inputs nor the folded result
-// (see MergeJSON's SECURITY SCOPE — deliberate, documented).
+// It folds the slice left-to-right IN MEMORY (pairwise DeepMergeWithMode under Config.MergeMode,
+// with per-step Number→float64 normalization) and encodes the result once. SECURITY SCOPE:
+// the dangerous-pattern scan applies to neither the inputs nor the folded result (see MergeJSON's SECURITY SCOPE — deliberate,
+// documented).
 //
 // Example:
 //
@@ -1760,8 +1751,8 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 		if !ok {
 			return "", fmt.Errorf("merge failed at index %d: second JSON is not an object", i)
 		}
-		mergedAny := internal.DeepMergeWithMode(merged, next, internal.MergeMode(mergeMode))
-		nextMerged, ok := mergedAny.(map[string]any)
+		folded := internal.DeepMergeWithMode(merged, next, internal.MergeMode(mergeMode))
+		nextMerged, ok := folded.(map[string]any)
 		if !ok {
 			// Unreachable for two map inputs (every merge mode returns a map),
 			// kept defensive so the fold can never panic on a map.

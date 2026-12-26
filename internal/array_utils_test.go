@@ -545,3 +545,55 @@ func TestPerformArraySlice(t *testing.T) {
 		}
 	})
 }
+
+// FuzzPerformArraySliceUnitStepParity is the differential guard the audit asked for: the
+// unit-step fast path in PerformArraySlice (contiguous copy) hand-normalizes start/end
+// separately from PerformArraySliceIndices (the general walk it claims parity with). Any
+// future Python-semantics correction applied to one copy but not the other must fail here:
+// for every (length, start, end) with step nil or 1, the fast path's output must equal the
+// general path's index-set assembly, element for element, and stay non-nil even when empty
+// (the "[] not null" contract).
+func FuzzPerformArraySliceUnitStepParity(f *testing.F) {
+	for _, seed := range []struct {
+		length, start, end, mode int
+	}{{0, 0, 0, 0}, {1, 0, 1, 1}, {5, -1, 4, 2}, {5, -6, -7, 3}, {3, 2, 1, 4},
+		{10, 0, 100, 5}, {10, -3, -1, 6}, {4, 1, 3, 7}, {100, -105, -95, 0}, {7, 3, 3, 1},
+		{2, -2, -1, 4}, {6, 0, -1, 5}} {
+		f.Add(seed.length, seed.start, seed.end, seed.mode)
+	}
+	f.Fuzz(func(t *testing.T, length, start, end, mode int) {
+		if length < 0 || length > 10000 {
+			t.Skip()
+		}
+		arr := make([]any, length)
+		for i := range arr {
+			arr[i] = i // comparable markers: element-wise equality is exact
+		}
+		var sp, ep *int
+		if mode&1 == 0 {
+			sp = &start
+		}
+		if mode&2 == 0 {
+			ep = &end
+		}
+		var stp *int
+		if mode&4 == 0 {
+			one := 1
+			stp = &one
+		} // else nil — both forms take the fast path
+
+		fast := PerformArraySlice(arr, sp, ep, stp)
+		if fast == nil {
+			t.Fatal("fast path returned nil; empty results must be a non-nil empty slice")
+		}
+		indices := PerformArraySliceIndices(length, sp, ep, stp)
+		general := make([]any, 0, len(indices))
+		for _, i := range indices {
+			general = append(general, arr[i])
+		}
+		if !reflect.DeepEqual(fast, general) {
+			t.Fatalf("unit-step drift: fast=%v general=%v (len=%d start=%v end=%v step=%v)",
+				fast, general, length, sp, ep, stp)
+		}
+	})
+}

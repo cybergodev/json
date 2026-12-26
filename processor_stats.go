@@ -278,18 +278,22 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 
 // GetStats returns processor performance statistics.
 //
-// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple, Set, SetMultiple, Delete, the StreamJSONL family).
-// The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing),
-// and StreamJSONL counts per stream, not per line. The parsed-document family —
-// PreParse/ GetFromParsed/SetFromParsed/GetCompiled —
-// is governed (they take a drain slot) but NOT counted:
-// they deliberately skip the operation bookkeeping
-// (see GetFromParsed's governance exemption;
-// GetCompiled's parse runs through the Get/PreParse funnel —
-// Parse itself on the cache-disabled fallback — none of which does bookkeeping either).
+// Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
+// Set, SetMultiple, Delete, the StreamJSONL family).
+// The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing;
+// ForeachReturn's re-encode/guard tail likewise runs OUTSIDE the governed drain window — safe by construction,
+// see its GOVERNANCE NOTE), and StreamJSONL counts per stream, not per line. EXCEPTION:
+// StreamLinesInto/StreamLinesIntoWithProcessor is governed (it takes a drain slot)
+// but NOT counted —
+// it predates the family's per-stream bookkeeping and its error exits pair neither counter;
+// treat it like the parsed-document family for billing. The parsed-document family —
+// PreParse/ GetFromParsed/SetFromParsed/GetCompiled — is governed (they take a drain slot)
+// but NOT counted:
+// they deliberately skip the operation bookkeeping (see GetFromParsed's governance exemption;
+// GetCompiled's parse runs through the Get/PreParse funnel — Parse itself on the cache-disabled fallback — none of which does bookkeeping either).
 // Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
-// Context cancellation (context.Canceled/DeadlineExceeded) is not counted as an operation error by any counted family —
-// it is a lifecycle rejection.
+// Context cancellation (context.Canceled/DeadlineExceeded)
+// is not counted as an operation error by any counted family — it is a lifecycle rejection.
 func (p *Processor) GetStats() Stats {
 	if p == nil {
 		return Stats{}
@@ -382,7 +386,8 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 	}
 }
 
-// incrementOperationCount atomically increments the operation counter with rate limiting
+// incrementOperationCount atomically increments the operation counter (rate limiting
+// lives in checkRateLimit — see the sibling incrementErrorCount).
 func (p *Processor) incrementOperationCount() {
 	atomic.AddInt64(&p.metrics.operationCount, 1)
 }

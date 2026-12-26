@@ -545,9 +545,10 @@ func hashConfigFields(cfg Config) uint64 {
 
 // hashCustomEscapes hashes a CustomEscapes map
 func hashCustomEscapes(h uint64, m map[rune]string) uint64 {
-	if m == nil {
-		return h
-	}
+	// No nil early-return: customEscapesEqual treats nil and empty as equal, so both must
+	// hash identically (HashInt(h, 0)) — an asymmetric pair here would only fragment cache
+	// keys for equivalent configs, but it is the one asymmetry in an otherwise symmetric
+	// equal/hash surface.
 	h = internal.HashInt(h, len(m))
 	// Sort keys to ensure consistent hash regardless of map iteration order
 	keys := make([]rune, 0, len(m))
@@ -573,6 +574,7 @@ func hashCustomEscapes(h uint64, m map[rune]string) uint64 {
 // - ErrPathNotFound: path does not exist in the JSON structure
 // - ErrTypeMismatch: a segment's access does not fit the container type (property on a scalar/array, index over a map without the numeric-string key, slice over a non-array, wildcard over a scalar)
 // - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the validation gates
+// - ErrConcurrencyLimit / ErrRateLimit: governance rejection (MaxConcurrency reached / MaxOperationsPerSecond exceeded, when configured)
 // - ErrProcessorClosed: processor has been closed
 //
 // Example:
@@ -595,7 +597,7 @@ func Get(jsonStr, path string, cfg ...Config) (any, error) {
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ctx.Err() (e.g. context.DeadlineExceeded): the context is done before or after the operation
-// - the errors of Get: ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, the validation-gate errors (ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation)
+// - the errors of Get: ErrInvalidJSON, ErrPathNotFound, ErrTypeMismatch, the validation-gate errors (ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation), the governance errors (ErrConcurrencyLimit / ErrRateLimit)
 //
 // Example:
 //
@@ -674,6 +676,7 @@ func GetObject(jsonStr, path string, defaultValue ...map[string]any) map[string]
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: jsonStr is not valid JSON
 // - ErrSizeLimit / ErrDepthLimit / ErrSecurityViolation: jsonStr fails the validation gates
+// - ErrConcurrencyLimit / ErrRateLimit: governance rejection (MaxConcurrency reached / MaxOperationsPerSecond exceeded, when configured)
 // - ErrPathNotFound: a path does not exist (reported once the document itself parsed successfully; missing paths do not abort the batch)
 func GetMultiple(jsonStr string, paths []string, cfg ...Config) (map[string]any, error) {
 	return withProcessor(func(p *Processor) (map[string]any, error) {
@@ -807,11 +810,13 @@ func DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
 	}, jsonStr)
 }
 
-// Marshal returns the JSON encoding of v. Signature-compatible with encoding/json.Marshal and byte-compatible for typical values,
+// Marshal returns the JSON encoding of v.
+// Signature-compatible with encoding/json.Marshal and byte-compatible for typical values,
 // with two deliberate differences: the encoded output is capped at Config.MaxJSONSize (default 100MB),
-// and returns ErrSizeLimit instead of succeeding — stdlib has no such cap — and on the default fast encode route,
-// a json.RawMessage is emitted verbatim (whitespace inside it is preserved, where stdlib compacts
-// marshaler output to `{"a":1}` form; marshaler-routed re-encoding —
+// and returns ErrSizeLimit instead of succeeding — stdlib has no such cap —
+// and on the default fast encode route,
+// a json.RawMessage is emitted verbatim (whitespace inside it is preserved,
+// where stdlib compacts marshaler output to `{"a":1}` form; marshaler-routed re-encoding —
 // a RawMessage inside a struct root or under Pretty — compacts like encoding/json).
 //
 // For configuration options (indentation, number handling, etc.), pass an optional Config.
@@ -1150,7 +1155,6 @@ func LoadFromReader(reader io.Reader, cfg ...Config) (string, error) {
 }
 
 // UnmarshalFromFile reads JSON from a file and unmarshals it into v.
-// This is a convenience function that combines file reading and unmarshalling.
 // Uses the default processor for security validation and decoding.
 //
 // Parameters:

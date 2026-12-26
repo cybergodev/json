@@ -2583,7 +2583,7 @@ func TestRedactedPath(t *testing.T) {
 // ============================================================================
 // HELPERS BOUNDARY TESTS (merged from helpers_boundary_test.go)
 // Targets helpers.go: isEmptyOrZero, convertToInt64, containerGetProperty,
-// safeCopyResult + deepCopy family, unifiedTypeConversion.
+// copyResultForCaller + deepCopy family, unifiedTypeConversion.
 // ============================================================================
 
 // TestIsEmptyOrZero_Boundary exercises isEmptyOrZero (helpers.go).
@@ -2703,21 +2703,22 @@ func TestContainerGetProperty(t *testing.T) {
 	})
 }
 
-// TestSafeCopyResult exercises safeCopyResult + the deepCopy family (helpers.go).
-func TestSafeCopyResult(t *testing.T) {
+// TestDeepCopySubtree exercises deepCopySubtree + the deepCopy family (helpers.go) —
+// the copy engine copyResultForCaller (Get/GetCompiled/GetFromParsed's shared tail) routes through.
+func TestDeepCopySubtree(t *testing.T) {
 	t.Run("primitive_returned_as_is", func(t *testing.T) {
-		got, err := safeCopyResult(float64(42))
+		got, err := deepCopySubtree(float64(42))
 		if err != nil || got != float64(42) {
 			t.Errorf("primitive not returned as-is: (%v, %v)", got, err)
 		}
-		got, err = safeCopyResult(Number("42"))
+		got, err = deepCopySubtree(Number("42"))
 		if err != nil || got != Number("42") {
 			t.Errorf("Number not returned as-is: (%v, %v)", got, err)
 		}
 	})
 	t.Run("container_deep_copied", func(t *testing.T) {
 		orig := map[string]any{"a": []any{1, 2, 3}}
-		got, err := safeCopyResult(orig)
+		got, err := deepCopySubtree(orig)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2728,7 +2729,7 @@ func TestSafeCopyResult(t *testing.T) {
 		// Mutating the copy must not affect the original.
 		cp["a"].([]any)[0] = 99
 		if orig["a"].([]any)[0] == 99 {
-			t.Error("safeCopyResult returned a shallow reference, not a deep copy")
+			t.Error("deepCopySubtree returned a shallow reference, not a deep copy")
 		}
 	})
 	t.Run("depth_limit_returns_error", func(t *testing.T) {
@@ -2737,7 +2738,7 @@ func TestSafeCopyResult(t *testing.T) {
 		for i := 0; i < 210; i++ {
 			deep = map[string]any{"n": deep}
 		}
-		got, err := safeCopyResult(deep)
+		got, err := deepCopySubtree(deep)
 		// The error must propagate; the value side is a nil (or typed-nil, which an
 		// interface comparison reports as non-nil) container — never a populated copy.
 		if err == nil {
@@ -2750,7 +2751,7 @@ func TestSafeCopyResult(t *testing.T) {
 	t.Run("typed_nil_containers_stay_null", func(t *testing.T) {
 		// A typed-nil map/slice is JSON null (containerIsMap): the copy must preserve
 		// the typed null, not rewrite it into an empty container.
-		got, err := safeCopyResult(map[string]any(nil))
+		got, err := deepCopySubtree(map[string]any(nil))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2758,7 +2759,7 @@ func TestSafeCopyResult(t *testing.T) {
 		if !ok || m != nil {
 			t.Errorf("typed-nil map rewritten: got %#v, want typed-nil map", got)
 		}
-		got, err = safeCopyResult([]any(nil))
+		got, err = deepCopySubtree([]any(nil))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2766,7 +2767,7 @@ func TestSafeCopyResult(t *testing.T) {
 		if !ok || s != nil {
 			t.Errorf("typed-nil slice rewritten: got %#v, want typed-nil slice", got)
 		}
-		got, err = safeCopyResult(map[string]any{"m": map[string]any(nil), "s": []any(nil)})
+		got, err = deepCopySubtree(map[string]any{"m": map[string]any(nil), "s": []any(nil)})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

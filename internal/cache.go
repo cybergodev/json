@@ -502,11 +502,11 @@ func (cm *CacheManager) Set(key CacheKey, value any) {
 	cm.SetWithFloor(key, value, 0)
 }
 
-// SetWithFloor stores a value with a minimum accounted size (floorBytes, negative treated as 0). estimateSize is a bounded walk —
+// SetWithFloor stores a value with a minimum accounted size (floorBytes, negative treated as 0).
+// estimateSize is a bounded walk —
 // subtrees beyond its node budget are charged only a flat per-entry overhead,
 // so a value whose bulk sits past the budget can be under-accounted by orders of magnitude.
-// Callers that know a hard lower bound
-// (the parse cache knows the source document's byte length,
+// Callers that know a hard lower bound (the parse cache knows the source document's byte length,
 // and a decoded tree costs at least roughly the JSON bytes)
 // pass it here so the admission gate's ceiling reflects the value's true scale.
 func (cm *CacheManager) SetWithFloor(key CacheKey, value any, floorBytes int) {

@@ -222,9 +222,19 @@ type Config struct {
 	// Zero falls back to 0644. Use 0600 when the data is sensitive and the file should not be group/world-readable.
 	// Validated to permission bits only (<= 0777).
 	//
+	// DIRECTORY NOTE (AUDIT-003 disclosure): missing parent directories are always created
+	// 0755 (before umask) — this value governs FILES only. On a multi-user host, a 0600 file
+	// under 0755 directories still exposes its NAME and existence to other local accounts;
+	// create sensitive directory trees yourself (0700) or keep the payload out of shared paths.
+	//
 	// Per-call override rule (DIFFERS from SaveFileSync): a supplied cfg REPLACES this value only
 	// when its own SaveFileMode is non-zero; a zero-valued per-call cfg inherits the processor's
 	// baked setting.
+	//
+	// Per-call cfg note for read caps: unlike SaveFileSync, a supplied cfg's MaxJSONSize takes
+	// effect for THIS call and can LOOSEN a deliberately tightened processor cap up to the
+	// DefaultMaxJSONSize ceiling — model per-call cfgs as call-scoped settings, not
+	// tighten-only overlays.
 	//
 	// Platform notes: on Windows only the owner-write bit maps to the readonly attribute (0222 complement) —
 	// ACLs always inherit from the parent directory regardless of this value; on POSIX the mode is applied through the process umask,
@@ -816,6 +826,10 @@ type Schema struct {
 	hasMaximum   bool
 	hasMinItems  bool
 	hasMaxItems  bool
+	// hasConst marks a const constraint that nil Const cannot self-declare (AUDIT-003: the
+	// nil sentinel made const:null unexpressible). Set by SchemaConfig.HasConst via
+	// NewSchema; a struct-literal non-nil Const keeps enforcing without it.
+	hasConst bool
 
 	// compiledPattern is the lazily pre-compiled regex for Pattern.
 	// patternOnce serializes the one-time compile so a shared *Schema is safe for concurrent validation;
@@ -1114,7 +1128,15 @@ type SchemaConfig struct {
 	Enum []any
 
 	// Const requires the value to equal this exact value.
+	// nil is ambiguous between "unset" and JSON null, so const:null needs the HasConst flag
+	// below (a non-nil Const enforces on its own).
 	Const any
+
+	// HasConst declares the const constraint present even when Const is nil — the only way
+	// to express {"const": null} (accepts only JSON null). NewSchema copies it; a struct
+	// literal with a non-nil Const enforces without it. Build schemas with NewSchema so
+	// pointer constraints (MinLength, Maximum, …) are enforced — see docs/SECURITY.md.
+	HasConst bool
 
 	// MultipleOf requires the value to be a multiple of this number.
 	MultipleOf *float64
@@ -1205,6 +1227,10 @@ func NewSchema(cfg SchemaConfig) *Schema {
 		s.Maximum = *cfg.Maximum
 		s.hasMaximum = true
 	}
+	// hasConst is flagged, not inferred: nil Const is ambiguous (unset vs JSON null), so the
+	// presence signal is the caller's HasConst bit (AUDIT-003 — the nil sentinel made
+	// {"const": null} unexpressible and silently inert).
+	s.hasConst = cfg.HasConst || cfg.Const != nil
 	if cfg.AdditionalProperties != nil {
 		s.AdditionalProperties = *cfg.AdditionalProperties
 	} else {

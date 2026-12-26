@@ -107,6 +107,9 @@ func (iv *IterableValue) Get(path string) any {
 // Multi-segment Pointer paths ("/a/b") are NOT Pointer grammar here — '/' is outside isComplexPathIterator's charset,
 // so they resolve as literal keys,
 // diverging from Processor.Get's parseJSONPointer verdicts (see isComplexPathIterator's disclosure).
+// EMPTY DOT SEGMENTS are skipped ("a..b" resolves as "a.b") where Processor.Get rejects the path
+// outright (traversal gate on "..") — a third disclosed divergence; read-only on already-parsed
+// trees, so the looser grammar carries no security surface.
 func (iv *IterableValue) lookup(path string) (any, bool) {
 	// NIL SAFETY (house convention, see Processor): a nil receiver reports a miss —
 	// guards here cover Get/Exists/IsNull/IsEmpty and the whole typed-accessor family,
@@ -414,15 +417,14 @@ func (iv *IterableValue) Release() {
 // so a bare `*` wildcard (documented Get syntax, parsed as [*]) fell through to the simple-key loop here and silently MISSED where Get distributes.
 // Residual divergences (disclosed, an earlier hardening round):
 //   - `{field}` extraction paths now reach the engine, which REJECTS extraction on this route —
-//
-// IterableValue.Get keeps its dot-notation/array-index grammar.
-//   - JSON Pointer parity is ROOT-ONLY: '/' is not in IsComplexPath's charset, so only the
-//
-// single-slash root form routes to the special case in lookup.
-// Multi-segment Pointer paths ("/a/b", "/a/0", "/a/-1") fall through to the dot loop and resolve as LITERAL keys —
-// lookup looks up the key "/a" — where Processor.Get parses them via parseJSONPointer. Same expression,
-// two verdicts. Documents holding literal "/a/b"-shaped keys rely on this,
-// so converging the grammar is a behavior change deferred to a major version.
+//     IterableValue.Get keeps its dot-notation/array-index grammar.
+//   - JSON Pointer parity is ROOT-ONLY: '/' is not in IsComplexPath's charset,
+//     so only the single-slash root form routes to the special case in lookup.
+//     Multi-segment Pointer paths ("/a/b", "/a/0", "/a/-1")
+//     fall through to the dot loop and resolve as LITERAL keys — lookup looks up the key "/a" —
+//     where Processor.Get parses them via parseJSONPointer. Same expression, two verdicts.
+//     Documents holding literal "/a/b"-shaped keys rely on this,
+//     so converging the grammar is a behavior change deferred to a major version.
 func isComplexPathIterator(path string) bool {
 	return internal.IsComplexPath(path)
 }
