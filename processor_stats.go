@@ -1,6 +1,7 @@
 package json
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -63,8 +64,14 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 			valid, err := p.Valid(op.JSONStr, cfg...)
 			if err != nil {
 				// Valid does not self-count; without this the batch's validate failures are
-				// invisible to GetStats().ErrorCount while every other branch counts.
-				p.incrementErrorCount()
+				// invisible to GetStats().ErrorCount while every other branch counts. The
+				// sibling branches' methods exempt lifecycle rejections (ErrProcessorClosed /
+				// ErrConcurrencyLimit) from error counting in their own funnels — apply the
+				// same filter here so one batch closed mid-run does not split the semantics:
+				// Get entries' closed-errors uncounted, validate entries' counted.
+				if !errors.Is(err, ErrProcessorClosed) && !errors.Is(err, ErrConcurrencyLimit) {
+					p.incrementErrorCount()
+				}
 			}
 			result.Result = map[string]any{"valid": valid}
 			result.Error = err

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 
 	"github.com/cybergodev/json/internal"
@@ -66,6 +67,12 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 			} else if err := p.validateInput(jsonStr); err != nil {
 				return err
 			}
+			// PERFORMANCE: reflection-free decode first — the parser guarantees exact
+			// stdlib parity in one direction (tryFastLineDecode), and any doubt falls
+			// through to the stdlib decode below with the historical verdict.
+			if tryFastLineDecode(stringToBytes(jsonStr), target) {
+				return nil
+			}
 			if err := json.Unmarshal(stringToBytes(jsonStr), target); err != nil {
 				return &JsonsError{
 					Op: "parse",
@@ -119,6 +126,9 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 	// without number preservation. Avoids the fmt.Sprintf allocation for error wrapping
 	// and skips the preservingUnmarshal indirection.
 	if _, ok := target.(*any); ok && !preserveNumbers {
+		if tryFastLineDecode(stringToBytes(jsonStr), target) {
+			return nil
+		}
 		if err := json.Unmarshal(stringToBytes(jsonStr), target); err != nil {
 			return &JsonsError{
 				Op:      "parse",
@@ -137,7 +147,14 @@ func (p *Processor) Parse(jsonStr string, target any, cfg ...Config) (err error)
 		return nil
 	}
 
-	// Standard parsing without number preservation
+	// Standard parsing without number preservation. PERFORMANCE: *any and typed map/slice roots
+	// go through the reflection-free parser first — the same one-directional parity contract as
+	// parseJSON's fast path (any doubt, or a root shape that does not match the target, falls
+	// through to the stdlib decode below, which reproduces the historical verdict). A
+	// DisallowUnknown cfg keeps the stdlib route: the fast parser cannot enforce it.
+	if !options.DisallowUnknown && tryFastLineDecode(stringToBytes(jsonStr), target) {
+		return nil
+	}
 	if err := preservingUnmarshal(stringToBytes(jsonStr), target, false, options.DisallowUnknown); err != nil {
 		return &JsonsError{
 			Op:      "parse",
@@ -180,10 +197,10 @@ func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) e
 
 	// decoded-tree shortcut: for map/slice targets the tree above already has the
 	// exact shape the encode→preservingUnmarshal round trip reconstructs for
-	// them (preservingUnmarshal's *map[string]any/*[]any branches assign their
-	// convertNumbers-converted decode tree directly). Converting the Number
-	// leaves in place (same converter, same literals) and assigning skips the
-	// full re-encode + stdlib re-decode + second conversion walk — profiling
+	// them (preservingUnmarshal's *map[string]any/*[]any branches hand their
+	// convertNumbers-converted decode tree to the same assign helpers). Converting
+	// the Number leaves in place (same converter, same literals) and assigning skips
+	// the full re-encode + stdlib re-decode + second conversion walk — profiling
 	// showed that round trip at ~60% of typed preserve decode time. Shape
 	// mismatches (a JSON string for a map target, scalar roots) fall through to
 	// the historical path below, so every error text stays byte-identical.
@@ -191,12 +208,12 @@ func decodePreservingTypedBytes(data []byte, target any, disallowUnknown bool) e
 	switch t := target.(type) {
 	case *map[string]any:
 		if m, isMap := decoded.(map[string]any); isMap {
-			*t = decoderPreserve.convertNumbersInPlace(m).(map[string]any)
+			assignMapTargetPreserve(t, decoderPreserve.convertNumbersInPlace(m).(map[string]any))
 			return nil
 		}
 	case *[]any:
 		if s, isSlice := decoded.([]any); isSlice {
-			*t = decoderPreserve.convertNumbersInPlace(s).([]any)
+			assignSliceTargetPreserve(t, decoderPreserve.convertNumbersInPlace(s).([]any))
 			return nil
 		}
 	}
@@ -316,6 +333,18 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 		p.invalidateCachedResult(cacheKey)
 	}
 
+	// PERFORMANCE: the allocation-free stdlib syntax scan answers "valid" for
+	// every well-formed document without building the parse tree (Valid_Large's
+	// cost was the discarded decode, not the verdict). The decoder stays the
+	// final authority: on a scan rejection it re-runs and owns the verdict AND
+	// the error text, and a decode that accepts a scan-rejected input still
+	// returns true — the same one-directional gate as runStringFormatOp.
+	if json.Valid(internal.StringToBytes(jsonStr)) {
+		// Cache result if enabled
+		p.setCachedResult(cacheKey, true, options, 0)
+		return true, nil
+	}
+
 	// Valid JSON by attempting to parse
 	decoder := newNumberPreservingDecoder(options.PreserveNumbers)
 	_, err = decoder.decodeToAny(jsonStr)
@@ -329,7 +358,8 @@ func (p *Processor) Valid(jsonStr string, cfg ...Config) (valid bool, err error)
 		}
 	}
 
-	// Cache result if enabled
+	// Cache result if enabled (the decoder accepted what the scan rejected —
+	// the parse verdict wins)
 	p.setCachedResult(cacheKey, true, options, 0)
 
 	return true, nil
@@ -815,6 +845,44 @@ func (d *numberPreservingDecoder) convertJSONNumber(num json.Number) any {
 // single-pass decoding into json.Number followed by direct type conversion for target types that support it (skipping a marshal/unmarshal round trip).
 // When disallowUnknown is set, struct destinations reject unknown input keys,
 // matching encoding/json Decoder.DisallowUnknownFields semantics.
+// assignMapTargetPreserve lands a freshly decoded-and-converted map tree in the caller's
+// map[string]any target with stdlib UseNumber-decode semantics: a nil target is established
+// fresh ("Unmarshal first establishes a map"); a non-nil target MERGES — input keys overwrite,
+// pre-existing keys survive, an explicit null value stores nil (the same contract
+// mergeUseNumberMap replicates for Decoder.Decode's UseNumber branch and
+// TestDecoder_UseNumberObjectIntoMap/prefilledMapMerges pins). SP-001 R2 unified the preserve
+// route to these semantics: it previously replaced wholesale, silently dropping
+// caller-accumulated keys and diverging from both the no-preserve route and the documented
+// UseNumber-parity intent. Null roots never reach this helper — the callers' map assertion
+// fails on them and the fallback produces stdlib's set-to-nil verdict.
+func assignMapTargetPreserve(t *map[string]any, m map[string]any) {
+	if *t == nil {
+		*t = m
+		return
+	}
+	maps.Copy(*t, m)
+}
+
+// assignSliceTargetPreserve is assignMapTargetPreserve for []any targets: a nil target gets
+// the fresh tree; a non-nil target gets stdlib's reset semantics ("resets the slice length to
+// zero and then appends") — length set to the decode's length with the backing array reused
+// when it fits (aliasing callers observe in-place overwrites), reallocated when the decode
+// outgrows it; an empty decode leaves a non-nil empty slice (stdlib's empty-array special case).
+func assignSliceTargetPreserve(t *[]any, s []any) {
+	if *t == nil {
+		*t = s
+		return
+	}
+	cur := *t
+	if n := len(s); n <= cap(cur) {
+		out := cur[:n]
+		copy(out, s)
+		*t = out
+		return
+	}
+	*t = append(cur[:0], s...)
+}
+
 func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnknown bool) error {
 	if !preserveNumbers {
 		if disallowUnknown {
@@ -857,16 +925,20 @@ func preservingUnmarshal(data []byte, v any, preserveNumbers bool, disallowUnkno
 	// Convert numbers and then marshal/unmarshal to target type
 	converted := decoderPreserve.convertNumbers(temp)
 
-	// For map[string]any and []any targets, direct type assertion avoids the marshal/unmarshal overhead
+	// For map[string]any and []any targets, direct type assertion avoids the marshal/unmarshal
+	// overhead. Same assign-or-merge semantics as decodePreservingTypedBytes' shortcut
+	// (assignMapTargetPreserve/assignSliceTargetPreserve): nil targets established fresh,
+	// non-nil targets merged/reset per the stdlib UseNumber contract — the preserve route's
+	// former wholesale replace dropped pre-existing caller keys.
 	switch target := v.(type) {
 	case *map[string]any:
 		if m, ok := converted.(map[string]any); ok {
-			*target = m
+			assignMapTargetPreserve(target, m)
 			return nil
 		}
 	case *[]any:
 		if s, ok := converted.([]any); ok {
-			*target = s
+			assignSliceTargetPreserve(target, s)
 			return nil
 		}
 	}

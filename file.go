@@ -120,7 +120,16 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) (dat
 	// same error shape as the size gate's callers expect — a Stat error on the open fd is a
 	// probe failure, the same fail-closed direction as the parent-pin Lstat checks, not a
 	// pass (AUDIT-003: the former serr==nil precondition silently skipped the gate).
-	if fi, serr := f.Stat(); serr != nil || fi.Mode()&os.ModeType != 0 {
+	if fi, serr := f.Stat(); serr != nil {
+		// The fstat failed — that is a different failure mode from a non-regular leaf, and
+		// collapsing the two mislabels it ("not a regular file" for a stat error); keep the
+		// raw cause in .Err (CWE-209: SafeError output still omits OS error text).
+		return nil, &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("cannot stat opened file: %s", RedactedPath(filePath)),
+			Err:     serr,
+		}
+	} else if fi.Mode()&os.ModeType != 0 {
 		return nil, &JsonsError{
 			Op:      op,
 			Message: fmt.Sprintf("not a regular file: %s", RedactedPath(filePath)),
@@ -152,24 +161,76 @@ func (p *Processor) readValidatedFileOp(op, filePath string, cfg ...Config) (dat
 	return data, nil
 }
 
+// resolveExistingAncestor resolves dir to its physical form even when dir itself does not
+// exist yet: it walks up to the nearest ancestor that EXISTS, resolves that through
+// EvalSymlinks, and rejoins the not-yet-created tail. The tail components carry no symlinks
+// (they do not exist), so the rejoined result is where dir would physically live if created
+// now. Walking to the nearest existing ancestor is required because EvalSymlinks fails with
+// ENOENT for the WHOLE path when any tail component is missing — even when the existing
+// prefix contains a symlink whose redirection the lexical form never shows. Only non-ENOENT
+// failures (permissions, loops) fail closed.
+func resolveExistingAncestor(dir string) (string, error) {
+	var tail []string
+	cur := dir
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return filepath.Join(append([]string{resolved}, tail...)...), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			// Walked to the volume root without finding an existing anchor — unresolvable.
+			return "", err
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
 // resolvePhysicalPath returns the symlink-resolved form of path. When the leaf does not exist (a file about to be created),
 // the PARENT is resolved instead so intermediate symlink redirections are still folded away.
-// A parent whose resolution fails for any reason OTHER than "does not exist yet"
-// (permissions, loop-adjacent exotic shapes) fails closed:
-// returning the lexical path would let the caller's allowlist check run
+// A parent that does not exist yet is resolved through the nearest existing ancestor
+// (resolveExistingAncestor) — treating the whole-path ENOENT as "nothing to resolve" would
+// return the lexical path while an EXISTING prefix symlink silently redirects the eventual
+// mkdir/write outside the checked tree. Any other resolution failure (permissions, loops)
+// fails closed: returning the lexical path would let the caller's allowlist check run
 // on a location an intermediate symlink may not lead to.
 func resolvePhysicalPath(path string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved, nil
 	}
-	resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	resolvedParent, err := resolveExistingAncestor(filepath.Dir(path))
 	if err != nil {
-		if os.IsNotExist(err) {
-			return path, nil
-		}
 		return path, err
 	}
 	return filepath.Join(resolvedParent, filepath.Base(path)), nil
+}
+
+// anchorValidatedPath is the shared CWD-anchoring step of the read (openValidatedFile) and
+// write (writeFileJSON) pipelines: pin the absolute form ONCE and re-validate that one string
+// when it differs from the raw form. A relative path is otherwise resolved against the CURRENT
+// working directory at every syscall — a concurrent os.Chdir between validate and open would
+// land the operation in a directory the allowlist never checked. The caller validates the raw
+// form first (its literal traversal/encoding gates see text Abs+Clean would erase); the
+// anchored form is re-validated here (idempotent verdicts; one extra pass on relative inputs
+// only). FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — the
+// caller must not proceed on the raw relative path. Keeping both pipelines on this one helper
+// means a future anchoring hardening cannot be applied to one side and missed on the other.
+func anchorValidatedPath(path string, validate func(string) error) (string, error) {
+	abs, aerr := filepath.Abs(path)
+	if aerr != nil {
+		return "", fmt.Errorf("cannot anchor %s to an absolute path: %w", RedactedPath(path), aerr)
+	}
+	if abs == path {
+		return path, nil
+	}
+	if err := validate(abs); err != nil {
+		return "", err
+	}
+	return abs, nil
 }
 
 // openValidatedFile is the single implementation of the security-critical file-open sequence
@@ -184,24 +245,11 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 	if err := validate(path); err != nil {
 		return nil, err
 	}
-	// CWD ANCHOR: pin the absolute form ONCE and validate/resolve/open that one string. A
-	// relative path is otherwise resolved against the CURRENT working directory at every
-	// syscall — a concurrent os.Chdir between validate and open would land the operation in
-	// a directory the allowlist never checked. The raw form is validated first (its literal
-	// traversal/encoding gates see text Abs+Clean would erase), then the anchored form is
-	// re-validated (idempotent verdicts; one extra pass on relative inputs only).
-	// FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — proceeding
-	// on the raw relative path would silently re-open the Chdir hazard the anchor exists to close.
-	abs, aerr := filepath.Abs(path)
+	anchored, aerr := anchorValidatedPath(path, validate)
 	if aerr != nil {
-		return nil, wrapOpen(fmt.Errorf("cannot anchor %s to an absolute path: %w", RedactedPath(path), aerr))
+		return nil, wrapOpen(aerr)
 	}
-	if abs != path {
-		if err := validate(abs); err != nil {
-			return nil, err
-		}
-		path = abs
-	}
+	path = anchored
 	// Mirror atomicWriteFileValidated — re-apply the security checks on the resolved location
 	// before opening it, and then open THAT resolved string directly. Validating and opening
 	// the same string narrows the read window to the write path's exact shape: replacing
@@ -229,19 +277,21 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 	// PRE-OPEN TYPE GATE: reject non-regular leaves BEFORE os.Open. On POSIX, opening a
 	// writer-less FIFO blocks inside open(2) itself, so the post-open Stat gate can never
 	// fire for the hang-DoS case it exists to prevent. Lstat the already-resolved leaf and
-	// fail closed (symlinks excluded — os.Open follows them and the post-open gate still
-	// governs). wrapOpen gives the rejection each caller's error shape. TOCTOU: this NARROWS
-	// the swap window to the Lstat→Open gap but cannot eliminate it (path-based API limit) —
-	// a leaf swapped to a writer-less FIFO inside that gap still blocks in open(2).
+	// fail closed (symlinks excluded — they carry no mode signal of their own and neither
+	// arm below can reject them pre-open). wrapOpen gives the rejection each caller's error
+	// shape. TOCTOU: this NARROWS the swap window to the Lstat→Open gap but cannot eliminate
+	// it (path-based API limit) — a leaf swapped to a writer-less FIFO inside that gap still
+	// blocks in open(2).
 	if fi, serr := os.Lstat(resolved); serr == nil && fi.Mode()&os.ModeType != 0 && fi.Mode()&os.ModeSymlink == 0 {
 		return nil, wrapOpen(fmt.Errorf("not a regular file: %s", RedactedPath(resolved)))
 	}
 	if parentAfter, perr := os.Lstat(filepath.Dir(resolved)); perr != nil || !os.SameFile(parentBefore, parentAfter) {
 		return nil, wrapOpen(fmt.Errorf("read target parent directory changed during open (possible symlink race): %w", ErrSecurityViolation))
 	}
-	// openLeafFile: POSIX adds O_NOFOLLOW — a leaf swapped to a symlink inside the Lstat→open
-	// gap above fails with ELOOP instead of following the attacker's link (the swap window the
-	// path-based API cannot eliminate, narrowed to fail-closed). Windows keeps plain os.Open.
+	// openLeafFile: POSIX adds O_NOFOLLOW; Windows emulates it post-open (Lstat↔handle
+	// SameFile) — a leaf swapped to a symlink inside the Lstat→open gap above fails closed
+	// on both platforms instead of following the attacker's link (the swap window the
+	// path-based API cannot eliminate, narrowed to fail-closed).
 	f, err := openLeafFile(resolved)
 	if err != nil {
 		return nil, wrapOpen(err)
@@ -250,8 +300,10 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 }
 
 // pathWithinDir reports whether path is dir itself or located inside it. Both must be cleaned,
-// absolute paths (Config.Validate enforces this for AllowedFileDirs). Windows comparison is case-insensitive,
-// matching its case-insensitive filesystem; a '/' separator is accepted alongside the platform separator for defensiveness.
+// absolute paths (Config.Validate enforces this for AllowedFileDirs). Windows and macOS comparisons
+// are case-insensitive, matching their case-insensitive default filesystems (NTFS / APFS) — the same
+// fold validateUnixPath applies to the deny list, so both sides judge spelling variants identically;
+// a '/' separator is accepted alongside the platform separator for defensiveness.
 func pathWithinDir(path, dir string) bool {
 	// An empty dir is the only entry that wildcard-matches resolved absolute paths ("" is a
 	// prefix of everything): Validate keeps an all-junk allowlist raw (fail-closed), so the
@@ -263,7 +315,7 @@ func pathWithinDir(path, dir string) bool {
 	if len(path) < len(dir) {
 		return false
 	}
-	if runtime.GOOS == goosWindows {
+	if runtime.GOOS == goosWindows || runtime.GOOS == goosDarwin {
 		if !strings.EqualFold(path[:len(dir)], dir) {
 			return false
 		}
@@ -498,7 +550,17 @@ const (
 func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool, parentBefore os.FileInfo) error {
 	existed := false
 	dir := filepath.Dir(path)
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := os.Stat(path); err != nil {
+		// FAIL-CLOSED (AUDIT-003 parity with the read path's Stat gate): a Stat error OTHER
+		// than NotExist (an unreadable-ACL target on Windows can deny FILE_READ_ATTRIBUTES
+		// while the rename's DELETE grant survives) must not silently skip the parity probe
+		// and the regular-file gate — the rename would then replace a target this process
+		// cannot even inspect, discarding its owner/ACL/xattrs where os.WriteFile would have
+		// refused. NotExist proceeds to the temp-write path (the file is created fresh).
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("cannot stat write target %s: %w", RedactedPath(path), err)
+		}
+	} else {
 		// os.WriteFile PARITY: os.WriteFile opens the existing target O_WRONLY and fails with
 		// EACCES (POSIX) / a sharing-or-attribute error (Windows) when the file is not writable
 		// by this process. The rename below needs only DIRECTORY write permission and would
@@ -664,6 +726,17 @@ func (p *Processor) atomicWriteFileValidated(op, filePath string, data []byte, m
 	// through every later os.SameFile re-check. Fail closed when the identity cannot be captured.
 	parentBefore, lerr := os.Lstat(filepath.Dir(resolved))
 	if lerr != nil {
+		if !os.IsNotExist(lerr) {
+			// A non-ENOENT probe failure (EACCES is the common operator case) is a filesystem
+			// problem, not a security violation — createDirectoryIfNotExists would no-op on it
+			// and the re-probe would mint a false ErrSecurityViolation signal for audit tooling.
+			// Fail closed with the real cause instead (CWE-209: raw text stays in .Err only).
+			return &JsonsError{
+				Op:      op,
+				Message: fmt.Sprintf("cannot verify parent directory of %s: %v", RedactedPath(resolved), lerr),
+				Err:     fmt.Errorf("parent directory probe error: %w", lerr),
+			}
+		}
 		// Directory creation runs only AFTER the T1 re-validation above: creating it at the
 		// T0-validated lexical path let an intermediate symlink retargeted inside the
 		// validate→mkdir window land the new directory outside the allowlisted tree. The FILE
@@ -739,24 +812,15 @@ func (p *Processor) writeFileJSON(op, filePath string, data any, cfg ...Config) 
 		return err
 	}
 
-	// CWD ANCHOR: pin the absolute form ONCE and validate/create/write that one string. A
-	// relative path is otherwise resolved against the CURRENT working directory at every
-	// syscall — a concurrent os.Chdir between validation and the write would land the
-	// operation in a directory the allowlist never checked. The raw form is validated first
-	// (its literal traversal/encoding gates see text Abs+Clean would erase), then the
-	// anchored form is re-validated (idempotent verdicts; one extra pass on relative inputs).
-	// FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — proceeding
-	// on the raw relative path would silently re-open the Chdir hazard the anchor exists to close.
-	abs, aerr := filepath.Abs(filePath)
+	// CWD ANCHOR: pin the absolute form ONCE and validate/create/write that one string
+	// (shared helper anchorValidatedPath — its doc carries the Chdir-hazard rationale).
+	anchored, aerr := anchorValidatedPath(filePath, func(s string) error {
+		return p.validateFilePathForWrite(s, cfg...)
+	})
 	if aerr != nil {
-		return fmt.Errorf("cannot anchor %s to an absolute path: %w", RedactedPath(filePath), aerr)
+		return aerr
 	}
-	if abs != filePath {
-		if err := p.validateFilePathForWrite(abs, cfg...); err != nil {
-			return err
-		}
-		filePath = abs
-	}
+	filePath = anchored
 
 	// Preprocess data to prevent double-encoding of string/[]byte inputs
 	processedData, err := p.preprocessDataForEncoding(data, cfg...)
@@ -935,17 +999,80 @@ func (p *Processor) UnmarshalFromFile(path string, v any, cfg ...Config) error {
 	return nil
 }
 
-// checkNestingDepth validates that a JSON line's nesting depth does not exceed maxDepth.
-// This prevents stack overflow from deeply nested JSON structures.
-// The string/escape/depth state machine is shared with validateStructureLimits (internal.JSONScanState). PERFORMANCE: string bodies are skipped in bulk via IndexByte (plain-body fast path);
-// an escape inside the string re-enters the per-byte walk on the backslash, keeping escape-pair and escaped-quote semantics exact.
-func checkNestingDepth(data []byte, maxDepth int) error {
+// checkLineStructureLimits validates a JSON line's nesting depth AND per-container entry
+// counts against the operator's limits: maxDepth (stack-overflow bound), maxObjectKeys /
+// maxArrayElements (the same per-TYPE caps the document family enforces on parsed containers —
+// an object is measured against MaxObjectKeys, an array against MaxArrayElements; a unified
+// min-of-caps bound would over-reject the larger-cap shape on configs where the two differ).
+// This closes the envelope gap where a 400k-element array line under the default 1MB
+// JSONLMaxLineSize was rejected by every non-streaming entry point but sailed through the
+// JSONL engines (~8-13x decoded-memory inflation over raw bytes per line).
+// The string/escape/depth state machine is shared with validateStructureLimits (internal.JSONScanState).
+// PERFORMANCE: string bodies are skipped in bulk via IndexByte (plain-body fast path);
+// an escape inside the string re-enters the per-byte walk on the backslash, keeping
+// escape-pair and escaped-quote semantics exact. The per-container counters ride the SAME
+// walk: one stack of packed entries (count<<1 | kindBit — counts stay under 2^30 because
+// the caps are ≤ 100000); entries in a container are commas+1 for both objects (key:value
+// pairs) and arrays, while the open byte decides which cap applies. The stack starts in a
+// 512-slot array frame and only a line nested deeper than 512 (already past the 200 default
+// depth gate) spills it to the heap.
+func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElements int) error {
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxNestingDepth
+	}
+	if maxObjectKeys <= 0 {
+		maxObjectKeys = DefaultMaxObjectKeys
+	}
+	if maxArrayElements <= 0 {
+		maxArrayElements = DefaultMaxArrayElements
+	}
 	var sc internal.JSONScanState
+	var stackArr [512]int32
+	stack := stackArr[:0]
 	for i := 0; i < len(data); i++ {
 		switch sc.Step(data[i]) {
 		case internal.JSONScanContainerOpen:
 			if sc.Depth() > maxDepth {
-				return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d", sc.Depth(), maxDepth)
+				return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d: %w", sc.Depth(), maxDepth, ErrDepthLimit)
+			}
+			kindBit := int32(0) // '[' → array (bit 0); '{' → object (bit 1)
+			if data[i] == '{' {
+				kindBit = 1
+			}
+			stack = append(stack, kindBit)
+		case internal.JSONScanContainerClose:
+			if n := len(stack); n > 0 {
+				top := stack[n-1]
+				stack = stack[:n-1]
+				// commas+1 = entries (objects: key:value pairs; arrays: elements). On an
+				// empty container the formula yields 1 — the same verdict as 0 entries at
+				// every legal (≥1) cap, so no empty special-case is needed.
+				entries := int(top)>>1 + 1
+				if isObject := top&1 == 1; isObject {
+					if entries > maxObjectKeys {
+						return fmt.Errorf("object has %d keys, exceeds maximum %d: %w", entries, maxObjectKeys, ErrSizeLimit)
+					}
+				} else if entries > maxArrayElements {
+					return fmt.Errorf("array has %d elements, exceeds maximum %d: %w", entries, maxArrayElements, ErrSizeLimit)
+				}
+			}
+		case internal.JSONScanComma:
+			if n := len(stack); n > 0 {
+				stack[n-1] += 1 << 1
+				// Early bound: a container's entries are commas+1, so the violation
+				// (commas+1 > cap) is fully determined at the comma — reject here without
+				// waiting for the close. Bounds the counter width on hostile lines too.
+				count, isObject := int(stack[n-1])>>1, stack[n-1]&1 == 1
+				typeCap := maxArrayElements
+				if isObject {
+					typeCap = maxObjectKeys
+				}
+				if count+1 > typeCap {
+					if isObject {
+						return fmt.Errorf("object has more than %d keys, exceeds maximum %d: %w", maxObjectKeys, maxObjectKeys, ErrSizeLimit)
+					}
+					return fmt.Errorf("array has more than %d elements, exceeds maximum %d: %w", maxArrayElements, maxArrayElements, ErrSizeLimit)
+				}
 			}
 		case internal.JSONScanQuoteOpen:
 			if q := bytes.IndexByte(data[i+1:], '"'); q >= 0 {

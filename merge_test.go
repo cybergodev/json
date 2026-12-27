@@ -576,3 +576,17 @@ func TestMergeJSON_EssentialLimits(t *testing.T) {
 		}
 	})
 }
+
+// TestCompareJSON_ErrorInputs pins the parse-failure arms: invalid JSON on either side
+// returns an error, never a silent unequal.
+func TestCompareJSON_ErrorInputs(t *testing.T) {
+	if _, err := CompareJSON(`{bad`, `{}`); err == nil {
+		t.Fatal("invalid first argument must error")
+	}
+	if _, err := CompareJSON(`{}`, `{bad`); err == nil {
+		t.Fatal("invalid second argument must error")
+	}
+	if _, err := CompareJSON(`{}`, `{}`, SecurityConfig()); err != nil {
+		t.Errorf("security-config compare of valid docs err = %v, want nil", err)
+	}
+}

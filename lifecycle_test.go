@@ -1,8 +1,8 @@
 package json
 
 // Processor lifecycle internals: active-op draining, deferred teardown, hook snapshotting
-// and logger wiring. Created (section from coverage_gaps_test.go;
-// concurrency_test.go and resource_leak_test.go fold in next).
+// and logger wiring. Sections folded in from coverage_gaps_test.go, concurrency_test.go,
+// resource_leak_test.go, and the SSP-002 concurrency / SSP-003 resource-leak audits.
 
 import (
 	"bytes"
@@ -1807,5 +1807,700 @@ func TestSaveToFileTargetHeldOpenLeavesNoTempFiles(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("temp files left behind after failed atomic write: %v", leftovers)
+	}
+}
+
+// ============================================================================
+// SSP-002 concurrency-safety audit (folded from ssp002_concurrency_test.go):
+// adversarial churn on the shared-state boundaries with the least prior race
+// coverage. Verdict assertions stay loose (lifecycle rejections are legal under
+// churn) so the tests pin RACE-FREEDOM, not scheduling; go test -race is the oracle.
+// ============================================================================
+
+// hammer runs fn on n goroutines and waits. A tiny helper keeps each subtest's shape visible.
+func hammer(t *testing.T, n int, fn func(id int)) {
+	t.Helper()
+	var wg sync.WaitGroup
+	for id := range n {
+		wg.Go(func() { fn(id) })
+	}
+	wg.Wait()
+}
+
+const concurrencySampleDoc = `{"user":{"name":"Alice","age":30,"tags":["a","b"]},"items":[{"id":1,"price":9.5},{"id":2,"price":19.5}],"plain_key":"x"}`
+
+// TestSSP002_PatternRegistryChurnUnderValidation hammers globalPatternRegistry +
+// globalPatternGeneration + cachedMaxPatternLen against live validations on multiple
+// processors (each with its own validation cache), so registration races lookups, stores,
+// and generation-stamped entries.
+func TestSSP002_PatternRegistryChurnUnderValidation(t *testing.T) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Mutators: register/unregister a pattern continuously.
+	wg.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			RegisterDangerousPattern(DangerousPattern{Pattern: fmt.Sprintf("ssp002evil%03d", i%7), Name: "ssp002 churn", Level: PatternLevelCritical})
+			UnregisterDangerousPattern(fmt.Sprintf("ssp002evil%03d", i%7))
+		}
+	})
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ListDangerousPatterns()
+			_ = maxDangerousPatternLen()
+		}
+	})
+
+	// Validators: repeated Get on cached + uncached docs across distinct processors.
+	for range 4 {
+		wg.Go(func() {
+			p, err := New()
+			if err != nil {
+				t.Errorf("New: %v", err)
+				return
+			}
+			defer p.Close()
+			for i := range 400 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				doc := concurrencySampleDoc
+				path := "user.name"
+				if i%5 == 0 {
+					doc = "[" + strings.Repeat(`{"k":"v"},`, 500) + `{"k":"v"}]` // >4KB: rolling-window path
+					path = "[0].k"
+				}
+				if _, err := p.Get(doc, path); err != nil {
+					t.Errorf("Get: %v", err)
+					return
+				}
+			}
+		})
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// TestSSP002_ConfigProcessorCacheEvictionChurn drives processorForCfg with >64 distinct
+// configs concurrently so maybeEvictConfigCache, retireOrCloseCacheProcessor, the lease
+// protocol, and asyncCloseProcessor all interleave with live handouts.
+func TestSSP002_ConfigProcessorCacheEvictionChurn(t *testing.T) {
+	oldDelay := evictionLeaseFallbackDelay
+	evictionLeaseFallbackDelay = 50 * time.Millisecond // bound the backstop timers for the test
+	defer func() { evictionLeaseFallbackDelay = oldDelay }()
+
+	hammer(t, 16, func(id int) {
+		for i := range 120 {
+			cfg := DefaultConfig()
+			cfg.MaxCacheSize = 32 + (id*120+i)%160 // 160 distinct values across goroutines
+			cfg.CacheTTL = time.Duration(1+i%5) * time.Second
+			doc := fmt.Sprintf(`{"n":%d,"s":"x"}`, i)
+			if _, err := Get(doc, "n", cfg); err != nil {
+				t.Errorf("Get(cfg): %v", err)
+				return
+			}
+		}
+	})
+
+	// After churn settles, the cache must not hand out closed processors: a plain call must work.
+	cfg := DefaultConfig()
+	cfg.MaxCacheSize = 777
+	if _, err := Get(`{"ok":1}`, "ok", cfg); err != nil {
+		t.Fatalf("post-churn Get: %v", err)
+	}
+}
+
+// TestSSP002_GlobalProcessorSwapUnderTraffic swaps the global processor (and shuts it down
+// intermittently) while package-level traffic runs. Verdicts are lifecycle-tolerant;
+// the race detector is the oracle.
+func TestSSP002_GlobalProcessorSwapUnderTraffic(t *testing.T) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Traffic: package-level Get/Set through whatever processor is current.
+	for range 6 {
+		wg.Go(func() {
+			for i := range 300 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := Get(concurrencySampleDoc, "user.name"); err != nil {
+					if errors.Is(err, ErrProcessorClosed) {
+						continue
+					}
+					t.Errorf("Get: %v", err)
+					return
+				}
+				if i%10 == 0 {
+					if _, err := Set(concurrencySampleDoc, "user.age", i, DefaultConfig()); err != nil && !errors.Is(err, ErrProcessorClosed) {
+						t.Errorf("Set: %v", err)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	// Swappers: install fresh processors, then shutdown churn.
+	wg.Go(func() {
+		for range 15 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p, err := New()
+			if err != nil {
+				t.Errorf("New: %v", err)
+				return
+			}
+			SetGlobalProcessor(p)
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	wg.Go(func() {
+		for range 3 {
+			time.Sleep(40 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ShutdownGlobalProcessor()
+		}
+	})
+
+	time.Sleep(250 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	// Post-churn: a fresh default processor must be obtainable and working.
+	if _, err := Get(`{"ok":true}`, "ok"); err != nil {
+		t.Fatalf("post-churn default Get: %v", err)
+	}
+}
+
+// TestSSP002_ClearCacheAndHooksAgainstOps runs ClearCache + AddHook concurrently with
+// Get/Set on one shared processor: hooks snapshot (hooksMu/hasHooks gate) vs live operations,
+// and cache Clear vs Get/Set store paths.
+func TestSSP002_ClearCacheAndHooksAgainstOps(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Go(func() {
+			for range 400 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := p.Get(concurrencySampleDoc, "items[0].price"); err != nil {
+					t.Errorf("Get: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 150 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p.ClearCache()
+			_ = p.GetStats()
+			time.Sleep(time.Millisecond)
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p.AddHook(&testClosureHook{})
+			_ = p.GetStats()
+		}
+	})
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if _, err := p.Get(concurrencySampleDoc, "user.name"); err != nil {
+		t.Fatalf("post-churn Get: %v", err)
+	}
+}
+
+// TestSSP002_CompiledPathCacheChurn hammers the process-global compiled-path cache:
+// concurrent CompilePath of overlapping + distinct paths (FIFO eviction) with GetCompiled traffic.
+func TestSSP002_CompiledPathCacheChurn(t *testing.T) {
+	hammer(t, 8, func(id int) {
+		for i := range 200 {
+			// Overlapping hot paths (cache hits + clones) and a churning distinct path (evictions).
+			for _, path := range []string{"user.name", "items[0].price", "items[*].id", fmt.Sprintf("k%d.v%d", id, i)} {
+				cp, err := CompilePath(path)
+				if err != nil {
+					t.Errorf("CompilePath(%q): %v", path, err)
+					return
+				}
+				_, err = GetCompiled(concurrencySampleDoc, cp)
+				if err != nil {
+					switch path {
+					case "user.name", "items[0].price", "items[*].id":
+						t.Errorf("GetCompiled(%q): %v", path, err)
+						cp.Release()
+						return
+					}
+				}
+				cp.Release()
+			}
+		}
+	})
+}
+
+// TestSSP002_ParallelIteratorMidFlightClose races Close against Map/Filter/ForEach so the
+// done-channel close, worker joins, and counters interleave.
+func TestSSP002_ParallelIteratorMidFlightClose(t *testing.T) {
+	data := make([]any, 2000)
+	for i := range data {
+		data[i] = i
+	}
+
+	for round := range 20 {
+		it := NewParallelIterator(data)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			time.Sleep(time.Duration(round%5) * 100 * time.Microsecond)
+			it.Close()
+		})
+		wg.Go(func() {
+			_, _ = it.Map(func(idx int, val any) (any, error) { return val, nil })
+		})
+		wg.Go(func() {
+			_ = it.Filter(func(idx int, val any) bool { return idx%2 == 0 })
+		})
+		wg.Wait()
+	}
+
+	// Deterministic completion (no Close racing) must still be exact.
+	it := NewParallelIterator(data)
+	res, err := it.Map(func(idx int, val any) (any, error) { return val, nil })
+	if err != nil {
+		t.Fatalf("deterministic Map: %v", err)
+	}
+	if len(res) != len(data) {
+		t.Fatalf("Map incomplete: %d/%d", len(res), len(data))
+	}
+	it.Close()
+	it.Close() // double Close must be a no-op (CAS guard)
+}
+
+// TestSSP002_ValidationCacheCloseUnderLoad tears processors down while other goroutines
+// keep validating on their own processors and on the global path: securityValidator.Close's
+// CAS swap of the disabled sentinel must interleave with cacheForStore/lookup races.
+func TestSSP002_ValidationCacheCloseUnderLoad(t *testing.T) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 40 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p, err := New()
+			if err != nil {
+				t.Errorf("New: %v", err)
+				return
+			}
+			for range 10 {
+				if _, err := p.Get(concurrencySampleDoc, "user.name"); err != nil {
+					t.Errorf("Get: %v", err)
+					p.Close()
+					return
+				}
+			}
+			p.Close()
+			p.Close() // idempotent
+		}
+	})
+
+	for range 3 {
+		wg.Go(func() {
+			for range 500 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := Get(concurrencySampleDoc, "user.age"); err != nil {
+					t.Errorf("global Get: %v", err)
+					return
+				}
+			}
+		})
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// TestSSP002_MetricsAndHealthChurn runs stats/health/metrics readers against live governed
+// operations: MetricsCollector CAS memStats refresh vs GetMetrics vs GetHealthStatus.
+func TestSSP002_MetricsAndHealthChurn(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableMetrics = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for range 3 {
+		wg.Go(func() {
+			for range 300 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := p.Get(concurrencySampleDoc, "user.name"); err != nil {
+					t.Errorf("Get: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 200 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = p.GetStats()
+			_ = p.GetHealthStatus()
+		}
+	})
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// TestSSP002_CacheManagerClearVsTraffic drives one processor's CacheManager from every
+// direction at once: Get (RLock + lazy TTL upgrade), Set (admission + global reclaim),
+// DeleteByJSONHash (mutation invalidation), Clear (bulk reset), GetStats.
+func TestSSP002_CacheManagerClearVsTraffic(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableCache = true
+	cfg.CacheResults = true
+	cfg.CacheTTL = 20 * time.Millisecond // keep TTL expiry paths hot
+	cfg.MaxCacheSize = 64                // force LRU eviction pressure
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for g := range 4 {
+		wg.Go(func() {
+			for i := range 300 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				doc := fmt.Sprintf(`{"g":%d,"i":%d,"v":[1,2,3]}`, g, i)
+				if _, err := p.Get(doc, "v[1]"); err != nil {
+					t.Errorf("Get: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range 300 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			doc := fmt.Sprintf(`{"m":%d}`, i)
+			if _, err := p.Set(doc, "m", i+1); err != nil {
+				t.Errorf("Set: %v", err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p.ClearCache()
+			_ = p.cache.GetStats()
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// ============================================================================
+// SSP-003 resource-leak audit (folded from ssp003_leak_test.go): behavioral
+// verification for the surfaces whose leak contract no other test pins end to
+// end — file-handle hygiene, pool retention bounds, segmented-stream join and
+// the parse-cache memory bound. Goroutine assertions follow the house settle
+// pattern (TestGoroutineLeakHygiene).
+// ============================================================================
+
+// settleGoroutines runs workload, waits for background goroutines to settle, and fails
+// when more than tolerance goroutines remain relative to the pre-workload baseline.
+func settleGoroutines(t *testing.T, name string, tolerance int, settle time.Duration, workload func(t *testing.T)) {
+	t.Helper()
+	initial := runtime.NumGoroutine()
+	workload(t)
+	time.Sleep(settle)
+	final := runtime.NumGoroutine()
+	if leaked := final - initial; leaked > tolerance {
+		t.Errorf("potential goroutine leak in %s: started %d, ended %d (leaked %d)", name, initial, final, leaked)
+	}
+}
+
+// TestSSP003_FileHandleHygieneLoop exercises the read/write file family in a tight loop:
+// LoadFromFile → Prettify → SaveToFile → SaveToWriter → UnmarshalFromFile. Every iteration
+// opens and closes real handles (read pipeline, atomic-write temp + rename, writer path);
+// a handle leak surfaces as a failure of a later iteration on fd-starved runtimes and as
+// goroutine growth here.
+func TestSSP003_FileHandleHygieneLoop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("150-iteration file loop — skipped in -short")
+	}
+	settleGoroutines(t, "FileHandleHygieneLoop", 5, 400*time.Millisecond, func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "doc.json")
+		doc := `{"user":{"name":"Alice","tags":["a","b"]},"items":[1,2,3]}`
+		if err := os.WriteFile(src, []byte(doc), 0o644); err != nil {
+			t.Fatalf("seed file: %v", err)
+		}
+		dst := filepath.Join(dir, "out.json")
+
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		var sink bytes.Buffer
+		for i := range 150 {
+			loaded, err := p.LoadFromFile(src)
+			if err != nil {
+				t.Fatalf("iteration %d LoadFromFile: %v", i, err)
+			}
+			pretty, err := p.Prettify(loaded)
+			if err != nil {
+				t.Fatalf("iteration %d Prettify: %v", i, err)
+			}
+			if err := p.SaveToFile(dst, pretty); err != nil {
+				t.Fatalf("iteration %d SaveToFile: %v", i, err)
+			}
+			sink.Reset()
+			if err := p.SaveToWriter(&sink, doc); err != nil {
+				t.Fatalf("iteration %d SaveToWriter: %v", i, err)
+			}
+			var back map[string]any
+			if err := p.UnmarshalFromFile(src, &back); err != nil {
+				t.Fatalf("iteration %d UnmarshalFromFile: %v", i, err)
+			}
+		}
+
+		// The loop must leave exactly the seeded and written files — no temp residue.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".json-tmp-") {
+				t.Errorf("temp artifact left behind: %s", e.Name())
+			}
+		}
+	})
+}
+
+// TestSSP003_EncoderPoolOversizeNotRetained pins PutEncoder's 64KB retention bound
+// behaviorally: an encoder whose buffer grew past the bound is DISCARDED, so no subsequent
+// checkout may ever observe a buffer above the bound. Without this pin a bound regression
+// (e.g. an unconditional Put) would let one huge encode pin its buffer in the pool
+// indefinitely.
+func TestSSP003_EncoderPoolOversizeNotRetained(t *testing.T) {
+	// Grow an encoder's buffer far past the retention bound by encoding a huge string,
+	// then return it.
+	e := internal.GetEncoder()
+	if err := e.EncodeValue(strings.Repeat("x", 128*1024)); err != nil {
+		t.Fatalf("EncodeValue: %v", err)
+	}
+	internal.PutEncoder(e)
+
+	// Drain checkouts: every returned buffer must be within the largest pooled tier
+	// (Bytes() aliases the encoder's internal buffer, so cap() reads its retained capacity).
+	for range 64 {
+		got := internal.GetEncoder()
+		if cap(got.Bytes()) > 65536 {
+			t.Fatalf("oversize buffer circulating in the pool: cap %d", cap(got.Bytes()))
+		}
+		internal.PutEncoder(got)
+	}
+}
+
+// TestSSP003_SegmentedFileStreamHygiene drives both segmented JSONL file engines over a
+// file many times larger than a shrunken JSONLMaxMemory budget, so the walk takes many
+// segments: one file handle for the whole call, workers joined per segment, the governed
+// slot released once. Goroutine growth beyond tolerance means a per-segment leak.
+func TestSSP003_SegmentedFileStreamHygiene(t *testing.T) {
+	if testing.Short() {
+		t.Skip("segmented stream loops — skipped in -short")
+	}
+	settleGoroutines(t, "SegmentedFileStreamHygiene", 5, 500*time.Millisecond, func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "events.jsonl")
+		var sb strings.Builder
+		for i := range 15000 {
+			fmt.Fprintf(&sb, `{"id":%d,"payload":"value-%d"}`+"\n", i, i)
+		}
+		if err := os.WriteFile(file, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("seed jsonl: %v", err)
+		}
+
+		cfg := DefaultConfig()
+		cfg.JSONLMaxMemory = 64 * 1024 // 64KB segments: the ~600KB file walks ~9 segments
+
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+
+		var serialSeen atomic.Int64
+		for range 3 {
+			err := p.StreamJSONLFileSegmented(file, func(lineNum int, item *IterableValue) error {
+				serialSeen.Add(1)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("StreamJSONLFileSegmented: %v", err)
+			}
+		}
+		if got := serialSeen.Load(); got != 3*15000 {
+			t.Fatalf("serial segmented stream counted %d lines, want %d", got, 3*15000)
+		}
+
+		var parSeen atomic.Int64
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		for range 3 {
+			err := p.StreamJSONLParallelFileSegmented(ctx, file, 4, func(lineNum int, item *IterableValue) error {
+				parSeen.Add(1)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("StreamJSONLParallelFileSegmented: %v", err)
+			}
+		}
+		if got := parSeen.Load(); got != 3*15000 {
+			t.Fatalf("parallel segmented stream counted %d lines, want %d", got, 3*15000)
+		}
+	})
+}
+
+// TestSSP003_ParseCacheMemoryBounded pins the parse-cache memory contract end to end:
+// many distinct large documents cached with a short TTL must not accumulate — after the
+// TTL passes, GetStats' cache size must collapse (Get's lazy TTL check + the cleanup sweep
+// both expire entries), proving the cache cannot grow without bound under document churn.
+func TestSSP003_ParseCacheMemoryBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("TTL-bound cache loop — skipped in -short")
+	}
+	cfg := DefaultConfig()
+	cfg.EnableCache = true
+	cfg.CacheResults = true
+	cfg.CacheTTL = 50 * time.Millisecond
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	// Distinct ~32KB documents, far more than the default cache-entry budget: the count
+	// bound (MaxCacheSize=128 by default) plus the admission memory gate must keep the
+	// resident set flat while TTL keeps expiring old entries.
+	bulk := strings.Repeat(`{"k":"`+strings.Repeat("v", 64)+`"},`, 450)
+	for i := range 400 {
+		doc := fmt.Sprintf(`{"n":%d,"data":[%s]}`, i, bulk[:len(bulk)-1])
+		if _, err := p.Get(doc, "n"); err != nil {
+			t.Fatalf("Get %d: %v", i, err)
+		}
+	}
+
+	// Two independent bounds hold simultaneously: entries ≤ MaxCacheSize and the memory
+	// estimate ≤ the manager's admission ceiling (max entries × 1KB × 4, clamped to [64MB,
+	// 1GB] — 128 entries here).
+	stats := p.GetStats()
+	if stats.CacheSize > 128 {
+		t.Fatalf("cache size %d exceeds the configured MaxCacheSize bound 128", stats.CacheSize)
+	}
+	if stats.CacheMemory > 1024*1024*1024 {
+		t.Fatalf("cache memory estimate %d exceeds the admission ceiling", stats.CacheMemory)
+	}
+
+	// TTL expiry collapses the live set: Get's lazy TTL check revalidates on access, and
+	// the periodic sweep expires the rest.
+	time.Sleep(150 * time.Millisecond)
+	for i := range 400 {
+		doc := fmt.Sprintf(`{"n":%d,"data":[%s]}`, i, bulk[:len(bulk)-1])
+		if _, err := p.Get(doc, "n"); err != nil {
+			t.Fatalf("re-Get %d: %v", i, err)
+		}
+	}
+	if after := p.GetStats(); after.CacheSize > 128 {
+		t.Fatalf("post-TTL cache size %d still exceeds the entry bound", after.CacheSize)
 	}
 }

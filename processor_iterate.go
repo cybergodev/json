@@ -154,7 +154,7 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	// wins, else the processor's setting (resolveBoolOption — the same rule
 	// Set applies). The escape is fused into the re-encode pass — see mutationResultString.
 	escapeHTML := resolveBoolOption(hasCfg, options.EscapeHTML, p.config.EscapeHTML)
-	result, err := mutationResultString(data, escapeHTML, p.effectiveMutationEncodeDepth())
+	result, err := mutationResultString(data, escapeHTML, p.effectiveMutationEncodeDepthFor(hasCfg, options))
 	if err != nil {
 		// Wrapped like every other mutation path's encode failure
 		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
@@ -178,8 +178,9 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 
 // ForeachNested recursively iterates over all nested JSON structures.
 //
-// DEPTH LIMIT: subtrees deeper than foreachNestedMaxDepth (200) are silently skipped —
-// the void variant reports no error; ForeachNestedWithError surfaces the limit as an error instead.
+// DEPTH LIMIT: iteration STOPS at the first subtree deeper than foreachNestedMaxDepth (200) —
+// the walk aborts, so shallow siblings AFTER the deep subtree are not visited either.
+// The void variant reports no error; ForeachNestedWithError surfaces the limit as an error instead.
 //
 // ForeachNested is the void convenience form that drops errors — a failed parse or a closed processor silently skips the callback.
 // ForeachNestedWithError is the error-returning counterpart with identical traversal (its callback must return nil to continue).

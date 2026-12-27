@@ -159,7 +159,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 
 	// Convert back to JSON string — see mutationResultString (fused HTML
 	// escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{

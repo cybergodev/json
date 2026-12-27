@@ -30,6 +30,14 @@ func (p *Processor) validateInput(jsonString string) error {
 	return p.securityValidator.validateJSONInput(jsonString)
 }
 
+// validateInputBytes is validateInput for []byte input (the byte entry points): the
+// byte-native validator avoids the string(data) conversion the string entry would force —
+// a validation-cache hit serves the call allocation-free, a miss converts once inside
+// validateJSONInputBytes. Verdicts identical (see securityValidator.validateJSONInputBytes).
+func (p *Processor) validateInputBytes(data []byte) error {
+	return p.securityValidator.validateJSONInputBytes(data)
+}
+
 // additionalPatternsEqual reports whether two AdditionalDangerousPatterns slices carry the same patterns: nil and empty compare equal,
 // otherwise element-wise == (order-sensitive). The value semantics api.go's configFieldList entry applies —
 // that entry calls this helper so the two surfaces cannot drift.
@@ -143,6 +151,29 @@ func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Confi
 		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
 	return buildTransientValidator(options).validateJSONInputPrehashed(jsonStr, jsonHash)
+}
+
+// validateInputForOptionsBytes is validateInputForOptions for []byte input (Processor.Unmarshal / Decoder.Decode / Indent):
+// the no-cfg (and baked-equal cfg) branch routes to the byte-native validator — a validation-cache
+// hit serves the call with zero conversions, and a miss converts once inside validateJSONInputBytes;
+// a differing cfg builds the transient validator and converts once, mirroring the string entry's cost.
+func (p *Processor) validateInputForOptionsBytes(data []byte, options *Config) error {
+	if options == nil || options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
+		return p.securityValidator.validateJSONInputBytes(data)
+	}
+	return buildTransientValidator(options).validateJSONInputBytes(data)
+}
+
+// validateInputEssentialForBytes is validateInputEssentialFor for []byte input:
+// the size floor rejects before any conversion and the structural scan reads the caller's buffer
+// directly — the SkipValidation byte paths (Unmarshal/Decode/Indent) run allocation-free.
+func (p *Processor) validateInputEssentialForBytes(data []byte, options *Config) error {
+	limits := options
+	if options == nil || options == &defaultConfigSingleton {
+		limits = &p.config
+	}
+	return validateEssentialLimitsBytes(data, limits.MaxJSONSize, limits.MaxNestingDepthSecurity,
+		limits.MaxObjectKeys, limits.MaxArrayElements, limits.DetectDuplicateKeys)
 }
 
 // validateInputEssentialFor performs only the essential DoS-floor checks (size, nesting depth, per-container caps, opt-in duplicate keys) against the limits EFFECTIVE for this call.

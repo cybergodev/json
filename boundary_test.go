@@ -142,6 +142,73 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	}
 }
 
+// TestSchema_2To53Granularity_DefaultParse pins the documented float64 granularity of
+// schema numeric constraints on the DEFAULT parse route (AD-002 R8 disclosure in
+// encoding_schema.go): every document literal collapses to float64 BEFORE validation, so a
+// literal ≥ 2^53 arrives rounded — Maximum cannot see the ±1 literal — and enum/const
+// membership and UniqueItems fold identically-rounding literals together. PreserveNumbers
+// restores the exact big.Int bound path; these pins hold that limit steady until a
+// number-preserving schema entry replaces it.
+func TestSchema_2To53Granularity_DefaultParse(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const two53 = 9007199254740992.0 // last exact integer float64 holds
+	maxTwo53 := two53                // SchemaConfig takes *float64
+
+	t.Run("maximumDefaultParseCannotSeePlusOne", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Maximum: &maxTwo53})
+		// Default parse: 9007199254740993 rounds to 2^53 → passes the Maximum.
+		errs, err := p.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("default parse: %d violations (%v), want 0 — the literal collapses to 2^53 before validation", len(errs), errs)
+		}
+		// PreserveNumbers keeps the literal exact → the same input must be rejected.
+		pn := DefaultConfig()
+		pn.PreserveNumbers = true
+		pp, err := New(pn)
+		if err != nil {
+			t.Fatalf("New PreserveNumbers: %v", err)
+		}
+		defer func() { _ = pp.Close() }()
+		errs, err = pp.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema PreserveNumbers: %v", err)
+		}
+		if len(errs) != 1 {
+			t.Errorf("PreserveNumbers: %d violations (%v), want 1 — the exact literal exceeds Maximum", len(errs), errs)
+		}
+	})
+
+	t.Run("enumMembershipFoldsRoundedLiterals", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Enum: []any{two53}})
+		errs, err := p.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("enum: %d violations (%v), want 0 — both sides fold to the same float64", len(errs), errs)
+		}
+	})
+
+	t.Run("uniqueItemsSeesRoundedLiteralsAsDuplicates", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "array", UniqueItems: true})
+		errs, err := p.ValidateSchema(`[9007199254740992,9007199254740993]`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 1 {
+			t.Errorf("uniqueItems: %d violations (%v), want 1 — distinct literals round to one float64 key", len(errs), errs)
+		}
+	})
+}
+
 // TestValidateEmailFormat_Boundaries covers each rejection branch of validateEmailFormat
 // through ValidateSchema with Format "email".
 func TestValidateEmailFormat_Boundaries(t *testing.T) {
@@ -2589,5 +2656,25 @@ func TestStringTag_PointerFieldParity(t *testing.T) {
 	}
 	if string(stdOut) != string(customOut) {
 		t.Errorf("custom route not byte-identical to stdlib:\n stdlib %s\n custom %s", stdOut, customOut)
+	}
+}
+
+// TestMaskQuotedSpans_FailsClosedOnUnterminated pins the log sanitizer's quoted-span
+// masking: an unterminated quote masks the remainder (fail-closed — a truncated message
+// must not leak its tail), spans past the keep length are redacted in place, short spans
+// pass through.
+func TestMaskQuotedSpans_FailsClosedOnUnterminated(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"no quote passthrough", "plain message", "plain message"},
+		{"unterminated masks remainder", `user="alice and the rest`, `user="[REDACTED]`},
+		{"long span redacted", `token="aaaaaaaaaaaaaaaaaaaa" tail`, `token="[REDACTED]" tail`},
+		{"short span kept", `short="ab" kept`, `short="ab" kept`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskQuotedSpans(tc.in); got != tc.want {
+				t.Errorf("maskQuotedSpans(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

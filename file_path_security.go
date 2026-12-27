@@ -152,18 +152,17 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	// see it (e.g. /home/u/data → /etc makes /home/u/data/config.json read /etc/config.json
 	// while the lexical path passes validation). Resolve the parent directory and re-run
 	// the restricted-area checks on the physical location. A parent that does not exist yet
-	// (a file about to be created) has nothing to resolve — that is the one legitimate skip;
-	// any OTHER resolution failure (permissions, exotic ACL shapes) fails closed, because the
+	// is resolved through the nearest existing ancestor (resolveExistingAncestor): a
+	// whole-path ENOENT does NOT mean "nothing to resolve" — an existing prefix component may
+	// be a symlink, and skipping resolution there would let a create-path traverse it
+	// unvalidated. Any other resolution failure (permissions, loops) fails closed, because the
 	// restricted-area check on the physical parent could not run.
 	parent := filepath.Dir(absPath)
-	resolvedParent, err := filepath.EvalSymlinks(parent)
+	resolvedParent, err := resolveExistingAncestor(parent)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, newSecurityError("validate_path_symlinks", fmt.Sprintf("parent resolution failed: %v", err))
-		}
-		// Parent tree does not exist yet (a file about to be created) — nothing to resolve;
-		// the leaf checks below still apply.
-	} else if resolvedParent != parent {
+		return nil, newSecurityError("validate_path_symlinks", fmt.Sprintf("parent resolution failed: %v", err))
+	}
+	if resolvedParent != parent {
 		if runtime.GOOS != goosWindows {
 			if err := validateUnixPath(resolvedParent); err != nil {
 				return nil, err

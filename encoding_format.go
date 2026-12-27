@@ -392,6 +392,11 @@ func (p *Processor) CompactBuffer(dst *bytes.Buffer, src []byte, cfg ...Config) 
 	// BytesToString aliases src READ-ONLY (Compact never mutates its input, and WriteString
 	// only copies from it), saving the full string(src) copy — the remaining copies are
 	// Compact's output buffer and the write into dst.
+	// RETENTION DISCLOSURE (same contract as ValidBytes): on a successful validation the
+	// validation cache pins the VIEW string as its exact-input collision defense, so src's
+	// buffer stays aliased there until entry eviction (bounded by the cache's 32MB byte
+	// budget / 8000-entry watermark) — do not reuse the buffer with different content while
+	// it can be aliased.
 	compacted, err := p.Compact(internal.BytesToString(src), cfg...)
 	if err != nil {
 		return err
@@ -478,11 +483,12 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		// Mirror Unmarshal's no-cfg validation (deliberately ungoverned —
 		// gating the stdlib drop-in on the semaphore would
 		// newly reject calls that always succeeded).
+		// PERFORMANCE: byte-native validators — src is never converted for validation.
 		if p.config.SkipValidation {
-			if err := p.validateInputEssentialFor(string(src), nil); err != nil {
+			if err := p.validateInputEssentialForBytes(src, nil); err != nil {
 				return err
 			}
-		} else if err := p.validateInput(string(src)); err != nil {
+		} else if err := p.validateInputBytes(src); err != nil {
 			return err
 		}
 	} else {
@@ -499,10 +505,10 @@ func (p *Processor) Indent(dst *bytes.Buffer, src []byte, prefix, indent string,
 		}
 		defer releaseConfig(options)
 		if options.SkipValidation {
-			if err := p.validateInputEssentialFor(string(src), options); err != nil {
+			if err := p.validateInputEssentialForBytes(src, options); err != nil {
 				return err
 			}
-		} else if err := p.validateInputForOptions(string(src), options); err != nil {
+		} else if err := p.validateInputForOptionsBytes(src, options); err != nil {
 			return err
 		}
 	}

@@ -68,9 +68,15 @@ type Config struct {
 	MaxNestingDepthSecurity int `json:"max_nesting_depth"`
 
 	// MaxObjectKeys caps object member count. Zero (unset) resolves to DefaultMaxObjectKeys during validation.
+	// It is enforced on parsed documents (input validation) and on streaming lines (the
+	// JSONL engines' per-line structure gate); array writes are bounded by MaxArrayElements.
 	MaxObjectKeys int `json:"max_object_keys"`
 
 	// MaxArrayElements caps array element count. Zero (unset) resolves to DefaultMaxArrayElements during validation.
+	// It is enforced on parsed documents (input validation), on streaming lines (JSONL engines),
+	// and on write-created arrays: Set/SetMultiple auto-extension (index or slice form) and
+	// SetFromParsed create-path pre-sizing reject lengths beyond this count with ErrSizeLimit,
+	// so a write can no longer synthesize an array the read gate would refuse.
 	MaxArrayElements int `json:"max_array_elements"`
 	// FullSecurityScan enables full (non-sampling) security validation for all JSON input.
 	//
@@ -127,6 +133,12 @@ type Config struct {
 	// 1.50 → 1.5 via float64; only values outside int64/uint64/float64 range keep the Number string).
 	// Numeric VALUES are identical across both funnels; only the Go type — and the literal text under re-encode —
 	// differs by entry point.
+	//
+	// CAUTION (ledger workloads): the DEFAULT (false) mode decodes every number through
+	// float64 — literals above 2^53 lose integer precision (12345678901234567890 →
+	// 12345678901234567000) and decimal form is canonicalized on any mutation
+	// round-trip (2.0 → 2). Set PreserveNumbers on any processor whose documents carry
+	// monetary amounts, ledger identifiers, or other exact-decimal values.
 	PreserveNumbers bool `json:"preserve_numbers"`
 
 	// SkipValidation turns off input validation (size/depth/UTF-8/content patterns) for trusted input,
@@ -209,6 +221,10 @@ type Config struct {
 	// With it false (the default),
 	// the metrics and error-rate health checks are reported as skipped (healthy) and the overall verdict is driven by the memory check alone —
 	// a processor without metrics is not "unhealthy".
+	// COUPLING DISCLOSURE: per-operation logging (SetLogger — operation traces and the
+	// >100ms slow-operation Warn) is emitted from the metrics epilogue, so with this flag
+	// false a custom logger receives NO per-operation output; error-path logging
+	// (logErrorExcluded) is unaffected. Enable this flag when operation logging is wanted.
 	EnableMetrics bool `json:"enable_metrics"`
 
 	// MaxMemory is the maximum memory to use for large file processing. Default: 100MB (100 * 1024 * 1024 bytes)
@@ -729,6 +745,15 @@ type propertyAccessResult struct {
 //	 },
 //	})
 //	err := processor.ValidateSchema(jsonStr, schema)
+//
+// # NOT SUPPORTED — standard JSON Schema combinators
+//
+// The struct's json tags exist for encoding convenience, not as a JSON Schema document
+// parser: the combator keywords $ref, allOf, anyOf, oneOf, not, and patternProperties are
+// NOT implemented and are SILENTLY IGNORED — Unmarshal-ing a standard JSON Schema document
+// into Schema validates as if those constraints were absent (fail-open). ValidateSchema
+// enforces only the fields declared below; do not point it at external schema documents
+// that rely on combinators.
 type Schema struct {
 	// Type specifies the JSON type: "object", "array", "string", "number", "integer", "boolean",
 	// "null".
@@ -981,7 +1006,8 @@ func (r AccessResult) AsString() (string, error) {
 
 // AsStringConverted converts the result to string using fmt.Sprintf formatting.
 // Use this when you explicitly want string representation of any type. For strict type checking,
-// use AsString() instead. Returns ErrPathNotFound when the result is missing and ErrTypeMismatch for non-string values.
+// use AsString() instead. Returns ErrPathNotFound when the result is missing; non-string
+// values are formatted via fmt.Sprintf (never ErrTypeMismatch — that error is AsString's contract).
 func (r AccessResult) AsStringConverted() (string, error) {
 	if !r.Exists {
 		return "", ErrPathNotFound

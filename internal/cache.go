@@ -2,8 +2,10 @@ package internal
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"math"
+	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -1087,6 +1089,15 @@ func estimateValueSize(value any, budget *int) int64 {
 			return result
 		}
 		return maxEstimate
+	case json.Number:
+		// Named string type: a Go type switch does not match it against case string.
+		// Header (16 bytes) + full literal — the literal IS the cache payload for a
+		// number-preserving result; a flat scalar charge would let a document of huge
+		// number literals under-account the admission gate by orders of magnitude.
+		if result, ok := safeAdd(16, int64(len(v)), maxEstimate); ok {
+			return result
+		}
+		return maxEstimate
 	case []byte:
 		// Slice header (24 bytes) + data
 		if result, ok := safeAdd(24, int64(len(v)), maxEstimate); ok {
@@ -1170,6 +1181,14 @@ func estimateValueSize(value any, budget *int) int64 {
 	case nil:
 		return 0
 	default:
+		// Defined string types beyond json.Number (e.g. the root package's Number) carry
+		// literal bytes too — charge them like strings instead of the flat scalar floor.
+		if rv := reflect.ValueOf(value); rv.Kind() == reflect.String {
+			if result, ok := safeAdd(16, int64(rv.Len()), maxEstimate); ok {
+				return result
+			}
+			return maxEstimate
+		}
 		// Conservative estimate for unknown types
 		return 128
 	}

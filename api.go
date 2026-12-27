@@ -622,7 +622,7 @@ func GetWithContext(ctx context.Context, jsonStr, path string, cfg ...Config) (a
 // =============================================================================
 
 // GetTyped retrieves a typed value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise the zero value of T when: path not found, value is null, or type conversion fails.
+// otherwise the zero value of T when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 //
 // Example:
 //
@@ -634,37 +634,37 @@ func GetTyped[T any](jsonStr, path string, defaultValue ...T) T {
 }
 
 // GetString retrieves a string value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise "" when: path not found, value is null, or type conversion fails.
+// otherwise "" when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetString(jsonStr, path string, defaultValue ...string) string {
 	return withTypedGetter((*Processor).GetString, jsonStr, path, defaultValue...)
 }
 
 // GetInt retrieves an int value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise 0 when: path not found, value is null, or type conversion fails.
+// otherwise 0 when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetInt(jsonStr, path string, defaultValue ...int) int {
 	return withTypedGetter((*Processor).GetInt, jsonStr, path, defaultValue...)
 }
 
 // GetFloat retrieves a float64 value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise 0.0 when: path not found, value is null, or type conversion fails.
+// otherwise 0.0 when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetFloat(jsonStr, path string, defaultValue ...float64) float64 {
 	return withTypedGetter((*Processor).GetFloat, jsonStr, path, defaultValue...)
 }
 
 // GetBool retrieves a bool value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise false when: path not found, value is null, or type conversion fails.
+// otherwise false when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetBool(jsonStr, path string, defaultValue ...bool) bool {
 	return withTypedGetter((*Processor).GetBool, jsonStr, path, defaultValue...)
 }
 
 // GetArray retrieves an array value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise nil when: path not found, value is null, or type conversion fails.
+// otherwise nil when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetArray(jsonStr, path string, defaultValue ...[]any) []any {
 	return withTypedGetter((*Processor).GetArray, jsonStr, path, defaultValue...)
 }
 
 // GetObject retrieves an object value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise nil when: path not found, value is null, or type conversion fails.
+// otherwise nil when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func GetObject(jsonStr, path string, defaultValue ...map[string]any) map[string]any {
 	return withTypedGetter((*Processor).GetObject, jsonStr, path, defaultValue...)
 }

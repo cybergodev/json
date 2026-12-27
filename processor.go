@@ -445,6 +445,19 @@ func (p *Processor) effectiveMutationEncodeDepth() int {
 	return DefaultMaxNestingDepth
 }
 
+// effectiveMutationEncodeDepthFor is the cfg-aware variant for calls that accept a per-call
+// Config: a supplied MaxNestingDepthSecurity wins, else the baked value applies. The
+// input-side validation already enforced the per-call cap (buildTransientValidator), so the
+// output re-encode must use the SAME effective value — the baked-only variant made a
+// per-call-loosened cap pass validation and then fail at the re-encode stage, while Get on
+// the same document with the same cfg succeeded.
+func (p *Processor) effectiveMutationEncodeDepthFor(hasCfg bool, options *Config) int {
+	if hasCfg && options.MaxNestingDepthSecurity > 0 {
+		return options.MaxNestingDepthSecurity
+	}
+	return p.effectiveMutationEncodeDepth()
+}
+
 // effectiveMaxBatchSize resolves the batch ceiling: a per-call cfg REPLACES the processor's baked MaxBatchSize,
 // no cfg keeps the baked value —
 // the same resolution the four guarded operations (ProcessBatch/GetMultiple/SetMultiple/WarmupCache) previously hand-copied.
@@ -754,6 +767,85 @@ func parseFastLineAny(jsonStr string) (v any, ok bool) {
 	data, parsed := fp.ParseLineAny(internal.StringToBytes(jsonStr))
 	internal.PutFastLineParser(fp)
 	return data, parsed
+}
+
+// tryFastLineDecode assigns the fast-line decode tree straight into the three root shapes the
+// parser can serve with exact stdlib parity (*any, *map[string]any, *[]any): typed map/slice roots
+// skip the reflect-based stdlib decode entirely (the tree the parser built IS the stdlib result shape).
+// CONTRACT (same one-directional parity as parseFastLineAny): false means "not attempted, or the
+// root shape does not match the target" — the caller MUST fall through to the stdlib decode, which
+// then reproduces the historical verdict and error text (scalar-root type errors, trailing data,
+// invalid UTF-8, DisallowUnknownFields, PreserveNumbers, and the non-nil-target map-merge /
+// slice-reuse semantics the guards below exclude). true means *target was assigned the exact value
+// stdlib would have produced. Caller must have validated the input and resolved
+// PreserveNumbers=false; DisallowUnknown is the caller's gate (this helper cannot enforce it).
+func tryFastLineDecode(data []byte, target any) bool {
+	v, ok := parseFastLineAnyBytes(data)
+	if !ok {
+		return false
+	}
+	switch t := target.(type) {
+	case *any:
+		// NIL-POINTER GUARD: a typed-nil *any (Unmarshal(data, (*any)(nil))) must fall
+		// through to stdlib, which reports InvalidUnmarshalError — assigning through the
+		// nil pointer here would panic (caught by the callers' recover nets, but as an
+		// errInternalPanic, not the historical verdict).
+		if t == nil {
+			return false
+		}
+		*t = v
+		return true
+	case *map[string]any:
+		// NIL-POINTER GUARD: see the *any case.
+		if t == nil {
+			return false
+		}
+		// PARITY GUARD: stdlib MERGES into a non-nil map target, keeping pre-existing
+		// keys ({"pre":9,"gone":1} + {"a":1,"pre":2} → a:1, gone:1, pre:2 — verified
+		// empirically; the same semantics mergeUseNumberMap replicates for the UseNumber
+		// Decode branch). This path REPLACES, so a non-nil target must keep the stdlib
+		// route or a caller's accumulator silently loses keys.
+		if *t != nil {
+			return false
+		}
+		m, isMap := v.(map[string]any)
+		if !isMap {
+			return false // scalar/array/null root: stdlib reports its own type error
+		}
+		// Nil target: stdlib "first establishes a map" — the fresh parser map is exact.
+		*t = m
+		return true
+	case *[]any:
+		// NIL-POINTER GUARD: see the *any case.
+		if t == nil {
+			return false
+		}
+		// PARITY GUARD: stdlib RESETS a non-nil slice and reuses its backing array
+		// (callers aliasing that array observe in-place overwrites). Replacement is
+		// observable there too — non-nil targets keep the stdlib route. A nil target
+		// gets a fresh slice either way, and an empty JSON array yields a non-nil
+		// empty slice on both routes (stdlib "sets the slice to an empty slice").
+		if *t != nil {
+			return false
+		}
+		s, isSlice := v.([]any)
+		if !isSlice {
+			return false
+		}
+		*t = s
+		return true
+	}
+	return false
+}
+
+// parseFastLineAnyBytes is parseFastLineAny for []byte input (the Unmarshal/Decode byte paths):
+// the parser only READS the bytes — every string and number it emits is freshly copied — so the
+// zero-copy view is safe (see parseJSON's contract).
+func parseFastLineAnyBytes(data []byte) (v any, ok bool) {
+	fp := internal.GetFastLineParser()
+	data2, parsed := fp.ParseLineAny(data)
+	internal.PutFastLineParser(fp)
+	return data2, parsed
 }
 
 // unmarshalRootObject parses a JSON string and returns its root as a map[string]any when the root is a JSON object.

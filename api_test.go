@@ -2963,6 +2963,50 @@ func TestProcessor_GovernanceCloseTimedOutTeardown(t *testing.T) {
 // TestSet_MutationGuardArms pins guardMutationOutput's two inner arms on the Set route
 // (countErrors=true): the encode-funnel size gate over an oversized mutation result, and
 // the critical-pattern re-gate over a planted __proto__ key.
+// TestSet_PerCallDepthCap_ReencodeParity pins the AD-002 R8 fix: the mutation re-encode
+// depth cap honors a per-call MaxNestingDepthSecurity — the same effective cap the
+// input-side validation enforces. The former baked-only cap let a per-call-loosened cfg
+// pass validation and then fail at the output re-encode (ErrDepthLimit), while Get on the
+// same document with the same cfg succeeded.
+func TestSet_PerCallDepthCap_ReencodeParity(t *testing.T) {
+	p, err := New(SecurityConfig()) // baked MaxNestingDepthSecurity = 30
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// A 40-level document: inside the per-call cap (50), outside the baked cap (30).
+	const depth = 40
+	doc := strings.Repeat(`{"a":`, depth) + "1" + strings.Repeat("}", depth)
+	deepPath := strings.Repeat("a.", depth-1) + "a"
+
+	perCall := DefaultConfig()
+	perCall.MaxNestingDepthSecurity = 50
+
+	// Parity precondition: Get with the same cfg reads the full depth.
+	got, err := p.Get(doc, deepPath, perCall)
+	if err != nil {
+		t.Fatalf("Get with per-call cap 50 must read the 40-level document: %v", err)
+	}
+	if got != float64(1) {
+		t.Fatalf("Get innermost a = %v, want 1", got)
+	}
+
+	// Set must re-encode under the SAME effective cap — the per-call one.
+	out, err := p.Set(doc, deepPath, 2, perCall)
+	if err != nil {
+		t.Fatalf("Set with per-call cap 50 must re-encode the 40-level document: %v", err)
+	}
+	if !strings.Contains(out, `:2}`) {
+		t.Errorf("Set output missing the written innermost value: %.80s…", out)
+	}
+
+	// Control: without the per-call cfg the baked cap (30) still rejects the same write.
+	if _, err := p.Set(doc, deepPath, 2); err == nil {
+		t.Error("Set without the per-call cfg must stay under the baked cap 30")
+	}
+}
+
 func TestSet_MutationGuardArms(t *testing.T) {
 	p, err := New()
 	if err != nil {

@@ -549,8 +549,10 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 //
 // SEMANTIC NOTE: writing THROUGH a JSON null (an existing key whose value is null) succeeds WITHOUT CreatePaths on this route —
 // the recursive engine materializes the container at the parent while reads still see null.
-// Set's dot-notation route rejects the same shape with a type error unless CreatePaths is set;
-// pass CreatePaths to Set for uniform write-through-null behavior.
+// Set's dot-notation route rejects the same shape with a type error EVEN WITH CreatePaths
+// (the pre-existing null-navigation contract: navigateToProperty returns early on an
+// existing key, and a nil value cannot become a container). To write through the null on
+// Set's route, Delete the null key first or replace the key's whole value with a container.
 //
 // SetFromParsed skips JSON parsing and works directly on parsed data.
 //
@@ -609,12 +611,12 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 	// `type L *L` chain) would otherwise crash the process with a fatal, unrecoverable stack
 	// overflow on a later read. validateDepth rejects cycles and over-cap data with
 	// ErrDepthLimit up front, matching Set/SetMultiple's planted-value contract: the cap is
-	// the same scan-cap-derived effectiveMutationEncodeDepth Set's re-encode enforces (a
-	// tightened MaxNestingDepthSecurity bound BOTH paths), not a fixed package constant that
-	// let SetFromParsed accept values Set would reject. Such values cannot be encoded to
-	// JSON either, so nothing representable is lost. The walk is O(value size) on an
-	// already-cold API.
-	if err := p.validateDepth(value, p.effectiveMutationEncodeDepth(), 0); err != nil {
+	// the same scan-cap-derived encode depth Set's re-encode enforces via
+	// effectiveMutationEncodeDepthFor (a tightened MaxNestingDepthSecurity — baked or
+	// per-call — bounds BOTH paths), not a fixed package constant that let SetFromParsed
+	// accept values Set would reject. Such values cannot be encoded to JSON either, so
+	// nothing representable is lost. The walk is O(value size) on an already-cold API.
+	if err := p.validateDepth(value, p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options), 0); err != nil {
 		return nil, &JsonsError{Op: "set_from_parsed", Path: path, Message: "planted value rejected (depth limit or reference cycle)", Err: err}
 	}
 	// Defense-in-depth matching Set's result gate: the FromParsed family has no encode step,
@@ -689,37 +691,37 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 }
 
 // GetString retrieves a string value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise "" when: path not found, value is null, or type conversion fails.
+// otherwise "" when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetString(jsonStr, path string, defaultValue ...string) string {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
 // GetInt retrieves an int value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise 0 when: path not found, value is null, or type conversion fails.
+// otherwise 0 when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetInt(jsonStr, path string, defaultValue ...int) int {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
 // GetFloat retrieves a float64 value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise 0.0 when: path not found, value is null, or type conversion fails.
+// otherwise 0.0 when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetFloat(jsonStr, path string, defaultValue ...float64) float64 {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
 // GetBool retrieves a bool value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise false when: path not found, value is null, or type conversion fails.
+// otherwise false when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetBool(jsonStr, path string, defaultValue ...bool) bool {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
 // GetArray retrieves an array value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise nil when: path not found, value is null, or type conversion fails.
+// otherwise nil when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetArray(jsonStr, path string, defaultValue ...[]any) []any {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
 
 // GetObject retrieves an object value from JSON at the specified path. Returns defaultValue if provided,
-// otherwise nil when: path not found, value is null, or type conversion fails.
+// otherwise nil when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func (p *Processor) GetObject(jsonStr, path string, defaultValue ...map[string]any) map[string]any {
 	return getTypedWithDefault(p, jsonStr, path, defaultValue...)
 }
@@ -727,7 +729,7 @@ func (p *Processor) GetObject(jsonStr, path string, defaultValue ...map[string]a
 // GetTypedWithProcessor retrieves a typed value from JSON at the specified path, using the given processor —
 // the Processor-layer form of json.GetTyped. Go methods cannot declare type parameters,
 // so the receiver is an explicit first parameter. Returns defaultValue if provided,
-// otherwise the zero value of T when: path not found, value is null, or type conversion fails. A nil processor returns the default.
+// otherwise the zero value of T when: path not found, value is null, type conversion fails, or the operation errors (invalid JSON etc. — errors intentionally collapse into the default). A nil processor returns the default.
 func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, defaultValue ...T) (result T) {
 	if processor == nil {
 		var def T

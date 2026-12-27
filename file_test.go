@@ -976,6 +976,52 @@ func TestFilePath_WriteValidation(t *testing.T) {
 	})
 }
 
+// TestFilePath_CreateThroughSymlinkBypass pins the AD-002 R8 fix: a create-path whose
+// EXISTING prefix contains a symlink must be resolved through the nearest existing ancestor,
+// not skipped as "nothing to resolve". With allowed/link → outside and a not-yet-existing
+// tail (allowed/link/newdir/f.json), the former whole-path-ENOENT skip returned the lexical
+// path: validation passed, the write traversed the link, and the file landed OUTSIDE the
+// allowlisted tree with a nil error — the allowlist's "physical path, links cannot bridge
+// out" contract was unconditionally broken for every create-under-link shape.
+func TestFilePath_CreateThroughSymlinkBypass(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "allowed")
+	outside := filepath.Join(root, "outside")
+	for _, d := range []string{allowed, outside} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatalf("mkdir fixture: %v", err)
+		}
+	}
+	link := filepath.Join(allowed, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink not permitted on this environment: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{allowed}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	target := filepath.Join(allowed, "link", "newdir", "f.json")
+	err = p.SaveToFile(target, map[string]any{"k": 1})
+	if err == nil {
+		t.Errorf("SaveToFile through a prefix symlink escaping the allowlist must be rejected")
+	}
+	// Defense in depth: the file must not have landed outside the allowed tree either way.
+	if _, statErr := os.Stat(filepath.Join(outside, "newdir", "f.json")); statErr == nil {
+		t.Errorf("file was created outside AllowedFileDirs via the prefix symlink")
+	}
+	// Control: the same create-shape WITHOUT the symlink still works (the fix must not
+	// turn ordinary fresh-directory creation into a false rejection).
+	plainTarget := filepath.Join(allowed, "newdir", "f.json")
+	if err := p.SaveToFile(plainTarget, map[string]any{"k": 1}); err != nil {
+		t.Errorf("ordinary create under the allowed root must succeed: %v", err)
+	}
+}
+
 // TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs.
 // Each subtest documents the current contract; these are disclosed behaviors,
 // not permanent guarantees.
@@ -1570,4 +1616,71 @@ type errReaderAt struct{}
 
 func (e *errReaderAt) Read([]byte) (int, error) {
 	return 0, errors.New("simulated reader failure")
+}
+
+// TestAudit004_OpenLeafFileSymlinkRefused pins the Windows O_NOFOLLOW emulation
+// (file_leaf_open_windows.go) directly on the leaf-open seam — no race window needed:
+// openLeafFile on a PATH THAT IS a symlink must fail closed on every platform (Windows:
+// the Lstat↔handle SameFile identity mismatch this fix added; POSIX: O_NOFOLLOW ELOOP),
+// while the real file behind the same link opens fine. This is the exact shape a
+// leaf-swap race would leave behind, deterministically.
+func TestAudit004_OpenLeafFileSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	real := dir + "/real.json"
+	if err := os.WriteFile(real, []byte(`{"a":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := dir + "/link.json"
+	if err := os.Symlink(real, link); err != nil {
+		// Symlink creation is privileged on some Windows configurations; the identity
+		// semantics are separately verified (SameFile link-Lstat vs target-Stat = false).
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	// The real file opens and passes the identity check.
+	f, err := openLeafFile(filepath.FromSlash(real))
+	if err != nil {
+		t.Fatalf("openLeafFile(real) = %v, want success", err)
+	}
+	_ = f.Close()
+
+	// The symlink path must refuse: following it lands on a file whose identity
+	// differs from what Lstat saw (Windows) / O_NOFOLLOW fails it (POSIX).
+	f, err = openLeafFile(filepath.FromSlash(link))
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("openLeafFile(symlink) must fail closed")
+	}
+	// POSIX O_NOFOLLOW surfaces ELOOP; Windows surfaces the security error —
+	// both are refusals; just require the fd not to leak a usable handle result.
+	if f != nil {
+		t.Error("refused open must return a nil handle")
+	}
+}
+
+// TestForeachFileChunkedBreakStops pins the chunked foreach file reader's break arm:
+// item.Break() from a chunk callback stops iteration cleanly with a nil error.
+func TestForeachFileChunkedBreakStops(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rows.json")
+	if err := os.WriteFile(path, []byte(`[{"n":1},{"n":2},{"n":3}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	seen := 0
+	err = p.ForeachFileChunked(path, 2, func(chunk []*IterableValue) error {
+		seen += len(chunk)
+		return chunk[0].Break()
+	})
+	if err != nil {
+		t.Fatalf("break must stop cleanly, got: %v", err)
+	}
+	if seen > 2 {
+		t.Errorf("break did not stop after the first chunk: visited %d items", seen)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -417,6 +418,62 @@ func TestEncodingStreams(t *testing.T) {
 		helper.AssertTrue(strings.Contains(result, "\"name\""))
 		helper.AssertFalse(strings.Contains(result, "\"email\""))
 		helper.AssertFalse(strings.Contains(result, "\"password\""))
+	})
+}
+
+// TestEncodingStreamPackageWrappers pins the package-level EncodeStream/EncodeBatch/
+// EncodeFields wrappers (folded from core_test.go's trio of the same names; the
+// processor-level contracts live in TestEncodingStreams above).
+func TestEncodingStreamPackageWrappers(t *testing.T) {
+	t.Run("EncodeBatch", func(t *testing.T) {
+		pairs := map[string]any{
+			"user1": map[string]any{"name": "Alice"},
+			"user2": map[string]any{"name": "Bob"},
+		}
+		result, err := EncodeBatch(pairs, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeBatch error: %v", err)
+		}
+		if !strings.Contains(result, `"user1"`) || !strings.Contains(result, `"user2"`) {
+			t.Errorf("keys missing from batch output: %s", result)
+		}
+	})
+
+	t.Run("EncodeFields", func(t *testing.T) {
+		type user struct {
+			Name     string `json:"name"`
+			Age      int    `json:"age"`
+			Password string `json:"password"`
+		}
+		result, err := EncodeFields(user{Name: "Alice", Age: 30, Password: "secret"}, []string{"name"}, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeFields error: %v", err)
+		}
+		if !strings.Contains(result, `"name"`) || strings.Contains(result, "password") || strings.Contains(result, "age") {
+			t.Errorf("field selection broken: %s", result)
+		}
+	})
+
+	t.Run("EncodeStream", func(t *testing.T) {
+		values := []any{map[string]any{"name": "Alice"}, map[string]any{"name": "Bob"}}
+
+		compact, err := EncodeStream(values, DefaultConfig())
+		if err != nil {
+			t.Fatalf("EncodeStream(compact) error: %v", err)
+		}
+		if !strings.HasPrefix(compact, "[") || !strings.HasSuffix(compact, "]") || strings.Contains(compact, "\n") {
+			t.Errorf("compact stream wrapper broken: %q", compact)
+		}
+
+		cfg := DefaultConfig()
+		cfg.Pretty = true
+		pretty, err := EncodeStream(values, cfg)
+		if err != nil {
+			t.Fatalf("EncodeStream(pretty) error: %v", err)
+		}
+		if !strings.Contains(pretty, "\n") {
+			t.Errorf("pretty stream missing newlines: %q", pretty)
+		}
 	})
 }
 
@@ -1673,7 +1730,15 @@ func TestUnicodeEscapeDecoding(t *testing.T) {
 		{"lone high surrogate", bs + "ud800x", string(utf8.RuneError) + "x"},
 		{"invalid hex kept verbatim", bs + "uzzzz", bs + "uzzzz"},
 		{"truncated escape kept verbatim", "a" + bs + "u12", "a" + bs + "u12"},
-		{"backslash without u", bs + "n", bs + "n"},
+		// Short escapes decode like the parser does: the duplicate-key comparison must see
+		// "a\nb" and "a\u000ab" as the same key (AD-002 R8: the preserved spelling let that
+		// pair evade detection while the parser applied last-wins to one key).
+		{"short escape newline", bs + "n", "\n"},
+		{"short escape tab", bs + "t", "\t"},
+		{"short escape carriage return", bs + "r", "\r"},
+		{"short escape backspace", bs + "b", "\b"},
+		{"short escape formfeed", bs + "f", "\f"},
+		{"short escape quote", bs + `"`, `"`},
 		// P-003 block-copy path: greedy left-to-right discipline must survive
 		// segment-wise copying. hardening fix M12: an escaped backslash is ONE
 		// literal backslash — the pair is consumed together, so the following
@@ -1682,8 +1747,8 @@ func TestUnicodeEscapeDecoding(t *testing.T) {
 		{"escaped backslash then u-hex stays literal", bs + bs + "u0041", bs + bs + "u0041"},
 		// Odd runs: '\\' + real escape — the third backslash starts a genuine
 		// escape, so u0041 IS decoded. The pair itself stays as two raw
-		// backslashes (consistent with how every non-\u escape is preserved
-		// verbatim); the decoded character is what pattern scanning needs.
+		// backslashes (the pair discipline is independent of which escape
+		// follows); the decoded character is what pattern scanning needs.
 		{"three backslashes then u-hex decodes", bs + bs + bs + "u0041", bs + bs + "A"},
 		// Even runs: two literal backslashes, then literal text.
 		{"four backslashes then u-hex stays literal", bs + bs + bs + bs + "u0041", bs + bs + bs + bs + "u0041"},
@@ -5085,6 +5150,19 @@ func TestEncoding_FastPathHTMLFixup(t *testing.T) {
 			t.Errorf("ToJSONL output not HTML-escaped: %s", out)
 		}
 	})
+	t.Run("encoderStructRoute", func(t *testing.T) {
+		// AD-002 R8: the Encoder struct's own fast route runs the same whole-output
+		// fixup — pin it so a refactor cannot drop the post-pass here while the funnel
+		// routes above keep it (the formerly-observed RawMessage escape gap).
+		var buf bytes.Buffer
+		enc := NewEncoder(&buf)
+		if err := enc.Encode(map[string]any{"r": json.RawMessage(`"<b>&raw"`)}); err != nil {
+			t.Fatalf("Encoder.Encode: %v", err)
+		}
+		if !strings.Contains(buf.String(), `\u003cb\u003e`) || !strings.Contains(buf.String(), `\u0026raw`) {
+			t.Errorf("Encoder.Encode output not HTML-escaped: %q", buf.String())
+		}
+	})
 }
 
 // probeEncPanicMarshaler panics from MarshalJSON to drive the encode funnel's
@@ -5630,4 +5708,717 @@ func TestParseInt_Units(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAudit004_NumberUnderflowVerbatim pins the custom-encoder underflow guard:
+// strconv.ParseFloat reports underflow as (±0, nil), so a non-zero literal collapsed
+// to "0" on every custom-route encode. Value-faithful normalization ("1e3" → "1000")
+// must keep working, and true zero literals keep flowing through the float route.
+func TestAudit004_NumberUnderflowVerbatim(t *testing.T) {
+	out, err := Encode(map[string]any{"v": Number("1e-700")}, Config{EscapeHTML: false})
+	if err != nil {
+		t.Fatalf("encode err: %v", err)
+	}
+	if !strings.Contains(out, `"v":1e-700`) {
+		t.Errorf("underflow rewrote or dropped the literal: %s", out)
+	}
+
+	out2, _ := Encode(map[string]any{"v": Number("-1e-700")}, Config{EscapeHTML: false})
+	if !strings.Contains(out2, `"v":-1e-700`) {
+		t.Errorf("negative underflow rewritten: %s", out2)
+	}
+
+	out3, _ := Encode(map[string]any{"v": Number("1e3")}, Config{EscapeHTML: false})
+	if !strings.Contains(out3, `"v":1000`) {
+		t.Errorf("lossless normalization broken: %s", out3)
+	}
+
+	out4, _ := Encode(map[string]any{"v": Number("0.0")}, Config{EscapeHTML: false})
+	if !strings.Contains(out4, `"v":0`) {
+		t.Errorf("zero literal broken: %s", out4)
+	}
+}
+
+// TestAudit004_MarshalerIndentParity pins Pretty-mode marshaler re-indentation:
+// encoding/json.Encoder's final Indent pass re-indents MarshalJSON payloads; the
+// custom encoder emitted them compact, breaking the documented-parity contract.
+// The two encoders must now agree byte-for-byte on the payload shape.
+type audit004HTMLMarshaler struct{}
+
+func (audit004HTMLMarshaler) MarshalJSON() ([]byte, error) { return []byte(`{"h":"<b>&"}`), nil }
+
+func TestAudit004_MarshalerIndentParity(t *testing.T) {
+	var libBuf, stdBuf bytes.Buffer
+	enc := NewEncoder(&libBuf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(map[string]any{"m": audit004HTMLMarshaler{}}); err != nil {
+		t.Fatalf("lib encode: %v", err)
+	}
+	stdEnc := json.NewEncoder(&stdBuf)
+	stdEnc.SetEscapeHTML(false)
+	stdEnc.SetIndent("", "  ")
+	if err := stdEnc.Encode(map[string]any{"m": audit004HTMLMarshaler{}}); err != nil {
+		t.Fatalf("std encode: %v", err)
+	}
+	if libBuf.String() != stdBuf.String() {
+		t.Errorf("shape divergence:\nlib: %q\nstd: %q", libBuf.String(), stdBuf.String())
+	}
+}
+
+// TestAudit004_SchemaSiblingViolations pins JSON Schema keyword independence: a const
+// or enum miss is appended WITHOUT returning, so sibling keyword checks (minLength
+// here) still report. The former early return truncated the violation list.
+func TestAudit004_SchemaSiblingViolations(t *testing.T) {
+	ml := 5
+	schema := NewSchema(SchemaConfig{Type: "string", MinLength: &ml, Enum: []any{"a", "b"}})
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	viol, verr := p.ValidateSchema(`"zz"`, schema)
+	if verr != nil {
+		t.Fatalf("validate err: %v", verr)
+	}
+	if len(viol) != 2 {
+		t.Fatalf("violations = %d (%v), want exactly 2 (enum + minLength)", len(viol), viol)
+	}
+	joined := viol[0].Message + "; " + viol[1].Message
+	if !strings.Contains(joined, "not in allowed enum values") || !strings.Contains(joined, "less than minimum") {
+		t.Errorf("violations = %q, want both the enum and the length wording", joined)
+	}
+}
+
+// ============================================================================
+// SP-001 fast-path parity/performance pins (folded from sp001_fastline_typed_test.go):
+// differential guards for the reflection-free typed-root decode (tryFastLineDecode)
+// and the byte-native validation entries, pinned against the encoding/json oracle.
+// ============================================================================
+
+// sp001TypedSeeds mirrors FuzzFastLineParity's seeds: accepted-shape, bail-shape, and
+// stdlib-error-shape inputs, so every dispatch branch is exercised against the stdlib oracle.
+var sp001TypedSeeds = []string{
+	`{}`, `[]`, `null`, `true`, `false`, `0`, `-0`, `1`, `-1`,
+	`{"a":1,"b":[1,2,{"c":"d"}]}`,
+	`"plain"`, `"esc \" \ \/ \b \f \n \r \t"`,
+	`"\u0041"`, `"\u0000"`, `"\ud800\udc00"`, `"\ud83d\ude00"`,
+	`"\ud800"`, `"\udc00"`, `"\ud800\ud8ff"`, `"\ud800A"`,
+	`"\uZZZZ"`, `"\u00"`, `"bad \q"`, `"unterminated`,
+	`12.75`, `1e999`, `1e-999`, `9223372036854775807`, `-9223372036854775808`,
+	`12345678901234567890`, `01`, `1.`, `1e`, `-`, `+1`,
+	`  42  `, `{"a":1} x`, `{`, `[1,]`, `{"a":"x","a":"y"}`,
+	"\"a\x01b\"",
+	`{"nested":{"deep":{"leaf":true}}}`,
+	`[{"k":1},{"k":2}]`,
+	// Second-sweep additions: escaped-vs-raw duplicate keys (decoded-spelling last-wins),
+	// empty/unicode keys, nested nulls, negative-zero floats — each exercises a decoder
+	// edge the typed fast path must reproduce exactly or decline.
+	`{"a\u0041b":"x","aAb":"y"}`,
+	`{"":""}`,
+	`{"😀":"x","plain":"y"}`,
+	`[null,{"a":null},[null]]`,
+	`{"a":-0.0,"b":-0}`,
+	`[1.7976931348623157e308,5e-324]`,
+}
+
+// TestSP001InvalidUTF8Rejected pins the deliberate hardening contract around the fast paths:
+// invalid UTF-8 is rejected by the validation funnel in Parse AND Unmarshal (both entries
+// validate before decoding) — stdlib would coerce. This is pre-existing documented behavior
+// (ErrInvalidJSON: "data fails the validation gates"), unchanged by the fast paths, which is
+// exactly why these seeds stay OUT of the stdlib-oracle parity sweeps above.
+func TestSP001InvalidUTF8Rejected(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	bad := []byte("\"reality\xff\xfe\"")
+	var v any
+	if err := processor.Parse(string(bad), &v); err == nil {
+		t.Fatal("Parse accepted invalid UTF-8, want validation rejection")
+	}
+	var m map[string]any
+	if err := processor.Unmarshal(bad, &m); err == nil {
+		t.Fatal("Unmarshal accepted invalid UTF-8, want validation rejection")
+	}
+}
+
+// TestSP001HashBytesStringIdentityParity pins the documented content equivalence of
+// HashBytesIdentity and HashStringIdentity: the byte validation entry builds cache keys with the
+// former while every string-side entry uses the latter — a divergence would silently split the
+// validation cache into two miss-prone key spaces.
+func TestSP001HashBytesStringIdentityParity(t *testing.T) {
+	samples := []string{
+		"", "a", "hello world", `{"name":"test","age":30,"active":true}`,
+		"0123456789abcdef0123456789abcdef", // 32 bytes: multi-block memhash path
+		"\xff\xfe invalid utf8 \x00 bytes",
+	}
+	for _, s := range samples {
+		hs := internal.HashStringIdentity(s)
+		hb := internal.HashBytesIdentity([]byte(s))
+		if hs != hb {
+			t.Fatalf("HashBytesIdentity(%q) = %#x != HashStringIdentity = %#x", s, hb, hs)
+		}
+	}
+	// Seed stability within a process (both sides share identityHashSeed).
+	h1 := internal.HashBytesIdentity([]byte("x"))
+	h2 := internal.HashBytesIdentity([]byte("x"))
+	if h1 != h2 {
+		t.Fatal("HashBytesIdentity is not deterministic within a process")
+	}
+}
+
+// TestSP001TryFastLineDecodeDispatch pins the dispatch contract of tryFastLineDecode:
+// true = assigned, false = the caller must fall through to stdlib (root shape mismatch,
+// parser bail, or an unsupported target type).
+func TestSP001TryFastLineDecodeDispatch(t *testing.T) {
+	type tc struct {
+		name  string
+		input string
+		// shape: "any" | "map" | "slice" | "other"
+		shape string
+		want  bool
+	}
+	cases := []tc{
+		{"object into any", `{"a":1}`, "any", true},
+		{"array into any", `[1,2]`, "any", true},
+		{"scalar into any", `42`, "any", true},
+		{"null into any", `null`, "any", true},
+		{"string into any", `"x"`, "any", true},
+		{"trailing data into any", `{"a":1} x`, "any", false},
+		{"invalid utf8 into any", "\"\xff\xfe\"", "any", false},
+		{"object into map", `{"a":1}`, "map", true},
+		{"empty object into map", `{}`, "map", true},
+		{"duplicate keys into map", `{"a":"x","a":"y"}`, "map", true},
+		{"array into map", `[1,2]`, "map", false},
+		{"scalar into map", `42`, "map", false},
+		{"null into map", `null`, "map", false},
+		{"trailing data into map", `{"a":1} x`, "map", false},
+		{"invalid escape into map", `"\uZZZZ"`, "map", false},
+		{"array into slice", `[1,2]`, "slice", true},
+		{"empty array into slice", `[]`, "slice", true},
+		{"object into slice", `{"a":1}`, "slice", false},
+		{"null into slice", `null`, "slice", false},
+		{"scalar into slice", `true`, "slice", false},
+		{"struct target never fast", `{"a":1}`, "other", false},
+		{"parser bail into map", `"unterminated`, "map", false},
+
+		// Non-nil targets: the PARITY GUARDS (stdlib merges into a non-nil map, resets and
+		// reuses a non-nil slice's backing array) — this path replaces, so non-nil targets
+		// must decline and keep the stdlib route.
+		{"pre-seeded map declined", `{"a":1}`, "mapPreseeded", false},
+		{"pre-seeded slice declined", `[1,2]`, "slicePreseeded", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var target any
+			switch c.shape {
+			case "any":
+				target = new(any)
+			case "map":
+				target = new(map[string]any)
+			case "slice":
+				target = new([]any)
+			case "other":
+				target = new(struct{ A int })
+			case "mapPreseeded":
+				m := map[string]any{"gone": 1, "pre": 9}
+				target = &m
+			case "slicePreseeded":
+				s := []any{9, 9}
+				target = &s
+			}
+			got := tryFastLineDecode([]byte(c.input), target)
+			if got != c.want {
+				t.Fatalf("tryFastLineDecode(%q, %s) = %v, want %v", c.input, c.shape, got, c.want)
+			}
+			if !c.want {
+				return
+			}
+			// When the fast path assigned, the value must equal stdlib's decode exactly.
+			var stdlib any
+			if err := json.Unmarshal([]byte(c.input), &stdlib); err != nil {
+				t.Fatalf("seed %q: fast path assigned but stdlib rejects: %v", c.input, err)
+			}
+			var assigned any
+			switch tv := target.(type) {
+			case *any:
+				assigned = *tv
+			case *map[string]any:
+				assigned = *tv
+			case *[]any:
+				assigned = *tv
+			}
+			if !reflect.DeepEqual(assigned, stdlib) {
+				t.Fatalf("seed %q: assigned %#v, stdlib %#v", c.input, assigned, stdlib)
+			}
+		})
+	}
+}
+
+// TestSP001ParseUnmarshalTypedParity runs Parse and Unmarshal for the three fast shapes and
+// compares against encoding/json as the oracle: same value, and error-presence agreement on
+// every input (the fast path must never turn a stdlib rejection into a success or vice versa).
+func TestSP001ParseUnmarshalTypedParity(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	type shape struct {
+		name     string
+		mkTarget func() any
+	}
+	shapes := []shape{
+		{"any", func() any { return new(any) }},
+		{"map", func() any { return new(map[string]any) }},
+		{"slice", func() any { return new([]any) }},
+	}
+	for _, s := range sp001TypedSeeds {
+		for _, sh := range shapes {
+			t.Run(sh.name+"/"+s, func(t *testing.T) {
+				libTarget := sh.mkTarget()
+				libErr := processor.Parse(s, libTarget)
+
+				stdTarget := sh.mkTarget()
+				stdErr := json.Unmarshal([]byte(s), stdTarget)
+
+				if (libErr == nil) != (stdErr == nil) {
+					t.Fatalf("error-presence mismatch: lib=%v stdlib=%v", libErr, stdErr)
+				}
+				if stdErr != nil {
+					return // both rejected — verdict parity is what matters
+				}
+				libVal := derefForCompare(libTarget)
+				stdVal := derefForCompare(stdTarget)
+				if !reflect.DeepEqual(libVal, stdVal) {
+					t.Fatalf("value mismatch:\n lib    %#v\n stdlib %#v", libVal, stdVal)
+				}
+			})
+		}
+	}
+}
+
+// derefForCompare normalizes the three pointer shapes to their pointee for DeepEqual.
+func derefForCompare(target any) any {
+	switch tv := target.(type) {
+	case *any:
+		return *tv
+	case *map[string]any:
+		return *tv
+	case *[]any:
+		return *tv
+	}
+	return target
+}
+
+// TestSP001UnmarshalTypedParity mirrors the Parse parity sweep through the []byte Unmarshal
+// entry (the one that gained the byte-validation + typed fast paths this round).
+func TestSP001UnmarshalTypedParity(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	for _, s := range sp001TypedSeeds {
+		for _, mk := range []func() any{
+			func() any { return new(any) },
+			func() any { return new(map[string]any) },
+			func() any { return new([]any) },
+		} {
+			libTarget := mk()
+			libErr := processor.Unmarshal([]byte(s), libTarget)
+			stdTarget := mk()
+			stdErr := json.Unmarshal([]byte(s), stdTarget)
+
+			if (libErr == nil) != (stdErr == nil) {
+				t.Fatalf("seed %q: error-presence mismatch: lib=%v stdlib=%v", s, libErr, stdErr)
+			}
+			if stdErr != nil {
+				continue
+			}
+			if !reflect.DeepEqual(derefForCompare(libTarget), derefForCompare(stdTarget)) {
+				t.Fatalf("seed %q: value mismatch:\n lib    %#v\n stdlib %#v",
+					s, derefForCompare(libTarget), derefForCompare(stdTarget))
+			}
+		}
+	}
+}
+
+// TestSP001NonNilTargetSemantics pins the semantics the fast path EXCLUDES: stdlib merges into
+// a non-nil map target (pre-existing keys survive, same-name keys are overwritten) and resets a
+// non-nil slice target reusing its backing array. Parse and Unmarshal must reproduce both
+// exactly via the stdlib fallback — a regression here silently deletes caller state (the same
+// defect class mergeUseNumberMap's comment documents for the UseNumber Decode branch).
+func TestSP001NonNilTargetSemantics(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	// Pre-seeded map through Parse: stdlib semantics = merge (keep "gone", overwrite "pre").
+	libMap := map[string]any{"gone": 1, "pre": 9}
+	if err := processor.Parse(`{"a":1,"pre":2}`, &libMap); err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	wantMap := map[string]any{"gone": 1, "pre": 9}
+	if err := json.Unmarshal([]byte(`{"a":1,"pre":2}`), &wantMap); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(libMap, wantMap) {
+		t.Fatalf("pre-seeded map Parse: got %#v, stdlib %#v (merge semantics broken?)", libMap, wantMap)
+	}
+
+	// Pre-seeded map through Unmarshal: same merge contract.
+	libMap2 := map[string]any{"gone": 1, "pre": 9}
+	if err := processor.Unmarshal([]byte(`{"a":1,"pre":2}`), &libMap2); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if !reflect.DeepEqual(libMap2, wantMap) {
+		t.Fatalf("pre-seeded map Unmarshal: got %#v, stdlib %#v", libMap2, wantMap)
+	}
+
+	// Pre-seeded slice through Parse: stdlib resets and refills; surviving values identical.
+	libSlice := []any{9, 9, 9}
+	if err := processor.Parse(`[1,2]`, &libSlice); err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	wantSlice := []any{9, 9, 9}
+	if err := json.Unmarshal([]byte(`[1,2]`), &wantSlice); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(libSlice, wantSlice) {
+		t.Fatalf("pre-seeded slice Parse: got %#v, stdlib %#v", libSlice, wantSlice)
+	}
+
+	// null into a pre-seeded map: both routes nil it.
+	libNull := map[string]any{"gone": 1}
+	if err := processor.Parse(`null`, &libNull); err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if libNull != nil {
+		t.Fatalf("null into pre-seeded map: got %#v, want nil", libNull)
+	}
+}
+
+// TestSP001TypedNilPointerTargets pins the typed-nil-pointer contract the fast path must
+// preserve: a non-nil interface holding a NIL *any / *map[string]any / *[]any produces
+// stdlib's InvalidUnmarshalError verdict — assigning through the nil pointer inside the fast
+// path surfaced as an errInternalPanic instead (regression pinned: every variant below
+// panicked before the NIL-POINTER GUARDs). ERROR-SHAPE ASYMMETRY is historical and pinned
+// here too: Parse wraps the stdlib error in its JsonsError ("invalid JSON for target type"),
+// while the Unmarshal no-cfg branch passes stdlib errors through unwrapped.
+func TestSP001TypedNilPointerTargets(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	// Parse: wrapped stdlib text, never an internal panic.
+	var anyPtr *any
+	err = processor.Parse(`{"a":1}`, anyPtr)
+	if err == nil || strings.Contains(err.Error(), "panic") || !strings.Contains(err.Error(), "Unmarshal(nil *interface {})") {
+		t.Fatalf("Parse typed-nil *any: err=%v, want wrapped stdlib InvalidUnmarshalError text", err)
+	}
+
+	var slicePtr *[]any
+	err = processor.Parse(`[1]`, slicePtr)
+	if err == nil || strings.Contains(err.Error(), "panic") || !strings.Contains(err.Error(), "Unmarshal(nil") {
+		t.Fatalf("Parse typed-nil *[]any: err=%v, want wrapped stdlib InvalidUnmarshalError text", err)
+	}
+
+	// Unmarshal: raw stdlib pass-through (historical shape) — typed-nil pointers come back
+	// as the STDLIB *json.InvalidUnmarshalError, not the library's own type.
+	var stdInvErr *json.InvalidUnmarshalError
+	var mapPtr *map[string]any
+	err = processor.Unmarshal([]byte(`{"a":1}`), mapPtr)
+	if err == nil || !errors.As(err, &stdInvErr) {
+		t.Fatalf("Unmarshal typed-nil *map: err=%v, want stdlib InvalidUnmarshalError", err)
+	}
+
+	// Untyped nil stays the historical library InvalidUnmarshalError{Type:nil}.
+	var libInvErr *InvalidUnmarshalError
+	err = processor.Unmarshal([]byte(`{"a":1}`), nil)
+	if err == nil || !errors.As(err, &libInvErr) {
+		t.Fatalf("Unmarshal untyped nil: err=%v, want InvalidUnmarshalError", err)
+	}
+}
+
+// TestSP001PreserveModeMergeUnified pins the SP-001 R2 unification the maintainer approved:
+// PreserveNumbers=true now lands in typed map/slice targets with the SAME merge/reset
+// semantics as the no-preserve route and stdlib's UseNumber decode — non-nil maps keep
+// pre-existing keys (input overwrites), non-nil slices reset-and-refill with backing reuse.
+// Previously the preserve route replaced wholesale, silently dropping caller-accumulated keys
+// and contradicting the pinned UseNumber contract (prefilledMapMerges). Values are compared
+// against a stdlib UseNumber oracle via %v rendering (Number and json.Number render the same
+// literal; the types themselves differ by design).
+func TestSP001PreserveModeMergeUnified(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	processor, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	doc := `{"keep":"kept","pre":2,"big":9007199254740993,"nul":null}`
+
+	// Pre-seeded map through Parse: merge — "gone" survives, "pre" overwritten with the
+	// converted leaf (the preserve route's established convertNumbers output: integer
+	// literals decode to int — pinned against the nil-target decode below).
+	pre := map[string]any{"gone": 1, "pre": 9}
+	if err := processor.Parse(doc, &pre); err != nil {
+		t.Fatalf("preserve Parse failed: %v", err)
+	}
+	if pre["gone"] != 1 {
+		t.Fatalf("preserve merge: gone = %v, want 1 (pre-existing key must survive)", pre["gone"])
+	}
+	// Type+value parity with the fresh-target decode of the same document (the merge must
+	// insert exactly what a nil-target decode produces).
+	var fresh map[string]any
+	if err := processor.Parse(doc, &fresh); err != nil {
+		t.Fatalf("preserve fresh Parse failed: %v", err)
+	}
+	gotLeaf := fmt.Sprintf("%T:%v", pre["pre"], pre["pre"])
+	wantLeaf := fmt.Sprintf("%T:%v", fresh["pre"], fresh["pre"])
+	if gotLeaf != wantLeaf {
+		t.Fatalf("preserve merge: pre = %s, fresh decode = %s (merge must insert the same converted leaf)", gotLeaf, wantLeaf)
+	}
+	if _, ok := pre["nul"]; !ok {
+		t.Fatal("preserve merge: nul key missing (explicit null must store nil, not delete)")
+	}
+
+	// Oracle: stdlib UseNumber decode into the same pre-seeded map renders identically.
+	want := map[string]any{"gone": 1, "pre": 9}
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.UseNumber()
+	if err := dec.Decode(&want); err != nil {
+		t.Fatal(err)
+	}
+	if got, wantStr := fmt.Sprintf("%v", pre), fmt.Sprintf("%v", want); got != wantStr {
+		t.Fatalf("preserve merge value mismatch vs stdlib UseNumber oracle:\n lib  %s\n std %s", got, wantStr)
+	}
+
+	// Pre-seeded slice through Parse: reset-and-refill (stdlib semantics), values converted
+	// per the preserve route's established leaf contract (integer literals → int).
+	preSlice := []any{9, 9, 9}
+	if err := processor.Parse(`[1,2]`, &preSlice); err != nil {
+		t.Fatalf("preserve slice Parse failed: %v", err)
+	}
+	if len(preSlice) != 2 {
+		t.Fatalf("preserve slice reset: got %#v, want len 2", preSlice)
+	}
+	var freshSlice []any
+	if err := processor.Parse(`[1,2]`, &freshSlice); err != nil {
+		t.Fatalf("preserve fresh slice Parse failed: %v", err)
+	}
+	if fmt.Sprintf("%v", preSlice) != fmt.Sprintf("%v", freshSlice) {
+		t.Fatalf("preserve slice reset: got %v, fresh decode %v", preSlice, freshSlice)
+	}
+
+	// Empty object into a pre-seeded map: merge with nothing — content unchanged.
+	untouched := map[string]any{"gone": 1}
+	if err := processor.Parse(`{}`, &untouched); err != nil {
+		t.Fatalf("preserve empty-object Parse failed: %v", err)
+	}
+	if len(untouched) != 1 || untouched["gone"] != 1 {
+		t.Fatalf("preserve empty-object merge: got %#v, want {gone:1} untouched", untouched)
+	}
+
+	// null root into a pre-seeded map: set to nil (stdlib verdict, via the fallback).
+	libNull := map[string]any{"gone": 1}
+	if err := processor.Parse(`null`, &libNull); err != nil {
+		t.Fatalf("preserve null Parse failed: %v", err)
+	}
+	if libNull != nil {
+		t.Fatalf("preserve null into pre-seeded map: got %#v, want nil", libNull)
+	}
+
+	// Unmarshal preserves the same unified semantics through the preservingUnmarshal branch.
+	pre2 := map[string]any{"gone": 1, "pre": 9}
+	if err := processor.Parse(doc, &pre2); err != nil {
+		t.Fatalf("preserve Parse (2nd) failed: %v", err)
+	}
+	if pre2["gone"] != 1 {
+		t.Fatalf("preserve merge via shortcut path: gone = %v, want 1", pre2["gone"])
+	}
+}
+
+func TestSP001BytesValidationParity(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	inputs := []string{
+		`{"name":"test","age":30,"active":true}`,
+		`[1,2,3,{"k":"v"}]`,
+		``,                 // empty: rejected
+		`{"a":1} trailing`, // syntactically fine for the scan, but not special-cased: same verdict both entries
+		"\"\xff\xfe\"",     // invalid UTF-8: rejected by both
+	}
+	for _, s := range inputs {
+		errString := processor.validateInput(s)
+		errBytes := processor.validateInputBytes([]byte(s))
+		if (errString == nil) != (errBytes == nil) {
+			t.Fatalf("verdict mismatch for %q: string=%v bytes=%v", s, errString, errBytes)
+		}
+	}
+
+	// Cache-hit path: warm once through the byte entry, then the repeat must not allocate.
+	doc := []byte(`{"repeat":"me","many":"times","to":"warm","the":"cache"}`)
+	if err := processor.validateInputBytes(doc); err != nil {
+		t.Fatalf("warm-up validation failed: %v", err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := processor.validateInputBytes(doc); err != nil {
+			t.Fatalf("cached validation failed: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("cached validateJSONInputBytes allocates %.1f objects/call, want 0", allocs)
+	}
+}
+
+// TestSP001UnmarshalCheaperThanStdlibOnRepeat pins the honest end-to-end contract of the byte
+// fast paths: on an already-validated document the typed-root decode must allocate STRICTLY LESS
+// than the stdlib decode of the same payload. The decoded tree itself (map + string copies) is the
+// payload and always allocates; what the fast path removes is the string(data) validation copy and
+// the reflect-based stdlib decode machinery — roughly half the objects on this shape.
+func TestSP001UnmarshalCheaperThanStdlibOnRepeat(t *testing.T) {
+	processor, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	doc := []byte(`{"name":"test","age":30,"active":true,"nested":{"leaf":7}}`)
+	runLib := func() {
+		var m map[string]any
+		if err := processor.Unmarshal(doc, &m); err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+	}
+	runLib() // warm validation cache
+	libAllocs := testing.AllocsPerRun(50, runLib)
+
+	runStd := func() {
+		var m map[string]any
+		if err := json.Unmarshal(doc, &m); err != nil {
+			t.Fatalf("stdlib Unmarshal failed: %v", err)
+		}
+	}
+	stdAllocs := testing.AllocsPerRun(50, runStd)
+
+	if libAllocs >= stdAllocs {
+		t.Fatalf("repeated Unmarshal into map root allocates %.1f objects/call, want strictly less than stdlib's %.1f", libAllocs, stdAllocs)
+	}
+	t.Logf("map root: lib %.1f vs stdlib %.1f objects/call", libAllocs, stdAllocs)
+
+	// *any target through the same entry.
+	runLibAny := func() {
+		var v any
+		if err := processor.Unmarshal(doc, &v); err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+	}
+	runLibAny()
+	libAllocsAny := testing.AllocsPerRun(50, runLibAny)
+	runStdAny := func() {
+		var v any
+		if err := json.Unmarshal(doc, &v); err != nil {
+			t.Fatalf("stdlib Unmarshal failed: %v", err)
+		}
+	}
+	stdAllocsAny := testing.AllocsPerRun(50, runStdAny)
+	if libAllocsAny >= stdAllocsAny {
+		t.Fatalf("repeated Unmarshal into *any allocates %.1f objects/call, want strictly less than stdlib's %.1f", libAllocsAny, stdAllocsAny)
+	}
+	t.Logf("*any root: lib %.1f vs stdlib %.1f objects/call", libAllocsAny, stdAllocsAny)
+}
+
+// TestSchema_ExactIntegerBounds pins the AD-002 exact-integer bound path: a value at/above
+// 2^53 that survives as a pure-integer Number literal (PreserveNumbers parse) is compared
+// against minimum/maximum/multipleOf on big.Int — the float64-rounded magnitude alone would
+// pass a Maximum of 2^53 with the literal 2^53+1.
+func TestSchema_ExactIntegerBounds(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PreserveNumbers = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	doc := `9007199254740993`      // 2^53+1: rounds DOWN to 2^53 as float64 (root scalar: ValidateSchema checks the root)
+	maxAbove := 9007199254740994.0 // 2^53+2: the nearest float64 ABOVE the literal
+	maxBelow := 9007199254740992.0 // 2^53: the float-rounded magnitude
+	minOwn := 9007199254740993.0
+	mulTwo := 2.0
+	mulOne := 1.0
+
+	t.Run("MaximumExactPass", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Maximum: &maxAbove})
+		viol, verr := p.ValidateSchema(doc, schema)
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		if len(viol) != 0 {
+			t.Fatalf("2^53+1 < 2^53+2 Maximum must pass via the exact compare: %v", viol)
+		}
+	})
+
+	t.Run("MaximumExactViolation", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Maximum: &maxBelow})
+		viol, verr := p.ValidateSchema(doc, schema)
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		if len(viol) != 1 {
+			t.Fatalf("2^53+1 > 2^53 Maximum must violate, violations = %v", viol)
+		}
+	})
+
+	t.Run("MinimumExactPass", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Minimum: &minOwn})
+		viol, verr := p.ValidateSchema(doc, schema)
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		if len(viol) != 0 {
+			t.Fatalf("exact value equals its own Minimum (float view rounds below it): %v", viol)
+		}
+	})
+
+	t.Run("MultipleOfExact", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", MultipleOf: &mulTwo})
+		viol, verr := p.ValidateSchema(doc, schema)
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		if len(viol) != 1 {
+			t.Fatalf("odd 2^53+1 must fail multipleOf 2 via the integer-exact remainder, violations = %v", viol)
+		}
+		if !strings.Contains(viol[0].Message, "not a multiple of 2") {
+			t.Errorf("violation message = %q, want the multipleOf wording", viol[0].Message)
+		}
+	})
+
+	t.Run("MultipleOfExactPass", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", MultipleOf: &mulOne})
+		viol, verr := p.ValidateSchema(doc, schema)
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		if len(viol) != 0 {
+			t.Fatalf("2^53+1 is a multiple of 1 (float remainder noise must not fire): %v", viol)
+		}
+	})
 }

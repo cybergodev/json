@@ -1,6 +1,7 @@
 package json
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -576,11 +577,17 @@ func (sv *securityValidator) Close() {
 // one implementation keeps verdicts and error values identical across the essential, cached,
 // and keyed entry points (previously three hand-copied guards that could drift).
 func checkSizeAndEmpty(jsonStr string, maxJSONSize int64) error {
+	return checkSizeAndEmptyLen(len(jsonStr), maxJSONSize)
+}
+
+// checkSizeAndEmptyLen is checkSizeAndEmpty for callers that hold only the length (the byte-slice
+// entry points check size before any conversion, so an oversize buffer is rejected without copying it).
+func checkSizeAndEmptyLen(n int, maxJSONSize int64) error {
 	// Always enforce size limit — prevents memory exhaustion
-	if maxJSONSize > 0 && int64(len(jsonStr)) > maxJSONSize {
-		return newSizeLimitError("validate_json_input", int64(len(jsonStr)), maxJSONSize)
+	if maxJSONSize > 0 && int64(n) > maxJSONSize {
+		return newSizeLimitError("validate_json_input", int64(n), maxJSONSize)
 	}
-	if len(jsonStr) == 0 {
+	if n == 0 {
 		return newOperationError("validate_json_input", "JSON string cannot be empty", ErrInvalidJSON)
 	}
 	return nil
@@ -589,7 +596,16 @@ func checkSizeAndEmpty(jsonStr string, maxJSONSize int64) error {
 // DoS-floor checks (size, nesting depth, per-container caps, opt-in duplicate keys) for callers that hold effective limits but no securityValidator instance.
 // maxJSONSize <= 0 disables the size check.
 func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
-	if err := checkSizeAndEmpty(jsonStr, maxJSONSize); err != nil {
+	return validateEssentialLimitsBytes(internal.StringToBytes(jsonStr), maxJSONSize, maxNestingDepth, maxObjectKeys, maxArrayElements, detectDuplicateKeys)
+}
+
+// validateEssentialLimitsBytes is validateEssentialLimits for []byte input (the Unmarshal/Decode/Indent
+// byte entry points): the checkSizeAndEmptyLen floor runs on the length BEFORE any conversion, so an
+// oversize or empty buffer is rejected with zero copying, and the structural scan reads the caller's
+// buffer directly (the scan treats its input as read-only bytes — the only strings it retains are
+// per-key copies under opt-in duplicate-key detection, released with the scan).
+func validateEssentialLimitsBytes(data []byte, maxJSONSize int64, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
+	if err := checkSizeAndEmptyLen(len(data), maxJSONSize); err != nil {
 		return err
 	}
 
@@ -597,7 +613,7 @@ func validateEssentialLimits(jsonStr string, maxJSONSize int64, maxNestingDepth,
 	// overflow during parsing, container caps prevent memory-exhaustion DoS from flat-but-wide
 	// structures (e.g. an object with millions of keys at depth 1) that bypass
 	// the depth/total-bracket checks.
-	return scanStructureLimits(jsonStr, maxNestingDepth, maxObjectKeys, maxArrayElements, detectDuplicateKeys)
+	return scanStructureLimits(data, maxNestingDepth, maxObjectKeys, maxArrayElements, detectDuplicateKeys)
 }
 
 // validateJSONInput performs comprehensive JSON input validation with enhanced security.
@@ -622,6 +638,33 @@ func (sv *securityValidator) validateJSONInput(jsonStr string) error {
 // so sharing it here saves one full scan of the input per operation. h1 MUST equal internal.HashStringIdentity(jsonStr).
 func (sv *securityValidator) validateJSONInputPrehashed(jsonStr string, h1 uint64) error {
 	return sv.validateJSONInputWithKey(jsonStr, validationKey{length: len(jsonStr), h1: h1})
+}
+
+// validateJSONInputBytes is validateJSONInput for []byte documents (the Processor.Unmarshal / Decoder.Decode / Indent entry points):
+// on a validation-cache hit the caller's buffer is never converted — the size floor and the
+// (length, identity-hash) key run on the bytes, and lookupBytes compares the exact input through a
+// non-allocating view — so repeated Unmarshal of the same payload costs zero validation allocations.
+// On a miss the bytes are converted ONCE and the string pipeline (validateJSONInputWithKey) runs:
+// the cache pins the converted string as its collision defense, so the view itself is never retained.
+// Verdicts and error values are byte-identical to the string entry.
+func (sv *securityValidator) validateJSONInputBytes(data []byte) error {
+	// Early floor before any hash or conversion — oversize/empty inputs are rejected without copying.
+	if err := checkSizeAndEmptyLen(len(data), sv.maxJSONSize); err != nil {
+		return err
+	}
+	cache := sv.cacheForStore()
+	if cache.disabled.Load() {
+		// Disabled cache: the key is never consulted — skip the hash and reuse the string
+		// pipeline on a one-time conversion (identical verdicts; the length-only key is inert).
+		return sv.validateJSONInputWithKey(string(data), validationKey{length: len(data)})
+	}
+	key := validationKey{length: len(data), h1: internal.HashBytesIdentity(data)}
+	if cache.lookupBytes(data, key) {
+		return nil
+	}
+	// First-time validation: one conversion, then the full string pipeline (which re-checks
+	// size — a no-op here — and stores the converted string in the cache).
+	return sv.validateJSONInputWithKey(string(data), key)
 }
 
 // validateJSONInputWithKey is the validateJSONInput body with a caller-supplied cache key (either freshly computed or shared from Get's prehash).
@@ -723,7 +766,8 @@ func (sv *securityValidator) validatePathInput(path string) error {
 // so a comparison or scan that keeps the raw spelling sees two objects where the caller sees one.
 // The result feeds pattern scanning and key comparison only and is never returned to callers or used as parsed data.
 //
-// SECURITY: dangerous-pattern matching runs on the raw JSON text, but JSON permits any character to be written as \uXXXX (and '/' as \/).
+// SECURITY: dangerous-pattern matching runs on the raw JSON text, but JSON permits any character to be written as \uXXXX,
+// as a short escape (\n \t \r \b \f \" \/) — every spelling the parser folds to one character must normalize to that same character.
 // Without normalization a payload like "<script>" or "__proto__" contains none of the literal pattern bytes and evades every check,
 // even though the decoded value handed to the caller is dangerous.
 // Notably the library's own encoder emits < for '<' by default (EscapeHTML),
@@ -775,6 +819,35 @@ func normalizeJSONEscapes(s string) string {
 			b.WriteByte('/')
 			i = next + 2
 			continue
+		}
+		// The remaining short escapes decode to the same characters the parser produces:
+		// a key spelled "a\nb" and one spelled "a\u000ab" are the SAME key after unescaping,
+		// so the duplicate-key comparison must fold them identically — preserving the
+		// short-escape spelling here let that pair evade detection (the comparison saw two
+		// different byte strings while the parser applied last-wins to one key). For pattern
+		// scanning the decoded characters are inert: no dangerous pattern contains a control
+		// character or a bare quote, so the decoded view cannot fabricate a match.
+		if next+1 < len(s) {
+			var decoded byte
+			switch s[next+1] {
+			case '"':
+				decoded = '"'
+			case 'n':
+				decoded = '\n'
+			case 't':
+				decoded = '\t'
+			case 'r':
+				decoded = '\r'
+			case 'b':
+				decoded = '\b'
+			case 'f':
+				decoded = '\f'
+			}
+			if decoded != 0 {
+				b.WriteByte(decoded)
+				i = next + 2
+				continue
+			}
 		}
 		b.WriteByte(s[next])
 		i = next + 1
@@ -1074,9 +1147,11 @@ func (sv *securityValidator) guardParsedTreeCritical(value any, depth int) error
 		// JSON scalars encode to pattern-free text (numbers, bools, null).
 	default:
 		// Encode-time-text shapes: structs with json tags, Marshaler/TextMarshaler output,
-		// json.RawMessage, non-string-key maps. An encode FAILURE is fail-open by design: the
-		// value produces no document at read time either (Encode errors identically), so there
-		// is no gate inconsistency to guard.
+		// json.RawMessage, non-string-key maps. An encode FAILURE is fail-open — the value
+		// produces no document through this library either: the fallback encoder below runs
+		// at the encoder's MAXIMUM legal MaxDepth (1000), so everything 1..1000 encodes and
+		// is scanned here, and only a value that errors under EVERY legal Config fails open
+		// (a caller could not emit it via Encode at any depth either).
 		data, err := encodePlantedSubtree(v)
 		if err != nil {
 			return nil
@@ -1112,6 +1187,12 @@ func (sv *securityValidator) scanPlantedEncodedCritical(scope, text string) erro
 }
 
 // encodePlantedSubtree encodes one non-fast-path planted value with the library's own custom encoder (the same semantics a later Encode applies to it).
+// The pool's encoders run at the maximum legal encode depth (1000 — Config.Validate's cap),
+// NOT DefaultConfig's 100: a planted struct/Marshaler/RawMessage tree that nests past 100
+// but under 1000 is legal for a caller's Encode(Config{MaxDepth: N}) and MUST be scanned —
+// a default-depth encoder would fail it and silently skip the pattern scan (fail-open where
+// the caller can still produce the document). Only a value failing at 1000 fails open, and
+// no legal caller Config can encode that either.
 // Panic-safe: a misbehaving Marshaler/TextMarshaler (or any encoder panic) converts to an error,
 // which the guard treats as fail-open per the default-branch contract above.
 func encodePlantedSubtree(value any) (data []byte, err error) {
@@ -1139,9 +1220,15 @@ func encodePlantedSubtree(value any) (data []byte, err error) {
 // plantedEncoderPool recycles the per-value encoders of encodePlantedSubtree.
 // SetFromParsed walks one default-branch value at a time;
 // rebuilding the encoder per value paid a buffer fetch and an allocation
-// on every planted struct/RawMessage.
+// on every planted struct/RawMessage. MaxDepth is pinned to the encoder cap (1000) —
+// see encodePlantedSubtree: the guard must scan everything any legal caller Config
+// could encode, and DefaultConfig's 100 would fail-open the 101..1000 band.
 var plantedEncoderPool = sync.Pool{
-	New: func() any { return newCustomEncoder(DefaultConfig()) },
+	New: func() any {
+		cfg := DefaultConfig()
+		cfg.MaxDepth = 1000
+		return newCustomEncoder(cfg)
+	},
 }
 
 // hasIndicatorChars checks if the JSON contains any characters commonly found in dangerous patterns PERFORMANCE: Uses pre-built map for O(1) lookup per character
@@ -1510,6 +1597,26 @@ func (sv *securityValidator) indexInDangerousContext(s, pattern string, from int
 	return -1
 }
 
+// containsDotDotSegment reports whether any separator-delimited segment of s is exactly "..".
+// Segments split on '/' and '\\' — the two spellings traversal-looking JSON paths use. A key
+// merely CONTAINING dots ("a..b", a valid RFC 6901 pointer token the parser accepts) is not
+// traversal-shaped: JSON paths have no parent addressing, so ".." only matters as a
+// looks-like-traversal gate, and segment-exact matching keeps every traversal spelling
+// ("../x", "x/..", the bare "..") rejected while un-rejecting dotted literal keys.
+func containsDotDotSegment(s string) bool {
+	segStart := 0
+	for i := 0; i <= len(s); i++ {
+		if i < len(s) && s[i] != '/' && s[i] != '\\' {
+			continue
+		}
+		if i-segStart == 2 && s[segStart] == '.' && s[segStart+1] == '.' {
+			return true
+		}
+		segStart = i + 1
+	}
+	return false
+}
+
 // validatePathSecurity validates JSON paths for security issues.
 // For file-path validation see containsPathTraversal (file_path_security.go),
 // which adds recursive URL decoding and Unicode lookalikes.
@@ -1531,8 +1638,8 @@ func (sv *securityValidator) validatePathSecurity(path string) error {
 		return newPathError(path, "zero-width characters detected", ErrSecurityViolation)
 	}
 
-	// Check path traversal patterns on normalized path
-	if strings.Contains(normalizedPath, "..") {
+	// Check path traversal patterns on normalized path (segment-exact — see containsDotDotSegment)
+	if containsDotDotSegment(normalizedPath) {
 		return newPathError(path, "path traversal detected", ErrSecurityViolation)
 	}
 
@@ -1793,12 +1900,14 @@ func (sv *securityValidator) validateJSONStructure(jsonStr string) error {
 // PERFORMANCE: one pass instead of two over the input;
 // the string/escape discipline and container bookkeeping are byte-for-byte those of the two-scan reference.
 func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
-	return scanStructureLimits(jsonStr, sv.maxNestingDepth, sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
+	return scanStructureLimits(internal.StringToBytes(jsonStr), sv.maxNestingDepth, sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
 }
 
 // scanStructureLimits is the validator-free body of validateStructureLimits,
 // shared with the merge entry points' essential floor (validateEssentialLimits).
-func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
+// The scan reads its input as read-only bytes: string callers hand a zero-copy view
+// (internal.StringToBytes), byte callers (validateEssentialLimitsBytes) pass their buffer directly.
+func scanStructureLimits(jsonStr []byte, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
 	maxCheckDepth := maxNestingDepth
 	if maxCheckDepth <= 0 {
 		// DELIBERATELY 100, not DefaultMaxNestingDepth (200): this is the merge funnels'
@@ -1858,18 +1967,24 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 				if !top.isArray && top.keyStart >= 0 {
 					key := jsonStr[top.keyStart:i]
 					top.keyStart = -1
-					if strings.IndexByte(key, '\\') >= 0 {
-						key = normalizeJSONEscapes(key)
+					if bytes.IndexByte(key, '\\') >= 0 {
+						// Escaped key: decode to the parser's spelling (a fresh string copy —
+						// the only retained bytes in the scan, and escape keys are the minority).
+						key = internal.StringToBytes(normalizeJSONEscapes(string(key)))
 					}
 					if top.keySet == nil {
 						top.keySet = make(map[string]struct{}, 8)
 					}
-					if _, dup := top.keySet[key]; dup {
+					// PERF: string(key) in a map LOOKUP is compiler-lowered to a non-allocating
+					// comparison; the insert below copies once per unique key (the pre-bytes port
+					// shared the validated document string instead — this per-key copy is the
+					// bytes-native cost of the opt-in duplicate-key check).
+					if _, dup := top.keySet[string(key)]; dup {
 						if containerErr == nil {
 							// Display cap only — detection compares the full
 							// key, not this truncation.
 							containerErr = newOperationError("validate_container_counts",
-								fmt.Sprintf("duplicate object key %q", truncateString(key, errDisplayMaxLen)), ErrDuplicateKey)
+								fmt.Sprintf("duplicate object key %q", truncateString(string(key), errDisplayMaxLen)), ErrDuplicateKey)
 						}
 					} else if !top.countExceeded {
 						// M-4: skip inserts once the frame breached its cap — keySet stays
@@ -1878,7 +1993,7 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 						// pre-breach keys keep being detected; only a duplicate of a
 						// post-breach key (never inserted) degrades to the close-time count
 						// error — still a rejection, fail-closed.
-						top.keySet[key] = struct{}{}
+						top.keySet[string(key)] = struct{}{}
 					}
 				}
 			}
@@ -1911,13 +2026,13 @@ func scanStructureLimits(jsonStr string, maxNestingDepth, maxObjectKeys, maxArra
 			// keys/values are short, and two memchr CALLS per 5-byte string cost more than
 			// the per-byte table walk they replace. Only longer bodies pay the IndexByte path.
 			body := jsonStr[i+1:]
-			if land, handled := probeShortStringBody(body); handled {
+			if land, handled := probeShortStringBody(internal.BytesToString(body)); handled {
 				if large && land >= 1 {
 					consecutiveOpens = 0
 				}
 				i += land // loop's i++ lands on the closing quote (hitQuote) or the escape backslash
-			} else if q := strings.IndexByte(body, '"'); q >= 0 {
-				if bs := strings.IndexByte(body[:q], '\\'); bs >= 0 {
+			} else if q := bytes.IndexByte(body, '"'); q >= 0 {
+				if bs := bytes.IndexByte(body[:q], '\\'); bs >= 0 {
 					if large && bs >= 1 {
 						consecutiveOpens = 0
 					}

@@ -183,6 +183,15 @@ func (p *Processor) AddHook(hook Hook) {
 		// convention), so it is disclosed rather than guarded.
 		return
 	}
+	// Lifecycle guard: a hook stored after Close can never fire (every operation rejects
+	// at beginGovernedOp with ErrProcessorClosed before the hook tail, and releaseProcessorResources
+	// nils p.hooks) — silently keeping it made the "hook registered" state a lie. The
+	// unsynchronized check is race-free in effect: a concurrent Close either wins before the
+	// lock (the stored hook is then dropped by releaseProcessorResources, same as before) or
+	// loses (the hook stays live on a still-open processor).
+	if err := p.checkClosed(); err != nil {
+		return
+	}
 	p.hooksMu.Lock()
 	newHooks := make([]Hook, len(p.hooks)+1)
 	copy(newHooks, p.hooks)
@@ -273,7 +282,10 @@ func (p *Processor) GetConfig() Config {
 	return *p.config.Clone()
 }
 
-// SetLogger sets a custom structured logger for the processor
+// SetLogger sets a custom structured logger for the processor.
+// COUPLING DISCLOSURE: per-operation logging (operation traces and the >100ms slow-operation
+// Warn) rides the metrics epilogue, so it fires only when Config.EnableMetrics is true
+// (default false) — with metrics off, a custom logger sees error-path logs only.
 func (p *Processor) SetLogger(logger *slog.Logger) {
 	if p == nil {
 		return

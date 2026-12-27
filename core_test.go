@@ -539,6 +539,9 @@ func TestConfiguration(t *testing.T) {
 
 		helper.AssertNotNil(config)
 		helper.AssertTrue(config.FullSecurityScan)
+		// The security preset must not loosen the size gate (moved from the deleted
+		// types_test.go TestConfigConstantsComprehensive).
+		helper.AssertTrue(config.MaxJSONSize <= DefaultConfig().MaxJSONSize)
 	})
 
 	t.Run("ConfigClone", func(t *testing.T) {
@@ -580,6 +583,15 @@ func TestConfiguration(t *testing.T) {
 			helper.AssertTrue(config.MaxJSONSize > 0)
 			helper.AssertTrue(config.MaxConcurrency > 0)
 		})
+	})
+
+	t.Run("Constants", func(t *testing.T) {
+		// Moved from types_test.go TestConfigConstantsComprehensive (deleted as a
+		// duplicate of this test's DefaultConfig row and TestConfigValidate_Clamps).
+		helper.AssertTrue(defaultCacheSize > 0)
+		helper.AssertTrue(DefaultMaxJSONSize > 0)
+		helper.AssertTrue(DefaultMaxNestingDepth > 0)
+		helper.AssertTrue(maxPathLength > 0)
 	})
 
 }
@@ -791,116 +803,6 @@ func TestConfigurationIntegration(t *testing.T) {
 
 // The former TestDelim_TypeMethods was removed:
 // its rows live in TestStringers_Table (types_test.go).
-
-// TestEncodeBatch tests batch encoding
-func TestEncodeBatch(t *testing.T) {
-	pairs := map[string]any{
-		"user1": map[string]any{"name": "Alice"},
-		"user2": map[string]any{"name": "Bob"},
-	}
-
-	result, err := EncodeBatch(pairs, DefaultConfig())
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-
-	// Check that it's a JSON object
-	if !strings.Contains(result, "{") || !strings.Contains(result, "}") {
-		t.Error("Expected object wrapper")
-	}
-	if !strings.Contains(result, "user1") || !strings.Contains(result, "user2") {
-		t.Error("Expected keys to be present")
-	}
-}
-
-// TestEncodeFields tests selective field encoding
-func TestEncodeFields(t *testing.T) {
-	type User struct {
-		Name     string `json:"name"`
-		Age      int    `json:"age"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
-	}
-
-	user := User{
-		Name:     "Alice",
-		Age:      30,
-		Email:    "alice@example.com",
-		Password: "secret123",
-	}
-
-	fields := []string{"name", "email"}
-
-	result, err := EncodeFields(user, fields, DefaultConfig())
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-
-	// Check that only specified fields are present
-	if !strings.Contains(result, "name") || !strings.Contains(result, "email") {
-		t.Error("Expected specified fields to be present")
-	}
-	if strings.Contains(result, "password") {
-		t.Error("Expected password to be excluded")
-	}
-	if strings.Contains(result, "age") {
-		t.Error("Expected age to be excluded")
-	}
-}
-
-// TestEncodeStream tests stream encoding
-func TestEncodeStream(t *testing.T) {
-	values := []any{
-		map[string]any{"name": "Alice"},
-		map[string]any{"name": "Bob"},
-		map[string]any{"name": "Charlie"},
-	}
-
-	tests := []struct {
-		name        string
-		pretty      bool
-		expectError bool
-		validate    func(t *testing.T, result string)
-	}{
-		{
-			name:        "compact stream",
-			pretty:      false,
-			expectError: false,
-			validate: func(t *testing.T, result string) {
-				if !strings.Contains(result, "[") || !strings.Contains(result, "]") {
-					t.Error("Expected array wrapper")
-				}
-			},
-		},
-		{
-			name:        "pretty stream",
-			pretty:      true,
-			expectError: false,
-			validate: func(t *testing.T, result string) {
-				if !strings.Contains(result, "\n") {
-					t.Error("Expected pretty output with newlines")
-				}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			opts := DefaultConfig()
-			opts.Pretty = tt.pretty
-			result, err := EncodeStream(values, opts)
-			if tt.expectError && err == nil {
-				t.Errorf("Expected error, but got none")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if tt.validate != nil {
-				tt.validate(t, result)
-			}
-		})
-	}
-}
 
 // TestEncoderDecoder was dissolved: its Encoder/Decoder constructor,
 // SetEscapeHTML/SetIndent, Buffered/InputOffset/More, DisallowUnknownFields and non-pointer
@@ -1490,53 +1392,6 @@ func TestGlobalProcessor_ConcurrentAccess(t *testing.T) {
 	ShutdownGlobalProcessor()
 }
 
-// TestGlobalProcessor_Lifecycle tests the complete lifecycle of global processor
-func TestGlobalProcessor_Lifecycle(t *testing.T) {
-	t.Run("CompleteLifecycle", func(t *testing.T) {
-		// Start fresh
-		ShutdownGlobalProcessor()
-
-		// 1. Get default processor (creates new)
-		p1 := getDefaultProcessor()
-		if p1 == nil {
-			t.Fatal("Expected non-nil processor")
-		}
-
-		// 2. Use the processor
-		jsonStr := `{"key":"value"}`
-		result, err := Get(jsonStr, "key")
-		if err != nil {
-			t.Errorf("Get failed: %v", err)
-		}
-		if result != "value" {
-			t.Errorf("result = %v, want value", result)
-		}
-
-		// 3. Set a custom processor
-		customConfig := DefaultConfig()
-		customConfig.MaxCacheSize = 256
-		p2, _ := New(customConfig)
-		SetGlobalProcessor(p2)
-
-		// 4. Verify custom processor is used
-		if getDefaultProcessor() != p2 {
-			t.Error("Custom processor should be active")
-		}
-
-		// 5. Shutdown
-		ShutdownGlobalProcessor()
-
-		// 6. Verify new processor is created after shutdown
-		p3 := getDefaultProcessor()
-		if p3 == p2 {
-			t.Error("New processor should be created after shutdown")
-		}
-
-		// Final cleanup
-		ShutdownGlobalProcessor()
-	})
-}
-
 // TestGlobalProcessor_ReplaceClosesOld tests that replacing global processor closes the old one
 func TestGlobalProcessor_ReplaceClosesOld(t *testing.T) {
 	// Reset state
@@ -1676,25 +1531,6 @@ func TestStructFieldJSONRoundTrip(t *testing.T) {
 			t.Errorf("Get nested field = %v, want nested_value", result)
 		}
 	})
-}
-
-// TestIndent tests Indent function
-func TestIndent(t *testing.T) {
-	compactJSON := `{"name":"Alice","age":30}`
-
-	var buf bytes.Buffer
-	err := Indent(&buf, []byte(compactJSON), "", "  ")
-	if err != nil {
-		t.Fatalf("Indent error: %v", err)
-	}
-
-	result := buf.String()
-	if !strings.Contains(result, "\n") {
-		t.Errorf("Indent should add newlines, got: %s", result)
-	}
-	if !strings.Contains(result, "  ") {
-		t.Errorf("Indent should add indentation, got: %s", result)
-	}
 }
 
 // TestIndentTrailingWhitespaceStdlibParity pins the encoding/json.Indent whitespace contract
@@ -2338,6 +2174,12 @@ func TestSetGlobalProcessor(t *testing.T) {
 		p := getDefaultProcessor()
 		if p != customProcessor {
 			t.Error("getDefaultProcessor should return the custom processor")
+		}
+
+		// Package traffic routes through the installed processor (unique row of the
+		// deleted TestGlobalProcessor_Lifecycle).
+		if v, err := Get(`{"key":"value"}`, "key"); err != nil || v != "value" {
+			t.Errorf("Get through custom processor = (%v, %v), want (value, nil)", v, err)
 		}
 	})
 

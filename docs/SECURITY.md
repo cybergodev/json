@@ -227,11 +227,16 @@ default and runs on every operation; set `SkipValidation: true` only for
 trusted input.
 
 The JSONL streaming engines (`StreamJSONL` family, `StreamLinesInto`) always
-enforce the per-line size, memory, nesting-depth, and strict-UTF-8 caps
+enforce the per-line size, memory, nesting-depth, per-container
+key/element-count (`MaxObjectKeys`/`MaxArrayElements` — the same caps the
+document family applies to parsed containers), and strict-UTF-8 caps
 (the UTF-8 check matches the document entry points' default; `SkipValidation`
 opts out), but the dangerous-pattern scan is opt-in there via
 `Config.JSONLLineSecurityScan` (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences) — streaming
-lines are stream elements, not documents.
+lines are stream elements, not documents. One disclosure: `DetectDuplicateKeys`
+is inert on the JSONL path (duplicate-key detection runs in the document
+funnel's structure walk, which streaming lines bypass) — use the document
+family when duplicate-key rejection is a hard requirement.
 
 ```go
 processor, err := json.New()

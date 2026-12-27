@@ -2,9 +2,11 @@ package json
 
 import (
 	"bufio"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // sizeLimitedReader caps the total bytes read from an underlying reader, returning a clear error when MaxJSONSize is exceeded.
@@ -82,10 +84,10 @@ func streamMaxSize(cfg ...Config) int64 {
 	return maxSize
 }
 
-// newStreamDecoder builds the shared streaming-decoder chain: per-call Config defaults (32KB buffer floor),
-// a sizeLimitedReader enforcing cfg.MaxJSONSize on the total stream, and a buffered stdlib decoder on top.
+// newStreamBufReader builds the shared streaming-read chain: per-call Config defaults (32KB buffer floor),
+// a sizeLimitedReader enforcing cfg.MaxJSONSize on the total stream, and a buffered reader on top.
 // Both stream iterators construct their source through this one function so sizing and limiting cannot drift apart.
-func newStreamDecoder(reader io.Reader, cfg ...Config) *json.Decoder {
+func newStreamBufReader(reader io.Reader, cfg ...Config) *bufio.Reader {
 	var config Config
 	if len(cfg) > 0 {
 		config = cfg[0]
@@ -108,16 +110,7 @@ func newStreamDecoder(reader io.Reader, cfg ...Config) *json.Decoder {
 
 	maxSize := streamMaxSize(cfg...)
 	limited := &sizeLimitedReader{r: reader, remain: maxSize, maxSize: maxSize}
-	buffered := bufio.NewReaderSize(limited, bufSize)
-	return json.NewDecoder(buffered)
-}
-
-// consumeContainerCloser reads the container's closing token after More() went false,
-// propagating any decode error onto errOut — the shared epilogue of both stream iterators.
-func consumeContainerCloser(dec *json.Decoder, errOut *error) {
-	if _, err := dec.Token(); err != nil {
-		*errOut = err
-	}
+	return bufio.NewReaderSize(limited, bufSize)
 }
 
 // ============================================================================
@@ -127,14 +120,21 @@ func consumeContainerCloser(dec *json.Decoder, errOut *error) {
 // StreamIterator provides memory-efficient iteration over large JSON arrays.
 // It processes elements one at a time without loading the entire array into memory.
 //
-// CONCURRENCY: safe for single-goroutine use only — decoder/index/current state are unguarded,
+// Elements are extracted by the raw byte-level scanner (iterator_stream_scan.go) and
+// decoded through the pooled FastLineParser — value shapes, error verdicts, and error
+// texts match the stdlib decoder element-for-element (partial tokens like [12abc]
+// deliver 12 before the framing error; truncation keeps the two stdlib texts).
+//
+// CONCURRENCY: safe for single-goroutine use only — scanner/parser/index/current state are unguarded,
 // and the type has no Close or background goroutine to coordinate.
 type StreamIterator struct {
-	decoder *json.Decoder
+	scanner *rawStreamScanner
+	parser  *internal.FastLineParser
 	index   int
 	err     error
 	done    bool
 	current any
+	started bool
 }
 
 // NewStreamIterator creates a stream iterator from a reader with default settings;
@@ -142,8 +142,10 @@ type StreamIterator struct {
 //
 // SECURITY DIVERGENCE: streaming iterators bypass the dangerous content-pattern scan,
 // and the strict UTF-8 rejection applied by the non-streaming entry points —
-// the wrapped stdlib decoder silently replaces invalid UTF-8 with U+FFFD —
-// and the essential depth-200 and per-container caps are not applied; stdlib's decoder caps nesting at 10k,
+// string values silently replace invalid UTF-8 with U+FFFD (the same coercion the
+// stdlib decoder applies, preserved through the fast parse/fallback pair) —
+// and the essential depth-200 and per-container caps are not applied; the scanner
+// caps nesting at 10000 like the stdlib decoder did,
 // and cfg.MaxJSONSize, enforced on the total stream via sizeLimitedReader, bounds the memory any nesting/width shape can reach.
 // Treat streams from untrusted sources accordingly,
 // or decode through the non-streaming APIs when full policy enforcement is required.
@@ -163,8 +165,10 @@ type StreamIterator struct {
 //	cfg.BufferSize = 64 * 1024
 //	iter = json.NewStreamIterator(reader, cfg)
 func NewStreamIterator(reader io.Reader, cfg ...Config) *StreamIterator {
+	br := newStreamBufReader(reader, cfg...)
 	return &StreamIterator{
-		decoder: newStreamDecoder(reader, cfg...),
+		scanner: newRawStreamScanner(br),
+		parser:  internal.NewFastLineParser(),
 		index:   -1,
 	}
 }
@@ -181,7 +185,7 @@ func (si *StreamIterator) Next() (hasNext bool) {
 	if si.done || si.err != nil {
 		return false
 	}
-	// SAFETY: the caller's io.Reader runs inside the decoder chain below; a panic escaping it
+	// SAFETY: the caller's io.Reader runs inside the scanner chain below; a panic escaping it
 	// must surface via Err(), never crash the caller (see Processor.LoadFromReader's net).
 	defer func() {
 		if r := recover(); r != nil {
@@ -191,55 +195,127 @@ func (si *StreamIterator) Next() (hasNext bool) {
 		}
 	}()
 
-	// First call - check for array start
-	if si.index < 0 {
-		token, err := si.decoder.Token()
-		if err != nil {
-			if err == io.EOF {
-				// Clean end before any value: an empty stream is NOT an error. Truncation
-				// WITHIN the array still surfaces via the element-decode paths below.
-				err = nil
-			}
+	// First call - check for array start (or a yielded-once scalar document).
+	if !si.started {
+		b, err := si.scanner.nextNonWS()
+		switch {
+		case err == io.EOF:
+			// Clean end before any value: an empty stream is NOT an error.
+			// Truncation WITHIN the array still surfaces via nextElement below.
+			si.done = true
+			return false
+		case err != nil:
 			si.err = err
 			si.done = true
 			return false
-		}
-
-		// Handle single value (not an array).
-		if token != json.Delim('[') {
-			// A non-'[' delimiter here means a top-level object (or stray
-			// close) — StreamIterator iterates array elements, so a delimiter
-			// has no element to yield. Reject delimiters; only
-			// a scalar top-level value is yielded once as a single element.
-			if _, isDelim := token.(json.Delim); isDelim {
-				si.err = fmt.Errorf("StreamIterator expects a JSON array, got delimiter %v", token)
-				si.done = true
-				return false
-			}
-			si.current = token
-			si.index = 0
+		case b == '[':
+			si.started = true
+			return si.nextElement(true)
+		case b == '{':
+			// A top-level delimiter has no element to yield (mirrors the
+			// stdlib Token path, which surfaced the delimiter verbatim).
+			si.err = fmt.Errorf("StreamIterator expects a JSON array, got delimiter %c", b)
 			si.done = true
-			return true
+			return false
 		}
+		// Scalar document: yield it once and finish — the historical
+		// single-value tolerance. Scan/decode errors keep the stdlib texts.
+		raw, scanErr := si.scanner.readRawValue(b)
+		if scanErr != nil {
+			si.err = scanErr
+			si.done = true
+			return false
+		}
+		v, decodeErr := decodeRawValue(si.parser, raw)
+		if decodeErr != nil {
+			si.err = decodeErr
+			si.done = true
+			return false
+		}
+		si.started = true
+		si.current = v
+		si.index = 0
+		si.done = true
+		return true
 	}
 
-	// Check if there are more elements
-	if !si.decoder.More() {
-		// Consume closing bracket, propagate any decode error
-		consumeContainerCloser(si.decoder, &si.err)
+	// After an element: ']' ends the array cleanly, EOF truncates, any other
+	// byte is the stdlib "after array element" framing error.
+	b, err := si.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		si.err = errStreamTruncated
 		si.done = true
 		return false
-	}
-
-	// Decode next element
-	var item any
-	if err := si.decoder.Decode(&item); err != nil {
+	case err != nil:
 		si.err = err
 		si.done = true
 		return false
+	case b == ']':
+		si.done = true
+		return false
+	case b != ',':
+		si.err = fmt.Errorf("invalid character %s after array element", si.scanner.quoteChar(b))
+		si.done = true
+		return false
 	}
+	// ',' opens the next element. The stdlib decoder only commits the separator
+	// when a value actually follows: a ']' at the value position reports the
+	// SEPARATOR ([1,2,] names the ','), not the closer.
+	c, err := si.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		si.err = errStreamTruncated
+		si.done = true
+		return false
+	case err != nil:
+		si.err = err
+		si.done = true
+		return false
+	case c == ']':
+		si.err = fmt.Errorf("invalid character %s looking for beginning of value", si.scanner.quoteChar(','))
+		si.done = true
+		return false
+	}
+	return si.nextElementFrom(c)
+}
 
-	si.current = item
+// nextElement scans the first array element: ']' ends the empty array cleanly,
+// anything else scans as an element.
+func (si *StreamIterator) nextElement(afterArrayOpen bool) bool {
+	b, err := si.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		si.err = errStreamTruncated
+		si.done = true
+		return false
+	case err != nil:
+		si.err = err
+		si.done = true
+		return false
+	case b == ']' && afterArrayOpen:
+		si.done = true
+		return false
+	}
+	return si.nextElementFrom(b)
+}
+
+// nextElementFrom scans and decodes one array element whose first byte b is
+// already consumed, then yields it.
+func (si *StreamIterator) nextElementFrom(b byte) bool {
+	raw, scanErr := si.scanner.readRawValue(b)
+	if scanErr != nil {
+		si.err = scanErr
+		si.done = true
+		return false
+	}
+	v, decodeErr := decodeRawValue(si.parser, raw)
+	if decodeErr != nil {
+		si.err = decodeErr
+		si.done = true
+		return false
+	}
+	si.current = v
 	si.index++
 	return true
 }
@@ -266,7 +342,7 @@ func (si *StreamIterator) Index() int {
 // Err() is nil after exhausting an empty array. The sister StreamObjectIterator reports io.EOF for the same condition —
 // both behaviors are pinned by tests; check per-type, not cross-engine.
 // A UTF-8 BOM at the stream start is NOT specially detected here (unlike the JSONL engines) —
-// it surfaces as a bare encoding/json decode error.
+// it surfaces as the byte-level value-start error.
 func (si *StreamIterator) Err() error {
 	if si == nil {
 		return nil
@@ -280,10 +356,14 @@ func (si *StreamIterator) Err() error {
 
 // StreamObjectIterator provides memory-efficient iteration over JSON objects.
 //
-// CONCURRENCY: safe for single-goroutine use only — decoder/key/value state are unguarded,
+// Pairs are extracted by the raw byte-level scanner (iterator_stream_scan.go) and decoded
+// through the pooled FastLineParser with the same stdlib-parity contract as StreamIterator.
+//
+// CONCURRENCY: safe for single-goroutine use only — scanner/parser/key/value state are unguarded,
 // and the type has no Close or background goroutine to coordinate.
 type StreamObjectIterator struct {
-	decoder *json.Decoder
+	scanner *rawStreamScanner
+	parser  *internal.FastLineParser
 	key     string
 	value   any
 	err     error
@@ -312,8 +392,10 @@ type StreamObjectIterator struct {
 // a stream like `{"a":1} GARBAGE` yields its pairs with Err() == nil. For strict whole-input checks on buffered data,
 // run json.Valid (or Parse) on the complete payload.
 func NewStreamObjectIterator(reader io.Reader, cfg ...Config) *StreamObjectIterator {
+	br := newStreamBufReader(reader, cfg...)
 	return &StreamObjectIterator{
-		decoder: newStreamDecoder(reader, cfg...),
+		scanner: newRawStreamScanner(br),
+		parser:  internal.NewFastLineParser(),
 	}
 }
 
@@ -329,7 +411,7 @@ func (soi *StreamObjectIterator) Next() (hasNext bool) {
 	if soi.done || soi.err != nil {
 		return false
 	}
-	// SAFETY: the caller's io.Reader runs inside the decoder chain below; a panic escaping it
+	// SAFETY: the caller's io.Reader runs inside the scanner chain below; a panic escaping it
 	// must surface via Err(), never crash the caller (see Processor.LoadFromReader's net).
 	defer func() {
 		if r := recover(); r != nil {
@@ -339,63 +421,214 @@ func (soi *StreamObjectIterator) Next() (hasNext bool) {
 		}
 	}()
 
-	// First call - check for object start
+	// First call - check for object start. The empty stream reports io.EOF
+	// (pinned sister contract of StreamIterator's clean end).
 	if !soi.started {
-		token, err := soi.decoder.Token()
-		if err != nil {
+		b, err := soi.scanner.nextNonWS()
+		switch {
+		case err == io.EOF:
+			soi.err = io.EOF
+			soi.done = true
+			return false
+		case err != nil:
 			soi.err = err
 			soi.done = true
 			return false
-		}
-
-		if token != json.Delim('{') {
-			// A non-object document must end with an error, not a clean end —
-			// ending with Err() == nil would make corrupted input
-			// indistinguishable from a clean end.
-			soi.err = fmt.Errorf("StreamObjectIterator expects a JSON object, got %v", token)
+		case b == '{':
+			soi.started = true
+			// Fall through to the FIRST member-name position.
+		case b == '[':
+			// Delimiter documents report the token, as the stdlib Token path did.
+			soi.err = fmt.Errorf("StreamObjectIterator expects a JSON object, got %c", b)
+			soi.done = true
+			return false
+		default:
+			// Scalar document: decode the token so the error text matches what
+			// the stdlib Token path reported (%v of the decoded token value).
+			raw, scanErr := soi.scanner.readRawValue(b)
+			if scanErr != nil {
+				soi.err = scanErr
+				soi.done = true
+				return false
+			}
+			v, decodeErr := decodeRawValue(soi.parser, raw)
+			if decodeErr != nil {
+				soi.err = decodeErr
+				soi.done = true
+				return false
+			}
+			soi.err = fmt.Errorf("StreamObjectIterator expects a JSON object, got %v", v)
 			soi.done = true
 			return false
 		}
-		soi.started = true
+		return soi.nextName()
 	}
 
-	// Check if there are more elements
-	if !soi.decoder.More() {
-		// Consume closing brace, propagate any decode error
-		consumeContainerCloser(soi.decoder, &soi.err)
+	// After a pair: '}' ends the object cleanly, EOF truncates, anything else
+	// is the stdlib after-pair framing error.
+	b, err := soi.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		soi.err = errStreamTruncated
 		soi.done = true
 		return false
-	}
-
-	// Read key
-	key, err := soi.decoder.Token()
-	if err != nil {
+	case err != nil:
 		soi.err = err
 		soi.done = true
 		return false
+	case b == '}':
+		soi.done = true
+		return false
+	case b != ',':
+		soi.err = fmt.Errorf("invalid character %s after object key:value pair", soi.scanner.quoteChar(b))
+		soi.done = true
+		return false
+	}
+	// ',' opens the next pair; like the array separator, it is only committed
+	// when a name follows ('}' at the name position reports the separator).
+	c, err := soi.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		soi.err = errStreamTruncated
+		soi.done = true
+		return false
+	case err != nil:
+		soi.err = err
+		soi.done = true
+		return false
+	case c == '}':
+		soi.err = fmt.Errorf("invalid character %s looking for beginning of value", soi.scanner.quoteChar(','))
+		soi.done = true
+		return false
+	}
+	return soi.nextNameFrom(c)
+}
+
+// nextName handles the member-name position right after '{': '}' ends the
+// empty object cleanly.
+func (soi *StreamObjectIterator) nextName() bool {
+	b, err := soi.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		soi.err = errStreamTruncated
+		soi.done = true
+		return false
+	case err != nil:
+		soi.err = err
+		soi.done = true
+		return false
+	case b == '}':
+		soi.done = true
+		return false
+	}
+	return soi.nextNameFrom(b)
+}
+
+// nextNameFrom reads one member whose first name byte b is already consumed.
+func (soi *StreamObjectIterator) nextNameFrom(b byte) bool {
+	switch {
+	case b == '"':
+		// fall through to key scan
+	case b == 't' || b == 'f' || b == 'n':
+		// Literal-shaped name: the stdlib Token path ran the literal scan
+		// first — its continuation error wins ({nul:1}); a completed literal
+		// rejects with the member-name error ({true:1}).
+		var lit string
+		switch b {
+		case 't':
+			lit = "true"
+		case 'f':
+			lit = "false"
+		default:
+			lit = "null"
+		}
+		if scanErr := soi.scanner.scanLiteral(b, lit); scanErr != nil {
+			soi.err = scanErr
+		} else {
+			soi.err = errMemberNameMustBeString
+		}
+		soi.done = true
+		return false
+	case jsonValueStartByte(b):
+		soi.err = errMemberNameMustBeString
+		soi.done = true
+		return false
+	default:
+		soi.err = fmt.Errorf("invalid character %s looking for beginning of value", soi.scanner.quoteChar(b))
+		soi.done = true
+		return false
 	}
 
+	if scanErr := soi.scanner.scanString(b); scanErr != nil {
+		soi.err = scanErr
+		soi.done = true
+		return false
+	}
+	key, decodeErr := decodeRawValue(soi.parser, soi.scanner.scratch)
+	if decodeErr != nil {
+		soi.err = decodeErr
+		soi.done = true
+		return false
+	}
 	keyStr, ok := key.(string)
 	if !ok {
-		// A non-string key is malformed JSON-object input — reject it rather
-		// than ending iteration silently with Err() == nil.
-		soi.err = fmt.Errorf("StreamObjectIterator: non-string object key %v", key)
+		// Unreachable: raw bytes beginning with '"' decode to a string or error.
+		soi.err = errMemberNameMustBeString
 		soi.done = true
 		return false
 	}
-	soi.key = keyStr
 
-	// Read value
-	var value any
-	if err := soi.decoder.Decode(&value); err != nil {
+	// Colon position: EOF here truncates INSIDE the pair decode ("unexpected EOF",
+	// not the framing text — the stdlib key Token had already been read).
+	c, err := soi.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		soi.err = io.ErrUnexpectedEOF
+		soi.done = true
+		return false
+	case err != nil:
+		soi.err = err
+		soi.done = true
+		return false
+	case c != ':':
+		soi.err = fmt.Errorf("invalid character %s after object key", soi.scanner.quoteChar(c))
+		soi.done = true
+		return false
+	}
+
+	// Value position: same contract as array elements, except EOF after the
+	// colon truncates inside the value decode ("unexpected EOF").
+	vb, err := soi.scanner.nextNonWS()
+	switch {
+	case err == io.EOF:
+		soi.err = io.ErrUnexpectedEOF
+		soi.done = true
+		return false
+	case err != nil:
 		soi.err = err
 		soi.done = true
 		return false
 	}
-	soi.value = value
+	raw, scanErr := soi.scanner.readRawValue(vb)
+	if scanErr != nil {
+		soi.err = scanErr
+		soi.done = true
+		return false
+	}
+	v, decodeErr := decodeRawValue(soi.parser, raw)
+	if decodeErr != nil {
+		soi.err = decodeErr
+		soi.done = true
+		return false
+	}
 
+	soi.key = keyStr
+	soi.value = v
 	return true
 }
+
+// errMemberNameMustBeString mirrors the stdlib decoder's non-string member-name error.
+var errMemberNameMustBeString = errors.New("object member name must be a string")
 
 // Key returns the current key
 func (soi *StreamObjectIterator) Key() string {

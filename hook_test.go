@@ -844,3 +844,26 @@ func TestAddHookRaceWithOps(t *testing.T) {
 		t.Errorf("post-churn len(p.hooks) = %d, want %d", total, hookAdds)
 	}
 }
+
+// TestAudit004_AddHookAfterCloseNoop pins the lifecycle guard: AddHook on a closed
+// processor must not store a hook that can never fire (every operation rejects at
+// beginGovernedOp before the hook tail — the stored hook made the registered state a lie).
+func TestAudit004_AddHookAfterCloseNoop(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	p.AddHook(audit004NoopHook{}) // must be a no-op, not a panic and not a stored hook
+	_, err = p.Get(`{"a":1}`, "a")
+	if !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("err = %v, want ErrProcessorClosed", err)
+	}
+}
+
+type audit004NoopHook struct{}
+
+func (audit004NoopHook) Before(HookContext) error { return nil }
+func (audit004NoopHook) After(HookContext, any, error) (any, error) {
+	return nil, nil
+}

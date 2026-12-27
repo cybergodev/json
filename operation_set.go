@@ -200,6 +200,37 @@ func errExtensionOutOfRange(kind string, v int) error {
 	}
 }
 
+// errExtensionOverConfig reports a create-path array extension beyond the operator's
+// configured MaxArrayElements ceiling. The input-validation gate rejects any accepted
+// document whose arrays exceed that count; this error keeps the CREATE path under the
+// same policy so a write cannot synthesize an array the library's own read gate refuses.
+// op follows the documented LABEL SPLIT of errExtensionExceeded ("array_extension" walker
+// route / "create_path" engine route) — classify with errors.Is(err, ErrSizeLimit).
+// Classified with ErrSizeLimit like the other extension bounds.
+func errExtensionOverConfig(op, kind string, v, ceiling int) error {
+	return &JsonsError{
+		Op:      op,
+		Message: fmt.Sprintf("%s %d exceeds configured array limit %d (Config.MaxArrayElements)", kind, v, ceiling),
+		Err:     ErrSizeLimit,
+	}
+}
+
+// arrayExtensionCeiling resolves the write-path array-extension ceiling: the processor's
+// configured MaxArrayElements (post-Validate it is never 0 and never above DefaultMaxArrayElements).
+// MaxArrayElements is the same bound the input-validation funnel enforces on parsed documents;
+// binding CREATE-side extensions to it keeps the two consistent (a 16-byte path can no longer
+// allocate a 1M-element array that Get/Valid would refuse to read back).
+func (p *Processor) arrayExtensionCeiling() int {
+	m := p.config.MaxArrayElements
+	if m <= 0 {
+		m = DefaultMaxArrayElements
+	}
+	if m > DefaultMaxArrayElements {
+		m = DefaultMaxArrayElements
+	}
+	return m
+}
+
 // errExtensionExceeded reports a value beyond maxArrayExtension on the create-path funnels.
 // path carries the failing segment when the branch knows it ("" omits the field).
 // Op LABEL SPLIT (documented): callers pass "create_path" (the FromParsed route) or "array_extension" (the walker route) for the same underlying bound —
@@ -568,6 +599,17 @@ func (p *Processor) extendParentArrayContainer(rootData any, segments []internal
 			Message: "cannot extend the root array: slice/index extension requires a parent path",
 			Err:     errOperationFailed,
 		}
+	}
+
+	// POLICY BOUND: the operator's MaxArrayElements also governs write-created arrays —
+	// the same count the input gate enforces on parsed documents. Without this the hard
+	// cap above allowed a 16-byte path ("a[999999]") to allocate a 1M-element array the
+	// library's own read gate would reject (>MaxArrayElements). SINGLE CHECKPOINT for both
+	// extend twins (the index caller passes Index+1, the slice caller passes end). Placed
+	// AFTER the root guard so the unsupported-root shape keeps its historical
+	// ErrOperationFailed classification regardless of size.
+	if ceiling := p.arrayExtensionCeiling(); requiredLen > ceiling {
+		return errExtensionOverConfig("array_extension", "array extension to", requiredLen, ceiling)
 	}
 
 	// Navigate to the PARENT of the array container: len(segments)-2, not len(segments)-1.

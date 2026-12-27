@@ -825,9 +825,65 @@ func TestCheckNestingDepth(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkNestingDepth([]byte(tt.data), tt.maxDepth)
+			err := checkLineStructureLimits([]byte(tt.data), tt.maxDepth, DefaultMaxObjectKeys, DefaultMaxArrayElements)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("checkNestingDepth() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("checkLineStructureLimits() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestCheckLineStructureLimits_ContainerCounts pins the per-container entry-count gate
+// (the JSONL engines' parity with the document family's MaxObjectKeys/MaxArrayElements):
+// a line whose container exceeds the unified bound is rejected with ErrSizeLimit, sibling
+// containers are counted independently, and strings containing commas/braces never count.
+func TestCheckLineStructureLimits_ContainerCounts(t *testing.T) {
+	// Unified bound = the smaller of the two caps.
+	tests := []struct {
+		name           string
+		data           string
+		maxKeys        int
+		maxElements    int
+		wantSizeLimit  bool
+		wantDepthLimit bool
+	}{
+		{"under the bound", `[1,2,3]`, 100, 100, false, false},
+		{"array at the bound", `[1,2,3]`, 100, 3, false, false},
+		{"array over the bound", `[1,2,3]`, 100, 2, true, false},
+		{"object over the bound", `{"a":1,"b":2,"c":3}`, 2, 100, true, false},
+		{"object at the bound", `{"a":1,"b":2}`, 2, 100, false, false},
+		{"empty containers pass", `{"a":[]}`, 1, 1, false, false},
+		{"two entries violate limit 1", `{"a":[],"b":{}}`, 1, 1, true, false},
+		{"nested containers counted independently", `{"a":[1,2],"b":[3]}`, 100, 2, false, false},
+		{"nested inner over the bound", `{"a":[1,2,3]}`, 100, 2, true, false},
+		// Per-TYPE caps (document-funnel parity): each container is measured against ITS
+		// OWN type's cap only — a 3-key object PASSES at MaxObjectKeys=100/MaxArrayElements=2
+		// and a 3-element array PASSES at MaxObjectKeys=2/MaxArrayElements=100, shapes a
+		// unified min-of-caps bound would over-reject; each still fails its own cap.
+		{"object measured against its own cap", `{"a":1,"b":2,"c":3}`, 100, 2, false, false},
+		{"array measured against its own cap", `[1,2,3]`, 2, 100, false, false},
+		{"array still fails its own cap", `[1,2,3]`, 100, 2, true, false},
+		{"deep object in array respects both", `[[{"k":1},{"k":2}]]`, 2, 100, false, false},
+		{"string commas do not count", `{"a":",,,,,","b":"[[[[["}`, 100, 2, false, false},
+		{"huge array line rejected early", "[" + strings.Repeat("0,", 200000) + "0]", 100000, 100000, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkLineStructureLimits([]byte(tt.data), DefaultMaxNestingDepth, tt.maxKeys, tt.maxElements)
+			if !tt.wantSizeLimit && !tt.wantDepthLimit {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if tt.wantSizeLimit && !errors.Is(err, ErrSizeLimit) {
+				t.Fatalf("err = %v, want ErrSizeLimit", err)
+			}
+			if tt.wantDepthLimit && !errors.Is(err, ErrDepthLimit) {
+				t.Fatalf("err = %v, want ErrDepthLimit", err)
 			}
 		})
 	}
@@ -3981,9 +4037,11 @@ func TestSet_JSONPointerCreationArms(t *testing.T) {
 	})
 }
 
-// TestSetMultiple_BudgetExhausted pins the shared create-path budget: two large extensions
-// in one batch trip the aggregated allocation cap, the whole batch fails, and the document
-// is returned unchanged (no partial application).
+// TestSetMultiple_BudgetExhausted pins the shared create-path budget: enough sub-ceiling
+// extensions in one batch trip the aggregated allocation cap, the whole batch fails, and the
+// document is returned unchanged (no partial application). Each path must stay under the
+// per-extension MaxArrayElements ceiling (100000 by default — see arrayExtensionCeiling), so
+// the aggregate budget is exercised with ELEVEN of them: 11 × 100000 > maxArrayCreateBudget.
 func TestSetMultiple_BudgetExhausted(t *testing.T) {
 	p, err := New()
 	if err != nil {
@@ -3991,10 +4049,15 @@ func TestSetMultiple_BudgetExhausted(t *testing.T) {
 	}
 	defer p.Close()
 
-	// Each path's extension reserves its index+1 elements; the second reserve blows the
-	// batch budget (maxArrayCreateBudget = MaxArrayIndex+1).
-	doc := `{"a":[1],"b":[1]}`
-	vals := map[string]any{"a[900000]": 1, "b[900000]": 2}
+	// Each path's extension reserves index+1 = 100000 elements (the last index allowed by
+	// the per-extension ceiling); the eleventh reserve blows the batch budget
+	// (maxArrayCreateBudget = MaxArrayIndex+1 = 1000001).
+	props := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}
+	doc := `{"a":[1],"b":[1],"c":[1],"d":[1],"e":[1],"f":[1],"g":[1],"h":[1],"i":[1],"j":[1],"k":[1]}`
+	vals := make(map[string]any, len(props))
+	for _, prop := range props {
+		vals[prop+"[99999]"] = 1
+	}
 	out, err := p.SetMultiple(doc, vals)
 	if err == nil {
 		t.Fatal("SetMultiple over-budget must error")
@@ -4006,6 +4069,51 @@ func TestSetMultiple_BudgetExhausted(t *testing.T) {
 		t.Errorf("err = %v, want the budget wording", err)
 	}
 	assertJSONEqual(t, doc, out)
+}
+
+// TestSetMultiple_ExtensionCeiling pins the per-extension MaxArrayElements policy bound
+// (arrayExtensionCeiling): a single path may no longer synthesize an array the input
+// gate would refuse to read back — the former 1M-element single-shot allocation is
+// rejected with ErrSizeLimit like the other extension bounds.
+func TestSetMultiple_ExtensionCeiling(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	doc := `{"a":[1]}`
+	out, err := p.SetMultiple(doc, map[string]any{"a[900000]": 1})
+	if err == nil {
+		t.Fatal("extension past Config.MaxArrayElements must error")
+	}
+	if !errors.Is(err, ErrSizeLimit) {
+		t.Errorf("err = %v, want ErrSizeLimit in chain", err)
+	}
+	if !strings.Contains(err.Error(), "Config.MaxArrayElements") {
+		t.Errorf("err = %v, want the ceiling wording", err)
+	}
+	assertJSONEqual(t, doc, out)
+
+	// SLICE ROUTE: the slice twin's end flows through the same single checkpoint in
+	// extendParentArrayContainer — 200000 is under the legacy hard cap (1e6) but over
+	// the policy ceiling, so the rejection must come from the ceiling, not the hard bound.
+	out2, err := p.Set(`{"a":[]}`, "a[0:200000]", []any{99}, Config{CreatePaths: true})
+	if err == nil || !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("slice extension err = %v, want ErrSizeLimit ceiling rejection", err)
+	}
+	if !strings.Contains(err.Error(), "Config.MaxArrayElements") {
+		t.Errorf("slice err = %v, want the ceiling wording", err)
+	}
+	assertJSONEqual(t, `{"a":[]}`, out2)
+
+	// ROOT SHAPE CLASSIFICATION: an unsupported root extension keeps its historical
+	// ErrOperationFailed class regardless of size (the ceiling checkpoint sits AFTER
+	// the root guard by design).
+	_, err = p.Set(`[1,2]`, "[5]", 99, Config{CreatePaths: true})
+	if err == nil || errors.Is(err, ErrSizeLimit) {
+		t.Errorf("root extension err = %v, want the root-guard error (not ErrSizeLimit)", err)
+	}
 }
 
 // TestSet_ExtendAndAppendGuardArms pins the guard arms of the extend/append write-back
@@ -4122,5 +4230,107 @@ func TestDelete_FastPathArms(t *testing.T) {
 			}
 			assertJSONEqual(t, tt.want, out)
 		})
+	}
+}
+
+// TestAudit004_LineGateDocumentFunnelDifferential pins the JSONL line gate's consistency
+// contract: checkLineStructureLimits (the per-line gate) and the document funnel
+// (Processor.Valid) must return the SAME accept/reject verdict for every
+// (container shape, MaxObjectKeys, MaxArrayElements) combination — per-TYPE caps, not a
+// unified min-of-caps bound. A divergence means streaming and non-streaming entry points
+// disagree on what input the library accepts.
+func TestAudit004_LineGateDocumentFunnelDifferential(t *testing.T) {
+	shapes := []string{
+		`{}`,
+		`[]`,
+		`{"a":1}`,
+		`{"a":1,"b":2}`,
+		`{"a":1,"b":2,"c":3}`,
+		`[1]`,
+		`[1,2]`,
+		`[1,2,3,4,5]`,
+		`[1,2,3,4,5,6]`,
+		`{"a":[1,2],"b":{"c":3,"d":4}}`,
+		`{"a":{"b":[1,2,3]}}`,
+		`[[[1,2],[3]]]`,
+		`{"k":[1,2,3,4],"j":[1,2,3,4,5,6]}`,
+		`"scalar string, with comma"`,
+		`42`,
+		`{"a":",,,","b":[[1],[2],[3]]}`,
+	}
+	caps := [][2]int{{100000, 100000}, {2, 100000}, {100000, 2}, {3, 5}, {2, 2}, {1, 1}}
+
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	mismatches := 0
+	for _, shape := range shapes {
+		for _, c := range caps {
+			cfg := Config{MaxObjectKeys: c[0], MaxArrayElements: c[1]}
+			docValid, _ := p.Valid(shape, cfg)
+			lineErr := checkLineStructureLimits([]byte(shape), DefaultMaxNestingDepth, c[0], c[1])
+			if docValid != (lineErr == nil) {
+				mismatches++
+				t.Errorf("MISMATCH shape=%s caps=%v: document Valid=%v, line gate=%v (%v)",
+					shape, c, docValid, lineErr == nil, lineErr)
+			}
+		}
+	}
+	if mismatches > 0 {
+		t.Fatalf("differential failed: %d shapes × %d cap pairs, %d mismatches", len(shapes), len(caps), mismatches)
+	}
+}
+
+// TestAudit004_LineGateDepthDifferential pins the depth arm of the line gate against the
+// document funnel's depth verdict under a tightened per-call nesting cap.
+func TestAudit004_LineGateDepthDifferential(t *testing.T) {
+	deep := strings.Repeat(`{"a":`, 30) + "1" + strings.Repeat(`}`, 30)
+	shallower := strings.Repeat(`{"a":`, 20) + "1" + strings.Repeat(`}`, 20)
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, shape := range []string{deep, shallower} {
+		docValid, _ := p.Valid(shape, Config{MaxNestingDepthSecurity: 25})
+		lineErr := checkLineStructureLimits([]byte(shape), 25, DefaultMaxObjectKeys, DefaultMaxArrayElements)
+		if docValid != (lineErr == nil) {
+			t.Errorf("depth mismatch shape(len=%d): document=%v line=%v (%v)",
+				len(shape), docValid, lineErr == nil, lineErr)
+		}
+	}
+}
+
+// TestAudit004_SetMultipleCallerIsolation pins the batch-isolation deep copy: a
+// caller-owned container planted by one update is never mutated by a later update in
+// the same batch, and identically-planted values stay independent in the result
+// (the former store-by-reference design let "a" + "a.cc" write into the caller's map
+// and alias one planted object across paths in the returned document).
+func TestAudit004_SetMultipleCallerIsolation(t *testing.T) {
+	caller := map[string]any{"b": 1}
+	out, err := SetMultiple(`{"z":0}`, map[string]any{"a": caller, "a.cc": 999})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if caller["cc"] != nil {
+		t.Errorf("caller map mutated by the batch: %v", caller)
+	}
+	if !strings.Contains(out, `"cc":999`) {
+		t.Errorf("output missing the planted update: %s", out)
+	}
+
+	shared := map[string]any{"v": 1}
+	out2, err := SetMultiple(`{}`, map[string]any{"p1": shared, "p2": shared, "p1.mut": 42})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(out2, `"p2":{"mut":42`) {
+		t.Errorf("p2 aliased with p1's navigation write: %s", out2)
+	}
+	if shared["mut"] != nil {
+		t.Errorf("caller's shared map mutated: %v", shared)
 	}
 }

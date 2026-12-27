@@ -437,7 +437,8 @@ func convertToBool(value any) (bool, bool) {
 }
 
 // getTypedWithDefault retrieves a typed value from JSON using a specific processor.
-// Returns defaultValue if: path not found, value is null, or type conversion fails.
+// Returns defaultValue if: path not found, value is null, type conversion fails, or the
+// operation errors (invalid JSON etc. — errors intentionally collapse into the default).
 func getTypedWithDefault[T any](processor *Processor, jsonStr, path string, defaultValue ...T) T {
 	var def T
 	if len(defaultValue) > 0 {
@@ -986,9 +987,10 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 // Keep the wrapping here and the walk in the core: the two tracks previously drifted on the leaf set (see isImmutablePrimitive's drift note),
 // and merging the wrapper away would change observable error text.
 func deepCopyMapWithDepth(m map[string]any, depth int) (map[string]any, error) {
-	// A typed-nil map is JSON null (see containerIsMap): copying it as untyped nil
-	// keeps that equivalence — make() below would rewrite the planted null into an
-	// empty container on read-back.
+	// A typed-nil map is JSON null (see containerIsMap): returning the nil map unchanged
+	// preserves the typed-nil identity through the copy (the caller re-boxes it as
+	// map[string]any(nil)) — make() below would rewrite the planted null into an empty
+	// container on read-back.
 	if m == nil {
 		return nil, nil
 	}
@@ -1016,7 +1018,7 @@ func sortedMapKeys(m map[string]any) []string {
 // The copy LOGIC is the shared JSON core (see deepCopyMapWithDepth's note);
 // this wrapper exists for its per-index error wrapping ("error copying index %d").
 func deepCopySliceWithDepth(s []any, depth int) ([]any, error) {
-	// A typed-nil slice is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	// A typed-nil slice is JSON null — returned unchanged, preserving the typed-nil identity (see deepCopyMapWithDepth).
 	if s == nil {
 		return nil, nil
 	}
@@ -1102,7 +1104,7 @@ func deepCopySubtreeWithDepth(data any, depth int) (any, error) {
 
 // deepCopyAnyKeyMapWithDepth copies a map[any]any — the container validateDepth accepts (encoding.go) —
 // with keys copied verbatim (interface word-pair, immutable for copy purposes when value-shared) and values routed through the JSON copiers so error and depth semantics match the rest of the family.
-// A typed-nil map copies as untyped nil (JSON null), like the string-keyed copiers.
+// A typed-nil map is returned unchanged (JSON null), like the string-keyed copiers.
 func deepCopyAnyKeyMapWithDepth(m map[any]any, depth int) (map[any]any, error) {
 	if depth > deepCopyMaxDepth {
 		return nil, fmt.Errorf("deep copy depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
@@ -1129,7 +1131,7 @@ func deepCopyJSONMapWithDepth(m map[string]any, depth int) (map[string]any, erro
 	if depth > deepCopyMaxDepth {
 		return nil, fmt.Errorf("deep copy depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
 	}
-	// A typed-nil map is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	// A typed-nil map is JSON null — returned unchanged, preserving the typed-nil identity (see deepCopyMapWithDepth).
 	if m == nil {
 		return nil, nil
 	}
@@ -1174,7 +1176,7 @@ func deepCopyJSONSliceWithDepth(s []any, depth int) ([]any, error) {
 	if depth > deepCopyMaxDepth {
 		return nil, fmt.Errorf("deep copy depth limit exceeded: maximum depth is %d", deepCopyMaxDepth)
 	}
-	// A typed-nil slice is JSON null — copy as untyped nil (see deepCopyMapWithDepth).
+	// A typed-nil slice is JSON null — returned unchanged, preserving the typed-nil identity (see deepCopyMapWithDepth).
 	if s == nil {
 		return nil, nil
 	}

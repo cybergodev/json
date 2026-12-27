@@ -143,6 +143,36 @@ func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	return entry.generation == globalPatternGeneration.Load()
 }
 
+// lookupBytes is lookup for a []byte document (the Processor.Unmarshal / Decoder.Decode / Indent
+// entry points): the exact-input comparison reads the caller's buffer through a temporary
+// string VIEW (entry.input != string(data)) — the compiler lowers that comparison to a
+// non-allocating memequality, so a validation-cache hit costs zero conversions and zero allocations.
+// SECURITY identical to lookup: the (length, h1) key is a non-cryptographic pair and is never
+// trusted alone — the exact-input compare runs here too, and h1 MUST equal HashBytesIdentity(data)
+// (== HashStringIdentity of the same content, see HashBytesIdentity).
+func (vc *validationCache) lookupBytes(data []byte, cacheKey validationKey) bool {
+	if vc == nil {
+		return false
+	}
+	vc.mu.RLock()
+	if vc.entries == nil {
+		vc.mu.RUnlock()
+		return false
+	}
+	entry, cached := vc.entries[cacheKey]
+	vc.mu.RUnlock()
+
+	if !cached {
+		return false
+	}
+	// SECURITY: same collision defense as lookup — compare the exact input. The view is
+	// read-only and dies with this frame; the stored entry string is never aliased from it.
+	if entry.input != string(data) {
+		return false
+	}
+	return entry.generation == globalPatternGeneration.Load()
+}
+
 // store marks a JSON string as successfully validated under cacheKey.
 // PERFORMANCE: accepts a pre-computed cache key to avoid double hash computation for large JSON.
 // Uses age-ordered eviction at 80% capacity to prevent memory spikes;

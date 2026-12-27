@@ -518,6 +518,11 @@ func (w *JSONLWriter) Write(data any) (err error) {
 	// writes doubled the syscalls on unbuffered writers (e.g. a bare os.File).
 	n, err := w.writer.Write(wire)
 	if err != nil {
+		// A Writer may deliver n>0 bytes before failing (a short write mid-line, e.g.
+		// ENOSPC). Those bytes DID reach the sink — count them so a caller reconciling
+		// writer-side byte totals against Stats().BytesWritten after a failure can
+		// reconcile exactly; the sticky error (w.err) already retires this writer.
+		w.bytesOut += int64(n)
 		w.err = err
 		return err
 	}

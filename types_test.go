@@ -134,64 +134,10 @@ func TestAdvancedPathOperations(t *testing.T) {
 	})
 }
 
-// TestConfigConstantsComprehensive consolidates configuration and constants tests
-// This replaces: config_constants_test.go
-func TestConfigConstantsComprehensive(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("ConfigGetters", func(t *testing.T) {
-		config := DefaultConfig()
-
-		helper.AssertTrue(config.EnableCache)
-		helper.AssertTrue(config.MaxCacheSize > 0)
-		helper.AssertTrue(config.CacheTTL > 0)
-		helper.AssertTrue(config.MaxJSONSize > 0)
-		helper.AssertTrue(config.MaxConcurrency > 0)
-		helper.AssertTrue(config.MaxNestingDepthSecurity >= 0)
-	})
-
-	t.Run("ConfigPresets", func(t *testing.T) {
-		sec := SecurityConfig()
-		// The security preset tightens limits and turns on strict scanning.
-		helper.AssertTrue(sec.FullSecurityScan)
-		helper.AssertTrue(sec.MaxJSONSize <= DefaultConfig().MaxJSONSize)
-	})
-
-	t.Run("EncodeConfigPresets", func(t *testing.T) {
-		config := DefaultConfig()
-
-		pretty := PrettyConfig()
-		helper.AssertTrue(pretty.Pretty)
-
-		// Default config is compact (Pretty = false)
-		helper.AssertFalse(config.Pretty)
-
-		cloned := (&config).Clone()
-		helper.AssertFalse(cloned.Pretty)
-	})
-
-	t.Run("ConfigValidation", func(t *testing.T) {
-		config := DefaultConfig()
-		err := config.Validate()
-		helper.AssertNoError(err)
-
-		// Negative cache size should be clamped to 0 and cache disabled
-		configWithNegativeCache := DefaultConfig()
-		configWithNegativeCache.MaxCacheSize = -1
-		err = configWithNegativeCache.Validate()
-		helper.AssertNoError(err)
-		helper.AssertEqual(0, configWithNegativeCache.MaxCacheSize)
-		helper.AssertFalse(configWithNegativeCache.EnableCache)
-	})
-
-	t.Run("Constants", func(t *testing.T) {
-		helper.AssertTrue(defaultCacheSize > 0)
-		helper.AssertTrue(DefaultMaxJSONSize > 0)
-		helper.AssertTrue(DefaultMaxNestingDepth > 0)
-		helper.AssertTrue(maxPathLength > 0)
-	})
-
-}
+// TestConfigConstantsComprehensive was folded away: its ConfigGetters/ConfigPresets/
+// ConfigValidation rows duplicate core_test.go TestConfiguration and
+// TestConfigValidate_Clamps, its EncodeConfigPresets row duplicates TestEncodingConfiguration,
+// and its unique Constants block moved into TestConfiguration/Constants.
 
 // TestconvertToBool tests boolean conversion
 func TestConvertToBool(t *testing.T) {

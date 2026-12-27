@@ -126,13 +126,15 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 	// Const: hasConst carries the presence signal (nil Const is ambiguous — AUDIT-003 made
 	// {"const": null} expressible via SchemaConfig.HasConst); a struct-literal non-nil Const
 	// enforces exactly as before.
+	// JSON Schema keyword independence: a const/enum MISS is appended WITHOUT returning —
+	// the early return suppressed the sibling keyword checks (type, minLength, minimum, ...),
+	// so consumers gating on the violation list saw a truncated set.
 	if schema.Const != nil || schema.hasConst {
 		if !p.valuesEqual(value, schema.Const) {
 			*errors = append(*errors, ValidationError{
 				Path:    path,
 				Message: fmt.Sprintf("value must be constant: %s", truncateString(fmt.Sprintf("%v", schema.Const), errDisplayMaxLen)),
 			})
-			return
 		}
 	}
 
@@ -155,7 +157,6 @@ func (p *Processor) validateValue(value any, schema *Schema, path string, errors
 					truncateString(fmt.Sprintf("%v", value), errDisplayMaxLen),
 					truncateString(fmt.Sprintf("%v", schema.Enum), errDisplayMaxLen)),
 			})
-			return
 		}
 	}
 
@@ -315,6 +316,9 @@ func (p *Processor) validateArray(arr []any, schema *Schema, path string, errors
 	// contradicting that check in the same file. Non-numbers keep the type-qualified
 	// %T:%v key: %v alone collides across JSON types ([1, "1"] both render "1"); Go's sorted %v
 	// rendering keeps container keys deterministic.
+	// LIMIT (see the AUDIT-003 note in validateNumberConstraints): numeric dedup keys off
+	// the float64 view, so two distinct integer literals ≥ 2^53 that round identically
+	// compare EQUAL — UniqueItems has no exact-integer mechanism.
 	if schema.UniqueItems {
 		seen := make(map[string]bool)
 		seenNums := make(map[float64]bool)
@@ -463,10 +467,20 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 	// PreserveNumbers integer literal ROUNDS (the literal 9007199254740993 materializes as
 	// 2^53), so the plain float comparison admitted values above a declared hard cap —
 	// Maximum: 9007199254740992 accepting the literal 9007199254740993. Where the exact
-	// integer is recoverable (every Go integer kind; a pure-integer Number literal), the
-	// comparison runs on big.Int against the bound's exact big.Rat. float64/float32 values
-	// and fractional literals have no exact form past the parse (the coercion IS the value),
-	// so they keep the float comparison — disclosed here rather than silently imprecise.
+	// integer is recoverable (every Go integer kind; a pure-integer Number literal — i.e.
+	// Go-supplied values and PreserveNumbers parses), the comparison runs on big.Int against
+	// the bound's exact big.Rat. AD-002 R8 LIMIT DISCLOSURE: the DEFAULT parse (no
+	// PreserveNumbers) collapses every numeric literal to float64 BEFORE validation, so a
+	// document literal ≥ 2^53 arrives already rounded and the exact path cannot fire — a
+	// literal 9007199254740993 validates as 2^53 and passes a Maximum of 2^53. The same
+	// float64 collapse applies to enum/const membership (valuesEqual) and UniqueItems
+	// dedup, which have no exact mechanism at all: two distinct ≥2^53 literals that round
+	// identically compare EQUAL. Closing that requires number-preserving parsing at the
+	// schema entry (a semantic change, tracked as a follow-up); until then the float64
+	// granularity at |n| ≥ 2^53 is the accepted, tested limitation on every default-parse
+	// route — disclosed here rather than silently imprecise. float64/float32 Go values and
+	// fractional literals have no exact form past the parse (the coercion IS the value) and
+	// share the same granularity on ALL routes.
 	const floatExactMax = 9007199254740992.0 // 2^53: the last exact integer float64 holds
 	needsExact := num >= floatExactMax || num <= -floatExactMax
 	var exact *big.Int
@@ -917,6 +931,10 @@ func (p *Processor) validateIPv6Format(ip, path string, errors *[]ValidationErro
 // so a bare `a == b` is unsafe: comparing two interface values with identical non-comparable dynamic types (e.g. two map[string]any) panics at runtime.
 // Primitives are compared with == only when both sides are comparably typed;
 // everything else falls through to a structural comparison.
+//
+// LIMIT (see the AUDIT-003 note in validateNumberConstraints): numeric membership folds
+// both sides to float64 — there is no exact-integer mechanism, so distinct integer
+// literals ≥ 2^53 that round identically compare EQUAL on every parse route.
 func (p *Processor) valuesEqual(a, b any) bool {
 	// Handle nil cases
 	if a == nil && b == nil {

@@ -2534,3 +2534,32 @@ func TestIterableValueNilReceiverSafety(t *testing.T) {
 		t.Error("nil Break = nil, want the break sentinel")
 	}
 }
+
+// TestStreamIteratorTruncatedContainerCloserError pins the stream epilogue: when the
+// container's closing token is missing (truncated input), consumeContainerCloser must
+// surface the decode error via Err() — iteration must not report a clean end.
+func TestStreamIteratorTruncatedContainerCloserError(t *testing.T) {
+	it := NewStreamIterator(strings.NewReader("[1,2"))
+	count := 0
+	for it.Next() {
+		count++
+	}
+	if count != 2 {
+		t.Errorf("iterated %d values, want 2 before the closer error", count)
+	}
+	if it.Err() == nil {
+		t.Fatal("truncated array container must surface an error via Err(), got nil")
+	}
+
+	soi := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
+	n := 0
+	for soi.Next() {
+		n++
+	}
+	if n != 1 {
+		t.Errorf("object iterator visited %d entries, want 1", n)
+	}
+	if soi.Err() == nil {
+		t.Fatal("truncated object container must surface an error via Err(), got nil")
+	}
+}

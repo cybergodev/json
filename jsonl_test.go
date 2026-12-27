@@ -150,6 +150,62 @@ func TestStreamJSONL_CallbackPanicNet(t *testing.T) {
 	}
 }
 
+// TestStreamJSONL_ContainerCaps pins the per-line container-count gate (checkLineStructureLimits
+// via prepareJSONLLine): a line whose array exceeds MaxArrayElements — even under the default
+// JSONLMaxLineSize byte cap — is rejected by the engines exactly as the document family rejects
+// the same payload (the former envelope gap let an 800KB line carry 400k elements through every
+// streaming entry point). Per-call tightening applies, and JSONLContinueOnErr downgrades to a skip.
+func TestStreamJSONL_ContainerCaps(t *testing.T) {
+	bigLine := "[" + strings.Repeat("0,", 400000) + "0]" // ~800KB, under the 1MB default line cap
+
+	t.Run("default cap rejects the oversized line", func(t *testing.T) {
+		called := false
+		err := StreamJSONL(strings.NewReader(bigLine+"\n"), func(_ int, _ *IterableValue) error {
+			called = true
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected the 400k-element line to be rejected")
+		}
+		if !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		}
+		if called {
+			t.Error("callback must not run for a rejected line")
+		}
+	})
+
+	t.Run("per-call tightening applies", func(t *testing.T) {
+		lines := `[1,2,3]` + "\n" + `[1,2,3,4,5,6]` + "\n"
+		count := 0
+		err := StreamJSONL(strings.NewReader(lines), func(_ int, _ *IterableValue) error {
+			count++
+			return nil
+		}, Config{MaxArrayElements: 5})
+		if err == nil || !errors.Is(err, ErrSizeLimit) {
+			t.Fatalf("err = %v, want ErrSizeLimit from the tightened cap", err)
+		}
+		if count != 1 {
+			t.Errorf("count = %d, want 1 (line 1 passes the cap, line 2 aborts the stream)", count)
+		}
+	})
+
+	t.Run("ContinueOnErr downgrades to a skip", func(t *testing.T) {
+		lines := `[1,2,3]` + "\n" + `[1,2,3,4]` + "\n" + `{"ok":true}` + "\n"
+		var seen []int
+		err := StreamJSONL(strings.NewReader(lines), func(lineNum int, _ *IterableValue) error {
+			seen = append(seen, lineNum)
+			return nil
+		}, Config{MaxArrayElements: 3, JSONLContinueOnErr: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(seen) != 2 || seen[0] != 1 || seen[1] != 3 {
+			t.Errorf("processed lines = %v, want [1 3] (line 2 skipped)", seen)
+		}
+	})
+}
+
 // TestProcessor_StreamJSONL_RejectsDeepNesting was removed:
 // TestProcessor_StreamJSONL_NestingLimit below is the configurable superset of the same
 // per-line nesting guard.
@@ -3204,4 +3260,95 @@ func TestPreserveTypedShortcutParity(t *testing.T) {
 	if err := decodePreservingTypedBytes(line, &strict, true); err != nil {
 		t.Fatalf("strict map target: %v", err)
 	}
+}
+
+// TestJSONLWriter_HTMLFixupSingleWrite pins the Write-path HTML repair: with EscapeHTML the
+// fast encoder emits the raw bytes and flags a fixup, which Write must apply before the
+// single newline-terminated Write call.
+func TestJSONLWriter_HTMLFixupSingleWrite(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewJSONLWriter(&buf, Config{EscapeHTML: true})
+	if err := w.Write(map[string]any{"tag": "<b>&"}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	out := buf.String()
+	if !strings.HasSuffix(out, "\n") {
+		t.Errorf("line must end with a newline: %q", out)
+	}
+	if !strings.Contains(out, `\u003c`) || !strings.Contains(out, `\u0026`) {
+		t.Errorf("HTML fixup not applied: %q", out)
+	}
+	if strings.Contains(out, "<b>") {
+		t.Errorf("raw HTML leaked into escaped output: %q", out)
+	}
+}
+
+// TestSegmentedFileEngineLifecycleArms pins the segmented file engines' lifecycle arms:
+// a callback panic is netted into an error (never escapes), a closed processor rejects at
+// beginGovernedOp, and item.Break() stops the parallel engine cleanly mid-stream.
+func TestSegmentedFileEngineLifecycleArms(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "events.jsonl")
+	var sb strings.Builder
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&sb, `{"id":%d,"payload":"value-%d"}`+"\n", i, i)
+	}
+	if err := os.WriteFile(file, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.JSONLMaxMemory = 64 * 1024 // force the segmented path (~800KB file walks many segments)
+
+	t.Run("CallbackPanicNetted", func(t *testing.T) {
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		err = p.StreamJSONLFileSegmented(file, func(lineNum int, item *IterableValue) error {
+			panic("segmented boom")
+		})
+		if err == nil {
+			t.Fatal("callback panic must surface as an error")
+		}
+		if s := SafeError(err); strings.Contains(s, "boom") {
+			t.Errorf("SafeError must render statically for callback panics, got %q", s)
+		}
+	})
+
+	t.Run("ClosedProcessorRejected", func(t *testing.T) {
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Close()
+		err = p.StreamJSONLFileSegmented(file, func(lineNum int, item *IterableValue) error { return nil })
+		if !errors.Is(err, ErrProcessorClosed) {
+			t.Fatalf("closed processor err = %v, want ErrProcessorClosed", err)
+		}
+	})
+
+	t.Run("ParallelBreakStopsCleanly", func(t *testing.T) {
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		seen := 0
+		err = p.StreamJSONLParallelFileSegmented(ctx, file, 4, func(lineNum int, item *IterableValue) error {
+			seen++
+			if lineNum == 500 {
+				return item.Break()
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("break must stop cleanly, got: %v", err)
+		}
+		if seen >= 6000 {
+			t.Errorf("break did not stop the stream early: visited %d lines", seen)
+		}
+	})
 }

@@ -85,7 +85,7 @@
 // ForeachWithError / ForeachNestedWithError are the error-returning counterparts of the void Foreach / ForeachNested (which drop errors);
 // both forms are supported.
 //
-// Four intentional exceptions to the trailing-cfg convention:
+// Five intentional exceptions to the trailing-cfg convention:
 //
 //   - Typed getters (GetTyped, GetString, GetInt, ...) take a variadic default value
 //     instead of cfg (Go allows only one variadic parameter).
@@ -97,6 +97,9 @@
 //   - CompareJSON's package-level no-cfg path skips security validation and compares via the
 //     standard-library encoder (a documented fast path); the Processor method always validates.
 //     Pass a cfg — or call the method — to validate untrusted input.
+//   - HTMLEscape accepts cfg for signature symmetry but ignores it entirely:
+//     character-level escaping needs no re-encoding, so no security gate runs
+//     (disclosed at its own godoc).
 //
 // # Byte-Level Compatibility Notes
 //

@@ -2152,13 +2152,29 @@ func TestRecursiveProcessor_CreatePathLimits(t *testing.T) {
 	})
 
 	t.Run("wildcard fan-out exhausts the aggregated create budget", func(t *testing.T) {
-		// Each row allocates a maxArrayExtension-sized array for x[999999];
-		// the second allocation must trip the operation-wide budget
+		// Each row allocates a ceiling-sized array (100000 elements — the largest index the
+		// per-extension MaxArrayElements bound allows: x[99999] pre-sizes index+1); the
+		// eleventh allocation must trip the operation-wide budget
 		// (SECURITY: bounds memory amplification across fan-out).
-		data := map[string]any{"items": []any{map[string]any{}, map[string]any{}}}
-		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[999999]", opSet, "v", true)
+		items := make([]any, 12)
+		for i := range items {
+			items[i] = map[string]any{}
+		}
+		data := map[string]any{"items": items}
+		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[99999]", opSet, "v", true)
 		if err == nil || !strings.Contains(err.Error(), "aggregated create-path allocation exceeds") {
 			t.Errorf("err = %v, want aggregated budget rejection", err)
+		}
+	})
+
+	t.Run("wildcard fan-out over the per-extension ceiling rejects", func(t *testing.T) {
+		// x[999999] pre-sizes 1000000 elements — past the MaxArrayElements ceiling even
+		// though it is within the legacy maxArrayExtension hard cap. The FIRST row must
+		// reject (the policy bound fires before the aggregated budget).
+		data := map[string]any{"items": []any{map[string]any{}, map[string]any{}}}
+		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[999999]", opSet, "v", true)
+		if err == nil || !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("err = %v, want ErrSizeLimit ceiling rejection", err)
 		}
 	})
 }
@@ -2495,8 +2511,10 @@ func TestRecursive_ExtractThenSlice_BoundaryArms(t *testing.T) {
 
 // TestRecursive_Extract_TypedNilGuards pins the typed-nil (planted JSON null) guards of the
 // extract engine with the data AT THE ROOT of the walk. Mid-path they are unreachable: the
-// property handler materializes exists-but-null for Set, and the FromParsed route deep-copies
-// typed nils to untyped null first — the guards pin the direct-walk (root/iterator) contract.
+// engine property handler materializes exists-but-null for Set, and the FromParsed route's
+// SetFromParsed value preprocessing (encode/decode round-trip) normalizes planted typed nils
+// to untyped null before they reach the engine — the guards pin the direct-walk
+// (root/iterator) contract.
 func TestRecursive_Extract_TypedNilGuards(t *testing.T) {
 	processor, rp := helperRP(t)
 	defer processor.Close()
@@ -2557,6 +2575,53 @@ func TestRecursive_Extract_TypedNilGuards(t *testing.T) {
 			t.Fatalf("Set on scalar err = %v, want the type wording", err)
 		}
 	})
+
+	// AD-002 R8: the shared apply path's onMissing was the extract family's last unguarded
+	// write point — a typed-nil map item reached `itemMap[key] = arr` and panicked
+	// (assignment to entry in nil map), surfacing as the recover net's generic
+	// internal-panic classification instead of the family's type error.
+	t.Run("Set extract-then-slice over typed-nil map element", func(t *testing.T) {
+		tree := []any{map[string]any(nil)}
+		_, err := rp.processRecursively(tree, "{b}[0:2]", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'b' on JSON null") {
+			t.Fatalf("extract-then-slice Set over nil map element err = %v, want the null wording", err)
+		}
+	})
+
+	t.Run("Set extract-then-slice over typed-nil map root", func(t *testing.T) {
+		_, err := rp.processRecursively(map[string]any(nil), "{b}[0:2]", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'b' on JSON null") {
+			t.Fatalf("extract-then-slice Set on nil map root err = %v, want the null wording", err)
+		}
+	})
+}
+
+// TestRecursive_IndexFanOut_EmptyMapSetErrors pins the AD-002 R8 silent-loss fix: an index
+// fan-out over an EMPTY map container (double-bracket paths route here) previously iterated
+// zero times and reported SUCCESS while writing nothing — the shape every sibling guard
+// (wildcard on empty object, out-of-range slice, typed-nil arms) rejects explicitly.
+func TestRecursive_IndexFanOut_EmptyMapSetErrors(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.Set(`{"a":{}}`, "a[0][0]", 1); err == nil || !strings.Contains(err.Error(), "matches no entries in empty object") {
+		t.Fatalf("Set into empty map fan-out err = %v, want the silent-loss rejection", err)
+	}
+	// Delete on the same shape errors at the walker's pre-check gate (pre-existing contract,
+	// untouched by the Set guard) — also not a silent no-op.
+	if _, err := p.Delete(`{"a":{}}`, "a[0][0]"); err == nil {
+		t.Fatal("Delete on empty map fan-out: pre-existing walker gate must keep erroring")
+	}
+	// Healthy control: a NON-empty map on the same double-bracket engine route still
+	// distributes the two-level index write into every nested-array-valued entry.
+	out, err := p.Set(`{"a":{"k1":[[7]],"k2":[[8]]}}`, "a[0][0]", 9)
+	if err != nil {
+		t.Fatalf("healthy fan-out Set: %v", err)
+	}
+	assertJSONEqual(t, `{"a":{"k1":[[9]],"k2":[[9]]}}`, out)
 }
 
 // TestRecursive_Extract_MapArmsAndMultiFieldOps pins the extract engine's map-container

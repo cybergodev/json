@@ -324,7 +324,10 @@ func (enc *Encoder) Encode(v any) (err error) {
 				// Report the limit ACTUALLY enforced (the resolved baseline —
 				// constructor cfg or the current processor's baked config), not
 				// a shared default — they diverge when a tighter limit is live.
-				return newSizeLimitError("encode", int64(len(escaped)), fastMaxSize)
+				// Op matches the full path's encodeSizeLimitError: one public entry
+				// (Encoder.Encode) must not label the same violation "encode" or
+				// "encode_with_config" depending on which route hit the cap.
+				return newSizeLimitError("encode_with_config", int64(len(escaped)), fastMaxSize)
 			}
 			if didEscape {
 				_, err = enc.w.Write(escaped)
@@ -427,6 +430,20 @@ type Decoder struct {
 	tokGate tokenGate
 }
 
+// erroringReader is NewDecoder's nil-stream stand-in: every Read surfaces the documented
+// "reader cannot be nil" JsonsError instead of a bufio nil-interface panic. Decoder.More
+// and Decoder.Buffered are field-level peek methods with no recover net, so a nil reader
+// reaching bufio would escape to the caller as a runtime panic. Decode/Token keep their own
+// nets; this stand-in gives every method the same clean error surface. Mirrors
+// sizeLimitedReader's nil guard (iterator_stream.go).
+type erroringReader struct {
+	op string
+}
+
+func (r erroringReader) Read(p []byte) (int, error) {
+	return 0, &JsonsError{Op: r.op, Message: "reader cannot be nil", Err: errOperationFailed}
+}
+
 // NewDecoder returns a new decoder that reads from r. Equivalent to encoding/json.NewDecoder.
 //
 // The optional cfg parameter allows customization of decoding behavior. If no configuration is provided, default settings are used.
@@ -441,6 +458,12 @@ type Decoder struct {
 //	cfg.DisallowUnknown = true
 //	dec = json.NewDecoder(reader, cfg)
 func NewDecoder(r io.Reader, cfg ...Config) *Decoder {
+	// Nil-stream normalization (SEC-003): the un-netted More/Buffered peeks would panic
+	// inside bufio on a nil interface; swap in an erroring reader so every Decoder method
+	// degrades to the documented error instead.
+	if r == nil {
+		r = erroringReader{op: "decoder"}
+	}
 	maxDepth := DefaultMaxNestingDepth
 	dec := &Decoder{
 		r:               r,
@@ -518,11 +541,14 @@ func (dec *Decoder) Decode(v any) (err error) {
 	// Gate exactly like Unmarshal's no-cfg branch: full validation, or essential size/depth
 	// checks only when the processor's baked config opts out.
 	if dec.useNumber {
+		// Byte-native validation — see Processor.Unmarshal's no-cfg branch: the document is
+		// never converted for validation (zero-allocation cache hits; essential floor runs
+		// on the length before any copy).
 		if processor.config.SkipValidation {
-			if err := processor.validateInputEssentialFor(string(data), nil); err != nil {
+			if err := processor.validateInputEssentialForBytes(data, nil); err != nil {
 				return err
 			}
-		} else if err := processor.validateInput(string(data)); err != nil {
+		} else if err := processor.validateInputBytes(data); err != nil {
 			return err
 		}
 	}
@@ -535,7 +561,9 @@ func (dec *Decoder) Decode(v any) (err error) {
 			// For interface{}, map[string]any, and []any targets,
 			// use NumberPreservingDecoder to convert json.Number → Number.
 			decoder := newNumberPreservingDecoder(true)
-			result, err := decoder.decodeToAny(string(data))
+			// PERFORMANCE: decodeToAnyBytes — the decoder reads the bytes directly;
+			// the string(data) conversion it replaced copied the whole value.
+			result, err := decoder.decodeToAnyBytes(data)
 			if err != nil {
 				return err
 			}
@@ -1520,8 +1548,12 @@ func validateDepthReflect(value any, maxDepth, currentDepth int, visited map[any
 			chain = append(chain, key)
 		}
 		err := validateDepthReflect(v.Elem().Interface(), maxDepth, currentDepth, visited, chain)
-		if isPointer && err != nil {
-			// The walk is aborting; the per-call visited map is discarded with it.
+		// The walk is aborting; the per-call visited map is discarded with it. Propagate for
+		// BOTH kinds: the interface arm is unreachable via today's entry points (every
+		// recursion passes through .Interface(), which strips the interface layer), but the
+		// former isPointer-gated swallow would become a silent deep-error pass the moment a
+		// non-stripping entry point appeared.
+		if err != nil {
 			return err
 		}
 		// On success: stay in the visited set (shared subtrees keep skipping). The chain
@@ -1762,16 +1794,24 @@ func (p *Processor) Unmarshal(data []byte, value any, cfg ...Config) (err error)
 	// an accepted, documented divergence rather than a behavioral change.
 	if len(cfg) == 0 {
 		// Honor the processor's baked SkipValidation (essential size/depth checks only), matching
-		// Parse's cfg path and the Get/Set/ Delete funnels.
+		// Parse's cfg path and the Get/Set/ Delete funnels. PERFORMANCE: both validators have
+		// byte-native entries — the document is never converted for validation (a validation-cache
+		// hit serves the call with zero allocations; the essential floor rejects oversize input
+		// before any copy).
 		if p.config.SkipValidation {
-			if err := p.validateInputEssentialFor(string(data), nil); err != nil {
+			if err := p.validateInputEssentialForBytes(data, nil); err != nil {
 				return err
 			}
-		} else if err := p.validateInput(string(data)); err != nil {
+		} else if err := p.validateInputBytes(data); err != nil {
 			return err
 		}
-		// Value may be a user type with UnmarshalJSON — stdlib
-		// re-panics such panics on json/v2 toolchains (see unmarshalStdSafe).
+		// PERFORMANCE: reflection-free decode for *any/*map[string]any/*[]any roots (same
+		// one-directional parity contract as Parse's fast path); every other target — including
+		// types with UnmarshalJSON, which stdlib re-panics on json/v2 toolchains
+		// (see unmarshalStdSafe) — keeps the stdlib decode below.
+		if !p.config.PreserveNumbers && tryFastLineDecode(data, value) {
+			return nil
+		}
 		return unmarshalStdSafe(data, value)
 	}
 
@@ -2468,6 +2508,9 @@ func unmarshalStdSafe(data []byte, v any) (err error) {
 // writeMarshalerJSON embeds a MarshalJSON payload the way encoding/json does: stdlib pipes marshaler output through compact(),
 // so pre-formatted/indented marshaler output is flattened, <>& and U+2028/29 are escaped when EscapeHTML is on,
 // and invalid JSON fails with a MarshalerError instead of silently corrupting the surrounding document.
+// In Pretty mode the compacted payload is then re-indented to the CURRENT position (contents at
+// depth+1, closing brace at depth) — stdlib Encoder's final Indent pass re-indents marshaler
+// payloads to the document shape, so emitting them compact broke that documented-parity contract.
 func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, sourceFunc string) error {
 	e.scratch.Reset()
 	if err := json.Compact(&e.scratch, data); err != nil {
@@ -2478,6 +2521,23 @@ func (e *customEncoder) writeMarshalerJSON(data []byte, typ reflect.Type, source
 		}
 	}
 	out := e.scratch.Bytes()
+	if e.config.Pretty && e.config.Indent != "" {
+		// json.Indent inserts the prefix after each newline and the indent unit after the
+		// prefix: with linePrefix = Prefix + Indent×depth the payload's contents land on
+		// depth+1 lines and its closing brace on a depth line — byte-shape identical to
+		// what writeIndent produces for sibling lines. e.depth is the contents depth of
+		// the container the value sits in (0 at the root), matching every call site.
+		var indented bytes.Buffer
+		linePrefix := e.config.Prefix + strings.Repeat(e.config.Indent, e.depth)
+		if err := json.Indent(&indented, out, linePrefix, e.config.Indent); err != nil {
+			return &MarshalerError{
+				Type:       typ,
+				Err:        err,
+				sourceFunc: sourceFunc,
+			}
+		}
+		out = indented.Bytes()
+	}
 	if e.config.EscapeHTML && internal.NeedsHTMLEscapeBytes(out) {
 		// Write-then-Put: the Write copies before the buffer is returned to the pool.
 		// NeedsHTMLEscapeBytes implies len(out) > 0, so HTMLEscapeBytes cannot return the
@@ -2701,12 +2761,34 @@ func (e *customEncoder) encodeJSONNumber(num json.Number) error {
 
 	// Float format
 	if f, err := num.Float64(); err == nil {
+		// SECURITY (data integrity): strconv.ParseFloat reports UNDERFLOW as (±0, nil) —
+		// no ErrRange — so the error fallback below never fires and a non-zero literal
+		// ("1e-700") would silently encode as "0". Collapse-to-zero is a VALUE change the
+		// decode side cannot undo; emit the literal verbatim (the fast path and the
+		// int64-overflow arm above do the same). Literals whose double conversion is
+		// value-faithful keep the documented custom-route normalization.
+		if f == 0 && literalHasNonZeroDigit(numStr) {
+			e.buffer.WriteString(numStr)
+			return nil
+		}
 		return e.encodeFloat(f, 64)
 	}
 
 	// Fallback: use original string
 	e.buffer.WriteString(numStr)
 	return nil
+}
+
+// literalHasNonZeroDigit reports whether the numeric literal contains any digit 1-9 —
+// whether it denotes a non-zero value ("0", "0.0", "-0e100" are zero; "1e-700" is not).
+// Callers run IsValidJSONNumber first, so only digits and . e E + - appear.
+func literalHasNonZeroDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '1' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *customEncoder) encodeFloat(f float64, bits int) error {
@@ -3353,19 +3435,8 @@ func (e *customEncoder) encodeStructCustom(v reflect.Value) error {
 				}
 				continue
 			}
-			tmp := getEncoderBuffer()
-			saved := e.buffer
-			e.buffer = tmp
-			verr := e.encodeValue(tagValue.Interface())
-			e.buffer = saved
-			if verr != nil {
-				putEncoderBuffer(tmp)
-				return verr
-			}
-			serr := e.encodeString(tmp.String())
-			putEncoderBuffer(tmp)
-			if serr != nil {
-				return serr
+			if err := e.encodeTaggedString(tagValue); err != nil {
+				return err
 			}
 		} else {
 			if err := e.encodeValue(f.value.Interface()); err != nil {
@@ -3381,6 +3452,28 @@ func (e *customEncoder) encodeStructCustom(v reflect.Value) error {
 	e.buffer.WriteByte('}')
 
 	return nil
+}
+
+// encodeTaggedString encodes tagValue into a scratch buffer and emits the result as a JSON
+// string (the json:",string" wrap). The buffer swap is panic-safe: a panic inside encodeValue
+// (a marshaler panic is netted upstream, but a library defect could still panic) unwinds
+// through the defer, which restores the encoder's own buffer and returns the scratch buffer
+// to the pool exactly once — the funnel's close() then sees a consistent encoder state
+// instead of stranding one of the two buffers.
+func (e *customEncoder) encodeTaggedString(tagValue reflect.Value) error {
+	tmp := getEncoderBuffer()
+	saved := e.buffer
+	e.buffer = tmp
+	defer func() {
+		e.buffer = saved
+		putEncoderBuffer(tmp)
+	}()
+	verr := e.encodeValue(tagValue.Interface())
+	e.buffer = saved
+	if verr != nil {
+		return verr
+	}
+	return e.encodeString(tmp.String())
 }
 
 func (e *customEncoder) writeIndent() {

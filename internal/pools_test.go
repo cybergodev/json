@@ -152,3 +152,55 @@ func TestSortedKeysSlicePool(t *testing.T) {
 		PutSortedKeysSlice(nil)
 	})
 }
+
+// TestFastLineParserScratchCapBounded restores the SSP-003 leak pin: the escape-decode
+// workspace a pooled parser retains between checkouts is bounded by
+// fastLineParserScratchCapBound — an oversize workspace is DROPPED on Put (one wide line
+// must not pin its capacity in the pool until a GC pool clear), an at-bound workspace is
+// retained reset, and a dropped workspace regrows lazily on the next escape-bearing parse
+// (nil[:0] is a valid empty slice).
+func TestFastLineParserScratchCapBounded(t *testing.T) {
+	// Oversize workspace: dropped on Put.
+	p := NewFastLineParser()
+	p.scratch = make([]byte, fastLineParserScratchCapBound+1024)
+	PutFastLineParser(p)
+	if p.scratch != nil {
+		t.Fatalf("oversize scratch must be dropped on Put, got cap %d", cap(p.scratch))
+	}
+
+	// At-bound workspace: retained, reset to length 0, capacity preserved.
+	q := NewFastLineParser()
+	q.scratch = make([]byte, fastLineParserScratchCapBound) // len == cap == bound: the at-bound retention branch
+	PutFastLineParser(q)
+	if q.scratch == nil {
+		t.Fatal("at-bound scratch must be retained, got nil")
+	}
+	if len(q.scratch) != 0 {
+		t.Fatalf("retained scratch must be reset to len 0, got %d", len(q.scratch))
+	}
+	if cap(q.scratch) != fastLineParserScratchCapBound {
+		t.Fatalf("retained scratch capacity must be preserved, got %d", cap(q.scratch))
+	}
+
+	// A dropped workspace regrows lazily: parse an escape-bearing line whose decoded
+	// string exceeds the bound on the dropped parser — the parse must succeed and the
+	// workspace must be functional again (nil[:0] append path).
+	// repeats = decoded characters (each \" source pair decodes to one "): the decoded
+	// span must exceed the bound so the workspace regrows past it.
+	repeats := fastLineParserScratchCapBound + 1024
+	bigString := strings.Repeat(`\"`, repeats)
+	line := []byte(`{"k":"` + bigString + `"}`)
+	p.scratch = nil
+	v, ok := p.ParseLineAny(line)
+	if !ok {
+		t.Fatal("escape-bearing parse after scratch drop must succeed")
+	}
+	obj, isObj := v.(map[string]any)
+	if !isObj {
+		t.Fatalf("expected object root, got %T", v)
+	}
+	s, isStr := obj["k"].(string)
+	if !isStr || len(s) != repeats {
+		t.Fatalf("decoded string mismatch: got len %d want %d", len(s), repeats)
+	}
+}

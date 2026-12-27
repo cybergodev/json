@@ -79,9 +79,12 @@ func jsonlMaxDepth(opts *Config) int {
 // nil otherwise. Built from the RESOLVED opts — never p.securityValidator, whose baked config can differ from a per-call cfg —
 // with the cache disabled: caching would pin every line's string until GC
 // (transient-validator precedent: validateInputForOptions, processor_stats.go).
-// Size/key/element caps are inert on the validateJSONSecurity path
-// (consumed only by validateJSONInputWithKey);
-// per-line size is already bounded by the scanner token cap.
+// The container-count caps are enforced OUTSIDE the validator, by checkLineStructureLimits
+// in prepareJSONLLine (the same MaxObjectKeys/MaxArrayElements the document funnel applies
+// to parsed containers); per-line size is already bounded by the scanner token cap.
+// KNOWN GAP (disclosed): DetectDuplicateKeys is inert on the JSONL path — duplicate-key
+// detection runs in the document funnel's structure walk, which streaming lines bypass.
+// Use the document family (Get/Parse) when duplicate-key rejection is a hard requirement.
 func newJSONLLineValidator(opts *Config) *securityValidator {
 	if !opts.JSONLLineSecurityScan || opts.SkipValidation {
 		return nil
@@ -142,17 +145,23 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 		}
 	}
 
-	if err := checkNestingDepth(line, maxDepth); err != nil {
+	if err := checkLineStructureLimits(line, maxDepth, opts.MaxObjectKeys, opts.MaxArrayElements); err != nil {
+		// Two failure classes with different sentinels (family parity with the document
+		// funnel): depth → ErrDepthLimit, container count → ErrSizeLimit. Both downgrade
+		// to skips under JSONLContinueOnErr like the sibling gates.
+		sentinel := error(ErrDepthLimit)
+		if errors.Is(err, ErrSizeLimit) {
+			sentinel = ErrSizeLimit
+		}
 		if opts.JSONLContinueOnErr {
 			return jsonlLineSkip, nil
 		}
-		// Carry ErrDepthLimit like the document-path validateStructureLimits
-		// does. Message text is preserved (callers matching on substrings
-		// keep working; errors.Is(err, ErrDepthLimit) works).
+		// Message text is preserved (callers matching on substrings keep working;
+		// errors.Is works for either sentinel).
 		return 0, &JsonsError{
 			Op:      op,
 			Message: fmt.Sprintf("line %d: %v", lineNum, err),
-			Err:     ErrDepthLimit,
+			Err:     sentinel,
 		}
 	}
 
@@ -1305,7 +1314,7 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: a line is not valid JSON
-// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
+// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 // - ErrSecurityViolation: JSONLLineSecurityScan is enabled and a line fails the pattern scan
 // - ctx.Err() (e.g. context.Canceled): the context is cancelled
@@ -1378,7 +1387,7 @@ func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, 
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: a line is not valid JSON
-// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
+// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 //
 // Example:
@@ -1408,7 +1417,7 @@ func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableV
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: a line is not valid JSON
-// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
+// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg ...Config) ([]*IterableValue, error) {
 	p, err := processorForCfg(cfg...)
@@ -1441,7 +1450,7 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: a line is not valid JSON
-// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
+// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 //
 // Example:
@@ -1464,7 +1473,7 @@ func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed
 // - ErrInvalidJSON: a line is not valid JSON
-// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, or total input exceeds the size cap
+// - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 //
 // Example:

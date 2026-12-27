@@ -427,6 +427,12 @@ func (e *FastEncoder) EncodeValue(v any) error {
 		// the default-branch raw-literal path below. Exact-type registration is what makes
 		// that safe: a structural json.Marshaler sniff would skip stdlib's compaction
 		// of marshaler output and change error wrapping for user types.
+		// DIVERGENCE vs encoding/json: the EMPTY json.Number("") errors here, while stdlib
+		// (v1 and current) emits the literal 0 — the historical "In Go1.5 the empty string
+		// encodes to 0" special case. The mutation re-encode funnels have no fallback, so
+		// Set(path, json.Number("")) fails where a stdlib round-trip would succeed; the
+		// root Number type already rejects invalid literals the same way, so strictness is
+		// the library's chosen posture — recorded here rather than silently divergent.
 		if !IsValidJSONNumber(string(val)) {
 			return fmt.Errorf("invalid json.Number: %s", string(val))
 		}
@@ -619,7 +625,15 @@ func (e *FastEncoder) escapeString(s string) {
 				// json/v2-backed stdlib instead emits raw U+FFFD bytes, so a struct root
 				// routed through the stdlib fallback diverges byte-wise; kept for v1 output
 				// stability (see the ROOT package's customEncoder.escapeRune — encoding.go, not
-				// internal/encoding.go).
+				// internal/encoding.go). Consequence this note must carry: on a MIXED
+				// document under EscapeHTML=true — a fast-encodable root with a typed leaf
+				// (struct field) falling to the stdlib fallback — the same invalid byte
+				// appears in ONE document two ways: "\ufffd" escape from this arm, raw
+				// U+FFFD bytes from the stdlib segment. The SlowPathUsed discard only
+				// guards EscapeHTML=false (escapeHTML-on sessions treat stdlib escaping
+				// as equivalent), so mixed-form output is the accepted v1-stability
+				// posture; re-encoding such a document (parse → encode) normalizes both
+				// forms to the escape.
 				if start < i {
 					e.buf = append(e.buf, s[start:i]...)
 				}
@@ -1505,8 +1519,9 @@ func FastParseInt(b []byte) (int64, error) {
 // ============================================================================
 
 // FastMarshal marshals a value to JSON using the fast encoder.
-// Test/benchmark-only helper: the production re-encode funnel is FastMarshalToStringCapped / FastMarshalToStringHTMLEscapedCapped (processor.go's mutation re-encode),
-// which carry the caller's depth cap and own HTML post-processing ( the previous note claimed production callers use the uncapped FastMarshalToString pair — they do not).
+// Test/benchmark-only helper: production re-encode uses the Capped variants
+// (FastMarshalToStringCapped / FastMarshalToStringHTMLEscapedCapped, processor.go), which
+// carry the caller's depth cap and own HTML post-processing.
 func fastMarshal(v any) ([]byte, error) {
 	e := GetEncoder()
 	defer PutEncoder(e)

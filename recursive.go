@@ -12,6 +12,9 @@ import (
 // This interface breaks the circular dependency between Processor and RecursiveProcessor.
 type pathSegmentProvider interface {
 	getCachedPathSegments(path string) ([]internal.PathSegment, error)
+	// arrayExtensionCeiling is the operator's MaxArrayElements policy bound for
+	// create-path array extensions (see Processor.arrayExtensionCeiling).
+	arrayExtensionCeiling() int
 }
 
 // recursiveProcessor implements true recursive processing for all ops
@@ -380,6 +383,18 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 		}
 
 		// Apply array index to each map value recursively (Set/Delete fan-out writes).
+		// An empty or typed-nil map iterates zero times, which would report SUCCESS while
+		// writing NOTHING — the silent-loss class this engine rejects everywhere else
+		// (wildcard [*] on an empty object, out-of-range slices, typed-nil property arms).
+		// Set must say so explicitly; Delete keeps its idempotent no-op (nothing to remove
+		// is success). The typed-nil variant borrows the property arm's "on JSON null"
+		// wording so planted-null and empty-container shapes share one error family.
+		if op == opSet && len(container) == 0 {
+			if isNullJSONContainer(container) {
+				return nil, fmt.Errorf("cannot set index [%d] on JSON null", segment.Index)
+			}
+			return nil, fmt.Errorf("array index [%d] matches no entries in empty object", segment.Index)
+		}
 		var errs []error
 
 		// Deterministic order: map iteration order is randomized per iteration,
@@ -411,8 +426,9 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 }
 
 // createContainerForNextSegment synthesizes the container the NEXT segment navigates when createPaths fills a missing key mid-path.
-// Shared by the property and extract handlers so wildcard rejection, the memory bound, and budget charging stay single-source.
-func createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast bool, budget *int64) (any, error) {
+// Shared by the property and extract handlers so wildcard rejection, the memory bound, the
+// operator's MaxArrayElements policy ceiling, and budget charging stay single-source.
+func (urp *recursiveProcessor) createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast bool, budget *int64) (any, error) {
 	switch nextSegment.Type {
 	case internal.ArrayIndexSegment:
 		// Final-segment index: pre-size so the store lands at [Index] directly. Mid-path
@@ -443,6 +459,12 @@ func createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast 
 			if requiredSize > maxArrayExtension+1 {
 				return nil, errExtensionExceeded("create_path", "array index", nextSegment.Index, "")
 			}
+			// POLICY BOUND: the walker twin (extendParentArrayContainer) rejects extensions
+			// beyond the operator's MaxArrayElements; apply the same ceiling here so neither
+			// route synthesizes an array the input-validation gate would refuse to read back.
+			if ceiling := urp.provider.arrayExtensionCeiling(); requiredSize > ceiling {
+				return nil, errExtensionOverConfig("create_path", "array extension to", requiredSize, ceiling)
+			}
 			// SECURITY: charge the operation-wide budget — the per-call cap above bounds
 			// ONE allocation; distributed paths repeat it per element.
 			if err := reserveCreateBudget(budget, int64(requiredSize)); err != nil {
@@ -463,6 +485,10 @@ func createContainerForNextSegment(nextSegment internal.PathSegment, nextIsLast 
 		// SECURITY: bound memory amplification from a user-supplied slice end.
 		if requiredSize > maxArrayExtension {
 			return nil, errExtensionExceeded("create_path", "array slice end", requiredSize, "")
+		}
+		// POLICY BOUND: see the ArrayIndexSegment arm above.
+		if ceiling := urp.provider.arrayExtensionCeiling(); requiredSize > ceiling {
+			return nil, errExtensionOverConfig("create_path", "array slice extension to", requiredSize, ceiling)
 		}
 		// SECURITY: charge the operation-wide budget.
 		if err := reserveCreateBudget(budget, int64(requiredSize)); err != nil {
@@ -528,7 +554,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 			// (opGet) still see null. No createPaths gate: the key exists, matching the
 			// existing-container set contract below.
 			if op == opSet && isNullJSONContainer(nextValue) {
-				newContainer, err := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+				newContainer, err := urp.createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 				if err != nil {
 					return nil, err
 				}
@@ -548,7 +574,7 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 			if container == nil {
 				return nil, fmt.Errorf("cannot set property '%s' on JSON null: %w", segment.Key, ErrTypeMismatch)
 			}
-			newContainer, err := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+			newContainer, err := urp.createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 			if err != nil {
 				return nil, err
 			}
@@ -1139,9 +1165,12 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 							nextSegmentIndex := segmentIndex + 1
 							isLastExtraction := true
 
-							// Check if there are more extraction segments after this one
-							for i := nextSegmentIndex; i < len(segments); i++ {
-								if segments[i].Type == internal.ExtractSegment {
+							// Check if there are more extraction segments after this one.
+							// segIdx, not i: the name would shadow the outer range variable
+							// (this container's element index), and a future reference to
+							// container[i] after this block would silently read the wrong one.
+							for segIdx := nextSegmentIndex; segIdx < len(segments); segIdx++ {
+								if segments[segIdx].Type == internal.ExtractSegment {
 									isLastExtraction = false
 									break
 								}
@@ -1201,7 +1230,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 							errs = append(errs, fmt.Errorf("path not found: %s: %w", actualKey, ErrPathNotFound))
 							continue
 						}
-						newContainer, cerr := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+						newContainer, cerr := urp.createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 						if cerr != nil {
 							errs = append(errs, cerr)
 							continue
@@ -1322,12 +1351,14 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 		if extractedValue, exists := container[actualKey]; exists {
 			// exists-but-null materializes for opSet on this extract-tail route: SetFromParsed's
 			// write-through-null SEMANTIC NOTE covers the extract syntax. AUDIT-003 disclosure:
-			// this is a ROUTE SPLIT, not a uniform contract — the property/index routes (walker
-			// fast path, engine property/index arms) REJECT the identical exists-but-null shape
-			// with a type error (see Set's write-through-null divergence note); only the
-			// collection-tail routes (wildcard fan-out, this extract form) materialize.
+			// this is a ROUTE SPLIT, not a uniform contract — the WALKER property/index routes
+			// REJECT the identical exists-but-null shape with a type error (see Set's
+			// write-through-null divergence note), while the ENGINE (FromParsed route)
+			// materializes at BOTH the property arm (see handlePropertySegmentUnified's
+			// mid-path create branch) and the collection-tail routes (wildcard fan-out,
+			// this extract form).
 			if op == opSet && isNullJSONContainer(extractedValue) {
-				newContainer, cerr := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+				newContainer, cerr := urp.createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 				if cerr != nil {
 					return nil, cerr
 				}
@@ -1356,7 +1387,7 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 			if container == nil {
 				return nil, fmt.Errorf("cannot set property '%s' on JSON null: %w", actualKey, ErrTypeMismatch)
 			}
-			newContainer, err := createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
+			newContainer, err := urp.createContainerForNextSegment(segments[segmentIndex+1], segmentIndex+2 == len(segments), budget)
 			if err != nil {
 				return nil, err
 			}
@@ -1742,14 +1773,29 @@ func (urp *recursiveProcessor) handleExtractThenSliceSet(data any, extractSegmen
 		}
 	}
 	onMissing := func(itemMap map[string]any) error {
+		// A typed-nil map asserts successfully as map[string]any and never contains the
+		// extract key, so every nil-map item lands here — writing into it would panic
+		// (assignment to entry in nil map) and surface as the recover net's generic
+		// internal-panic error. The extract family's sibling write points guard this shape
+		// explicitly (e.g. the opSet arm above); keep the shared apply path consistent.
+		if itemMap == nil {
+			return fmt.Errorf("cannot set property '%s' on JSON null: %w", extractSegment.Key, ErrTypeMismatch)
+		}
 		if !createPaths {
 			return fmt.Errorf("path not found: %s: %w", extractSegment.Key, ErrPathNotFound)
 		}
-		newContainer, err := createContainerForNextSegment(sliceSegment, true, budget)
+		newContainer, err := urp.createContainerForNextSegment(sliceSegment, true, budget)
 		if err != nil {
 			return err
 		}
-		arr := newContainer.([]any)
+		// Dispatch guarantees sliceSegment is an ArraySliceSegment (handleExtractThenSlice's
+		// routing), whose arm is always []any — the explicit check keeps a future routing
+		// change from turning the bare assertion into a user-reachable panic (the house
+		// explicit-guard-arm convention, cf. createContainerForNextSegment's AppendSegment arm).
+		arr, ok := newContainer.([]any)
+		if !ok {
+			return fmt.Errorf("internal: slice create-path produced %T, want []any", newContainer)
+		}
 		itemMap[extractSegment.Key] = arr
 		applyTo(arr)
 		return nil

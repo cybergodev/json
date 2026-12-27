@@ -161,7 +161,7 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// Convert modified data back to JSON string. The mutation re-encode fuses the HTML escape
 	// into the encode pass (encode-funnel parity) and leans on the optimized encoder pools —
 	// see mutationResultString.
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails
@@ -184,7 +184,9 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 
 // SetMultiple sets multiple values in JSON using a map of path-value pairs. Unlike Set,
 // a root path ("", ".", "/") is not supported here and still errors — replacing the document is a single-value operation;
-// use Set. Returns:
+// use Set. Every update value is deep-copied into the working tree, so a caller-owned
+// map or slice is never mutated by a later update in the same batch, and the same
+// value planted at several paths stays independent per path. Returns:
 // - On success: modified JSON string and nil error
 // - On failure: original unmodified JSON string and error information
 // - With ContinueOnError=true and partial failures: the modified JSON string (successes applied) and an errors.Join of every failed path
@@ -361,6 +363,29 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	batchBudget := int64(maxArrayCreateBudget)
 	for _, path := range sortedPaths {
 		value := normalizeJSONNullContainers(updates[path])
+		// Batch isolation (SECURITY): each planted value is a budget-charged deep copy
+		// (fanOutSlotCopy — primitives pass through free). Storing a caller-owned container
+		// by reference would let a LATER update in this batch navigate into it and write
+		// there — mutating the caller's map/slice and aliasing one planted object across
+		// multiple paths in the returned document. Single Set plants transiently (the tree
+		// is encoded and discarded within the call), so only the batch loop can ever write
+		// through a planted reference and needs the copy.
+		value, copyErr := fanOutSlotCopy(value, &batchBudget)
+		if copyErr != nil {
+			msg := fmt.Sprintf("failed to set path '%s'", path)
+			lastError = &JsonsError{
+				Op:      "set_multiple",
+				Path:    path,
+				Message: fmt.Sprintf("%s: %v", msg, copyErr),
+				Err:     copyErr,
+			}
+			failures = append(failures, lastError)
+			if !continueOnError {
+				p.incrementErrorCount()
+				return jsonStr, lastError
+			}
+			continue
+		}
 		err := p.setValueAtPathWithOptions(data, path, value, createPaths, &batchBudget)
 		if err != nil {
 			msg := fmt.Sprintf("failed to set path '%s'", path)
@@ -400,7 +425,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 
 	// Convert modified data back to JSON string — see mutationResultString
 	// (fused HTML escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepth())
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails

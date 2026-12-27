@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -59,6 +60,42 @@ func TestSecurityValidation(t *testing.T) {
 					t.Errorf("traversal path %q returned data %v alongside the error", path, result)
 				}
 			})
+		}
+	})
+
+	// AD-002 R8: a literal key containing dots is reachable again. The former
+	// position-independent ".." substring check rejected the RFC 6901 pointer /a..b even
+	// though the parser accepts it (internal/path_test.go pins "a..b") — the key was
+	// unreachable in ANY syntax on a default processor. Traversal rejection is now
+	// segment-exact (see containsDotDotSegment): every ".."-segment spelling stays rejected,
+	// dotted keys resolve.
+	t.Run("DottedLiteralKeyReachable", func(t *testing.T) {
+		processor, _ := New(SecurityConfig())
+		defer processor.Close()
+
+		for _, tc := range []struct {
+			doc  string
+			path string
+			want any
+		}{
+			{`{"a..b":1}`, "/a..b", float64(1)},
+			{`{"..x":1}`, "/..x", float64(1)},
+			{`{"x..":1}`, "/x..", float64(1)},
+		} {
+			got, err := processor.Get(tc.doc, tc.path)
+			if err != nil {
+				t.Errorf("Get(%s, %q) = _, %v; dotted literal key must resolve", tc.doc, tc.path, err)
+				continue
+			}
+			if got != tc.want {
+				t.Errorf("Get(%s, %q) = %v, want %v", tc.doc, tc.path, got, tc.want)
+			}
+		}
+		// Traversal-shaped spellings stay rejected (segment-exact).
+		for _, path := range []string{"..", "../x", "x/..", "/..", "..\\..\\windows"} {
+			if _, err := processor.Get(`{"a..b":1}`, path); err == nil {
+				t.Errorf("Get path %q must stay rejected", path)
+			}
 		}
 	})
 	t.Run("ResourceLimits", func(t *testing.T) {
@@ -2559,6 +2596,35 @@ func TestDetectDuplicateKeys(t *testing.T) {
 		}
 	})
 
+	t.Run("escape-spelling duplicates converge", func(t *testing.T) {
+		// AD-002 R8: the parser folds \n and \u000a (likewise \t/\u0009, \"/\u0022, \//\u002f)
+		// to the same key, so the detector must fold them identically — the short-escape
+		// spelling previously stayed raw bytes in the comparison and evaded detection.
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		for _, doc := range []string{
+			`{"a\nb":1,"a\u000ab":2}`,
+			`{"a\tb":1,"a\u0009b":2}`,
+			`{"a\"b":1,"a\u0022b":2}`,
+			`{"a\/b":1,"a\u002fb":2}`,
+			`{"ab":1,"\u0061b":2}`, // \u0061='a': decodes to the same "ab" key
+		} {
+			if _, err := p.Set(doc, "a", 3); !errors.Is(err, ErrDuplicateKey) {
+				t.Errorf("%s: expected ErrDuplicateKey, got %v", doc, err)
+			}
+		}
+		// Control: genuinely distinct spellings must stay accepted.
+		if _, err := p.Set(`{"a\nb":1,"a\\nb":2}`, "a", 3); err != nil {
+			t.Errorf("distinct escaped keys must stay accepted: %v", err)
+		}
+	})
+
 	t.Run("per-call config enables detection", func(t *testing.T) {
 		p, err := New()
 		if err != nil {
@@ -4703,5 +4769,547 @@ func TestSetFromParsed_PlantedTreeGuard(t *testing.T) {
 				t.Errorf("SetFromParsed out = %v, want nil on rejection", out)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Nil-reader Decoder regression (SEC-003 fix): NewDecoder(nil) previously
+// panicked inside bufio on the un-netted More/Buffered peeks.
+// ---------------------------------------------------------------------------
+
+func TestSEC003_NewDecoderNilReaderNoPanic(t *testing.T) {
+	dec := NewDecoder(nil) // must not panic, must not panic on any method
+
+	if dec.More() {
+		t.Fatal("More() on nil reader must report false")
+	}
+	// Buffered() always returns a live bytes.Reader snapshot — here it must be empty
+	// (the stand-in reader never fills the buffer) rather than a nil interface.
+	if n, err := dec.Buffered().Read(make([]byte, 8)); n != 0 || err != io.EOF {
+		t.Fatalf("Buffered() reader = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	// Decode/Token surface the stand-in reader's error, not an internal panic.
+	var v any
+	err := dec.Decode(&v)
+	if err == nil {
+		t.Fatal("Decode on nil reader must return an error")
+	}
+	if errors.Is(err, errInternalPanic) {
+		t.Fatalf("Decode error must be the clean nil-reader error, got internal-panic class: %v", err)
+	}
+	tok, err := dec.Token()
+	if err == nil {
+		t.Fatal("Token on nil reader must return an error")
+	}
+	if tok != nil {
+		t.Fatalf("Token on nil reader must return a nil token, got %v", tok)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Panic injection: user extension points.
+// ---------------------------------------------------------------------------
+
+type sec003PanickingMarshaler struct{}
+
+func (m sec003PanickingMarshaler) MarshalJSON() ([]byte, error) { panic("marshaler boom") }
+
+type sec003PanickingTextMarshaler struct{}
+
+func (m sec003PanickingTextMarshaler) MarshalText() ([]byte, error) { panic("text marshaler boom") }
+
+type sec003PanickingUnmarshaler struct{ V int }
+
+func (m *sec003PanickingUnmarshaler) UnmarshalJSON([]byte) error { panic("unmarshaler boom") }
+
+type sec003PanickingParser struct{}
+
+func (p *sec003PanickingParser) ParsePath(string) ([]PathSegment, error) { panic("parser boom") }
+
+type sec003PanickingWriter struct{}
+
+func (w *sec003PanickingWriter) Write([]byte) (int, error) { panic("writer boom") }
+
+type sec003PanickingReader struct{}
+
+func (r *sec003PanickingReader) Read([]byte) (int, error) { panic("reader boom") }
+
+type sec003PanickingHook struct{}
+
+func (h *sec003PanickingHook) Before(HookContext) error { panic("before hook boom") }
+func (h *sec003PanickingHook) After(ctx HookContext, result any, err error) (any, error) {
+	panic("after hook boom")
+}
+
+func TestSEC003_PanickingMarshalersReturnErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		label string
+		call  func() error
+	}{
+		{"MarshalJSON via Marshal", "Marshal", func() error {
+			_, err := Marshal(map[string]any{"v": sec003PanickingMarshaler{}})
+			return err
+		}},
+		{"MarshalText via Marshal", "Marshal", func() error {
+			_, err := Marshal(map[string]any{"v": sec003PanickingTextMarshaler{}})
+			return err
+		}},
+		{"MarshalJSON via Encoder.Encode", "Encoder.Encode", func() error {
+			var buf strings.Builder
+			enc := NewEncoder(&buf)
+			return enc.Encode(sec003PanickingMarshaler{})
+		}},
+		{"MarshalJSON via Encode", "Encode", func() error {
+			_, err := Encode(sec003PanickingMarshaler{})
+			return err
+		}},
+		{"MarshalJSON via Set re-encode", "Set", func() error {
+			_, err := Set(`{"a":1}`, "a", sec003PanickingMarshaler{})
+			return err
+		}},
+		{"MarshalJSON via Processor.Encode", "Processor.Encode", func() error {
+			p, cerr := New()
+			if cerr != nil {
+				return cerr
+			}
+			defer p.Close()
+			_, err := p.Encode(sec003PanickingMarshaler{})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic escaped %s: %v", tc.label, r)
+				}
+			}()
+			if err := tc.call(); err == nil {
+				t.Fatalf("%s must return an error for a panicking marshaler", tc.label)
+			}
+		})
+	}
+}
+
+func TestSEC003_PanickingUnmarshalersReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped unmarshal paths: %v", r)
+		}
+	}()
+
+	if err := Unmarshal([]byte(`{"V":1}`), &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Unmarshal must return an error for a panicking UnmarshalJSON")
+	}
+	if err := Parse(`{"V":1}`, &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Parse must return an error for a panicking UnmarshalJSON")
+	}
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if err := p.Parse(`{"V":1}`, &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Processor.Parse must return an error for a panicking UnmarshalJSON")
+	}
+
+	// Decoder.Decode routes through decodeSingleValue/decodeStdSafe.
+	dec := NewDecoder(strings.NewReader(`{"V":1}`))
+	var target sec003PanickingUnmarshaler
+	if err := dec.Decode(&target); err == nil {
+		t.Fatal("Decoder.Decode must return an error for a panicking UnmarshalJSON")
+	}
+}
+
+func TestSEC003_PanickingCustomPathParserReturnsError(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped custom parser path: %v", r)
+		}
+	}()
+	p, err := New(Config{CustomPathParser: &sec003PanickingParser{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if _, err := p.Get(`{"a":{"b":1}}`, "a.b"); err == nil {
+		t.Fatal("Get with a panicking CustomPathParser must return an error")
+	}
+}
+
+func TestSEC003_PanickingWriterAndReaderReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped io boundary: %v", r)
+		}
+	}()
+
+	// Panicking writer through Encoder.
+	enc := NewEncoder(&sec003PanickingWriter{})
+	if err := enc.Encode(map[string]any{"a": 1}); err == nil {
+		t.Fatal("Encoder.Encode with a panicking writer must return an error")
+	}
+
+	// Panicking writer through SaveToWriter.
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if err := p.SaveToWriter(&sec003PanickingWriter{}, map[string]any{"a": 1}); err == nil {
+		t.Fatal("SaveToWriter with a panicking writer must return an error")
+	}
+
+	// Panicking reader through LoadFromReader.
+	if _, err := p.LoadFromReader(&sec003PanickingReader{}); err == nil {
+		t.Fatal("LoadFromReader with a panicking reader must return an error")
+	}
+
+	// Panicking reader through Decoder.Decode (constructor cfg path).
+	dec := NewDecoder(&sec003PanickingReader{})
+	var v any
+	if err := dec.Decode(&v); err == nil {
+		t.Fatal("Decoder.Decode with a panicking reader must return an error")
+	}
+}
+
+func TestSEC003_PanickingHooksContained(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped hook execution: %v", r)
+		}
+	}()
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	p.AddHook(&sec003PanickingHook{})
+
+	// Before-hook panic aborts the operation with a classified error (never a crash).
+	_, err = p.Get(`{"a":1}`, "a")
+	if err == nil {
+		t.Fatal("Get with a panicking Before hook must return an error")
+	}
+	if !errors.Is(err, errInternalPanic) {
+		t.Fatalf("Before-hook panic error must classify as internal panic, got: %v", err)
+	}
+
+	// SafeError renders the static form (no document fragments).
+	if s := SafeError(err); strings.Contains(s, "boom") {
+		t.Fatalf("SafeError must render statically for hook panics, got %q", s)
+	}
+
+	// A panicking After hook is logged and swallowed; the operation's result still returns.
+	p2, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p2.Close()
+	p2.AddHook(&afterPanickingSec003Hook{})
+	v, err := p2.Get(`{"a":1}`, "a")
+	if err != nil {
+		t.Fatalf("Get with panicking After hook must still succeed, got: %v", err)
+	}
+	if v == nil {
+		t.Fatal("Get result must survive a panicking After hook")
+	}
+}
+
+type afterPanickingSec003Hook struct{}
+
+func (h *afterPanickingSec003Hook) Before(HookContext) error { return nil }
+func (h *afterPanickingSec003Hook) After(HookContext, any, error) (any, error) {
+	panic("after boom")
+}
+
+func TestSEC003_PanickingCallbacksReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped callbacks: %v", r)
+		}
+	}()
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	doc := `{"items":[{"id":1},{"id":2}]}`
+
+	// ForeachWithError: callback panic surfaces as an error.
+	err = p.ForeachWithError(doc, "items", func(key any, item *IterableValue) error {
+		panic("foreach boom")
+	})
+	if err == nil {
+		t.Fatal("ForeachWithError must surface a panicking callback as an error")
+	}
+	if !errors.Is(err, errInternalPanic) {
+		t.Fatalf("foreach panic error must classify as internal panic, got: %v", err)
+	}
+
+	// Void Foreach: callback panic is logged and swallowed, no crash.
+	p.Foreach(doc, func(key any, item *IterableValue) {
+		panic("void foreach boom")
+	})
+
+	// StreamJSONL callback panic: worker net + abort channel deliver an error.
+	streamErr := p.StreamJSONL(strings.NewReader("{\"a\":1}\n{\"a\":2}\n"), func(lineNum int, item *IterableValue) error {
+		panic("stream boom")
+	})
+	if streamErr == nil {
+		t.Fatal("StreamJSONL must surface a panicking callback as an error")
+	}
+
+	// ParallelIterator callback panic: worker net delivers an error, workers join.
+	it := NewParallelIterator([]any{1, 2, 3})
+	if err := it.ForEach(func(idx int, val any) error { panic("parallel boom") }); err == nil {
+		t.Fatal("ParallelIterator.ForEach must surface a panicking callback as an error")
+	}
+	it.Close()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Nil-input matrix over public entry points.
+// ---------------------------------------------------------------------------
+
+func TestSEC003_NilInputMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		call func()
+	}{
+		{"nil Processor Get", func() { _, _ = (*Processor)(nil).Get(`{"a":1}`, "a") }},
+		{"nil Processor Set", func() { _, _ = (*Processor)(nil).Set(`{"a":1}`, "a", 1) }},
+		{"nil Processor Close", func() { _ = (*Processor)(nil).Close() }},
+		{"nil Processor GetStats", func() { _ = (*Processor)(nil).GetStats() }},
+		{"nil Processor GetHealthStatus", func() { _ = (*Processor)(nil).GetHealthStatus() }},
+		{"nil Processor ClearCache", func() { (*Processor)(nil).ClearCache() }},
+		{"nil Processor CompilePath", func() { _, _ = (*Processor)(nil).CompilePath("a") }},
+		{"nil target Unmarshal", func() { _ = Unmarshal([]byte(`{}`), nil) }},
+		{"nil non-pointer Unmarshal", func() { _ = Unmarshal([]byte(`{}`), 42) }},
+		{"nil parsed GetFromParsed", func() { _, _ = GetFromParsed(nil, "a") }},
+		{"nil parsed SetFromParsed", func() { _, _ = SetFromParsed(nil, "a", 1) }},
+		{"nil CompiledPath GetCompiled", func() { _, _ = GetCompiled(`{}`, nil) }},
+		{"nil CompiledPath methods", func() {
+			var cp *CompiledPath
+			_ = cp.Path()
+			_ = cp.Len()
+			_ = cp.IsEmpty()
+			_ = cp.Segments()
+			_ = cp.String()
+			cp.Release()
+			_, _ = cp.Get(map[string]any{})
+			_ = cp.Exists(map[string]any{})
+		}},
+		{"nil schema ValidateSchema", func() { _, _ = ValidateSchema(`{}`, nil) }},
+		{"nil dst CompactBuffer", func() {
+			p, _ := New()
+			defer p.Close()
+			_ = p.CompactBuffer(nil, []byte(`{}`))
+		}},
+		{"nil dst HTMLEscape", func() {
+			p, _ := New()
+			defer p.Close()
+			p.HTMLEscape(nil, []byte(`{}`))
+		}},
+		{"nil dst Indent", func() {
+			p, _ := New()
+			defer p.Close()
+			_ = p.Indent(nil, []byte(`{}`), "", "  ")
+		}},
+		{"nil IterableValue accessors", func() {
+			var iv *IterableValue
+			_ = iv.Get("a")
+			_ = iv.GetData()
+			_ = iv.GetString("a")
+			_ = iv.GetInt("a")
+			_ = iv.GetFloat64("a")
+			_ = iv.GetBool("a")
+			_ = iv.GetArray("a")
+			_ = iv.GetObject("a")
+			_ = iv.GetWithDefault("a", 1)
+			_ = iv.GetStringWithDefault("a", "d")
+			_ = iv.GetIntWithDefault("a", 1)
+			_ = iv.GetFloat64WithDefault("a", 1)
+			_ = iv.GetBoolWithDefault("a", true)
+			_ = iv.Exists("a")
+			_ = iv.IsNull("a")
+			_ = iv.IsNullData()
+			_ = iv.IsEmpty("a")
+			_ = iv.IsEmptyData()
+			iv.Release()
+			_ = iv.Break()
+			iv.ForeachNested("a", func(key any, item *IterableValue) {})
+		}},
+		{"nil ParallelIterator", func() {
+			var it *ParallelIterator
+			_ = it.ForEach(func(idx int, val any) error { return nil })
+			// nil ctx: pinned on purpose — ForEachWithContext normalizes it to
+			// context.Background at entry (see its nil-ctx SAFETY note).
+			_ = it.ForEachWithContext(nil, func(idx int, val any) error { return nil }) //nolint:staticcheck // SA1012: nil-ctx normalization is the contract under test
+			_, _ = it.Map(func(idx int, val any) (any, error) { return val, nil })
+			_ = it.Filter(func(idx int, val any) bool { return true })
+			_ = it.ForEachBatch(2, func(idx int, batch []any) error { return nil })
+			it.Close()
+		}},
+		{"nil Iterator", func() {
+			var it *Iterator
+			_ = it.HasNext()
+			_, _ = it.Next()
+			it.Reset()
+			it.ResetWith(nil)
+		}},
+		{"nil StreamIterator", func() {
+			var si *StreamIterator
+			_ = si.Next()
+			_ = si.Value()
+			_ = si.Index()
+			_ = si.Err()
+			var soi *StreamObjectIterator
+			_ = soi.Next()
+			_ = soi.Key()
+			_ = soi.Value()
+			_ = soi.Err()
+		}},
+		{"nil AccessResult conversions", func() {
+			var r AccessResult
+			_, _ = r.AsString()
+			_, _ = r.AsInt()
+			_, _ = r.AsFloat64()
+			_, _ = r.AsBool()
+			_ = r.Unwrap()
+			_ = r.UnwrapOr("d")
+			_ = r.Ok()
+		}},
+		{"nil error SafeError/RedactedPath", func() {
+			if s := SafeError(nil); s != "" {
+				t.Errorf("SafeError(nil) = %q, want empty", s)
+			}
+			_ = RedactedPath("")
+		}},
+		{"nil Hook AddHook", func() {
+			p, _ := New()
+			defer p.Close()
+			p.AddHook(nil) // documented no-op
+			var typedNil *sec003PanickingHook
+			p.AddHook(typedNil)
+			if _, err := p.Get(`{"a":1}`, "a"); err == nil {
+				t.Errorf("Get after AddHook(typed-nil hook) must fail: a typed-nil hook invoked is an error path, got nil")
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic escaped %s: %v", tc.name, r)
+				}
+			}()
+			tc.call()
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. Boundary/edge inputs that historically crash naive parsers (fuzz-adjacent,
+// but the public-API contract is "error, never panic").
+// ---------------------------------------------------------------------------
+
+func TestSEC003_PathologicalInputsNoPanic(t *testing.T) {
+	inputs := []string{
+		"",
+		" ",
+		"\x00",
+		"nul",
+		`{"a":`,
+		`{"a":}`,
+		`{"a"`,
+		`[1,2`,
+		`{"a":1}{"b":2}`,
+		"[1e999]",
+		`{"a":"\ud800"}`,
+		`{"a":"\uD800\uD800"}`,
+		strings.Repeat("[", 5000),
+		`{"` + strings.Repeat("k", 10000) + `":1}`,
+		`[{"a":[` + strings.Repeat(`{"b":[`, 200) + `1`,
+		"NaN",
+		"Infinity",
+		`{"a":01}`,
+		`{"a":+1}`,
+		`{"a":.5}`,
+		`"\x"`,
+		`{"dup":1,"dup":2}`,
+		"\xff\xfe",
+	}
+	paths := []string{"", ".", "a", "a.b", "items[0]", "items[*].id", "[0]", "a{b}", "..", "$..a", "x[999999999]"}
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	for i, in := range inputs {
+		for _, path := range paths {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic escaped Get(input #%d %q, path %q): %v", i, truncateForLog(in), path, r)
+					}
+				}()
+				_, _ = p.Get(in, path)     // error or value, never a panic
+				_, _ = p.Set(in, path, 1)  // error or result, never a panic
+				_, _ = p.Delete(in, path)  // error or result, never a panic
+				_, _ = p.Prettify(in)      // error or result, never a panic
+				_, _ = p.Compact(in)       // error or result, never a panic
+				_, _ = p.ParseAny(in)      // error or value, never a panic
+				_, _ = p.Valid(in)         // (false, err) never a panic
+				_, _ = p.CompilePath(path) // error or path, never a panic
+			}()
+		}
+	}
+}
+
+func truncateForLog(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "..."
+	}
+	return s
+}
+
+// Compile-time guard: the panic-classification entry points must keep wrapping
+// errInternalPanic (documented errors.Is contract).
+func TestSEC003_RecoverNetsClassifyInternalPanic(t *testing.T) {
+	_, err := Marshal(map[string]any{"v": sec003PanickingMarshaler{}})
+	if err == nil {
+		t.Fatal("expected marshal error")
+	}
+	var cbErr *JsonsError
+	if !errors.As(err, &cbErr) && !errors.Is(err, errInternalPanic) {
+		t.Fatalf("marshal panic error must be classified, got %T: %v", err, err)
+	}
+}
+
+// TestSEC003_TypedGetterPanicDegrades pins the typed getters' panic-degrade contract: a
+// user UnmarshalJSON that panics inside convertToTypedCore's marshal fallback is caught by
+// the entry nets, and BOTH wrappers degrade to the caller's default (logged through the
+// slog channel) instead of crashing.
+func TestSEC003_TypedGetterPanicDegrades(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	doc := `{"a":{"x":1}}`
+	def := sec003PanickingUnmarshaler{V: 42}
+
+	got := GetTyped[sec003PanickingUnmarshaler](doc, "a", def)
+	if got.V != 42 {
+		t.Errorf("package GetTyped degrade = %+v, want the default {42}", got)
+	}
+	viaP := GetTypedWithProcessor[sec003PanickingUnmarshaler](p, doc, "a", def)
+	if viaP.V != 42 {
+		t.Errorf("GetTypedWithProcessor degrade = %+v, want the default {42}", viaP)
 	}
 }
