@@ -2870,3 +2870,107 @@ func TestSet_ExtractThenSliceEmptyFailsClosed(t *testing.T) {
 		t.Fatalf("Delete over empty container must stay a no-op: %v", err)
 	}
 }
+
+// TestRecursive_DistributedIndexCollectionArms pins handleArrayIndexSegmentUnified's
+// DISTRIBUTED arm — the one an index segment takes when an extraction (or wildcard/slice)
+// sits upstream and the resulting rows are arrays of objects. In-bounds rows resolve per
+// element array; OOB reads are SKIPPED (the documented divergence from the
+// non-distributed arm's missing-path error); OOB writes error per slot; delete plants
+// markers the package layer cleans up.
+func TestRecursive_DistributedIndexCollectionArms(t *testing.T) {
+	processor, rp := helperRP(t)
+	defer processor.Close()
+
+	newTree := func(t *testing.T) map[string]any {
+		t.Helper()
+		var v any
+		if err := Unmarshal([]byte(`{"items":[{"t":[1,2]},{"t":[3,4]},{"t":[5,6]}]}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v.(map[string]any)
+	}
+
+	t.Run("read fans across extracted rows", func(t *testing.T) {
+		got, err := rp.processRecursively(newTree(t), "items[*]{t}[1]", opGet, nil)
+		if err != nil {
+			t.Fatalf("distributed read: %v", err)
+		}
+		rows, ok := got.([]any)
+		if !ok || len(rows) != 3 || rows[0] != float64(2) || rows[1] != float64(4) || rows[2] != float64(6) {
+			t.Fatalf("distributed read = %#v, want [2 4 6]", got)
+		}
+	})
+
+	t.Run("OOB read skipped without error", func(t *testing.T) {
+		got, err := rp.processRecursively(newTree(t), "items[*]{t}[9]", opGet, nil)
+		if err != nil {
+			t.Fatalf("OOB distributed read must not error (divergence pinned): %v", err)
+		}
+		if rows, ok := got.([]any); !ok || len(rows) != 0 {
+			t.Fatalf("OOB distributed read = %#v, want an empty collection", got)
+		}
+	})
+
+	t.Run("write fans one value into every slot", func(t *testing.T) {
+		tree := newTree(t)
+		if _, err := rp.processRecursively(tree, "items[*]{t}[1]", opSet, float64(9)); err != nil {
+			t.Fatalf("distributed write: %v", err)
+		}
+		out, err := Marshal(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != `{"items":[{"t":[1,9]},{"t":[3,9]},{"t":[5,9]}]}` {
+			t.Fatalf("distributed write result = %s, want every row's slot updated", out)
+		}
+	})
+
+	t.Run("OOB write errors without mutating", func(t *testing.T) {
+		tree := newTree(t)
+		_, err := rp.processRecursively(tree, "items[*]{t}[9]", opSet, float64(9))
+		// combineErrors aggregates one error per slot, newline-joined.
+		if err == nil || strings.Count(err.Error(), "array index 9 out of bounds (length 2)") != 3 {
+			t.Fatalf("OOB distributed write err = %q, want one per-slot bounds error for each of the 3 slots", err)
+		}
+		out, merr := Marshal(tree)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if string(out) != `{"items":[{"t":[1,2]},{"t":[3,4]},{"t":[5,6]}]}` {
+			t.Fatalf("failed OOB write mutated the tree: %s", out)
+		}
+	})
+
+	t.Run("index-before-collection fans rows (matrix[0][*])", func(t *testing.T) {
+		// The index segment runs while a downstream collection segment keeps the path in
+		// the distributed regime: index 0 of every element array, wildcard per result.
+		var v any
+		if err := Unmarshal([]byte(`{"matrix":[[{"v":1},{"v":2}],[{"v":3},{"v":4}],[{"v":5},{"v":6}]]}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		got, err := rp.processRecursively(v.(map[string]any), "matrix[0][*]", opGet, nil)
+		if err != nil {
+			t.Fatalf("index-before-collection read: %v", err)
+		}
+		out, merr := Marshal(got)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if string(out) != "[[1],[3],[5]]" {
+			t.Fatalf("index-before-collection read = %s, want [[1],[3],[5]]", out)
+		}
+	})
+
+	t.Run("delete plants markers for cleanup", func(t *testing.T) {
+		tree := newTree(t)
+		if _, err := rp.processRecursively(tree, "items[*]{t}[0]", opDelete, nil); err != nil {
+			t.Fatalf("distributed delete: %v", err)
+		}
+		rows := tree["items"].([]any)
+		for i, item := range rows {
+			if item.(map[string]any)["t"].([]any)[0] != deletedMarker {
+				t.Fatalf("row %d = %#v, want the deleted marker at index 0", i, item)
+			}
+		}
+	})
+}

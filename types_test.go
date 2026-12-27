@@ -1064,65 +1064,6 @@ func TestErrorScenarios(t *testing.T) {
 // into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the
 // consolidation; the cannot-fail HealthCheckWithLoad subtest was dropped.
 
-// TestInvalidUnmarshalError tests the InvalidUnmarshalError type
-func TestInvalidUnmarshalError(t *testing.T) {
-	// Test nil type
-	err1 := &InvalidUnmarshalError{Type: nil}
-	if err1.Error() != "json: Unmarshal(nil)" {
-		t.Errorf("Error() with nil Type = %q, want %q", err1.Error(), "json: Unmarshal(nil)")
-	}
-
-	// Test non-pointer type
-	strType := reflect.TypeFor[string]()
-	err2 := &InvalidUnmarshalError{Type: strType}
-	if err2.Error() != "json: Unmarshal(non-pointer string)" {
-		t.Errorf("Error() with non-pointer = %q, want %q", err2.Error(), "json: Unmarshal(non-pointer string)")
-	}
-
-	// Test nil pointer
-	type MyStruct struct{ Field int }
-	ptrType := reflect.TypeFor[*MyStruct]()
-	err3 := &InvalidUnmarshalError{Type: ptrType}
-	if err3.Error() != "json: Unmarshal(nil *json.MyStruct)" {
-		t.Errorf("Error() with nil pointer = %q, want %q", err3.Error(), "json: Unmarshal(nil *json.MyStruct)")
-	}
-}
-
-// TestMarshalerError pins the MarshalerError message and Unwrap chain.
-func TestMarshalerError(t *testing.T) {
-	type TestType struct{}
-	testType := reflect.TypeFor[TestType]()
-	wrappedErr := errors.New("marshal failed")
-
-	err1 := &MarshalerError{
-		Type:       testType,
-		Err:        wrappedErr,
-		sourceFunc: "",
-	}
-
-	expectedMsg1 := "json: error calling MarshalJSON for type json.TestType: marshal failed"
-	if err1.Error() != expectedMsg1 {
-		t.Errorf("Error() with empty sourceFunc = %q, want %q", err1.Error(), expectedMsg1)
-	}
-
-	// Test Unwrap
-	if err1.Unwrap() != wrappedErr {
-		t.Errorf("Unwrap() should return wrapped error")
-	}
-
-	// Test with custom sourceFunc
-	err2 := &MarshalerError{
-		Type:       testType,
-		Err:        wrappedErr,
-		sourceFunc: "MarshalText",
-	}
-
-	expectedMsg2 := "json: error calling MarshalText for type json.TestType: marshal failed"
-	if err2.Error() != expectedMsg2 {
-		t.Errorf("Error() with custom sourceFunc = %q, want %q", err2.Error(), expectedMsg2)
-	}
-}
-
 // TestStringers_Table covers every small Stringer in one table.
 // consolidation of TestOperation_String (types_test.go),
 // TestDelim_TypeMethods (core_test.go), TestPatternLevel (coverage_test.go),
@@ -1859,20 +1800,119 @@ func TestSchemaComprehensive(t *testing.T) {
 	}
 }
 
-// TestSyntaxError tests the SyntaxError type
-func TestSyntaxError(t *testing.T) {
-	err := &SyntaxError{
-		msg:    "invalid character 'a' looking for beginning of value",
-		Offset: 42,
+// TestErrorTypeMessages pins the exact Error() wording (stdlib parity where the type
+// mirrors encoding/json) plus the Unwrap/field contracts of every public error type.
+// One table replaces the former per-type tests; a wording regression surfaces as the
+// named row alone.
+func TestErrorTypeMessages(t *testing.T) {
+	type TestType struct{}
+	wrapped := errors.New("wrapped error")
+	marshalFailed := errors.New("marshal failed")
+	fn := func() {}
+
+	tests := []struct {
+		name  string
+		err   error
+		want  string
+		check func(t *testing.T, err error) // field/Unwrap pins beyond the message
+	}{
+		{
+			name: "SyntaxError",
+			err:  &SyntaxError{msg: "invalid character 'a' looking for beginning of value", Offset: 42},
+			want: "invalid character 'a' looking for beginning of value",
+			check: func(t *testing.T, err error) {
+				if err.(*SyntaxError).Offset != 42 {
+					t.Errorf("Offset = %d, want 42", err.(*SyntaxError).Offset)
+				}
+			},
+		},
+		{
+			name: "UnsupportedTypeError",
+			err:  &UnsupportedTypeError{Type: reflect.TypeOf(make(chan int))},
+			want: "json: unsupported type: chan int",
+		},
+		{
+			name: "UnsupportedValueError",
+			err:  &UnsupportedValueError{Value: reflect.ValueOf(fn), Str: "func()"},
+			want: "json: unsupported value: func()",
+		},
+		{
+			name: "UnmarshalTypeError bare",
+			err:  &UnmarshalTypeError{Value: "number", Type: reflect.TypeFor[int](), Offset: 10},
+			want: "json: cannot unmarshal number into Go value of type int",
+			check: func(t *testing.T, err error) {
+				if err.(*UnmarshalTypeError).Unwrap() != nil {
+					t.Error("Unwrap() with nil Err should return nil")
+				}
+			},
+		},
+		{
+			name: "UnmarshalTypeError struct field",
+			err: &UnmarshalTypeError{Value: "string", Type: reflect.TypeFor[int](), Offset: 20,
+				Struct: "MyStruct", Field: "Field"},
+			want: "json: cannot unmarshal string into Go struct field MyStruct.Field of type int",
+		},
+		{
+			name: "UnmarshalTypeError wrapped",
+			err:  &UnmarshalTypeError{Value: "bool", Type: reflect.TypeFor[string](), Offset: 5, Err: wrapped},
+			want: "json: cannot unmarshal bool into Go value of type string",
+			check: func(t *testing.T, err error) {
+				if err.(*UnmarshalTypeError).Unwrap() != wrapped {
+					t.Error("Unwrap() should return the wrapped error")
+				}
+			},
+		},
+		{
+			name: "MarshalerError default sourceFunc",
+			err:  &MarshalerError{Type: reflect.TypeFor[TestType](), Err: marshalFailed},
+			want: "json: error calling MarshalJSON for type json.TestType: marshal failed",
+			check: func(t *testing.T, err error) {
+				if err.(*MarshalerError).Unwrap() != marshalFailed {
+					t.Error("Unwrap() should return the wrapped error")
+				}
+			},
+		},
+		{
+			name: "MarshalerError custom sourceFunc",
+			err:  &MarshalerError{Type: reflect.TypeFor[TestType](), Err: marshalFailed, sourceFunc: "MarshalText"},
+			want: "json: error calling MarshalText for type json.TestType: marshal failed",
+		},
+		{
+			name: "ValidationError with path",
+			err:  &ValidationError{Path: "user.name", Message: "is required"},
+			want: "validation error at path 'user.name': is required",
+		},
+		{
+			name: "ValidationError without path",
+			err:  &ValidationError{Path: "", Message: "invalid format"},
+			want: "validation error: invalid format",
+		},
+		{
+			name: "InvalidUnmarshalError nil type",
+			err:  &InvalidUnmarshalError{Type: nil},
+			want: "json: Unmarshal(nil)",
+		},
+		{
+			name: "InvalidUnmarshalError non-pointer",
+			err:  &InvalidUnmarshalError{Type: reflect.TypeFor[string]()},
+			want: "json: Unmarshal(non-pointer string)",
+		},
+		{
+			name: "InvalidUnmarshalError nil pointer",
+			err:  &InvalidUnmarshalError{Type: reflect.TypeFor[*TestType]()},
+			want: "json: Unmarshal(nil *json.TestType)",
+		},
 	}
 
-	expectedMsg := "invalid character 'a' looking for beginning of value"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-
-	if err.Offset != 42 {
-		t.Errorf("Offset = %d, want 42", err.Offset)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+			if tt.check != nil {
+				tt.check(t, tt.err)
+			}
+		})
 	}
 }
 
@@ -2228,97 +2268,6 @@ func TestUnifiedTypeConversion_UnwrapLoopBounded(t *testing.T) {
 	if !ok || got != 42 {
 		t.Errorf("single-element chain within bound: got (%d, %v), want (42, true)", got, ok)
 	}
-}
-
-// TestUnmarshalTypeError tests the UnmarshalTypeError type
-func TestUnmarshalTypeError(t *testing.T) {
-	// Test without Struct/Field
-	err1 := &UnmarshalTypeError{
-		Value:  "number",
-		Type:   reflect.TypeFor[int](),
-		Offset: 10,
-	}
-	expectedMsg1 := "json: cannot unmarshal number into Go value of type int"
-	if err1.Error() != expectedMsg1 {
-		t.Errorf("Error() without Struct/Field = %q, want %q", err1.Error(), expectedMsg1)
-	}
-
-	// Test with Struct and Field
-	err2 := &UnmarshalTypeError{
-		Value:  "string",
-		Type:   reflect.TypeFor[int](),
-		Offset: 20,
-		Struct: "MyStruct",
-		Field:  "Field",
-	}
-	expectedMsg2 := "json: cannot unmarshal string into Go struct field MyStruct.Field of type int"
-	if err2.Error() != expectedMsg2 {
-		t.Errorf("Error() with Struct/Field = %q, want %q", err2.Error(), expectedMsg2)
-	}
-
-	// Test Unwrap with nil error
-	if err1.Unwrap() != nil {
-		t.Errorf("Unwrap() with nil Err should return nil")
-	}
-
-	// Test Unwrap with error
-	wrappedErr := errors.New("wrapped error")
-	err3 := &UnmarshalTypeError{
-		Value:  "bool",
-		Type:   reflect.TypeFor[string](),
-		Offset: 5,
-		Err:    wrappedErr,
-	}
-	if err3.Unwrap() != wrappedErr {
-		t.Errorf("Unwrap() should return wrapped error")
-	}
-}
-
-// TestUnsupportedTypeError tests the UnsupportedTypeError type
-func TestUnsupportedTypeError(t *testing.T) {
-	chType := reflect.TypeOf(make(chan int))
-	err := &UnsupportedTypeError{Type: chType}
-
-	expectedMsg := "json: unsupported type: chan int"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-}
-
-// TestUnsupportedValueError tests the UnsupportedValueError type
-func TestUnsupportedValueError(t *testing.T) {
-	// Create a function value (which is unsupported)
-	fn := func() {}
-	val := reflect.ValueOf(fn)
-
-	err := &UnsupportedValueError{
-		Value: val,
-		Str:   "func()",
-	}
-
-	expectedMsg := "json: unsupported value: func()"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-}
-
-// TestValidationError tests ValidationError.Error method
-func TestValidationError(t *testing.T) {
-	t.Run("with path", func(t *testing.T) {
-		ve := &ValidationError{Path: "user.name", Message: "is required"}
-		expected := "validation error at path 'user.name': is required"
-		if got := ve.Error(); got != expected {
-			t.Errorf("ValidationError.Error() = %v, want %v", got, expected)
-		}
-	})
-
-	t.Run("without path", func(t *testing.T) {
-		ve := &ValidationError{Path: "", Message: "invalid format"}
-		expected := "validation error: invalid format"
-		if got := ve.Error(); got != expected {
-			t.Errorf("ValidationError.Error() = %v, want %v", got, expected)
-		}
-	})
 }
 
 // ---------------------------------------------------------------------------

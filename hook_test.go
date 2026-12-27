@@ -68,20 +68,8 @@ type orderRecord struct {
 }
 
 // ============================================================================
-// TestAddHook
+// Hook registration and ordering
 // ============================================================================
-
-func TestAddHook(t *testing.T) {
-	// The former HookFiresDuringGet subtest was deleted:
-	// TestHookChainOrdering drives the same real Get with three hooks and asserts the exact
-	// before/after sequences — if ordering holds, single-hook firing holds a fortiori.
-	t.Run("NilProcessorDoesNotPanic", func(t *testing.T) {
-		var p *Processor
-		// Should not panic. Sole exerciser of AddHook on a nil receiver.
-		p.AddHook(&HookFunc{})
-	})
-
-}
 
 // TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
 // and TestHookChainExecution/ExecuteAfterReverseOrder (consolidation): with three hooks
@@ -658,30 +646,40 @@ func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
 // op-level result transforms, and the AddHook/Get race for the -race suite.
 // ============================================================================
 
-// TestAddHookNilPin pins the contract of p.AddHook(nil) on a live processor: the
-// nil hook is IGNORED (processor_lifecycle.go's nil guard) — nothing is stored and
-// no subsequent operation is affected. The previous contract stored the nil hook
-// unconditionally, after which every operation surfaced a misleading recovered
-// "hook panicked" error instead of running.
-func TestAddHookNilPin(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer p.Close()
+// TestAddHookNilPins pins both AddHook nil axes in one table: a nil HOOK on a live
+// processor is IGNORED (processor_lifecycle.go's nil guard — the previous contract stored
+// it unconditionally, after which every operation surfaced a misleading recovered "hook
+// panicked" error), and a nil RECEIVER is a no-op rather than a nil-pointer panic.
+// The former HookFiresDuringGet subtest was deleted as a duplicate: TestHookChainOrdering
+// below drives the same real Get with three hooks and asserts the exact before/after
+// sequences — if ordering holds, single-hook firing holds a fortiori.
+func TestAddHookNilPins(t *testing.T) {
+	t.Run("nil hook ignored on live processor", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer p.Close()
 
-	p.AddHook(nil)
-	p.hooksMu.Lock()
-	stored := len(p.hooks)
-	p.hooksMu.Unlock()
-	if stored != 0 {
-		t.Fatalf("AddHook(nil) stored %d hooks, want 0 (nil hooks must be ignored)", stored)
-	}
+		p.AddHook(nil)
+		p.hooksMu.Lock()
+		stored := len(p.hooks)
+		p.hooksMu.Unlock()
+		if stored != 0 {
+			t.Fatalf("AddHook(nil) stored %d hooks, want 0 (nil hooks must be ignored)", stored)
+		}
 
-	// With nothing stored, hasHooks stays false and the operation runs normally.
-	if _, getErr := p.Get(`{"key":"value"}`, "key"); getErr != nil {
-		t.Fatalf("Get after AddHook(nil) failed: %v", getErr)
-	}
+		// With nothing stored, hasHooks stays false and the operation runs normally.
+		if _, getErr := p.Get(`{"key":"value"}`, "key"); getErr != nil {
+			t.Fatalf("Get after AddHook(nil) failed: %v", getErr)
+		}
+	})
+
+	t.Run("nil receiver does not panic", func(t *testing.T) {
+		// Sole exerciser of AddHook on a nil receiver; a panic fails the test.
+		var p *Processor
+		p.AddHook(&HookFunc{})
+	})
 }
 
 // TestAfterHookPanicRecovered drives a panicking After hook through a REAL p.Get: the chain's

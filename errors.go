@@ -197,7 +197,7 @@ func safeSentinelCause(err error) error {
 
 // safeFallbackError renders err for SafeError's final fallback.
 // OS-shaped errors whose TEXT embeds filesystem paths (*fs.PathError, *fs.LinkError, *os.LinkError) —
-// including ones the JSONL engines wrap in plain fmt.Errorf rather than JsonsError — are replaced with a static string;
+// including ones the JSONL engines wrap in their static-text jsonlFileError wrapper rather than JsonsError — are replaced with a static string;
 // internal-panic errors (recoverInternalPanic's marker and callbackPanicError, both carrying an
 // arbitrary recovered panic value via %v — a user hook/callback panic can embed document
 // fragments) are replaced with a static string on the same CWE-209 logic the log sites apply.

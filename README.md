@@ -70,7 +70,7 @@
 go get github.com/cybergodev/json
 ```
 
-**Requires**: Go 1.26 or later (see `go.mod`).
+**Requires**: Go 1.26 or later (see `go.mod`). For workloads processing **untrusted input**, use **Go 1.27.5 or later** — a stdlib toolchain advisory (GO-2026-7038) is reachable from this library on older patches (see [Security Guide](docs/SECURITY.md#stdlib-toolchain-advisory)).
 
 **Import**:
 
@@ -984,12 +984,18 @@ fmt.Println(len(patterns), safeMsg, redacted)
 ```go
 _, err := json.Get(`not json`, ".") // any error returned by this package
 
-// Sentinel errors for programmatic checks
+// Sentinel errors for programmatic checks (full list: docs/API_REFERENCE.md → Error Types)
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
 errors.Is(err, json.ErrTypeMismatch)
+errors.Is(err, json.ErrInvalidPath)
+errors.Is(err, json.ErrProcessorClosed)
 errors.Is(err, json.ErrSizeLimit)
+errors.Is(err, json.ErrDepthLimit)
+errors.Is(err, json.ErrConcurrencyLimit)
+errors.Is(err, json.ErrRateLimit)
 errors.Is(err, json.ErrSecurityViolation)
+errors.Is(err, json.ErrDuplicateKey)
 
 // Structured error with context
 var jsonErr *json.JsonsError
@@ -998,7 +1004,7 @@ if errors.As(err, &jsonErr) {
 }
 ```
 
-See [Security Guide](docs/SECURITY.md) for detailed security best practices.
+See the [Error Types](docs/API_REFERENCE.md#error-types) section for the full error-variable reference, and the [Security Guide](docs/SECURITY.md) for detailed security best practices.
 
 ---
 

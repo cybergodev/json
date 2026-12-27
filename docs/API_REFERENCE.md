@@ -1417,6 +1417,8 @@ func CompareJSON(json1, json2 string, cfg ...Config) (bool, error)
 
 Compares two JSON strings for semantic equality.
 
+> **Security note:** the package-level call **without** a `cfg` skips security validation and compares via the standard-library encoder — a documented fast path. Passing a `cfg` (or calling the `Processor.CompareJSON` method, which always validates) routes the inputs through the security funnel. Validate untrusted input through one of those paths; see the package documentation ("Five intentional exceptions to the trailing-cfg convention") and `docs/COMPATIBILITY.md`.
+
 ---
 
 ### MergeJSON

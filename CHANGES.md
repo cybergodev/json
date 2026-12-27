@@ -4,6 +4,60 @@ All notable changes to the cybergodev/json library will be documented in this fi
 
 ---
 
+## v1.6.3 - Deprecated-API Removal, Read-Path Verdict Unification, Fail-Closed Hardening & Decode Performance (2026-12-28)
+
+> Consolidation of the December audit-hardening cycle: all remaining deprecated symbols removed, read-path verdicts unified across engines, silent failures converted to explicit errors, file/scan security hardened, and decode/JSONL performance work.
+
+### Breaking Changes
+
+- Deprecated surface removed (early execution of the MIGRATION.md removal scope): `EncodeWithConfig` (package + Processor method), `NewSchemaWithConfig`, `Config.AddValidator` (validators were never executed), the NDJSON layer (`NDJSONProcessor`/`NewNDJSONProcessor`/`ProcessFile`/`ProcessReader` — use the `StreamJSONL` family), the never-wired `CustomEncoder`/`TypeEncoder`/`Validator` interfaces, 16 dead `Config` fields, the never-returned `ErrUnsupportedPath`/`ErrOperationTimeout`/`ErrResourceExhausted` sentinels, and the `DefaultMaxPathDepth`/`DefaultMaxSecuritySize` constants
+- `Get` aligns with the compiled engine's verdicts: descent through a non-container returns `ErrTypeMismatch` (previously a silent miss or per-element collection), descent through JSON `null` returns `ErrPathNotFound` (previously `nil, nil`), wildcard over a scalar returns `ErrTypeMismatch`
+- Slice-chain reads navigate the sliced array itself — `list[:][0]` returns the element (previously every slice-chain read silently returned `[]`); per-element reads use `[*]`; pure index paths no longer distribute rows on `Get`/`GetCompiled`, out-of-range index reads error, and index writes replace the slot
+- Distributed `Get` (wildcard/slice/map-index/extract) returns collection results — all-miss yields an empty non-nil `[]any` with nil error (previously bare `nil`, which `SafeGet` misreported as `Exists=true`); `CompiledPath.Get` rejects unsupported extract/append tails inside wildcard loops with `ErrInvalidPath` (previously silent `[]`)
+- Migration for reads: `arr.key` → `arr[*].key`; map row reads via a bare index → `m[*][0]`; null-descent checks switch from `v == nil` to `errors.Is(err, ErrPathNotFound)`
+- `HTMLEscape` with a nil destination buffer is a documented no-op (previously panicked)
+- `Parse`/`Unmarshal` with `PreserveNumbers` merge into pre-seeded map/slice targets like the default route (previously replaced) — pre-nil the target for replace semantics
+
+### Added
+
+- `Config.SaveFileSync` — opt-in durability: fsync of the temp file before rename plus best-effort directory sync (finance/medical workloads)
+- `SchemaConfig.HasConst` — distinguishes an absent `const` from `const: null` (previously inexpressible)
+
+### Changed
+
+- Paths over `MaxPathLength` (5000 bytes) are rejected in both validation modes (`SkipValidation` previously accepted them) and `ValidatePath` enforces the cap
+- Size-limit errors share one exact message across every gate (encoder fast path, input/output funnels, mutations)
+- Schema `format:"time"` accepts RFC 3339 full-times and `format:"uri"` validates the RFC 3986 scheme grammar
+- Hook-carrying configs are never served from the config-processor cache (the second caller's hooks were silently dropped); the cache key now distinguishes `AdditionalDangerousPatterns` names; nil `AddHook` is ignored and `AddHook` after `Close` returns `ErrProcessorClosed`
+- `Set` terminal wildcard over a map iterates keys in sorted order (previously nondeterministic which entry kept the caller's live reference)
+
+### Fixed
+
+- Silent writes fail closed: `Set` errors when a fan-out matches nothing (empty `[*]`, empty/typed-nil map index fan-out, missing extract field without `CreatePaths`); `SetMultiple` deep-copies planted values (previously one value aliased across paths and a later batch could write into the caller's map); wildcard fan-outs stop sharing one container reference across slots
+- Create-path allocation is bounded by a shared batch budget (50 × `k[i][999999]` previously allocated ~2.14GB before the output-size gate); write-path array extension honors `Config.MaxArrayElements`; `[+]` appends charge the same budget
+- Encoding: pure-pointer reference cycles return `ErrDepthLimit` (previously fatal stack overflow; cyclic pointer chains livelocked custom-encoder configs); planted cycles and shared-subtree DAGs in fan-out/validation are depth-capped; typed values inside a JSON-native root are depth-capped (stdlib fallback risked fatal stack exhaustion)
+- Schema: type-less schemas enforce constraint keywords by runtime kind (previously `required`/`properties`/`minimum` etc. were silently dead); all sibling violations are reported; numeric bounds and integral `multipleOf` are exact at/above 2^53; `ipv4` rejects signed octets; non-finite Minimum/Maximum no longer panic; `UniqueItems` compares `Number` by value
+- Typed getters: a null element no longer degrades a named `[]any`/map result or deletes converted-map keys; `GetFloat` rejects Go-literal forms (`1_000`); conversions are parse-config independent ("1e2"/"1.0"); `GetTypedWithProcessor` degrades reflect mismatches to the default instead of panicking; deep copies preserve typed-nil container identity (previously copied as `{}`)
+- With a custom path parser, `Get`/`Set`/`Delete` apply only parser-agnostic checks (JSONPath-style paths no longer falsely rejected); overflowing all-digit index tokens error uniformly across syntaxes; literal keys containing `..` are no longer false-flagged as traversal (`/a..b` resolves); a stray `]` parses consistently regardless of dot count
+- Lifecycle: config-cache eviction leases processors to holders (≥64 concurrent distinct configs no longer surface spurious `ErrProcessorClosed`); `ShutdownGlobalProcessor` drains holders and rebuilds the fallback processor; rate limiting tolerates a wall-clock step backward (stale stamps previously throttled or over-admitted)
+- Nil-receiver safety: processor methods on a nil `*Processor` return `ErrProcessorClosed` uniformly instead of panicking; `GetWithContext` accepts a nil ctx; user-constructed `UnmarshalTypeError`/`UnsupportedTypeError`/`MarshalerError` no longer crash fmt/logging; closed-processor wrappers return the original input; `GetMetrics`/`Reset` no longer race on memstats
+- JSONL/streams: a line that both fails parsing and violates a pattern reports `ErrSecurityViolation`; the default path rejects invalid UTF-8 unconditionally (`SkipValidation` opts out); `StreamJSONLChunked` Break on the trailing chunk stops cleanly; parallel engines clamp chunkSize to 10000, survive setup panics without leaking workers, and return nil on late cancellation; stream cfg size limits down-clamp to the default ceiling
+- Stats/metrics: a panicked operation records a FAILED sample and After hooks observe the failure; `StreamLinesInto` counts in `GetStats()`; JSONL panic paths record matching errors; `JSONLWriter.Write` reconciles short-write bytes; `StreamIterator` clamps `Config.BufferSize` to 4KB–1MB
+- Caches: `EnableCache` with an unset `MaxCacheSize` yields the default-sized cache (previously ~4 single-entry shards, near-zero hit ratio); pooled JSONL parsers cap retained scratch at 32KB (previously up to 1MB each); result-cache admission no longer drops valid entries near the ceiling
+- Struct access: promoted fields through embedded pointers resolve when a sibling embedded pointer is nil; planted `&struct{}{}` values are no longer confused with the internal deletion marker; `IterableValue` resolves bare `*` wildcards and Pointer root `"/"` like `Get`; `SetFromParsed` planted `map[any]any` values round-trip
+
+### Performance
+
+- `Parse`/`Unmarshal` fast-line decode for typed roots — into `*map[string]any` 1174ns → 481ns (−59%, 11→6 allocs), ~2.6× faster than `encoding/json` (was ~1.0×); `Set` with `PreserveNumbers` ~40% faster on number-heavy documents
+- Simple `Set`/`Delete` ~46% faster with allocations ~halved; `Get` ~42%; concurrent `Set` ~31%
+- JSONL: structure/UTF-8 gates fused into one scan per line — `StreamJSONL` ~39% faster, preserve-mode ~4.7×, `StreamLinesInto` map/slice targets ~3× (−50% allocs); stream iterators rewritten onto a raw byte scanner (2.1–2.4× faster, reflect-decode allocations removed); preserve-mode decode drops 39 → 13 allocs per line
+- `GetCompiled` reuses the shared parse cache — repeated access ~18× faster (≈2.7µs → 0.15µs); `Valid` gates on an allocation-free syntax scan (no discarded parse tree built)
+- Parallel iterator dispatches index ranges instead of per-item channel sends — 10k-item `ForEach` ~4× faster; sorted-map encoding collects (key, value) pairs directly — `Marshal`/`ToJSONL`/`Encode` ~5–17% faster
+- Table-driven structure-limits scanner ~36% faster on the dominant validation pass (large `Validate`/`Prettify` ~20% end-to-end); byte-native validation (no document→string conversion); SWAR string-body scan ~8%
+- `Indent`/`Prettify` bulk-run copies ~11–16% faster with a pooled workspace (−19% large-document allocations); `CompactBuffer`/`ToJSONLString` return zero-copy
+
+---
+
 ## v1.6.2 - Security Output Gates, RFC 6901 Token Unification, Config Aliasing Fix & JSONL Performance (2026-12-13)
 
 ### Breaking Changes

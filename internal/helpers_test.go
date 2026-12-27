@@ -1170,3 +1170,22 @@ func TestDeepMerge_SelfMergeCyclesVisitedCleanup(t *testing.T) {
 		t.Fatal("re-merge = nil")
 	}
 }
+
+// TestDeepMerge_CyclicMapPointerTerminates pins the visited-set cycle guard: a
+// self-referential map pointer must terminate (fail-open verdict) instead of
+// recursing forever, and the visited-map pool cleanup must leave the map empty.
+func TestDeepMerge_CyclicMapPointerTerminates(t *testing.T) {
+	base := map[string]any{}
+	base["self"] = base
+
+	out := DeepMergeWithMode(base, map[string]any{"x": 1}, MergeUnion)
+	m, ok := out.(map[string]any)
+	if !ok {
+		t.Fatalf("cyclic merge returned %T, want the base map", out)
+	}
+	// Terminated with the cycle-guard verdict: the base shape is intact (whether the
+	// override keys landed is the fail-open branch's freedom, not this pin's contract).
+	if _, exists := m["self"]; !exists {
+		t.Fatal("base map lost its cyclic self entry")
+	}
+}

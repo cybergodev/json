@@ -200,5 +200,9 @@ func PutFastLineParser(p *FastLineParser) {
 		p.scratch = p.scratch[:0]
 	}
 	p.numberLeaf = nil
+	// Gate hygiene: pooled parsers never carry JSONL gates (their owners set them per
+	// stream on non-pooled instances), but a stale trip verdict must never survive a
+	// return — the next checkout starts clean.
+	p.gateTrip = JSONLGateNone
 	fastLineParserPool.Put(p)
 }

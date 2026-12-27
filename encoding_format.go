@@ -87,11 +87,35 @@ func appendCompactJSON(dst, src []byte) []byte {
 			dst = append(dst, c)
 			inString = true
 		default:
-			dst = append(dst, c)
+			// PERFORMANCE: bulk-copy the run of pass-through bytes (everything but
+			// whitespace and quotes — see compactPassThroughTable) with one append
+			// memmove instead of one append per byte.
+			j := i + 1
+			for j < len(src) && compactPassThroughTable[src[j]] {
+				j++
+			}
+			dst = append(dst, src[i:j]...)
+			i = j - 1
 		}
 	}
 	return dst
 }
+
+// compactPassThroughTable marks the bytes appendCompactJSON copies verbatim outside
+// strings: false exactly for whitespace (dropped) and the opening quote (string start),
+// so a pass-through run bulk-copies to the next handled byte.
+var compactPassThroughTable = func() [256]bool {
+	var t [256]bool
+	for i := range t {
+		t[i] = true
+	}
+	t[' '] = false
+	t['\t'] = false
+	t['\r'] = false
+	t['\n'] = false
+	t['"'] = false
+	return t
+}()
 
 // nextSignificant returns the index of the next non-whitespace byte at or after i, or -1 when the remainder is all whitespace.
 func nextSignificant(src []byte, i int) int {
@@ -123,14 +147,6 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 	// rootBegun records that the top-level value's first significant byte was emitted:
 	// whitespace at depth 0 before it is leading (dropped), after it is trailing (copied).
 	rootBegun := false
-
-	writeNewline := func() {
-		dst = append(dst, '\n')
-		dst = append(dst, prefix...)
-		for i := 0; i < depth; i++ {
-			dst = append(dst, indent...)
-		}
-	}
 
 	for i := 0; i < len(src); i++ {
 		c := src[i]
@@ -215,32 +231,80 @@ func appendIndentJSON(dst, src []byte, prefix, indent string) []byte {
 				rootBegun = true
 			}
 			depth++
-			writeNewline()
+			// dst = appendIndentNewline(dst, prefix, indent, depth) — inlined for the
+			// hot loop: the former writeNewline closure captured dst, forcing the slice
+			// header to the heap and every append through that variable.
+			dst = append(dst, '\n')
+			dst = append(dst, prefix...)
+			for d := 0; d < depth; d++ {
+				dst = append(dst, indent...)
+			}
 			lineHasContent = false
 		case '}', ']':
 			depth--
 			if lineHasContent {
-				writeNewline()
+				dst = append(dst, '\n')
+				dst = append(dst, prefix...)
+				for d := 0; d < depth; d++ {
+					dst = append(dst, indent...)
+				}
 			}
 			dst = append(dst, c)
 			lineHasContent = true
 		case ',':
 			dst = append(dst, c)
-			writeNewline()
+			dst = append(dst, '\n')
+			dst = append(dst, prefix...)
+			for d := 0; d < depth; d++ {
+				dst = append(dst, indent...)
+			}
 			lineHasContent = false
 		case ':':
 			dst = append(dst, c, ' ')
 			lineHasContent = true
 		default:
-			dst = append(dst, c)
+			// PERFORMANCE: bulk-copy the run of pass-through literal bytes (number and
+			// keyword characters — everything the default case appends verbatim) with one
+			// append memmove instead of one append per byte. The run ends at the first
+			// byte with structural meaning (indentPassThroughTable is false exactly for
+			// the eight bytes the switch handles); rootBegun is idempotent, so emitting it
+			// once for the run matches the per-byte behavior.
+			j := i + 1
+			for j < len(src) && indentPassThroughTable[src[j]] {
+				j++
+			}
+			dst = append(dst, src[i:j]...)
 			if depth == 0 {
 				rootBegun = true
 			}
 			lineHasContent = true
+			i = j - 1
 		}
 	}
 	return dst
 }
+
+// indentPassThroughTable marks the bytes appendIndentJSON copies verbatim outside strings
+// (number/keyword characters): false exactly for the eight structural/whitespace bytes the
+// switch handles, so a pass-through run can bulk-copy to the next handled byte.
+var indentPassThroughTable = func() [256]bool {
+	var t [256]bool
+	for i := range t {
+		t[i] = true
+	}
+	t[' '] = false
+	t['\t'] = false
+	t['\r'] = false
+	t['\n'] = false
+	t['"'] = false
+	t['{'] = false
+	t['['] = false
+	t['}'] = false
+	t[']'] = false
+	t[','] = false
+	t[':'] = false
+	return t
+}()
 
 // runStringFormatOp is the shared governance/cache/syntax-gate scaffolding of Prettify and Compact
 // (the ~35-line prologue was hand-copied; only the final format pass differs):

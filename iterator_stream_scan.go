@@ -24,7 +24,7 @@ import (
 //
 // The iterator framing above this scanner (iterator_stream.go) mirrors the
 // stdlib stream state machine's OBSERVABLE behavior, pinned case-by-case
-// against the decoder and differential-fuzzed (stream_fuzz_test.go):
+// against the decoder and differential-fuzzed (FuzzStreamIteratorParity in fuzz_test.go):
 // partial-token delivery ([12abc] yields 12 then errors, leading-zero [01]
 // yields 0), the two distinct truncation texts ("unexpected end of JSON
 // input" at the framing level vs "unexpected EOF" mid-value), literal/numeric

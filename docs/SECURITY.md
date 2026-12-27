@@ -428,6 +428,26 @@ _, err = processor.LoadFromFile("/etc/shadow")             // ✗ System directo
 _, err = processor.LoadFromFile("file\x00.json")           // ✗ Null byte
 ```
 
+### Symlink Races and TOCTOU Residual Windows
+
+File operations close the classic symlink-swap (TOCTOU) window with a layered sequence, then disclose the residual gaps inherent to path-based APIs:
+
+**Implemented protections** (`file_path_security.go` / `file.go`):
+
+1. **Validate → resolve → revalidate** — the caller-supplied path is validated, then fully symlink-resolved, and the RESOLVED physical form re-runs the same platform validation (8.3 short names and non-canonical separators included) before any open.
+2. **Parent pin** — the parent directory's identity (dev/inode; file ID on Windows) is captured before the sequence and re-verified with `os.SameFile` at every open and, on Windows, before every rename attempt inside the sharing-retry loop (~0.5s window). A swapped-in replacement fails closed with `ErrSecurityViolation`.
+3. **Leaf identity check (Windows O_NOFOLLOW equivalent)** — Windows exposes no `O_NOFOLLOW` analog, so the leaf is Lstat'ed, opened, and the open handle required to name the same file the Lstat saw; a race-swapped symlink fails the open the way POSIX fails it with `ELOOP`. The pin refuses junction/symlink parents, so `SameFile` cannot be fooled.
+4. **Pre-open type gate** — a FIFO/character-device leaf is rejected before `os.Open` in the common case (hang-DoS); the post-open regular-file gate covers Lstat errors and symlink swaps. A leaf swapped to a writer-less FIFO inside the narrow gate→open gap is the residual window below.
+
+**Residual windows (accepted and disclosed):**
+
+- The **leaf Lstat→Open gap**: a leaf swapped to a writer-less FIFO after the pre-open gate but before `open(2)` still blocks in open (POSIX) — the hang happens before the post-open gate can reject it. Narrowed, not eliminated (path-based API limit).
+- An **in-place reparse-point retarget that preserves the file ID** (Windows) satisfies the leaf identity check by construction; the parent pin does not see it either.
+- Between the final probe and the `os.Rename` swap, a concurrent REPLACEMENT of the target file (not a symlink swap — the pin covers that) can be lost; rename exchanges the directory entry only and never follows a symlink at the leaf.
+- Permission-denied leaf Lstats fail closed (read rejection, not bypass); 8.3 short-name aliases of allowlisted paths cause a conservative REJECTION, never a pass.
+
+These residuals require local filesystem write access to the protected directory — which the allowlist model (`Config.AllowedFileDirs`) is meant to gate.
+
 ### Protected System Directories
 
 Access to sensitive system directories is blocked:
@@ -491,6 +511,8 @@ if err != nil {
 // 4. Write the file atomically (sibling temp file + os.Rename, so a crash
 //    mid-write never leaves a truncated file at the target path)
 ```
+
+**Durability caveat:** the atomic rename guarantees no TRUNCATED file after a process crash, but it does not by itself flush data to disk — after a power loss the target may still hold its previous (pre-rename) content. When power-loss durability matters (audit logs, ledgers), enable the fsync path via `Config.SaveFileSync = true` (fsyncs the temp file before the rename and best-effort syncs the parent directory after it); the default matches `os.WriteFile` (no fsync).
 
 ### File Permission Policy
 
@@ -1559,6 +1581,8 @@ Input Path
 ```
 
 **Note:** The path validation uses pattern-matching heuristics. The above list shows the explicitly detected patterns. Additional patterns may be caught by the general `..` and `%` encoding checks.
+
+**False-positive disclosure (literal needles):** the bare control-encoding needles (`%00`, `%0a`, `%0d`, `%09`) and the dot-run needles (`.....`, `......` — unlike the `....//` forms they carry no separator) match **without context**, so a legitimate FILE PATH merely containing them — e.g. `log%0a.txt`, `archive.....2024.json` — is rejected (fail closed). Scope the allowlist (`Config.AllowedFileDirs`) or rename such files; the denylist trade-off favors rejection over pass-through.
 
 #### Unicode Lookalike Character Detection
 ```go

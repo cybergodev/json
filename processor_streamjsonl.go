@@ -115,7 +115,25 @@ const (
 // and — when lineScan is non-nil (Config JSONLLineSecurityScan, see newJSONLLineValidator) — the dangerous-pattern scan.
 // UTF-8, depth, and scan failures downgrade to skips under JSONLContinueOnErr.
 // totalBytes is the engine's running charge; op is the error Op for the memory-limit JsonsError.
+//
+// Engines that decode through jsonlDecoder use prepareAndDecodeJSONLLine instead — it fuses
+// the structure/UTF-8 gates into the parser's walk; this function remains the gate pipeline
+// for StreamLinesIntoWithProcessor, whose typed decode has no fast-line walk to fuse into.
 func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int64, maxDepth int, op string, lineScan *securityValidator, opts *Config) (jsonlLineStatus, error) {
+	status, err := prepareJSONLLineCheap(line, lineNum, totalBytes, memLimit, op, opts)
+	if err != nil || status == jsonlLineSkip {
+		return status, err
+	}
+	status, err = gateLineStructureAndUTF8(line, lineNum, maxDepth, op, opts)
+	if err != nil || status == jsonlLineSkip {
+		return status, err
+	}
+	return gateLineScan(line, lineNum, lineScan, op, opts)
+}
+
+// prepareJSONLLineCheap is prepareJSONLLine's cheap prefix: the skip filter (whitespace-only
+// always, comments when JSONLSkipComments) and the cumulative byte charge against memLimit.
+func prepareJSONLLineCheap(line []byte, lineNum int, totalBytes *int64, memLimit int64, op string, opts *Config) (jsonlLineStatus, error) {
 	if skipJSONLLine(line, opts) {
 		return jsonlLineSkip, nil
 	}
@@ -145,7 +163,15 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 			}
 		}
 	}
+	return jsonlLineProcess, nil
+}
 
+// gateLineStructureAndUTF8 is the legacy whole-line structure + UTF-8 gate pair, in the
+// historical order (structure first, so a nesting violation always outranks an earlier
+// invalid-UTF-8 span). Shared by prepareJSONLLine's unfused pipeline and the
+// fused orchestration's generic-bail fallback, so both routes produce byte-identical
+// verdicts for the same line.
+func gateLineStructureAndUTF8(line []byte, lineNum int, maxDepth int, op string, opts *Config) (jsonlLineStatus, error) {
 	if err := checkLineStructureLimits(line, maxDepth, opts.MaxObjectKeys, opts.MaxArrayElements); err != nil {
 		// Two failure classes with different sentinels (family parity with the document
 		// funnel): depth → ErrDepthLimit, container count → ErrSizeLimit. Both downgrade
@@ -185,7 +211,11 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 			Err:     ErrInvalidJSON,
 		}
 	}
+	return jsonlLineProcess, nil
+}
 
+// gateLineScan is the opt-in per-line dangerous-pattern scan (Config JSONLLineSecurityScan).
+func gateLineScan(line []byte, lineNum int, lineScan *securityValidator, op string, opts *Config) (jsonlLineStatus, error) {
 	if lineScan != nil {
 		// Plain copy, no unsafe view of the scanner buffer (TOCTOU) — the copy is accepted
 		// on this explicitly opt-in, per-line-cost path. No UTF-8 re-check here: lineScan is
@@ -203,8 +233,121 @@ func prepareJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int6
 			}
 		}
 	}
-
 	return jsonlLineProcess, nil
+}
+
+// prepareAndDecodeJSONLLine runs the per-line pipeline for the jsonlDecoder engines with the
+// structure/UTF-8 gates FUSED into the fast-line parser's walk: one scan over the line instead
+// of the legacy three (checkLineStructureLimits, utf8.Valid, parser). The parser enforces the
+// SAME caps at the SAME boundaries as checkLineStructureLimits (installed per stream via
+// SetJSONLGates), so a parser-OK line is exactly a line the legacy gates would pass.
+//
+// Verdict-order contract (must match prepareJSONLLine byte-for-byte):
+//   - cheap prefix (skip filter, BOM, memory charge) first, unchanged;
+//   - a parser gate trip returns the structure error immediately — the legacy pipeline also
+//     reports structure violations before anything else;
+//   - a generic bail or a UTF-8 trip DEMOTES to the legacy pipeline (gateLineStructureAndUTF8
+//     in full, then the stdlib fallback decode): the UTF-8 demotion preserves the legacy
+//     verdict order, where the whole-line structure check runs before the UTF-8 check and a
+//     later depth violation outranks an earlier invalid span the parser stopped at;
+//   - the opt-in lineScan runs after the gates in every path, as it did in the legacy pipeline.
+//
+// status/err mirror prepareJSONLLine: JSONLContinueOnErr downgrades gate/scan/decode failures
+// to jsonlLineSkip; decode failures wrap with the line number.
+func prepareAndDecodeJSONLLine(line []byte, lineNum int, totalBytes *int64, memLimit int64, maxDepth int, op string, lineScan *securityValidator, opts *Config, dec *jsonlDecoder) (data any, status jsonlLineStatus, err error) {
+	status, perr := prepareJSONLLineCheap(line, lineNum, totalBytes, memLimit, op, opts)
+	if perr != nil || status == jsonlLineSkip {
+		return nil, status, perr
+	}
+
+	// Resolve the depth cap once — the gate error message reports the same resolved value
+	// the standalone checker's message reports (decodeLineGated re-resolves defensively).
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxNestingDepth
+	}
+
+	data, trip := dec.decodeLineGated(line, maxDepth, opts.MaxObjectKeys, opts.MaxArrayElements)
+	scanned := false
+	switch trip {
+	case internal.JSONLGateNone:
+		// Structure and UTF-8 were enforced by the parser's walk — nothing more to gate.
+	case internal.JSONLGateDepth, internal.JSONLGateObjectKeys, internal.JSONLGateArrayElements:
+		// Same failure classes and sentinels as checkLineStructureLimits, same
+		// JSONLContinueOnErr downgrade. The message forms are the checker's early-arm
+		// texts (the parser trips at the comma/entry boundary, the same rejection set).
+		var serr error
+		if trip == internal.JSONLGateDepth {
+			serr = lineDepthLimitError(dec.fast.JSONLGateDepthValue(), maxDepth)
+		} else {
+			serr = lineContainerCountError(trip == internal.JSONLGateObjectKeys, gateCap(trip, opts))
+		}
+		if opts.JSONLContinueOnErr {
+			return nil, jsonlLineSkip, nil
+		}
+		return nil, 0, &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("line %d: %v", lineNum, serr),
+			Err:     sentinelOfGateTrip(trip),
+		}
+	default: // JSONLGateGeneric (and the demoted JSONLGateUTF8): legacy pipeline.
+		status, gerr := gateLineStructureAndUTF8(line, lineNum, maxDepth, op, opts)
+		if gerr != nil || status == jsonlLineSkip {
+			return nil, status, gerr
+		}
+		// Legacy order inside this branch: structure → UTF-8 → lineScan → DECODE.
+		// The scan must precede the stdlib fallback decode or a line that both bails
+		// the parser and violates a pattern reports the decode's syntax error where the
+		// unfused pipeline reported the security violation.
+		status, serr := gateLineScan(line, lineNum, lineScan, op, opts)
+		if serr != nil || status == jsonlLineSkip {
+			return nil, status, serr
+		}
+		var derr error
+		data, derr = dec.decodeLine(line)
+		if derr != nil {
+			if opts.JSONLContinueOnErr {
+				return nil, jsonlLineSkip, nil
+			}
+			return nil, 0, fmt.Errorf("line %d: %w", lineNum, derr)
+		}
+		scanned = true
+	}
+
+	if !scanned {
+		// Fused path (trip == None): the gates rode the parse, which necessarily ran
+		// before the scan — the legacy pipeline scanned before decoding, so a line that
+		// both parses and violates a pattern gets the same security verdict here; the
+		// decode work done first is discarded with the error (opt-in per-line-cost path).
+		status, serr := gateLineScan(line, lineNum, lineScan, op, opts)
+		if serr != nil || status == jsonlLineSkip {
+			return nil, status, serr
+		}
+	}
+	return data, jsonlLineProcess, nil
+}
+
+// gateCap resolves the container cap a gate trip was measured against, applying the same
+// <= 0 → default fallback checkLineStructureLimits applies.
+func gateCap(trip internal.JSONLGateTrip, opts *Config) int {
+	if trip == internal.JSONLGateObjectKeys {
+		if opts.MaxObjectKeys <= 0 {
+			return DefaultMaxObjectKeys
+		}
+		return opts.MaxObjectKeys
+	}
+	if opts.MaxArrayElements <= 0 {
+		return DefaultMaxArrayElements
+	}
+	return opts.MaxArrayElements
+}
+
+// sentinelOfGateTrip maps a structure trip to its failure-class sentinel: depth →
+// ErrDepthLimit, container counts → ErrSizeLimit (the checkLineStructureLimits mapping).
+func sentinelOfGateTrip(trip internal.JSONLGateTrip) error {
+	if trip == internal.JSONLGateDepth {
+		return ErrDepthLimit
+	}
+	return ErrSizeLimit
 }
 
 // wrapJSONLScannerError classifies a bufio.Scanner failure into the family's error contract: ErrTooLong is a size-limit condition and surfaces as ErrSizeLimit under the engine's Op.
@@ -273,6 +416,49 @@ func (d *jsonlDecoder) decodeLine(line []byte) (any, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+// decodeLineGated parses one JSONL line with the structure gates fused into the parser's
+// walk (SetJSONLGates — the same caps and boundaries checkLineStructureLimits enforces).
+// Returns (data, JSONLGateNone) on success; (nil, trip) when a structure gate tripped
+// (Depth/ObjectKeys/ArrayElements — the caller reports the same error classes the
+// standalone checker would); (nil, JSONLGateGeneric) when the parser bailed for any other
+// reason — including UTF8, which is DEMOTED here: the legacy verdict order runs the
+// whole-line structure check before the UTF-8 check, and the parser aborts at the invalid
+// span without seeing a possibly later depth violation.
+// maxDepth/maxObjectKeys/maxArrayElements <= 0 resolve to the same defaults the standalone
+// checker applies, so both routes measure against identical caps.
+func (d *jsonlDecoder) decodeLineGated(line []byte, maxDepth, maxObjectKeys, maxArrayElements int) (any, internal.JSONLGateTrip) {
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxNestingDepth
+	}
+	if maxObjectKeys <= 0 {
+		maxObjectKeys = DefaultMaxObjectKeys
+	}
+	if maxArrayElements <= 0 {
+		maxArrayElements = DefaultMaxArrayElements
+	}
+	d.fast.SetJSONLGates(maxDepth, maxObjectKeys, maxArrayElements)
+	// The gated attempt uses the MODE's parse variant: a preserve-mode line served by the
+	// plain ParseLineAny would return float64 leaves where Number(literal) is contracted.
+	var v any
+	var ok bool
+	if d.preserve {
+		v, ok = d.fast.ParseLineAnyPreserving(line, preserveNumberLeaf)
+	} else {
+		v, ok = d.fast.ParseLineAny(line)
+	}
+	if ok {
+		return v, internal.JSONLGateNone
+	}
+	// A bail without a gate violation (trailing junk, bad escape, unterminated string —
+	// anything the trip arms did not classify) is a generic bail, NOT a success: JSONLGateNone
+	// means "parsed" and nothing else. UTF8 demotes to generic (verdict-order parity).
+	trip := d.fast.JSONLGateTrip()
+	if trip == internal.JSONLGateNone || trip == internal.JSONLGateUTF8 {
+		return nil, internal.JSONLGateGeneric
+	}
+	return nil, trip
 }
 
 // resolveJSONLOptions returns the Config governing a JSONL/stream operation.
@@ -456,25 +642,17 @@ func (g *jsonlScanLoop) newScanner(reader io.Reader) *bufio.Scanner {
 	return scanner
 }
 
-// next gates one scanned line through the shared pipeline: skip filter → memory charge → depth gate (prepareJSONLLine),
-// then the decode with the JSONLContinueOnErr downgrade and the line-numbered error wrap.
-// skip=true reports a line the callback must not see (blank, comment, or a downgraded decode/depth failure);
-// a non-nil err aborts the stream.
+// next gates one scanned line through the shared pipeline and decodes it in one pass
+// (prepareAndDecodeJSONLLine — the structure/UTF-8 gates ride the parser's walk).
+// skip=true reports a line the callback must not see (blank, comment, or a downgraded
+// gate/scan/decode failure); a non-nil err aborts the stream.
 func (g *jsonlScanLoop) next(line []byte, lineNum int, totalBytes *int64) (data any, skip bool, err error) {
-	status, perr := prepareJSONLLine(line, lineNum, totalBytes, g.memLimit, g.maxDepth, g.op, g.lineScan, g.opts)
+	data, status, perr := prepareAndDecodeJSONLLine(line, lineNum, totalBytes, g.memLimit, g.maxDepth, g.op, g.lineScan, g.opts, g.dec)
 	if perr != nil {
 		return nil, false, perr
 	}
 	if status == jsonlLineSkip {
 		return nil, true, nil
-	}
-	// Parse JSON line (honors PreserveNumbers).
-	data, derr := g.dec.decodeLine(line)
-	if derr != nil {
-		if g.opts.JSONLContinueOnErr {
-			return nil, true, nil
-		}
-		return nil, false, fmt.Errorf("line %d: %w", lineNum, derr)
 	}
 	return data, false, nil
 }
@@ -1158,8 +1336,9 @@ func (p *Processor) FilterJSONL(reader io.Reader, predicate func(item *IterableV
 // Unlike the document file APIs, the whole-file MaxJSONSize gate does NOT apply here: the input bound is the streaming JSONLMaxMemory budget,
 // so a file larger than MaxJSONSize needs no MaxJSONSize raise.
 //
-// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError —
-// errors.As(*JsonsError) and Op-based matching do not work on them (unlike LoadFromFile and the document-path family).
+// ERROR SHAPE: file OPEN failures are wrapped as plain errors (jsonlFileError — static, path-free
+// text; NOT *JsonsError, so errors.As(*JsonsError) and Op-based matching do not work on them, unlike
+// LoadFromFile and the document-path family). The raw *fs.PathError stays reachable via errors.As.
 // Path VALIDATION failures are *JsonsError ("validate_file_path"/allowlist, ErrSecurityViolation),
 // and pass through untouched, so errors.As works on them. Same split for the segmented file engines.
 func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) (err error) {
@@ -1433,8 +1612,24 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 func (p *Processor) openJSONLFileStream(filename string, cfg []Config) (*os.File, error) {
 	return openValidatedFile(filename,
 		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
-		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
+		func(e error) error { return &jsonlFileError{msg: "failed to open file", cause: e} })
 }
+
+// jsonlFileError carries a JSONL file open/stat failure. SECURITY (CWE-209): the cause is
+// either a raw *fs.PathError whose text embeds the symlink-resolved absolute path, or a
+// fmt.Errorf chain around ErrSecurityViolation — Error() therefore renders the caller's
+// static, path-free msg — the document family parks the cause in JsonsError.Err for the same
+// reason, while the JSONL family keeps its plain-error contract (see the ERROR SHAPE notes on
+// the file-stream entries). errors.Is/As still reach the cause, so an operator who
+// deliberately needs the raw *fs.PathError can errors.As it.
+type jsonlFileError struct {
+	msg   string
+	cause error
+}
+
+func (e *jsonlFileError) Error() string { return e.msg }
+
+func (e *jsonlFileError) Unwrap() error { return e.cause }
 
 // CollectJSONL collects all JSONL items into a slice.
 //

@@ -41,7 +41,7 @@ func (p *Processor) Close() (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
-			if atomic.LoadInt64(&p.activeOps) == 0 {
+			if p.activeOps.Load() == 0 {
 				p.finishDeferredTeardown()
 			}
 			err = recoverInternalPanic("Close", r)
@@ -64,7 +64,7 @@ func (p *Processor) Close() (err error) {
 			// between the timeout and the state write, no endGovernedOp will
 			// fire the deferred teardown below — finish it here. (Mirrors
 			// beginGovernedOp's double-check pattern.)
-			if atomic.LoadInt64(&p.activeOps) == 0 {
+			if p.activeOps.Load() == 0 {
 				p.finishDeferredTeardown()
 			}
 			return
@@ -119,7 +119,7 @@ func (p *Processor) releaseProcessorResources() {
 // or the timeout elapses. Returns true if all operations finished before the deadline.
 // Close() uses this to drain work without contending with the concurrency semaphore.
 func (p *Processor) waitForActiveOps(timeout time.Duration) bool {
-	if atomic.LoadInt64(&p.activeOps) <= 0 {
+	if p.activeOps.Load() <= 0 {
 		return true
 	}
 	ticker := time.NewTicker(2 * time.Millisecond)
@@ -127,13 +127,13 @@ func (p *Processor) waitForActiveOps(timeout time.Duration) bool {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		if atomic.LoadInt64(&p.activeOps) <= 0 {
+		if p.activeOps.Load() <= 0 {
 			return true
 		}
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
-			return atomic.LoadInt64(&p.activeOps) <= 0
+			return p.activeOps.Load() <= 0
 		}
 	}
 }

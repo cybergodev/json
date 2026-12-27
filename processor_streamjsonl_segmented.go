@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"sync/atomic"
@@ -33,8 +32,9 @@ import (
 // so files larger than MaxJSONSize are processable without raising it. The file size is snapshotted at open;
 // appended bytes are not read, except that an append completing a line the snapshot cut mid-line is absorbed.
 //
-// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError —
-// errors.As(*JsonsError) and Op-based matching do not work on them.
+// ERROR SHAPE: file OPEN failures are wrapped as plain errors (jsonlFileError — static, path-free
+// text; NOT *JsonsError — errors.As(*JsonsError) and Op-based matching do not work on them).
+// The raw *fs.PathError stays reachable via errors.As.
 // Path VALIDATION failures are *JsonsError (Op "validate_file_path"/"validate_file_dir_allowlist", ErrSecurityViolation),
 // and pass through untouched, so errors.As works on them (see StreamJSONLFile).
 //
@@ -53,7 +53,7 @@ import (
 // Errors:
 //   - ErrProcessorClosed: the processor has been closed
 //   - ErrSecurityViolation: filename rejected by path validation or the AllowedFileDirs allowlist
-//   - wrapped os.Open errors (e.g. file not found)
+//   - wrapped os.Open / file.Stat errors (jsonlFileError; e.g. file not found)
 //   - any StreamJSONL per-line error (ErrInvalidJSON, ErrSizeLimit, ErrDepthLimit, ErrSecurityViolation),
 //     with physical line numbers
 //
@@ -157,8 +157,9 @@ func (p *Processor) runJSONLFileSegmented(
 // Unlike the document file APIs, the whole-file MaxJSONSize gate does NOT apply here: the input bound is the per-segment JSONLMaxMemory budget (plus the per-line cap),
 // so files larger than MaxJSONSize are processable without raising it.
 //
-// ERROR SHAPE: file OPEN failures are wrapped as plain fmt.Errorf errors, NOT *JsonsError —
-// errors.As(*JsonsError) and Op-based matching do not work on them.
+// ERROR SHAPE: file OPEN failures are wrapped as plain errors (jsonlFileError — static, path-free
+// text; NOT *JsonsError — errors.As(*JsonsError) and Op-based matching do not work on them).
+// The raw *fs.PathError stays reachable via errors.As.
 // Path VALIDATION failures are *JsonsError (Op "validate_file_path"/"validate_file_dir_allowlist", ErrSecurityViolation) and pass through untouched,
 // so errors.As works on them.
 //
@@ -287,11 +288,13 @@ func (p *Processor) openJSONLSegmentTarget(filename string, cfg []Config) (file 
 		return nil, nil, nil, false, err
 	}
 
-	// Stat the open handle (race-free vs. stat-then-open).
+	// Stat the open handle (race-free vs. stat-then-open). The fstat error carries the
+	// resolved absolute path in its *fs.PathError text (CWE-209) — same static-text wrapper
+	// as the open failure above.
 	st, err = file.Stat()
 	if err != nil {
 		_ = file.Close() // best-effort: no deferred close on this error path yet
-		return nil, nil, nil, false, fmt.Errorf("failed to stat file: %w", err)
+		return nil, nil, nil, false, &jsonlFileError{msg: "failed to stat file", cause: err}
 	}
 
 	opts, err = p.resolveJSONLOptions(cfg...)

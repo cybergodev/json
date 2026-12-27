@@ -1091,7 +1091,7 @@ func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElem
 		switch sc.Step(data[i]) {
 		case internal.JSONScanContainerOpen:
 			if sc.Depth() > maxDepth {
-				return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d: %w", sc.Depth(), maxDepth, ErrDepthLimit)
+				return lineDepthLimitError(sc.Depth(), maxDepth)
 			}
 			kindBit := int32(0) // '[' → array (bit 0); '{' → object (bit 1)
 			if data[i] == '{' {
@@ -1126,10 +1126,7 @@ func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElem
 					typeCap = maxObjectKeys
 				}
 				if count+1 > typeCap {
-					if isObject {
-						return fmt.Errorf("object has more than %d keys, exceeds maximum %d: %w", maxObjectKeys, maxObjectKeys, ErrSizeLimit)
-					}
-					return fmt.Errorf("array has more than %d elements, exceeds maximum %d: %w", maxArrayElements, maxArrayElements, ErrSizeLimit)
+					return lineContainerCountError(isObject, typeCap)
 				}
 			}
 		case internal.JSONScanQuoteOpen:
@@ -1142,6 +1139,23 @@ func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElem
 		}
 	}
 	return nil
+}
+
+// lineDepthLimitError is the nesting-depth gate error, shared verbatim by the standalone
+// line gate (checkLineStructureLimits) and the parser-fused gate orchestration
+// (prepareAndDecodeJSONLLine) so the two routes cannot drift.
+func lineDepthLimitError(depth, max int) error {
+	return fmt.Errorf("nesting depth %d exceeds maximum allowed depth %d: %w", depth, max, ErrDepthLimit)
+}
+
+// lineContainerCountError is the early comma-arm container-count error (entries are
+// commas+1, so the violation is fully determined before the close), shared by both gate
+// routes. isObject selects the object (keys) wording and ErrSizeLimit either way.
+func lineContainerCountError(isObject bool, max int) error {
+	if isObject {
+		return fmt.Errorf("object has more than %d keys, exceeds maximum %d: %w", max, max, ErrSizeLimit)
+	}
+	return fmt.Errorf("array has more than %d elements, exceeds maximum %d: %w", max, max, ErrSizeLimit)
 }
 
 // ============================================================================

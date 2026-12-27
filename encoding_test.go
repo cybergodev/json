@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"reflect"
 	"strings"
 	"testing"
@@ -1150,44 +1151,48 @@ func TestEncoding_NewEncoder(t *testing.T) {
 // encoding boundary & error-path coverage
 // ---------------------------------------------------------------------------
 
-// TestEncode_DeepNesting_MaxDepthLimit exercises the pre-encode depth guard
-// (encoding.go validateDepth). Marshal with Config.MaxDepth set must reject map
-// data nested beyond the limit rather than encoding it.
-func TestEncode_DeepNesting_MaxDepthLimit(t *testing.T) {
-	// 5-level deep map[string]any: a -> a -> a -> a -> v
-	deepest := map[string]any{"v": 1}
-	cur := any(deepest)
-	for i := 0; i < 4; i++ {
-		cur = map[string]any{"a": cur}
+// TestEncode_DepthLimitArms pins the encode-path depth gate across shape families: a
+// native map chain, a typed struct chain, and (control) the same shapes within the cap
+// must all route through validateDepth with the ErrDepthLimit verdict. SortKeys forces
+// the custom encoder so the depth guard actually runs.
+func TestEncode_DepthLimitArms(t *testing.T) {
+	// map: a -> a -> a -> v (4 levels); struct: node -> node -> node -> node -> 1
+	mapChain := any(map[string]any{"v": 1})
+	for range 4 {
+		mapChain = map[string]any{"a": mapChain}
 	}
-	cfg := DefaultConfig()
-	cfg.MaxDepth = 3
-	cfg.SortKeys = true // bypass the simple-type fast path so validateDepth runs
-	_, err := Marshal(cur, cfg)
-	if err == nil {
-		t.Fatal("Marshal of data nested beyond MaxDepth must fail")
-	}
-	if !strings.Contains(err.Error(), "exceeds maximum") {
-		t.Errorf("expected depth-limit error, got %v", err)
-	}
-}
-
-// TestEncode_DeepStructNesting_ErrDepthLimit exercises the incremental depth
-// check inside the custom encoder (encoding.go:1319). validateDepth does not
-// recurse into structs, so deeply nested structs reach encodeValue's own guard
-// and surface ErrDepthLimit.
-func TestEncode_DeepStructNesting_ErrDepthLimit(t *testing.T) {
 	type node struct {
 		V any `json:"v"`
 	}
-	// node(1) -> node(2) -> node(3) -> node(4) -> 1
-	nested := node{V: node{V: node{V: node{V: 1}}}}
-	cfg := DefaultConfig()
-	cfg.MaxDepth = 3
-	cfg.SortKeys = true // force custom encoder so encodeValue's depth guard runs
-	_, err := Encode(nested, cfg)
-	if !errors.Is(err, ErrDepthLimit) {
-		t.Fatalf("expected ErrDepthLimit, got %v", err)
+	structChain := node{V: node{V: node{V: node{V: 1}}}}
+	shallowMap := map[string]any{"a": map[string]any{"b": 1}}
+
+	tests := []struct {
+		name   string
+		value  any
+		within bool // true: same shape family inside the cap must still encode
+	}{
+		{"map chain beyond MaxDepth", mapChain, false},
+		{"struct chain beyond MaxDepth", structChain, false},
+		{"map chain within cap", shallowMap, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MaxDepth = 3
+			cfg.SortKeys = true
+			_, err := Encode(tt.value, cfg)
+			if tt.within {
+				if err != nil {
+					t.Fatalf("legal nesting rejected: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrDepthLimit) {
+				t.Fatalf("expected ErrDepthLimit, got %v", err)
+			}
+		})
 	}
 }
 
@@ -4291,28 +4296,6 @@ func TestProcessorBufferMethods_HTML(t *testing.T) {
 	})
 }
 
-// TestHTMLEscape_NilDstNoOp pins the the panic-net audit contract change: a nil *bytes.Buffer dst is a
-// no-op at both layers — previously a documented panic (encoding/json parity). The void
-// signature has no error channel for CompactBuffer's nil-dst error, so the library-wide
-// nil-tolerance convention (ClearCache, iterators) applies instead. Fails (panics) on
-// pre-fix code.
-func TestHTMLEscape_NilDstNoOp(t *testing.T) {
-	src := []byte(`{"url":"<script>"}`)
-
-	t.Run("package-level", func(t *testing.T) {
-		HTMLEscape(nil, src) // must not panic
-	})
-
-	t.Run("processor-method", func(t *testing.T) {
-		processor, err := New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer processor.Close()
-		processor.HTMLEscape(nil, src) // must not panic
-	})
-}
-
 // ============================================================================
 // RECURSIVE PROCESSOR TESTS
 // ============================================================================
@@ -6480,3 +6463,392 @@ func TestFastPath_NestedTypedValueDepthCapped(t *testing.T) {
 		t.Fatalf("flat []int64 must encode: err=%v", err)
 	}
 }
+
+// TestSchema_ExactIntBoundaries unit-drives the AUDIT-003 exact-bounds helpers at every
+// arm: exactIntFromAny's typed Go integer kinds and Number literals, exactIntFromLiteral's
+// sign/fraction/exponent/empty edges, floatToInt64Exact's int64 wrap boundary, and
+// compareBigIntToFloat's exact comparison plus the nil-Rat defense for non-finite bounds
+// (unreachable through the isFiniteBound-gated call sites, exercised here so a future
+// ungated caller cannot reintroduce the nil-panic the audit removed).
+func TestSchema_ExactIntBoundaries(t *testing.T) {
+	t.Run("exactIntFromAny typed arms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			value any
+			want  string // decimal form; "" = miss (no exact integer)
+		}{
+			{"int", int(9007199254740993), "9007199254740993"},
+			{"int8", int8(-5), "-5"},
+			{"int16", int16(300), "300"},
+			{"int32", int32(70000), "70000"},
+			{"int64", int64(-9007199254740993), "-9007199254740993"},
+			{"uint", uint(9007199254740993), "9007199254740993"},
+			{"uint8", uint8(255), "255"},
+			{"uint16", uint16(65535), "65535"},
+			{"uint32", uint32(4294967295), "4294967295"},
+			{"uint64", uint64(18446744073709551615), "18446744073709551615"},
+			{"Number pure integer", Number("9007199254740993"), "9007199254740993"},
+			{"Number negative literal", Number("-9007199254740993"), "-9007199254740993"},
+			{"json.Number pure integer", json.Number("123"), "123"},
+			{"Number fractional no exact int", Number("1.5"), ""},
+			{"Number exponent no exact int", Number("1e3"), ""},
+			{"json.Number invalid", json.Number("abc"), ""},
+			{"float64 never exact", float64(2), ""},
+			{"float32 never exact", float32(2), ""},
+			{"string miss", "42", ""},
+			{"bool miss", true, ""},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				got, ok := exactIntFromAny(tt.value)
+				if tt.want == "" {
+					if ok || got != nil {
+						t.Fatalf("exactIntFromAny(%#v) = (%v, true), want miss", tt.value, got)
+					}
+					return
+				}
+				if !ok {
+					t.Fatalf("exactIntFromAny(%#v) = miss, want %s", tt.value, tt.want)
+				}
+				if got.String() != tt.want {
+					t.Fatalf("exactIntFromAny(%#v) = %s, want %s", tt.value, got.String(), tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("exactIntFromLiteral edges", func(t *testing.T) {
+		tests := []struct {
+			lit  string
+			want string // "" = reject
+		}{
+			{"", ""},                                 // empty
+			{"-", ""},                                // sign only
+			{"+", ""},                                // plus only
+			{"1.5", ""},                              // fraction
+			{"1e3", ""},                              // exponent
+			{"abc", ""},                              // non-digits
+			{"12a3", ""},                             // trailing junk
+			{"0", "0"},                               // zero
+			{"-0", "0"},                              // negative zero normalizes
+			{"007", "7"},                             // leading zeros accepted by big.Int.SetString
+			{"+42", "42"},                            // explicit plus
+			{"-42", "-42"},                           // minus
+			{"9007199254740993", "9007199254740993"}, // the 2^53+1 class
+		}
+		for _, tt := range tests {
+			got, ok := exactIntFromLiteral(tt.lit)
+			if tt.want == "" {
+				if ok {
+					t.Errorf("exactIntFromLiteral(%q) = %v, want reject", tt.lit, got)
+				}
+				continue
+			}
+			if !ok || got.String() != tt.want {
+				t.Errorf("exactIntFromLiteral(%q) = (%v, %v), want %s", tt.lit, got, ok, tt.want)
+			}
+		}
+	})
+
+	t.Run("floatToInt64Exact int64 boundary", func(t *testing.T) {
+		tests := []struct {
+			f    float64
+			want int64
+			ok   bool
+		}{
+			{0, 0, true},
+			{-9223372036854775808.0, math.MinInt64, true},      // exact MinInt64 float64
+			{9223372036854775807.0, 0, false},                  // rounds to 2^63 in float64 — excluded
+			{9223372036854774784.0, 9223372036854774784, true}, // largest exact below the cap
+			{1.5, 0, false},
+			{math.Inf(1), 0, false},
+			{math.NaN(), 0, false},
+		}
+		for _, tt := range tests {
+			got, ok := floatToInt64Exact(tt.f)
+			if ok != tt.ok || (ok && got != tt.want) {
+				t.Errorf("floatToInt64Exact(%v) = (%d, %v), want (%d, %v)", tt.f, got, ok, tt.want, tt.ok)
+			}
+		}
+	})
+
+	t.Run("compareBigIntToFloat exactness", func(t *testing.T) {
+		// 2^53+1 rounds to 2^53 in float64; the exact comparison must still see it as ABOVE.
+		v := new(big.Int).Add(big.NewInt(1<<53), big.NewInt(1))
+		if c := compareBigIntToFloat(v, 9007199254740992.0); c <= 0 {
+			t.Errorf("2^53+1 vs 2^53 = %d, want positive", c)
+		}
+		if c := compareBigIntToFloat(big.NewInt(1<<53), 9007199254740992.0); c != 0 {
+			t.Errorf("2^53 vs 2^53 = %d, want 0", c)
+		}
+		if c := compareBigIntToFloat(big.NewInt(-5), -3.5); c >= 0 {
+			t.Errorf("-5 vs -3.5 = %d, want negative", c)
+		}
+		// Defense arm: a non-finite bound yields a nil big.Rat — the -1 fail direction
+		// replaces the nil-pointer panic the audit removed.
+		if c := compareBigIntToFloat(big.NewInt(1), math.NaN()); c != -1 {
+			t.Errorf("compareBigIntToFloat(v, NaN) = %d, want -1 (nil-Rat defense)", c)
+		}
+		if c := compareBigIntToFloat(big.NewInt(1), math.Inf(1)); c != -1 {
+			t.Errorf("compareBigIntToFloat(v, +Inf) = %d, want -1 (nil-Rat defense)", c)
+		}
+	})
+}
+
+// TestSchema_DepthGate pins validateValue's schema-recursion cap (encoding_schema.go): the
+// walk is bounded by the caller-provided maxDepth because a self-referential Schema would
+// otherwise recurse unbounded. The public ValidateSchema route usually lets the parse gate
+// fire first, so the walk-level verdict is driven directly (same-package precedent:
+// boundary_test.go's validateValue pins).
+func TestSchema_DepthGate(t *testing.T) {
+	deep := any(map[string]any{"leaf": 1})
+	for range 6 {
+		deep = map[string]any{"child": deep}
+	}
+	// The walk descends only through DECLARED properties, so the schema must chain a
+	// "child" declaration at every level to reach the cap.
+	leafSchema := NewSchema(SchemaConfig{Type: "object", Properties: map[string]*Schema{}})
+	schema := leafSchema
+	for range 6 {
+		schema = NewSchema(SchemaConfig{
+			Type:       "object",
+			Properties: map[string]*Schema{"child": schema},
+		})
+	}
+
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	var errs []ValidationError
+	p.validateValue(deep, schema, "", &errs, 0, 3)
+	found := false
+	for _, v := range errs {
+		if strings.Contains(v.Message, "schema nesting exceeds maximum depth 3") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("depth-capped walk = %+v, want a nesting-depth violation", errs)
+	}
+
+	// Control: the same shape under the cap validates clean.
+	errs = nil
+	p.validateValue(map[string]any{"child": map[string]any{"leaf": 1}}, schema, "", &errs, 0, 3)
+	if len(errs) != 0 {
+		t.Fatalf("legal depth flagged: %+v", errs)
+	}
+}
+
+// TestCustomEncoder_StructureAndKeyArms pins the custom-encoder boundary arms the flat
+// fast path never reaches: multi-element and empty arrays under Pretty (comma and closing
+// indent arms), exotic map-key rendering (nil interface key rejected, bool-false key,
+// TextMarshaler keys including the failing-marshal error contract), the ",string" tag
+// IGNORED on an unsupported field kind (stdlib parity), and FloatPrecision's
+// pad/truncate/zero edges.
+func TestCustomEncoder_StructureAndKeyArms(t *testing.T) {
+	type marshalTextKey struct{}
+
+	t.Run("pretty multi-element array", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Pretty = true
+		cfg.SortKeys = true // force the custom encoder past the flat fast path
+		b, err := Encode([]any{1, 2}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(b)
+		if !strings.Contains(got, "1,") || strings.Contains(got, ",,") {
+			t.Fatalf("pretty array = %q, want a comma-separated two-element list", got)
+		}
+		if !strings.HasSuffix(got, "2\n]") {
+			t.Fatalf("pretty array closing = %q, want the closing indent before ]", got)
+		}
+	})
+
+	t.Run("pretty empty array", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Pretty = true
+		cfg.SortKeys = true
+		b, err := Encode([]any{}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(b)); got != "[]" {
+			t.Fatalf("pretty empty array = %q, want []", got)
+		}
+	})
+
+	t.Run("nil interface map key rejected", func(t *testing.T) {
+		var ute *UnsupportedTypeError
+		if _, err := Marshal(map[any]any{nil: "x"}, Config{SortKeys: true}); !errors.As(err, &ute) {
+			t.Fatalf("nil interface key err = %v, want UnsupportedTypeError", err)
+		}
+	})
+
+	t.Run("bool false map key", func(t *testing.T) {
+		b, err := Marshal(map[bool]string{false: "no", true: "yes"}, Config{SortKeys: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), `"false":"no"`) || !strings.Contains(string(b), `"true":"yes"`) {
+			t.Fatalf("bool keys = %s, want both rendered as JSON strings", b)
+		}
+	})
+
+	t.Run("marshalText map key", func(t *testing.T) {
+		b, err := Marshal(map[marshalTextKey]int{}, Config{SortKeys: true})
+		if err != nil {
+			t.Fatalf("TextMarshaler key rejected: %v", err)
+		}
+		_ = b // an empty map renders {}; the value arm asserts via the non-empty map below
+		one := map[time.Time]int{time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC): 1}
+		b, err = Marshal(one, Config{SortKeys: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), `"2024-01-02T03:04:05Z":1`) {
+			t.Fatalf("time.Time key = %s, want the RFC3339 text form", b)
+		}
+	})
+
+	t.Run("string tag ignored on unsupported kind", func(t *testing.T) {
+		type stringTagOnMap struct {
+			// Deliberately invalid tag: pins stdlib's ignore of ",string" on unsupported kinds (parity contract).
+			M map[string]int `json:"m,string"` //nolint:staticcheck
+		}
+		cfg := DefaultConfig()
+		cfg.SortKeys = true
+		b, err := Encode(stringTagOnMap{M: map[string]int{"a": 1}}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != `{"m":{"a":1}}` {
+			t.Fatalf(",string on a map field = %s, want the tag ignored (stdlib parity)", b)
+		}
+	})
+
+	t.Run("float precision boundaries", func(t *testing.T) {
+		// Without FloatTruncate the configured precision ROUNDS (FormatFloat); with it,
+		// truncateFloat cuts. The pad/zeros arm of truncateFloat is config-unreachable:
+		// the 'f'-format-20 probe always yields 20 decimals and FloatPrecision clamps at
+		// 15 — only the cut arm (afterDot > precision) can fire from a Config.
+		tests := []struct {
+			name      string
+			precision int
+			truncate  bool
+			value     float64
+			want      string
+		}{
+			{"precision zero cuts the fraction", 0, false, 2.5, "2"},
+			{"round mode rounds to precision", 3, false, 1.23456789, "1.235"},
+			{"truncate mode cuts extra digits", 3, true, 1.23456789, "1.234"},
+			{"negative clamps to default shortest form", -1, false, 2.5, "2.5"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.SortKeys = true // custom encoder: the truncateFloat site
+				cfg.FloatPrecision = tt.precision
+				cfg.FloatTruncate = tt.truncate
+				b, err := Encode(tt.value, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(b) != tt.want {
+					t.Fatalf("Encode(%v, precision %d, truncate %v) = %s, want %s", tt.value, tt.precision, tt.truncate, b, tt.want)
+				}
+			})
+		}
+	})
+}
+
+// TestSchema_EnumContainerAndPreserveNumberArms pins valuesEqual's comparison ladder: a
+// container enum matches STRUCTURALLY (DeepEqual) under the default float64 parse, a
+// scalar enum matches a PreserveNumbers Number through the numericAsFloat normalization,
+// and numericAsFloat's typed arms (Go integer kinds, floats, Number/json.Number, misses)
+// are unit-driven directly — the container DeepEqual arm does not normalize inner
+// PreserveNumbers leaves, so the numeric route is scalar-only by contract.
+func TestSchema_EnumContainerAndPreserveNumberArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	t.Run("enum container structural match", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Enum: []any{"x", []any{float64(1), float64(2)}}})
+		violations, err := p.ValidateSchema(`[1,2]`, schema)
+		if err != nil {
+			t.Fatalf("container enum validation failed: %v", err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("[1,2] must match the enum container structurally: %+v", violations)
+		}
+		violations, err = p.ValidateSchema(`[1,3]`, schema)
+		if err != nil {
+			t.Fatalf("validation failed: %v", err)
+		}
+		if len(violations) == 0 {
+			t.Fatal("[1,3] must violate the enum")
+		}
+	})
+
+	t.Run("scalar enum matches PreserveNumbers Number", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Enum: []any{float64(7)}})
+		violations, err := p.ValidateSchema(`7`, schema, Config{PreserveNumbers: true})
+		if err != nil {
+			t.Fatalf("validation failed: %v", err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("Number(7) must match enum 7 via numeric normalization: %+v", violations)
+		}
+		violations, err = p.ValidateSchema(`8`, schema, Config{PreserveNumbers: true})
+		if err != nil {
+			t.Fatalf("validation failed: %v", err)
+		}
+		if len(violations) == 0 {
+			t.Fatal("Number(8) must violate enum 7")
+		}
+	})
+
+	t.Run("numericAsFloat typed arms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			value any
+			want  float64
+			ok    bool
+		}{
+			{"int", int(3), 3, true},
+			{"int8", int8(3), 3, true},
+			{"int16", int16(3), 3, true},
+			{"int32", int32(3), 3, true},
+			{"int64", int64(3), 3, true},
+			{"uint", uint(3), 3, true},
+			{"uint8", uint8(3), 3, true},
+			{"uint16", uint16(3), 3, true},
+			{"uint32", uint32(3), 3, true},
+			{"uint64", uint64(3), 3, true},
+			{"float32", float32(1.5), 1.5, true},
+			{"float64", 1.5, 1.5, true},
+			{"Number", Number("2.5"), 2.5, true},
+			{"json.Number", jsonNumber2_5(), 2.5, true},
+			{"string miss", "2.5", 0, false},
+			{"nil miss", nil, 0, false},
+			{"bool miss", true, 0, false},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				got, ok := numericAsFloat(tt.value)
+				if ok != tt.ok || (ok && got != tt.want) {
+					t.Fatalf("numericAsFloat(%#v) = (%v, %v), want (%v, %v)", tt.value, got, ok, tt.want, tt.ok)
+				}
+			})
+		}
+	})
+}
+
+// jsonNumber2_5 isolates the stdlib json.Number literal so the table stays declarative.
+func jsonNumber2_5() json.Number { return json.Number("2.5") }

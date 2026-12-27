@@ -22,10 +22,13 @@ const (
 
 // Processor is the main JSON processing engine with thread safety and performance optimization
 type Processor struct {
-	config               Config
-	cache                *internal.CacheManager
-	state                int32
-	activeOps            int64 // atomic: in-flight op count, lets Close() drain gracefully
+	config Config
+	cache  *internal.CacheManager
+	state  int32
+	// activeOps uses atomic.Int64 (not a bare int64 + atomic funcs) so 8-byte alignment holds
+	// on 32-bit platforms for any surrounding field layout — a bare int64 panics on GOARCH=386
+	// when its offset lands on a non-8-byte boundary (internal/cache.go precedent).
+	activeOps            atomic.Int64 // in-flight op count, lets Close() drain gracefully
 	cleanupOnce          sync.Once
 	deferredTeardownOnce sync.Once // one-shot post-CloseTimedOut resource release
 	metrics              *processorMetrics
@@ -302,7 +305,7 @@ func (p *Processor) beginGovernedOp() error {
 	if p == nil {
 		return &JsonsError{Op: "check_closed", Message: "processor is nil", Err: ErrProcessorClosed}
 	}
-	atomic.AddInt64(&p.activeOps, 1)
+	p.activeOps.Add(1)
 	// Check after incrementing: back out if Close() has begun (or already finished) in the window.
 	if err := p.checkClosed(); err != nil {
 		p.abandonGovernedOp()
@@ -323,7 +326,7 @@ func (p *Processor) beginGovernedOp() error {
 // so the common path pays one atomic load.
 func (p *Processor) endGovernedOp() {
 	p.releaseSemaphore()
-	if atomic.AddInt64(&p.activeOps, -1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
+	if p.activeOps.Add(-1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
 		p.finishDeferredTeardown()
 	}
 }
@@ -334,7 +337,7 @@ func (p *Processor) endGovernedOp() {
 // and releaseProcessorResources (cache cleanup goroutine, validation cache) would stay alive until process exit.
 // deferredTeardownOnce keeps the extra trigger idempotent.
 func (p *Processor) abandonGovernedOp() {
-	if atomic.AddInt64(&p.activeOps, -1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
+	if p.activeOps.Add(-1) == 0 && atomic.LoadInt32(&p.state) == processorStateCloseTimedOut {
 		p.finishDeferredTeardown()
 	}
 }

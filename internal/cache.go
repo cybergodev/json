@@ -559,7 +559,10 @@ func (cm *CacheManager) reclaimGlobalOldest(maxVictims int) {
 		var target *cacheShard
 		var oldestTS int64
 		for _, s := range cm.shards {
-			s.mu.Lock()
+			// Read-only tail probe: RLock (every lruTail/timestamp write holds the shard
+			// write lock) keeps concurrent readers running — a write lock here would
+			// interrupt readers cache-wide for a scan the eviction phase re-checks anyway.
+			s.mu.RLock()
 			if s.lruTail != nil {
 				ts := s.lruTail.timestamp
 				if target == nil || ts < oldestTS {
@@ -567,7 +570,7 @@ func (cm *CacheManager) reclaimGlobalOldest(maxVictims int) {
 					oldestTS = ts
 				}
 			}
-			s.mu.Unlock()
+			s.mu.RUnlock()
 		}
 		if target == nil {
 			return
@@ -684,11 +687,15 @@ func (cm *CacheManager) admitLocked(shard *cacheShard, key CacheKey, value any, 
 		lastCleanup := shard.lastCleanup.Load()
 		cleanupInterval := 30 * time.Second.Nanoseconds()
 		if now-lastCleanup > cleanupInterval {
-			if shard.lastCleanup.CompareAndSwap(lastCleanup, now) {
-				// Use goroutine pool or limit concurrent cleanups to avoid goroutine explosion
-				sem := getCleanupSem()
-				select {
-				case sem <- struct{}{}:
+			// Claim the semaphore BEFORE advancing lastCleanup: when the slot pool is
+			// exhausted the timestamp stays untouched, so the next Set retries the sweep
+			// instead of the CAS having already postponed it a full interval. The CAS is
+			// never rolled back (rollback would reopen the ABA window); a loser releases
+			// its slot — the winner spawns.
+			sem := getCleanupSem()
+			select {
+			case sem <- struct{}{}:
+				if shard.lastCleanup.CompareAndSwap(lastCleanup, now) {
 					// Claim the slot under lifecycleMu: if Close() has begun, it cannot pass
 					// its own lifecycleMu section until we are done, so Wait can never observe
 					// a counter-0 waiter while this Add is in flight.
@@ -719,13 +726,13 @@ func (cm *CacheManager) admitLocked(shard *cacheShard, key CacheKey, value any, 
 							cm.cleanupShard(s)
 						}
 					}(shard)
-				default:
-					// Skip cleanup if semaphore is full (too many concurrent cleanups). The next
-					// Set does NOT retry within this window — lastCleanup was already advanced
-					// by the CAS above, so the TTL sweep is postponed up to one full interval.
-					// Correctness is unaffected (Get's lazy TTL check still expires stale
-					// entries); rolling the CAS back would introduce ABA risk.
+				} else {
+					<-sem // lost the spawn race; another writer already advanced lastCleanup
 				}
+			default:
+				// Semaphore full (cap concurrent cleanups): leave lastCleanup untouched so
+				// the next Set retries. Correctness is unaffected either way (Get's lazy
+				// TTL check still expires stale entries).
 			}
 		}
 	}

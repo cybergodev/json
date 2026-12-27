@@ -1,6 +1,6 @@
 package internal
 
-import "bytes"
+import "encoding/binary"
 
 // JSONScanState tracks the string/escape/depth discipline of a byte-level JSON structure walker.
 // The inString/escaped state machine lives here once as the single source of truth: security.go's scanStructureLimits and file.go's checkLineStructureLimits consume its event stream,
@@ -17,16 +17,51 @@ type JSONScanState struct {
 // escape backslash before it. -1 when the remainder holds neither — an unterminated body
 // keeps the caller's per-byte walk. Shared by the two structure gates' bulk-skip arms
 // (file.go's checkLineStructureLimits and security.go's scanStructureLimits long-body
-// path), which hand-copied the IndexByte pairing; each caller keeps its own short-body
-// probe, container counting, and error bookkeeping.
+// path); each caller keeps its own short-body probe, container counting, and error
+// bookkeeping.
+//
+// PERFORMANCE: single-pass 8-byte SWAR probe (xor + zero-byte detection) replaces the
+// former two-pass IndexByte pairing, which scanned the body for '"' and then rescanned
+// body[:q] for '\\'. The zero-byte detector can false-positive on high-bit bytes — the
+// affected 8-byte block is re-walked per byte, so the verdict (first '"' or '\\') is
+// exact either way; a false positive costs one short re-scan, never a wrong answer.
+// Zero bytes are never missed (a 0x00 byte always sets the detector's high bit), so
+// there are no false negatives.
 func JSONScanLocateStringBodyEnd(body []byte) int {
-	if q := bytes.IndexByte(body, '"'); q >= 0 {
-		if bs := bytes.IndexByte(body[:q], '\\'); bs >= 0 {
-			return bs
+	i := 0
+	for ; i+8 <= len(body); i += 8 {
+		c := binary.LittleEndian.Uint64(body[i:])
+		if jsonScanChunkHas(c, '"') || jsonScanChunkHas(c, '\\') {
+			for j := i; j < i+8; j++ {
+				if body[j] == '"' || body[j] == '\\' {
+					return j
+				}
+			}
 		}
-		return q
+	}
+	for ; i < len(body); i++ {
+		if body[i] == '"' || body[i] == '\\' {
+			return i
+		}
 	}
 	return -1
+}
+
+// SWAR constants: the 0x01 broadcast (borrow trick), the 0x80 broadcast (sign-byte mask),
+// and the per-target broadcasts for '"' (0x22) and '\\' (0x5C).
+const (
+	jsonScanSplat1         = 0x0101010101010101
+	jsonScanHighBits       = 0x8080808080808080
+	jsonScanQuoteBroadcast = jsonScanSplat1 * 0x22 // '"'
+	jsonScanSplatBackslash = jsonScanSplat1 * 0x5C // '\'
+)
+
+// jsonScanChunkHas reports whether the 8-byte chunk c contains at least one occurrence
+// of the byte b (b must be < 0x100): xor against the byte broadcast, then the classic
+// zero-byte detector.
+func jsonScanChunkHas(c, b uint64) bool {
+	x := c ^ (b * jsonScanSplat1)
+	return (x-jsonScanSplat1)&^x&jsonScanHighBits != 0
 }
 
 // JSONScanEvent classifies one consumed byte for the walkers' accounting.

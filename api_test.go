@@ -2593,6 +2593,64 @@ func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 			t.Error("AdditionalDangerousPatterns presence must affect the hash")
 		}
 	})
+
+	t.Run("configHashArmsForSliceAndFuncFields", func(t *testing.T) {
+		// AllowedFileDirs: the non-empty hash loop and allowedDirsEqual both run only
+		// when a config carries an explicit list.
+		dirs := []string{t.TempDir(), t.TempDir()}
+		withDirs := DefaultConfig()
+		withDirs.AllowedFileDirs = dirs
+		sameDirs := DefaultConfig()
+		sameDirs.AllowedFileDirs = dirs
+		otherDirs := DefaultConfig()
+		otherDirs.AllowedFileDirs = []string{t.TempDir()}
+		if hashConfig(withDirs) != hashConfig(sameDirs) {
+			t.Error("configs sharing the same AllowedFileDirs must hash identically")
+		}
+		if hashConfig(withDirs) == hashConfig(otherDirs) {
+			t.Error("differing AllowedFileDirs must affect the hash")
+		}
+		if hashConfig(withDirs) == hashConfig(DefaultConfig()) {
+			t.Error("AllowedFileDirs presence must affect the hash")
+		}
+
+		// Hooks: length-mismatch and type-mismatch equality arms plus the hash loop —
+		// the hash intentionally keys on the hook TYPE only (a Hook implemented as a
+		// func type is not comparable with ==).
+		oneHook := DefaultConfig()
+		oneHook.Hooks = []Hook{&HookFunc{}}
+		twoHooks := DefaultConfig()
+		twoHooks.Hooks = []Hook{&HookFunc{}, &HookFunc{}}
+		otherType := DefaultConfig()
+		otherType.Hooks = []Hook{testMarkerHook{}}
+		sameShape := DefaultConfig()
+		sameShape.Hooks = []Hook{&HookFunc{}}
+		if hashConfig(oneHook) != hashConfig(sameShape) {
+			t.Error("configs with the same hook TYPE (distinct instances) must hash identically — the hash keys on type, not identity")
+		}
+		if hashConfig(oneHook) == hashConfig(twoHooks) {
+			t.Error("hook count must affect the hash")
+		}
+		if hashConfig(oneHook) == hashConfig(otherType) {
+			t.Error("hook type must affect the hash")
+		}
+
+		// CustomPathParser: identity by nil-ness only (func values are not comparable).
+		withParser := DefaultConfig()
+		withParser.CustomPathParser = fix001Parser{}
+		if hashConfig(withParser) == hashConfig(DefaultConfig()) {
+			t.Error("CustomPathParser presence must affect the hash")
+		}
+	})
+}
+
+// testMarkerHook is a distinct Hook implementation type used to pin the
+// type-differentiation arm of the config hash/equality table.
+type testMarkerHook struct{}
+
+func (testMarkerHook) Before(HookContext) error { return nil }
+func (testMarkerHook) After(_ HookContext, result any, err error) (any, error) {
+	return result, err
 }
 
 // TestProcessor_PerCallParserDelegateErrorArms pins the two per-call error arms that sit outside
@@ -3127,6 +3185,81 @@ func TestProcessor_Foreach_EntryArms(t *testing.T) {
 			t.Error("callback must not run when the root cannot be resolved")
 		}
 	})
+
+	t.Run("closedProcessorRejectedRootIterators", func(t *testing.T) {
+		// The root-iterator entries share iterRoot: its checkClosed arm must reject
+		// each of them before any callback runs.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		var calls int
+		// Foreach is void: the closed-processor rejection is observable only via the
+		// callback not running (the error is swallowed by the void signature).
+		p.Foreach(`{"a":1}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("Foreach callback must not run on a closed processor")
+		}
+		if _, err := p.ForeachReturn(`{"a":1}`, func(_ any, _ *IterableValue) { calls++ }); err == nil {
+			t.Error("ForeachReturn on a closed processor must error")
+		}
+		p.ForeachNested(`{"a":{"b":1}}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("void iterators must not run callbacks on a closed processor")
+		}
+	})
+
+	t.Run("sharedCacheRootIsDeepCopied", func(t *testing.T) {
+		// iterRoot's CacheSharedResults branch: the shared cached tree must be deep-copied
+		// before callbacks run (mutation callbacks would otherwise poison concurrent readers).
+		// iterRoot consults the PROCESSOR's baked config, so the shared-cache mode must be
+		// baked at construction, not passed per call.
+		baked := DefaultConfig()
+		baked.EnableCache = true
+		baked.CacheResults = true
+		baked.CacheSharedResults = true
+		p, err := New(baked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		// Warm the cache so the shared-tree branch is actually taken.
+		if _, err := p.Get(`{"a":{"n":1}}`, "a"); err != nil {
+			t.Fatalf("warm-up Get: %v", err)
+		}
+		out, err := p.ForeachReturn(`{"a":{"n":1}}`, func(_ any, _ *IterableValue) {})
+		if err != nil {
+			t.Fatalf("ForeachReturn under shared-cache mode: %v", err)
+		}
+		if !strings.Contains(out, `"n"`) {
+			t.Fatalf("ForeachReturn output lost the document: %q", out)
+		}
+	})
+
+	t.Run("invalidInputPropagatesRootIterators", func(t *testing.T) {
+		// iterRoot's Get-error arm: unparseable input surfaces as the family's normal
+		// error, callbacks never run.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		var calls int
+		p.Foreach(`{invalid}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("Foreach callback ran on invalid input")
+		}
+		if _, err := p.ForeachReturn(`{invalid}`, func(_ any, _ *IterableValue) { calls++ }); err == nil {
+			t.Error("ForeachReturn over invalid JSON must error")
+		}
+		p.ForeachNested(`{invalid}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("ForeachNested callback ran on invalid input")
+		}
+	})
 }
 
 // TestStreamIterator_ConfigClampsAndTruncation pins newStreamDecoder's hand-built-config
@@ -3207,18 +3340,34 @@ func TestStreamIterator_ConfigClampsAndTruncation(t *testing.T) {
 	})
 }
 
-// TestHTMLEscape_NilDestination pins the package-level nil-tolerance convention:
-// HTMLEscape(nil, ...) is a no-op rather than a nil-pointer panic, while a real
-// destination still escapes (a positive control keeping the nil arm from hiding a
-// dead function).
+// TestHTMLEscape_NilDestination pins the library-wide nil-tolerance convention at both
+// layers (package helper and processor method): a nil dst is a no-op rather than the
+// previously documented nil-pointer panic — the void signature has no error channel, so
+// the ClearCache/iterator convention applies. A positive escape arm keeps the nil arms
+// from hiding a dead function.
 func TestHTMLEscape_NilDestination(t *testing.T) {
-	HTMLEscape(nil, []byte(`{"url":"<script>"}`)) // must not panic
+	src := []byte(`{"url":"<script>"}`)
 
-	var buf bytes.Buffer
-	HTMLEscape(&buf, []byte(`{"url":"<script>"}`))
-	if !strings.Contains(buf.String(), `\u003c`) {
-		t.Errorf("HTMLEscape output %q does not escape '<'", buf.String())
-	}
+	t.Run("package-level nil dst", func(t *testing.T) {
+		HTMLEscape(nil, src) // must not panic
+	})
+
+	t.Run("processor-method nil dst", func(t *testing.T) {
+		processor, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer processor.Close()
+		processor.HTMLEscape(nil, src) // must not panic
+	})
+
+	t.Run("real dst still escapes", func(t *testing.T) {
+		var buf bytes.Buffer
+		HTMLEscape(&buf, src)
+		if !strings.Contains(buf.String(), `\u003c`) {
+			t.Errorf("HTMLEscape output %q does not escape '<'", buf.String())
+		}
+	})
 }
 
 // TestSetFromParsed_GuardArms pins the SetFromParsed pre-flight guard arms the happy-path

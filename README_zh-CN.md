@@ -69,7 +69,7 @@
 go get github.com/cybergodev/json
 ```
 
-**要求**: Go 1.26 或更高版本（以 `go.mod` 为准）
+**要求**: Go 1.26 或更高版本（以 `go.mod` 为准）。处理**不受信输入**的场景请使用 **Go 1.27.5 或更高版本**——旧补丁版本上可经由本库触达一个标准库工具链公告（GO-2026-7038，见[安全指南](docs/SECURITY.md#stdlib-toolchain-advisory)）。
 
 **导入**:
 
@@ -973,12 +973,18 @@ fmt.Println(len(patterns), safeMsg, redacted)
 ```go
 _, err := json.Get(`not json`, ".") // 本库返回的任意错误
 
-// 哨兵错误，用于程序化判断
+// 哨兵错误，用于程序化判断（完整清单见 docs/API_REFERENCE.md → Error Types）
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
 errors.Is(err, json.ErrTypeMismatch)
+errors.Is(err, json.ErrInvalidPath)
+errors.Is(err, json.ErrProcessorClosed)
 errors.Is(err, json.ErrSizeLimit)
+errors.Is(err, json.ErrDepthLimit)
+errors.Is(err, json.ErrConcurrencyLimit)
+errors.Is(err, json.ErrRateLimit)
 errors.Is(err, json.ErrSecurityViolation)
+errors.Is(err, json.ErrDuplicateKey)
 
 // 带上下文的结构化错误
 var jsonErr *json.JsonsError
@@ -987,7 +993,7 @@ if errors.As(err, &jsonErr) {
 }
 ```
 
-详见 [安全指南](docs/SECURITY.md)。
+完整的错误变量参考见 [Error Types](docs/API_REFERENCE.md#error-types) 一节，安全最佳实践见[安全指南](docs/SECURITY.md)。
 
 ---
 

@@ -1347,6 +1347,21 @@ func BenchmarkStreamLinesInto_100k_PreserveNumbers(b *testing.B) {
 	}
 }
 
+// BenchmarkStreamLinesInto_100k_Default exercises the non-preserve typed decode
+// (map[string]any target → the tryFastLineDecode branch; struct targets would keep
+// the stdlib route).
+func BenchmarkStreamLinesInto_100k_Default(b *testing.B) {
+	input := generateJSONLInput(100000)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := StreamLinesInto[map[string]any](strings.NewReader(input), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkDecodePreservingTypedStages isolates decodePreservingTypedBytes'
 // two stages for non-*any targets: stage A = decode-to-any (Number
 // preserving), stage B = re-encode + preservingUnmarshal into the typed

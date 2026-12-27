@@ -45,6 +45,39 @@ const (
 	fastLineMaxDepth = 500
 )
 
+// JSONLGateTrip classifies the first JSONL structure-gate violation the parser hit while
+// walking a line whose gates were installed via SetJSONLGates: Depth = container nesting
+// exceeded the max, ObjectKeys = a object's pair count exceeded the max, ArrayElements =
+// an array's element count exceeded the max, UTF8 = a string span failed UTF-8 validation
+// (demoted to a generic bail by the caller — see the gate orchestration contract on
+// jsonlDecoder), Generic = the parser bailed for a reason no gate covers.
+// The zero value is JSONLGateNone; ParseLineAny clears the trip at entry.
+type JSONLGateTrip uint8
+
+const (
+	// JSONLGateNone: the line parsed, or no gate violation was seen before a generic bail.
+	JSONLGateNone JSONLGateTrip = iota
+	// JSONLGateDepth: nesting depth exceeded the installed max (checked at container entry,
+	// the same post-increment boundary as file.go's checkLineStructureLimits).
+	JSONLGateDepth
+	// JSONLGateObjectKeys: an object's parsed pair count exceeded the installed max
+	// (the comma-time boundary — pairs > max, identical rejection set to the standalone
+	// checker's early comma arm).
+	JSONLGateObjectKeys
+	// JSONLGateArrayElements: an array's parsed element count exceeded the installed max.
+	JSONLGateArrayElements
+	// JSONLGateUTF8: a string span failed UTF-8 validation. Callers MUST demote this to
+	// the standalone gate pipeline: the historical verdict order runs the structure check
+	// over the WHOLE line before the UTF-8 check, so a depth violation after an invalid
+	// span must still win — the parser aborts at the invalid span and never sees it.
+	JSONLGateUTF8
+	// JSONLGateGeneric: the parser bailed for a non-gate reason (bad escape, trailing
+	// junk, unterminated string, ...). The caller runs the full standalone pipeline:
+	// structure check, UTF-8 check, then the stdlib fallback decode — the exact verdict
+	// and error text the unfused pipeline produced.
+	JSONLGateGeneric
+)
+
 // FastLineParser decodes single complete JSON lines without reflection.
 // A parser instance is NOT safe for concurrent use: give each stream — and each parallel worker goroutine —
 // its own instance so the key cache stays warm without any locking. Strings in results are always freshly allocated,
@@ -61,16 +94,65 @@ type FastLineParser struct {
 	// Literal slices alias the input line; the leaf MUST copy anything it retains. Install via ParseLineAnyPreserving,
 	// never write directly.
 	numberLeaf func(lit []byte) any
+	// JSONL structure gates (SetJSONLGates). The disabled value is math.MaxInt — one
+	// compare per container/entry against MaxInt never trips, so the whole-document
+	// path (gates never installed) pays a single always-false compare and no branch
+	// on an enabled flag. Built only via NewFastLineParser, which sets the sentinel.
+	gateMaxDepth         int
+	gateMaxObjectKeys    int
+	gateMaxArrayElements int
+	// gateTrip reports the first gate violation seen during the last ParseLineAny
+	// (cleared at entry). Read by the JSONL gate orchestration via JSONLGateTrip();
+	// never written outside the gate arms.
+	gateTrip JSONLGateTrip
+	// gateTripDepth carries the container nesting depth at a JSONLGateDepth trip, for
+	// the error message (the standalone checker reports the same value).
+	gateTripDepth int
 }
 
 // NewFastLineParser returns a parser with warmed-up containers.
 func NewFastLineParser() *FastLineParser {
-	return &FastLineParser{keyCache: make(map[string]string, 64)}
+	return &FastLineParser{
+		keyCache:             make(map[string]string, 64),
+		gateMaxDepth:         math.MaxInt,
+		gateMaxObjectKeys:    math.MaxInt,
+		gateMaxArrayElements: math.MaxInt,
+	}
 }
+
+// SetJSONLGates installs the JSONL structure limits the parser enforces during its walk
+// (the same caps file.go's checkLineStructureLimits applies): maxDepth at container entry,
+// maxObjectKeys per object pair count, maxArrayElements per array element count.
+// Values <= 0 resolve to math.MaxInt (gate disabled). Set once per stream by the JSONL
+// engines; ParseLineAny clears gateTrip at every call.
+func (p *FastLineParser) SetJSONLGates(maxDepth, maxObjectKeys, maxArrayElements int) {
+	p.gateMaxDepth = jsonlGateLimit(maxDepth)
+	p.gateMaxObjectKeys = jsonlGateLimit(maxObjectKeys)
+	p.gateMaxArrayElements = jsonlGateLimit(maxArrayElements)
+}
+
+// jsonlGateLimit maps an unset (<= 0) limit to the disabled sentinel.
+func jsonlGateLimit(v int) int {
+	if v <= 0 {
+		return math.MaxInt
+	}
+	return v
+}
+
+// JSONLGateTrip reports the first gate violation hit during the last ParseLineAny:
+// JSONLGateNone when the line parsed, a structure kind when a gate tripped, or
+// JSONLGateGeneric/JSONLGateUTF8 when the parser bailed for a non-structure reason
+// (both demote the caller to the standalone gate pipeline).
+func (p *FastLineParser) JSONLGateTrip() JSONLGateTrip { return p.gateTrip }
+
+// JSONLGateDepthValue returns the container nesting depth at the JSONLGateDepth trip of
+// the last ParseLineAny — the same value checkLineStructureLimits reports in its error.
+func (p *FastLineParser) JSONLGateDepthValue() int { return p.gateTripDepth }
 
 // ParseLineAny decodes line as a single JSON value. ok=false means the parser does not guarantee exact json.Unmarshal-into-any parity for this line,
 // or stdlib would reject it — the caller must fall back to json.Unmarshal.
 func (p *FastLineParser) ParseLineAny(line []byte) (any, bool) {
+	p.gateTrip = JSONLGateNone
 	i := skipJSONLineWS(line, 0)
 	// Empty / whitespace-only: stdlib errors ("unexpected end of JSON input").
 	if i >= len(line) {
@@ -127,8 +209,21 @@ func parseFastLineValue(p *FastLineParser, line []byte, i int, depth int) (any, 
 	}
 	switch c := line[i]; {
 	case c == '{':
+		// JSONL depth gate: depth is this container's own nesting level (1 at the root),
+		// the same post-increment boundary checkLineStructureLimits compares. Disabled
+		// gates carry math.MaxInt, so this compare never trips without installed gates.
+		if depth > p.gateMaxDepth {
+			p.gateTrip = JSONLGateDepth
+			p.gateTripDepth = depth
+			return nil, 0, false
+		}
 		return p.parseFastLineObject(line, i, depth)
 	case c == '[':
+		if depth > p.gateMaxDepth {
+			p.gateTrip = JSONLGateDepth
+			p.gateTripDepth = depth
+			return nil, 0, false
+		}
 		return p.parseFastLineArray(line, i, depth)
 	case c == '"':
 		s, ni, ok := p.parseFastLineString(line, i)
@@ -161,6 +256,15 @@ func (p *FastLineParser) parseFastLineObject(line []byte, i int, depth int) (any
 		return make(map[string]any), i + 1, true
 	}
 	m := make(map[string]any)
+	// JSONL object-keys gate: pair count, NOT map size (duplicate keys overwrite but each
+	// pair counts, matching the standalone checker's commas+1 entries). Trips at
+	// pairs == max+1 — the same rejection set as the checker's early comma arm
+	// (commas+1 > max). The enabled test is a loop-invariant LOCAL (p.keyCache/p.scratch
+	// are written inside the loop, so the field itself cannot be cached in a register);
+	// a disabled gate (math.MaxInt sentinel) costs one compare per container and zero
+	// per pair.
+	checkKeys := p.gateMaxObjectKeys != math.MaxInt
+	pairs := 0
 	for {
 		if i >= len(line) || line[i] != '"' {
 			return nil, 0, false
@@ -180,6 +284,11 @@ func (p *FastLineParser) parseFastLineObject(line []byte, i int, depth int) (any
 		}
 		// Duplicate keys: map assignment overwrites — stdlib "last wins" parity.
 		m[key] = val
+		pairs++
+		if checkKeys && pairs > p.gateMaxObjectKeys {
+			p.gateTrip = JSONLGateObjectKeys
+			return nil, 0, false
+		}
 		i = skipJSONLineWS(line, ni)
 		if i >= len(line) {
 			return nil, 0, false
@@ -202,12 +311,19 @@ func (p *FastLineParser) parseFastLineArray(line []byte, i int, depth int) (any,
 		return []any{}, i + 1, true
 	}
 	arr := make([]any, 0, 4)
+	// JSONL array-elements gate — same loop-invariant-local form as the object gate
+	// (see parseFastLineObject's note).
+	checkElems := p.gateMaxArrayElements != math.MaxInt
 	for {
 		val, ni, ok := parseFastLineValue(p, line, i, depth+1)
 		if !ok {
 			return nil, 0, false
 		}
 		arr = append(arr, val)
+		if checkElems && len(arr) > p.gateMaxArrayElements {
+			p.gateTrip = JSONLGateArrayElements
+			return nil, 0, false
+		}
 		i = skipJSONLineWS(line, ni)
 		if i >= len(line) {
 			return nil, 0, false
@@ -237,6 +353,7 @@ func (p *FastLineParser) parseFastLineKey(line []byte, i int) (string, int, bool
 			return owned, ni, true
 		}
 		if !utf8.Valid(span) {
+			p.gateTrip = JSONLGateUTF8
 			return "", 0, false // stdlib coerces invalid UTF-8; bail so it does
 		}
 		key := string(span) // fresh copy — never alias the scanner buffer
@@ -261,6 +378,7 @@ func (p *FastLineParser) parseFastLineString(line []byte, i int) (string, int, b
 	span := line[cs:ce]
 	if !escaped {
 		if !utf8.Valid(span) {
+			p.gateTrip = JSONLGateUTF8
 			return "", 0, false
 		}
 		return string(span), ni, true
@@ -369,6 +487,7 @@ func (p *FastLineParser) decodeFastLineEscaped(span []byte) (string, bool) {
 			// U+FFFD — bail on invalid spans so stdlib does the coercing.
 			rr, size := utf8.DecodeRune(span[j:])
 			if rr == utf8.RuneError && size == 1 {
+				p.gateTrip = JSONLGateUTF8
 				return "", false
 			}
 			scratch = append(scratch, span[j:j+size]...)

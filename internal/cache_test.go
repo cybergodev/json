@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"runtime"
@@ -1243,4 +1244,53 @@ func TestCacheAdmissionGate(t *testing.T) {
 			t.Error("a small entry after a refused write must be admissible (no starvation)")
 		}
 	})
+}
+
+// TestEstimateValueSize_ScalarArms drives every estimateValueSize leaf arm with exact
+// expectations (the nested/budget walks have their own tests; these leaves were the
+// uncovered remainder). Exact values pin the documented per-kind charging model.
+func TestEstimateValueSize_ScalarArms(t *testing.T) {
+	budget := 4096
+
+	type definedStr string // a non-json.Number defined string type
+
+	tests := []struct {
+		name  string
+		value any
+		want  int64
+	}{
+		{"string", "abcd", 16 + 4},
+		{"json.Number", json.Number("12345"), 16 + 5},
+		{"byte slice", []byte("abc"), 24 + 3},
+		{"int kind", int(7), 8},
+		{"int64 kind", int64(-7), 8},
+		{"uint64 kind", uint64(7), 8},
+		{"float64 kind", 3.14, 8},
+		{"float32 kind", float32(3.14), 8},
+		{"bool", true, 1},
+		{"nil", nil, 0},
+		{"defined string type", definedStr("xyz"), 16 + 3},
+		{"unknown type struct", struct{ A int }{A: 1}, 128},
+		{"segment slice", []PathSegment{{}, {}}, 24 + 2*128},
+		{"slice of scalars", []any{int(1), int(2)}, 24 + 2*(16+8)},
+		{"object map one nil entry", map[string]any{"k": nil}, 48 + 64 + 16 + 1 + 0},
+		{"any-key map", map[any]any{"ab": float64(1)}, 48 + 64 + 16 + 2 + 8},
+		{"map flat charge when budget spent", nil, -1}, // handled specially below
+	}
+
+	for _, tt := range tests {
+		if tt.want == -1 {
+			continue
+		}
+		b := budget
+		if got := estimateValueSize(tt.value, &b); got != tt.want {
+			t.Errorf("%s: estimateValueSize = %d, want %d", tt.name, got, tt.want)
+		}
+	}
+
+	// Budget-exhausted container: entries never visited get the flat 64-byte charge.
+	b := 0
+	if got := estimateValueSize(map[string]any{"a": 1, "b": 2, "c": 3}, &b); got != 48+3*64 {
+		t.Errorf("exhausted-budget map = %d, want %d", got, 48+3*64)
+	}
 }

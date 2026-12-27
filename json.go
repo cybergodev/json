@@ -371,6 +371,14 @@ func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func
 			var err error
 			if opts.PreserveNumbers {
 				err = decodePreservingTypedBytes(line, &data, opts.DisallowUnknown)
+			} else if !opts.DisallowUnknown && tryFastLineDecode(line, &data) {
+				// PERFORMANCE: the reflection-free fast-line decode for the root shapes it
+				// serves with exact stdlib parity — *any, and *map[string]any/*[]any whose
+				// nil targets stdlib would "first establish" (a fresh T has both nil). Any
+				// other T (structs, named maps, non-nil targets) and every bail falls to
+				// the stdlib decode below with the historical verdict and error text —
+				// one-directional parity, the same contract Parse/Unmarshal run under.
+				// DisallowUnknown keeps the stdlib route (the fast decode cannot enforce it).
 			} else {
 				err = json.Unmarshal(line, &data)
 			}

@@ -124,7 +124,7 @@ func newStreamBufReader(reader io.Reader, cfg ...Config) *bufio.Reader {
 // decoded through the pooled FastLineParser — value shapes and error verdicts match the
 // stdlib decoder element-for-element; truncation-class texts follow the json.Unmarshal
 // wording ("unexpected end of JSON input"), not the Decoder's ("unexpected EOF") —
-// stream_fuzz_test.go pins verdicts, not texts.
+// fuzz_test.go's FuzzStreamIteratorParity pins verdicts, not texts.
 //
 // CONCURRENCY: safe for single-goroutine use only — scanner/parser/index/current state are unguarded,
 // and the type has no Close or background goroutine to coordinate.

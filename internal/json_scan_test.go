@@ -76,3 +76,59 @@ func TestJSONScanStateDepth(t *testing.T) {
 		t.Errorf("Depth in string = %d, want unchanged 2", got)
 	}
 }
+
+// TestJSONScanLocateStringBodyEndParity pins the SWAR single-pass scan to a naive
+// byte-loop reference across hand-picked boundaries (empty, short, 8/9/16-byte edges,
+// high-bit bytes that false-positive the zero detector) and pseudo-random bodies: the
+// first '"' or '\\' must be returned exactly, -1 on a body holding neither.
+func TestJSONScanLocateStringBodyEndParity(t *testing.T) {
+	reference := func(body []byte) int {
+		for i, c := range body {
+			if c == '"' || c == '\\' {
+				return i
+			}
+		}
+		return -1
+	}
+	cases := [][]byte{
+		{},
+		{'"'},
+		{'\\'},
+		{'a', '"'},
+		{'a', '\\', 'n'},
+		{'a', 'b', 'c', 'd', 'e', 'f', 'g', '"'},
+		{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', '"'},
+		{0xC3, 0xA9, '"', 'x'},                     // high-bit UTF-8 before the quote
+		{0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01}, // borrow-trick corner bytes
+	}
+	// Deterministic pseudo-random bodies over the full byte range (0x80+ bytes exercise
+	// the SWAR false-positive path; quotes/backslashes are seeded at random offsets).
+	state := uint32(0x9E3779B9)
+	next := func() uint32 {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		return state
+	}
+	for round := 0; round < 200; round++ {
+		n := int(next()%64) + 8
+		body := make([]byte, n)
+		for i := range body {
+			body[i] = byte(next() % 256)
+		}
+		if next()%2 == 0 && n > 2 {
+			body[next()%uint32(n)] = '"'
+		}
+		if next()%3 == 0 && n > 4 {
+			body[next()%uint32(n)] = '\\'
+		}
+		cases = append(cases, body)
+	}
+	for ci, body := range cases {
+		want := reference(body)
+		got := JSONScanLocateStringBodyEnd(body)
+		if got != want {
+			t.Fatalf("case %d body %q: JSONScanLocateStringBodyEnd = %d, want %d", ci, body, got, want)
+		}
+	}
+}

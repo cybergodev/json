@@ -2408,3 +2408,47 @@ func TestStdFallbackDepth_MarshalerLeafExemption(t *testing.T) {
 		t.Fatal("non-marshaler deep chain must still be bounded")
 	}
 }
+
+// TestStdFallbackDepthWalk_PointerGuards pins the pointer-chain guards of the depth
+// pre-walk: a self-cycle must terminate via the visited set (not hang, not overflow),
+// a chain beyond stdFallbackMaxPointerHops must report bounded-false, and an interface
+// wrapping the cycle must traverse identically.
+func TestStdFallbackDepthWalk_PointerGuards(t *testing.T) {
+	type node struct {
+		Next *node
+		V    int
+	}
+
+	t.Run("self cycle terminates via visited set", func(t *testing.T) {
+		a := &node{V: 1}
+		a.Next = a
+		// True = the walk found the shared reference and stopped; the encode layer
+		// reports the cycle — the WALK's contract is only "terminate".
+		if !stdFallbackDepthWalk(reflect.ValueOf(a), 100, 0, nil) {
+			t.Fatal("planted self-cycle walk did not terminate via the visited set")
+		}
+	})
+
+	t.Run("chain beyond max pointer hops reports bounded", func(t *testing.T) {
+		head := &node{V: 0}
+		for range stdFallbackMaxPointerHops + 1 {
+			head = &node{Next: head, V: 1}
+		}
+		if stdFallbackDepthWalk(reflect.ValueOf(head), 100, 0, nil) {
+			t.Fatal("pointer chain beyond the hop cap walked to completion")
+		}
+	})
+
+	t.Run("interface wrapped cycle traverses", func(t *testing.T) {
+		a := &node{V: 1}
+		a.Next = a
+		var boxed any = a
+		if !stdFallbackDepthWalk(reflect.ValueOf(boxed), 100, 0, nil) {
+			t.Fatal("interface-wrapped cycle walk did not terminate")
+		}
+		var nilBoxed any
+		if !stdFallbackDepthWalk(reflect.ValueOf(nilBoxed), 100, 0, nil) {
+			t.Fatal("nil interface should be a leaf")
+		}
+	})
+}

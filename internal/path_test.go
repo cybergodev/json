@@ -46,6 +46,33 @@ func TestCompiledPath_Methods(t *testing.T) {
 			t.Error("Empty path should be empty")
 		}
 	})
+
+	t.Run("NilReceiverDefaults", func(t *testing.T) {
+		// Every accessor documents a nil-safe default; a regression here panics at
+		// callers that legitimately hold a nil *CompiledPath.
+		var nilCp *CompiledPath
+		if nilCp.Segments() != nil {
+			t.Error("nil Segments() = non-nil, want nil")
+		}
+		if nilCp.Path() != "" {
+			t.Errorf("nil Path() = %q, want empty", nilCp.Path())
+		}
+		if nilCp.String() != "" {
+			t.Errorf("nil String() = %q, want empty", nilCp.String())
+		}
+		if nilCp.Len() != 0 {
+			t.Errorf("nil Len() = %d, want 0", nilCp.Len())
+		}
+		if !nilCp.IsEmpty() {
+			t.Error("nil IsEmpty() = false, want true")
+		}
+	})
+
+	t.Run("Len", func(t *testing.T) {
+		if cp.Len() != 3 {
+			t.Errorf("Len() = %d, want 3", cp.Len())
+		}
+	})
 }
 
 func TestCompiledPath_Get(t *testing.T) {

@@ -1242,6 +1242,9 @@ func TestGetMultiple(t *testing.T) {
 			}
 		})
 	}
+
+	// NOTE: the prepareOptions-error arm is defensively unreachable today —
+	// Config.Validate only clamps and never returns an error.
 }
 
 // TestGetStats pins a known OperationCount delta across N known operations on the default
@@ -3657,21 +3660,34 @@ func TestParseEdgeCases(t *testing.T) {
 // ENCODING TESTS - Coverage for printData branches
 // ============================================================================
 
-// TestCompactError tests Compact function error case
-func TestCompactError(t *testing.T) {
-	var dst bytes.Buffer
-	err := Compact(&dst, []byte(`{invalid}`))
-	if err == nil {
-		t.Error("Compact should return error for invalid JSON")
+// TestFormatErrorPaths pins the error channel of the two buffer-format helpers: both
+// Compact and Indent must surface invalid input instead of writing through, and a valid
+// document must still format (positive control per helper).
+func TestFormatErrorPaths(t *testing.T) {
+	tests := []struct {
+		name string
+		fmt  func(dst *bytes.Buffer, src []byte) error
+	}{
+		{"Compact", func(dst *bytes.Buffer, src []byte) error { return Compact(dst, src) }},
+		{"Indent", func(dst *bytes.Buffer, src []byte) error { return Indent(dst, src, "", "  ") }},
 	}
-}
 
-// TestIndentError tests Indent function error case
-func TestIndentError(t *testing.T) {
-	var dst bytes.Buffer
-	err := Indent(&dst, []byte(`{invalid}`), "", "  ")
-	if err == nil {
-		t.Error("Indent should return error for invalid JSON")
+	for _, tt := range tests {
+		t.Run(tt.name+" rejects invalid JSON", func(t *testing.T) {
+			var dst bytes.Buffer
+			if err := tt.fmt(&dst, []byte(`{invalid}`)); err == nil {
+				t.Errorf("%s accepted invalid JSON", tt.name)
+			}
+		})
+		t.Run(tt.name+" formats valid JSON", func(t *testing.T) {
+			var dst bytes.Buffer
+			if err := tt.fmt(&dst, []byte(`{"a":1}`)); err != nil {
+				t.Fatalf("%s on valid JSON: %v", tt.name, err)
+			}
+			if dst.Len() == 0 {
+				t.Errorf("%s wrote nothing to the destination", tt.name)
+			}
+		})
 	}
 }
 

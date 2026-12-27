@@ -2636,6 +2636,27 @@ func TestEncode_CyclicMapDepthCapped(t *testing.T) {
 	}
 }
 
+// TestEncode_CyclicPointerStruct pins the STRUCT pointer-cycle arm: a planted
+// self-referential pointer must fail with a cycle error (stdlib-compatible verdict)
+// instead of recursing forever — the depth pre-walk's visited set stops the walk and
+// the encoder reports the cycle.
+func TestEncode_CyclicPointerStruct(t *testing.T) {
+	type node struct {
+		Next *node
+		V    int
+	}
+	a := &node{V: 1}
+	a.Next = a
+
+	_, err := Marshal(a)
+	if err == nil {
+		t.Fatal("pointer cycle accepted")
+	}
+	if !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("err = %v, want a cycle verdict", err)
+	}
+}
+
 // TestStringTag_PointerFieldParity pins the custom encode route's struct member order to
 // stdlib's DECLARATION order (stdlib sorts map keys, never struct fields) on a shape with
 // a pointer-to-number ,string field — the parity the custom route's no-unconditional-sort

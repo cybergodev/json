@@ -3352,3 +3352,24 @@ func TestSegmentedFileEngineLifecycleArms(t *testing.T) {
 		}
 	})
 }
+
+// TestStreamJSONL_FailingReaderErrorPassthrough pins wrapJSONLScannerError's pass-through
+// arm: a reader I/O failure (anything but bufio.ErrTooLong, which has its own ErrSizeLimit
+// classification) must reach the caller UNCHANGED — no re-wrapping that would break
+// errors.Is classification of the underlying failure.
+func TestStreamJSONL_FailingReaderErrorPassthrough(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	boom := errors.New("disk exploded")
+	err = p.StreamJSONL(errReader{boom}, func(_ int, _ *IterableValue) error { return nil })
+	if !errors.Is(err, boom) {
+		t.Fatalf("StreamJSONL reader failure = %v, want the underlying error unchanged", err)
+	}
+	if errors.Is(err, ErrSizeLimit) {
+		t.Errorf("I/O failure misclassified as ErrSizeLimit: %v", err)
+	}
+}
