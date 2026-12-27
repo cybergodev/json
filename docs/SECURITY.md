@@ -49,7 +49,7 @@ library's code paths:
   streaming readers accept unbounded input by design — build with a patched toolchain.
   <https://pkg.go.dev/vuln/GO-2026-7038>
 
-CI verifies against this minimum (`GO_VERSION` in `.github/workflows/ci.yml`); run
+CI tracks this minimum with a floating `GO_VERSION: '1.27.x'` in `.github/workflows/ci.yml` (resolves to the latest 1.27 patch, ≥ 1.27.5); run
 `govulncheck ./...` locally to confirm your toolchain before shipping an untrusted-input service.
 
 ---
@@ -108,8 +108,8 @@ Automatic sanitization of JSON paths to prevent injection attacks:
 Cache operations include security measures:
 
 - **Sensitive data detection**: Automatic exclusion of sensitive data from cache
-- **Secure hashing**: 64-bit identity-hash cache keys with exact-input verification on every hit
-- **Cache key validation**: Prevention of cache injection attacks
+- **Secure hashing**: 64-bit identity-hash cache keys; the validation-cache layer re-verifies the exact input on every hit (result-cache hits trust the composite key)
+- **Injection-safe keys**: cache keys are comparable structs (operation tag, document hash, length-capped path, config hash) — no key string is ever composed, concatenated or formatted, so cache injection is impossible by construction
 - **TTL enforcement**: Automatic expiration of cached data
 
 ---
@@ -124,19 +124,17 @@ The default configuration provides balanced security and performance:
 config := json.DefaultConfig()
 // Default security settings:
 // - MaxJSONSize: 100MB (100 * 1024 * 1024)
-// - MaxPathDepth: 50
 // - MaxNestingDepthSecurity: 200
-// - MaxSecurityValidationSize: 10MB (10 * 1024 * 1024)
 // - MaxObjectKeys: 100,000
 // - MaxArrayElements: 100,000
 // - MaxConcurrency: 50
 // - ParallelThreshold: 10
 // - MaxBatchSize: 2,000
-// - EnableValidation: true (deprecated — no effect; validation always runs)
-// - ValidateInput: true (deprecated — no effect)
-// - ValidateFilePath: true (deprecated — no effect; path checks always run)
-// - StrictMode: false (deprecated — no effect)
-// - FullSecurityScan: false (uses optimized sampling for large JSON)
+// - FullSecurityScan: false (uses optimized rolling-window scanning with density sampling for large JSON)
+// Validation always runs unless SkipValidation is set; file-path checks and
+// UTF-8 validation always run as part of it. SkipValidation only skips the
+// content/path security scans — the DoS baseline limits (size, depth,
+// container caps) are enforced even when it is set.
 ```
 
 ### High Security Configuration
@@ -154,14 +152,11 @@ defer processor.Close()
 // SecurityConfig settings:
 // - MaxJSONSize: 10MB (more restrictive)
 // - MaxNestingDepthSecurity: 30 (very restrictive)
-// - MaxSecurityValidationSize: 10MB
 // - MaxObjectKeys: 5,000 (fewer keys)
 // - MaxArrayElements: 5,000 (fewer elements)
 // - MaxCacheSize: 256 (larger than DefaultConfig's 128)
 // - CacheTTL: 3 minutes (shorter than DefaultConfig's 5 minutes)
-// - StrictMode: true (strict validation)
-// - EnableValidation: true
-// - FullSecurityScan: true (disables sampling, full scan all JSON)
+// - FullSecurityScan: true (disables the optimized path — full single-pass scan of all JSON)
 
 // SECURITY NOTE: FullSecurityScan=true ensures complete content inspection
 // but adds ~10-30% overhead for JSON >100KB. Use it in these cases:
@@ -178,21 +173,14 @@ Create a custom configuration for specific security requirements:
 ```go
 config := json.Config{
     // Size and depth limits
-    MaxJSONSize:               5 * 1024 * 1024,  // 5MB
-    MaxPathDepth:              30,               // legacy no-op field — path depth is fixed internally (100 segments / 5,000 chars); kept for clarity, has no effect
-    MaxNestingDepthSecurity:   25,               // Maximum nesting depth
-    MaxObjectKeys:             5000,             // Maximum object keys
-    MaxArrayElements:          5000,             // Maximum array elements
-    MaxSecurityValidationSize: 10 * 1024 * 1024, // 10MB validation limit
-
-    // Validation settings (validation is on by default; SkipValidation
-    // controls it, not these fields)
-    StrictMode:    true, // Enable strict mode
-    ValidateInput: true,
+    MaxJSONSize:             5 * 1024 * 1024, // 5MB
+    MaxNestingDepthSecurity: 25,              // Maximum nesting depth
+    MaxObjectKeys:           5000,            // Maximum object keys
+    MaxArrayElements:        5000,            // Maximum array elements
 
     // Concurrency limits
-    MaxConcurrency:    20,   // Maximum concurrent operations
-    MaxBatchSize:      100,  // Maximum batch size
+    MaxConcurrency: 20,  // Maximum concurrent operations
+    MaxBatchSize:   100, // Maximum batch size
 
     // Cache settings
     EnableCache:  true,
@@ -215,14 +203,12 @@ Access security-related configuration fields directly:
 // Access security limits directly from Config
 fmt.Printf("Max Nesting Depth: %d\n", config.MaxNestingDepthSecurity)
 fmt.Printf("Max JSON Size: %d\n", config.MaxJSONSize)
-fmt.Printf("Max Path Depth: %d\n", config.MaxPathDepth)
 fmt.Printf("Max Object Keys: %d\n", config.MaxObjectKeys)
 fmt.Printf("Max Array Elements: %d\n", config.MaxArrayElements)
 fmt.Printf("Full Security Scan: %v\n", config.FullSecurityScan)
 // Output (DefaultConfig values):
 // Max Nesting Depth: 200
 // Max JSON Size: 104857600
-// Max Path Depth: 50
 // Max Object Keys: 100000
 // Max Array Elements: 100000
 // Full Security Scan: false
@@ -241,10 +227,16 @@ default and runs on every operation; set `SkipValidation: true` only for
 trusted input.
 
 The JSONL streaming engines (`StreamJSONL` family, `StreamLinesInto`) always
-enforce the per-line size, memory, and nesting-depth caps, but the
-dangerous-pattern and strict UTF-8 scans are opt-in there via
-`Config.JSONLLineSecurityScan` (see docs/COMPATIBILITY.md D-003) — streaming
-lines are stream elements, not documents.
+enforce the per-line size, memory, nesting-depth, per-container
+key/element-count (`MaxObjectKeys`/`MaxArrayElements` — the same caps the
+document family applies to parsed containers), and strict-UTF-8 caps
+(the UTF-8 check matches the document entry points' default; `SkipValidation`
+opts out), but the dangerous-pattern scan is opt-in there via
+`Config.JSONLLineSecurityScan` (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences) — streaming
+lines are stream elements, not documents. One disclosure: `DetectDuplicateKeys`
+is inert on the JSONL path (duplicate-key detection runs in the document
+funnel's structure walk, which streaming lines bypass) — use the document
+family when duplicate-key rejection is a hard requirement.
 
 ```go
 processor, err := json.New()
@@ -278,6 +270,14 @@ Use schema validation for strict data validation:
 // with NewSchema. A plain struct literal cannot set the internal "constraint present" flags,
 // so such constraints are silently skipped — build schemas with NewSchema (pointer fields mark
 // a constraint as explicitly set).
+//
+// Numeric constraints are evaluated EXACTLY for magnitudes at/above 2^53: a hard cap
+// declared as Maximum: 9007199254740992 rejects the literal 9007199254740993 (a PreserveNumbers
+// Number keeps the literal; a planted Go int64 is exact by construction). Under the DEFAULT
+// parse (PreserveNumbers=false) the document literal rounds to float64 BEFORE validation —
+// 2^53+1 cannot be distinguished from 2^53 there, so use PreserveNumbers for exactness at
+// those magnitudes. The const:null shape is expressible via SchemaConfig.HasConst (nil Const
+// alone means "unset").
 minLen, maxLen := 3, 50
 zero, maxAge := 0.0, 150.0
 schema := json.NewSchema(json.SchemaConfig{
@@ -326,7 +326,7 @@ The library performs security-specific validation:
 // 3. Nesting depth limits
 // 4. Object key count limits
 // 5. Array element limits
-// 6. Malicious pattern detection (28 built-in dangerous patterns)
+// 6. Malicious pattern detection (32 built-in dangerous patterns)
 //
 // Note: zero-width character and Unicode NFC checks are applied to *paths*
 // (see Path Security below), not to JSON content.
@@ -344,12 +344,14 @@ For large JSON (>4KB), the library uses an optimized security scanning approach:
 ```go
 // Default mode (FullSecurityScan: false) - Optimized for performance:
 // - Critical patterns (__proto__, constructor[, prototype.) always fully scanned first
-// - Indicator-character fast path: if no indicator characters are present and no
-//   per-config additional patterns are set, remaining pattern scanning is skipped
+// - Indicator-character fast path: if no indicator characters are present, no
+//   per-config additional patterns are set, AND no patterns are globally
+//   registered (RegisterDangerousPattern), remaining pattern scanning is skipped
 // - Rolling window scan (32KB windows) over the entire JSON content
 // - Suspicious character density sampling (4KB beginning, middle, and end regions)
 // - High suspicious density triggers automatic full scan
-- Armed-gate masking net: when a registered pattern is at least one default window long, the fused window first-hit flags arm one whole-document rescan as belt-and-braces.
+// - Armed-gate masking net: when a registered pattern is at least one default window
+//   long, the fused window first-hit flags arm one whole-document rescan as belt-and-braces.
 
 // Full scan mode (FullSecurityScan: true) - Maximum security:
 // - All JSON is fully scanned regardless of size
@@ -395,9 +397,8 @@ _, err = processor.Get(jsonString, strings.Repeat("a.", 101))
 // ✗ Longer than 5,000 characters (fixed maxPathLength limit)
 _, err = processor.Get(jsonString, strings.Repeat("a.", 5001))
 
-// Note: Config.MaxPathDepth is currently metadata only — it is recorded on the Config but NOT
-// enforced on JSON paths. The enforced caps are the fixed 100-segment parse depth
-// and 5,000-character length above.
+// Note: JSON-path depth/length are enforced by the fixed 100-segment parse
+// depth and 5,000-character length above — no Config knob adjusts them.
 ```
 
 
@@ -423,16 +424,37 @@ err = processor.SaveToFile("./output/result.json", data) // ✓ Safe
 
 // Unsafe operations (will be rejected)
 _, err = processor.LoadFromFile("../../../etc/passwd")     // ✗ Path traversal
-_, err = processor.LoadFromFile("/etc/shadow")             // ✗ System directory
+_, err = processor.LoadFromFile("/etc/shadow")             // ✗ System directory (Unix; on Windows the same path is rejected by the fail-closed parent-directory check)
 _, err = processor.LoadFromFile("file\x00.json")           // ✗ Null byte
 ```
+
+### Symlink Races and TOCTOU Residual Windows
+
+File operations close the classic symlink-swap (TOCTOU) window with a layered sequence, then disclose the residual gaps inherent to path-based APIs:
+
+**Implemented protections** (`file_path_security.go` / `file.go`):
+
+1. **Validate → resolve → revalidate** — the caller-supplied path is validated, then fully symlink-resolved, and the RESOLVED physical form re-runs the same platform validation (8.3 short names and non-canonical separators included) before any open.
+2. **Parent pin** — the parent directory's identity (dev/inode; file ID on Windows) is captured before the sequence and re-verified with `os.SameFile` at every open and, on Windows, before every rename attempt inside the sharing-retry loop (~0.5s window). A swapped-in replacement fails closed with `ErrSecurityViolation`.
+3. **Leaf identity check (Windows O_NOFOLLOW equivalent)** — Windows exposes no `O_NOFOLLOW` analog, so the leaf is Lstat'ed, opened, and the open handle required to name the same file the Lstat saw; a race-swapped symlink fails the open the way POSIX fails it with `ELOOP`. The pin refuses junction/symlink parents, so `SameFile` cannot be fooled.
+4. **Pre-open type gate** — a FIFO/character-device leaf is rejected before `os.Open` in the common case (hang-DoS); the post-open regular-file gate covers Lstat errors and symlink swaps. A leaf swapped to a writer-less FIFO inside the narrow gate→open gap is the residual window below.
+
+**Residual windows (accepted and disclosed):**
+
+- The **leaf Lstat→Open gap**: a leaf swapped to a writer-less FIFO after the pre-open gate but before `open(2)` still blocks in open (POSIX) — the hang happens before the post-open gate can reject it. Narrowed, not eliminated (path-based API limit).
+- An **in-place reparse-point retarget that preserves the file ID** (Windows) satisfies the leaf identity check by construction; the parent pin does not see it either.
+- Between the final probe and the `os.Rename` swap, a concurrent REPLACEMENT of the target file (not a symlink swap — the pin covers that) can be lost; rename exchanges the directory entry only and never follows a symlink at the leaf.
+- Permission-denied leaf Lstats fail closed (read rejection, not bypass); 8.3 short-name aliases of allowlisted paths cause a conservative REJECTION, never a pass.
+
+These residuals require local filesystem write access to the protected directory — which the allowlist model (`Config.AllowedFileDirs`) is meant to gate.
 
 ### Protected System Directories
 
 Access to sensitive system directories is blocked:
 
 ```go
-// Blocked paths (Unix/Linux):
+// Blocked paths (Unix/Linux; representative, non-exhaustive — see the
+// full criticalUnixDirs list under System Directory Protection below):
 // - Directory-level: /dev/, /proc/, /sys/, /root/, /boot/, /var/log/,
 //   /usr/bin/, /usr/sbin/, /sbin/, /bin/
 // - Specific files under /etc/ (the /etc/ directory itself is not blocked):
@@ -490,6 +512,28 @@ if err != nil {
 //    mid-write never leaves a truncated file at the target path)
 ```
 
+**Durability caveat:** the atomic rename guarantees no TRUNCATED file after a process crash, but it does not by itself flush data to disk — after a power loss the target may still hold its previous (pre-rename) content. When power-loss durability matters (audit logs, ledgers), enable the fsync path via `Config.SaveFileSync = true` (fsyncs the temp file before the rename and best-effort syncs the parent directory after it); the default matches `os.WriteFile` (no fsync).
+
+### File Permission Policy
+
+Newly created files default to `0644` (world-readable) — `os.WriteFile` parity. The
+temporary file written by the atomic-write sequence is created with mode `0600` and
+stays `0600` while the payload is written; it is chmod'ed to the final mode immediately
+before the rename (so the window in which the temp file holds the final permissions
+ends at the swap, not at creation), and on
+POSIX the process umask is applied to the final mode of new files (existing-file
+permissions are preserved on overwrite). For deployments where the JSON payload is
+sensitive (finance, medical, PII), tighten the mode per processor:
+
+```go
+config := json.DefaultConfig()
+config.SaveFileMode = 0600 // new files readable by the owner only
+processor, err := json.New(config)
+```
+
+On Windows, POSIX mode bits do not apply; files inherit the parent directory's ACLs —
+restrict the target directory's ACL for the same effect.
+
 ---
 
 ## Cache Security
@@ -517,7 +561,10 @@ defer processor.Close()
 
 // Cache will skip values containing sensitive patterns
 result, err := processor.Get(jsonString, "user.credentials")
-// The result won't be cached if it contains sensitive patterns
+// The result won't be cached if it contains sensitive patterns.
+// Scope note: detection inspects the KEYS and leaf values of the result
+// object itself; a query path merely named "user.credentials" does not
+// trigger exclusion (a string leaf without sensitive bytes is cacheable).
 ```
 
 ### Secure Cache Keys
@@ -531,9 +578,9 @@ Cache keys use secure hashing:
 // - Returned as a fixed-size struct (not a formatted string) to avoid a per-op heap allocation
 //   in the hot path.
 // - The identity hash is non-cryptographic and collision-constructible, so a cache hit is NEVER
-//   trusted on the key alone: isValidationCached compares the exact stored input before skipping
-//   any security check. A collision merely causes one redundant revalidation, never
-//   a false "already validated".
+//   trusted on the key alone: the validation-cache lookup (validationCache.lookup) compares the
+//   exact stored input before skipping any security check. A collision merely causes one
+//   redundant revalidation, never a false "already validated".
 // - Processor result-cache keys use the same single identity hash, held in a comparable struct
 //   key CacheKey{Op, JSONHash, Path, OptHash} — no string formatting, no key truncation (OptHash
 //   0 denotes the default config).
@@ -547,14 +594,13 @@ cacheKey := validationKey{length: len(input), h1: h1}
 
 ### Cache Key Validation
 
-Cache keys are validated to prevent injection:
-
-```go
-// Invalid cache keys are rejected Validation includes:
-// - Length checks
-// - Character validation
-// - Null byte detection
-```
+Cache injection is prevented **by construction**, not by validation: cache keys are
+comparable structs — `{op, jsonHash, path, optsHash}` for the result cache (the
+`path` component is caller-controlled but length-capped via `MaxPathLength` before
+it enters the key) and `{length, h1}` for the validation cache. No key string is
+ever composed, concatenated or formatted, so there is nothing to inject into and
+no string keys to validate.
+(An older string-key validation step no longer exists.)
 
 ### Cache Size Limits
 
@@ -592,7 +638,7 @@ if err != nil {
 }
 defer processor.Close()
 
-_, err := processor.Get(jsonString, "user.password")
+_, err = processor.Get(jsonString, "user.password")
 if err != nil {
     // Default Error() includes full path - do NOT expose to clients
     fmt.Printf("Error: %v\n", err)
@@ -658,18 +704,15 @@ Choose the right configuration for your environment:
 ```go
 // Development environment
 devConfig := json.DefaultConfig()
-devConfig.StrictMode = false
 
 // Production environment (validation is always on unless SkipValidation
 // is explicitly enabled, so it needs no extra setting here)
 prodConfig := json.SecurityConfig()
-prodConfig.StrictMode = true
 
 // High-security environment (financial, healthcare, etc.)
 secureConfig := json.SecurityConfig()
-secureConfig.MaxJSONSize = 1 * 1024 * 1024  // 1MB only
-secureConfig.MaxPathDepth = 10               // legacy no-op field (no effect; path depth is fixed internally)
-secureConfig.MaxNestingDepthSecurity = 10    // Very restrictive
+secureConfig.MaxJSONSize = 1 * 1024 * 1024 // 1MB only
+secureConfig.MaxNestingDepthSecurity = 10  // Very restrictive
 ```
 
 ### 2. Validate All External Input
@@ -677,14 +720,9 @@ secureConfig.MaxNestingDepthSecurity = 10    // Very restrictive
 Always validate JSON from external sources:
 
 ```go
-// Bad: No validation
-result, _ := processor.Get(untrustedJSON, "data")
-
-// Good: With validation
-processor, err := json.New(json.Config{
-    EnableValidation: true,
-    StrictMode:       true,
-})
+// Validation is always on for document entry points (unless SkipValidation
+// is set) — a default processor is enough:
+processor, err := json.New()
 if err != nil {
     log.Fatal(err)
 }
@@ -745,7 +783,9 @@ if err != nil {
 }
 defer processor.Close()
 
-// Operations will respect concurrency limits automatically
+// MaxConcurrency is a non-blocking, fail-fast limit: when the limit is already
+// in use, the incoming operation is rejected IMMEDIATELY with ErrConcurrencyLimit
+// (it is not queued). Callers must handle the error and retry (e.g. with backoff).
 var wg sync.WaitGroup
 for i := 0; i < 1000; i++ {
     wg.Add(1)
@@ -830,12 +870,15 @@ if err != nil {
 defer processor.Close()
 
 // Or use explicit cleanup
-processor, err := json.New()
-// ... use processor ...
-processor.Close()
+p2, err := json.New()
+if err != nil {
+    log.Fatal(err)
+}
+// ... use p2 ...
+_ = p2.Close() // explicit cleanup; check the error if callers depend on it
 
 // Check if processor is closed
-_, err := processor.Get(jsonString, "data")
+_, err = processor.Get(jsonString, "data")
 if errors.Is(err, json.ErrProcessorClosed) {
     log.Printf("Processor is closed")
 }
@@ -853,7 +896,9 @@ if err != nil {
 }
 defer processor.Close()
 
-// Safe concurrent access
+// Safe concurrent access: the processor is thread-safe. Note that with the
+// default MaxConcurrency (50), operations beyond the limit fail fast with
+// ErrConcurrencyLimit and must be retried by the caller.
 var wg sync.WaitGroup
 for i := 0; i < 100; i++ {
     wg.Add(1)
@@ -914,7 +959,7 @@ Use this checklist to ensure your implementation is secure:
 - [ ] Use `SecurityConfig()` for production environments with untrusted input
 - [ ] Set appropriate `MaxJSONSize` limits (default: 100MB, high-security: 10MB)
 - [ ] Set `MaxNestingDepthSecurity` appropriately (default: 200; JSON paths are capped by fixed limits: 5,000 chars, 100 segments)
-- [ ] Keep input validation enabled (on by default; only `SkipValidation: true` disables it — trusted input only)
+- [ ] Keep input validation enabled (on by default; `SkipValidation: true` skips only the content/path scans — the size/depth/container baseline still runs — trusted input only)
 - [ ] Set reasonable `MaxConcurrency` limits (default: 50)
 - [ ] Configure cache limits with `MaxCacheSize` (default: 128) and `CacheTTL` (default: 5 minutes)
 - [ ] Enable `FullSecurityScan: true` for maximum protection with untrusted input
@@ -1030,14 +1075,12 @@ func ProcessUserJSON(userInput string) error {
 func ProcessAPIRequests() error {
     // Configure for high volume
     config := json.Config{
-        MaxJSONSize:              5 * 1024 * 1024,
-        MaxPathDepth:             50,
-        MaxNestingDepthSecurity:  30,
-        EnableValidation:         true,
-        EnableCache:              true,
-        MaxCacheSize:             2000, // Config validation silently clamps values above 2000 to 2000 (with a ConfigWarning)
-        CacheTTL:                 10 * time.Minute,
-        MaxConcurrency:           100,
+        MaxJSONSize:             5 * 1024 * 1024,
+        MaxNestingDepthSecurity: 30,
+        EnableCache:             true,
+        MaxCacheSize:            2000, // Config validation silently clamps values above 2000 to 2000 (with a ConfigWarning)
+        CacheTTL:                10 * time.Minute,
+        MaxConcurrency:          100,
     }
 
     processor, err := json.New(config)
@@ -1269,7 +1312,7 @@ The library implements a multi-layered security validation system:
 │         ↓                                                       │
 │  ┌─────────────────────────────────────────────────────────┐   │
 │  │              SECURITY PATTERN SCANNER                    │   │
-│  │  • 28 Dangerous Patterns (XSS, Injection, etc.)         │   │
+│  │  • 32 Dangerous Patterns (XSS, Injection, etc.)         │   │
 │  │  • Optimized for Large JSON (>4KB)                      │   │
 │  │  • Rolling Window with Overlap (No Gaps)                │   │
 │  └─────────────────────────────────────────────────────────┘   │
@@ -1283,11 +1326,13 @@ The library implements a multi-layered security validation system:
 
 ### Dangerous Pattern Detection
 
-The library detects **28 dangerous patterns** across multiple categories, plus supports custom patterns via `RegisterDangerousPattern`.
+The library detects **32 dangerous patterns** across multiple categories, plus supports custom patterns via `RegisterDangerousPattern`.
 
-> **Content-filter limitations:** pattern detection scans the raw JSON text — it is *content* filtering layered on top of syntax validation, not a WAF. It can **reject legitimate payloads** (API responses embedding HTML fragments, code samples, or event-handler documentation), and a denylist can never be exhaustive. Every occurrence of every pattern is context-checked (word-boundary rules; the GEN-001 P0-3 fix closed a first-occurrence shielding bypass). To carry such content: `SkipValidation: true` for stdlib-exact behavior, or `DisableDefaultPatterns: true` to keep size/depth/UTF-8 limits while dropping content patterns (the prototype-pollution `criticalPatterns` remain enforced).
+> **Content-filter limitations:** pattern detection scans escape-normalized JSON text (`\uXXXX` and `\/` escapes are decoded before matching, so escape-encoded payloads are caught) — it is *content* filtering layered on top of syntax validation, not a WAF. It can **reject legitimate payloads** (API responses embedding HTML fragments, code samples, or event-handler documentation), and a denylist can never be exhaustive. Built-in patterns are context-checked (word-boundary rules; a hardening fix closed a first-occurrence shielding bypass), while caller-registered patterns (`Config.AdditionalDangerousPatterns` / `RegisterDangerousPattern`) block on **any** occurrence with no word-boundary exemption — a padded occurrence of a registered PAN/SSN needle is still rejected. To carry such content: `SkipValidation: true` to skip the content/path scans (the size/depth/container baseline is still enforced — behavior is not fully stdlib-exact for oversized input), or `DisableDefaultPatterns: true` to keep size/depth/UTF-8 limits while dropping content patterns (the prototype-pollution `criticalPatterns` remain enforced).
 
-> **Pattern levels:** `PatternLevel` is currently metadata only and does not affect scanning behavior: any registered pattern (custom or global) blocks unconditionally on a match, regardless of level (including Info and Warning). `PatternLevelWarning` and `PatternLevelInfo` are reserved for future tiered enforcement. The 28 built-in patterns carry no level assignment; their behavior is equivalent to `PatternLevelCritical`. Separately, the three prototype-pollution patterns below are members of the `criticalPatterns` set, which means they are **fully scanned regardless of JSON size** even when sampling mode is active.
+> **Write-path symmetry:** the mutation family (`Set`, `SetMultiple`, `Delete`, `ForeachReturn`) re-gates its RESULT document with the same full enforced-pattern verdict the read funnel applies — strict critical tier plus context-checked enforced patterns, custom/global patterns included — under the caller's active validator. A value the read gate would reject is therefore rejected at write time, so a mutation can no longer mint a document the library itself refuses to read back. `SkipValidation` skips the re-gate like every other content scan; the `FromParsed` family applies the same verdict to planted values, map keys, and paths before any encode step.
+
+> **Pattern levels:** `PatternLevel` is currently metadata only and does not affect scanning behavior: any registered pattern (custom or global) blocks unconditionally on a match, regardless of level (including Info and Warning). `PatternLevelWarning` and `PatternLevelInfo` are reserved for future tiered enforcement. The 32 built-in patterns carry no level assignment; their behavior is equivalent to `PatternLevelCritical`. Separately, the three prototype-pollution patterns below are members of the `criticalPatterns` set, which means they are **fully scanned regardless of JSON size** even when sampling mode is active.
 
 #### Prototype Pollution Patterns (Critical — always fully scanned)
 ```go
@@ -1298,12 +1343,15 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 "prototype."          // Prototype manipulation
 ```
 
+> **Known key-position gap (documented, deliberate):** the quoted key forms `"constructor":` and `"prototype":` — the lodash-style deep-merge vector `{"constructor":{"prototype":{"x":1}}}` — are **not** matched by these substring patterns (the `"` between the key and the following bracket/colon breaks every match). JSON object keys are always quoted, so this payload passes both the read gate and the Set-family write gates. The gates stay mutually consistent — the library never refuses its own output for this shape — and the pollution risk materializes only in a downstream JS consumer that deep-merges such documents into its own objects. Closing it by adding the key-form patterns would reject every legitimate document carrying a `prototype` or `constructor` KEY (a common shape in game/OpenAPI-style payloads), so the gap is disclosed rather than closed: treat parsed/merged documents as untrusted input at any JS deep-merge boundary, or register the key-form needles explicitly via `RegisterDangerousPattern` (registered patterns block on any occurrence).
+
 #### Other Prototype-Related Patterns (optimized scan path)
 ```go
 // These are in the dangerousPatterns list but NOT in criticalPatterns, so they
 // follow the optimized/sampling scan path unless FullSecurityScan = true.
 "__defineGetter__"    // Getter definition
 "__defineSetter__"    // Setter definition
+"constructor."        // Constructor access (dot form: the a.constructor.constructor(...) eval-equivalent chain)
 ```
 
 #### HTML/XML Injection Patterns
@@ -1315,7 +1363,7 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 "<svg"                // SVG injection
 ```
 
-> **Mutation output honors `EscapeHTML` (AD-002 behavior fix):** encode paths
+> **Mutation output honors `EscapeHTML` (behavior fix):** encode paths
 > (`Encode`, `Marshal`, …) and the mutation paths (`Set`, `SetMultiple`,
 > `Delete`, `ForeachReturn`) now share the same contract — with the default
 > `EscapeHTML: true`, `<`, `>`, `&` are emitted as `<`-style escapes and
@@ -1339,13 +1387,16 @@ The library detects **28 dangerous patterns** across multiple categories, plus s
 "setInterval("        // Interval manipulation
 "require("            // Code injection
 "new function("       // Dynamic function creation
+"import("             // Dynamic import execution
 ```
 
 #### DOM Access Patterns
 ```go
 "document.cookie"     // Cookie access
+"document.write"      // Document write injection
 "window.location"     // Redirect manipulation
 "innerhtml"           // DOM manipulation
+"data:text/html"      // Data-URI HTML injection (XSS vector)
 ```
 
 #### Encoding Bypass Patterns
@@ -1429,7 +1480,7 @@ Overlap Size = maxPatternLength + 8 bytes
 #### Suspicious Character Density Check
 ```go
 // Characters monitored for density attacks:
-'<', '>', '(', ')', ';', '=', '&'
+'<', '>', '(', ')', '=', '&'
 
 // Thresholds:
 // - Per-region density: > 0.5% triggers full scan
@@ -1452,8 +1503,9 @@ key := validationKey{length: len(json), h1: internal.HashStringIdentity(json)}
 // - Maximum entries: ~8,000 (fixed high watermark for the validation cache,
 //   independent of MaxCacheSize — MaxCacheSize governs the processor result
 //   cache, not the validation cache)
-// - Proactive LRU eviction removes the oldest 25% at the watermark
-// - Entry includes last access timestamp and the exact validated input
+// - Proactive eviction removes the oldest-inserted 25% at the watermark
+//   (insertion order, not read-refreshed LRU)
+// - Entry carries a monotonic insertion-order stamp (never refreshed on lookup) and the exact validated input
 ```
 
 ### Path Traversal Protection
@@ -1483,7 +1535,7 @@ Input Path
 ```
 
 > **Note on NFC scope:** This multi-layer detection applies to **file path**
-> validation (`file.go:containsPathTraversal`), where Layer 1 NFC normalization
+> validation (`file_path_security.go:containsPathTraversal`), where Layer 1 NFC normalization
 > runs unconditionally. The **JSON path** validator (`security.go:validatePathSecurity`)
 > applies NFC only when the path contains non-ASCII characters (a performance
 > optimization that is functionally equivalent for pure-ASCII paths, which are
@@ -1508,7 +1560,9 @@ Input Path
 
 // Control character injection:
 "..%00", "..%0a", "..%0d", "..%09", "..%20"
-"%00", "%0a", "%0d", "%09", "%20"
+// Bare %20 excluded: percent-encoded SPACE carries no traversal semantics (matching
+// file_path_security.go) — only the dot-dot-prefixed combination form above is retained.
+"%00", "%0a", "%0d", "%09"
 
 // Windows patterns:
 "..\\/", "..\\"
@@ -1527,6 +1581,8 @@ Input Path
 ```
 
 **Note:** The path validation uses pattern-matching heuristics. The above list shows the explicitly detected patterns. Additional patterns may be caught by the general `..` and `%` encoding checks.
+
+**False-positive disclosure (literal needles):** the bare control-encoding needles (`%00`, `%0a`, `%0d`, `%09`) and the dot-run needles (`.....`, `......` — unlike the `....//` forms they carry no separator) match **without context**, so a legitimate FILE PATH merely containing them — e.g. `log%0a.txt`, `archive.....2024.json` — is rejected (fail closed). Scope the allowlist (`Config.AllowedFileDirs`) or rename such files; the denylist trade-off favors rejection over pass-through.
 
 #### Unicode Lookalike Character Detection
 ```go
@@ -1582,7 +1638,7 @@ The library detects all zero-width and invisible Unicode characters:
 ```go
 // Reserved device names blocked:
 "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"
-"COM0"-"COM99", "LPT0"-"LPT99"
+// COM0–COM99 and LPT0–LPT99 (device-name prefixes)
 
 // UNC paths blocked:
 "\\server\share", "//server/share"
@@ -1594,17 +1650,41 @@ The library detects all zero-width and invisible Unicode characters:
 "<", ">", ":", "\"", "|", "?", "*"
 ```
 
+> **Drive-relative paths (operational note):** a single-colon path without a backslash —
+> `C:data.json` — is accepted and resolves against that DRIVE's current directory, not the
+> process working directory. Validation, resolution, and the open/write all converge on the
+> same absolute form (no containment bypass; the per-drive cwd is OS-mutable state, and
+> validation pins the absolute form once per operation). Operators who find drive-relative
+> inputs surprising should pass absolute paths or keep `AllowedFileDirs` configured.
+
 #### Unix/Linux Protection
 ```go
-// Protected system directories:
+// Protected system directories (representative — the authoritative list is
+// criticalUnixDirs in file_path_security.go):
 "/dev/", "/proc/", "/sys/",
-"/root/", "/boot/", "/var/log/",
-"/usr/bin/", "/usr/sbin/", "/sbin/", "/bin/"
+"/root/", "/boot/", "/var/log/", "/var/spool/cron/",
+"/usr/bin/", "/usr/sbin/", "/usr/lib/", "/sbin/", "/bin/", "/lib/", "/lib64/",
+"/usr/local/bin/", "/usr/local/sbin/", "/usr/local/lib/",
+"/etc/rc.d/", "/etc/init.d/", "/etc/systemd/", "/etc/xinetd.d/",
+"/etc/apt/", "/etc/yum.repos.d/",
+"/etc/cron.d/", "/etc/cron.hourly/", "/etc/cron.daily/",
+"/etc/cron.weekly/", "/etc/cron.monthly/", // run-parts script persistence
+"/etc/udev/rules.d/", // RUN+= execution on device events
+"/etc/modules-load.d/", "/etc/NetworkManager/dispatcher.d/",
+"/etc/network/if-up.d/", "/etc/network/if-down.d/",
+"/etc/dhcp/dhclient-enter-hooks.d/", "/etc/dhcp/dhclient-exit-hooks.d/",
+"/etc/sudoers.d/", "/etc/profile.d/", "/etc/pam.d/", "/etc/ld.so.conf.d/", "/etc/ssh/"
 
-// Protected system files (only these /etc/ files — the directory
-// itself is not blocked, so /etc/myconfig.json remains readable):
+// Protected system files (the complete /etc/ file list — the directory
+// itself is not blocked, so /etc/myconfig.json remains readable).
+// Each per-file entry is a PREFIX match: same-prefix files are blocked
+// too (e.g. /etc/hosts.allow, /etc/passwd-, /etc/profile.bak) —
+// deliberately fail-closed over-banning:
 "/etc/passwd", "/etc/shadow", "/etc/sudoers",
-"/etc/hosts", "/etc/fstab", "/etc/crontab"
+"/etc/hosts", "/etc/fstab", "/etc/crontab", "/etc/anacrontab",
+"/etc/rc.local", "/etc/profile", "/etc/environment",
+"/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/inetd.conf",
+"/etc/xinetd.conf", "/etc/exports"
 ```
 
 ### Memory Safety Mechanisms
@@ -1624,13 +1704,29 @@ func deepCopyValueWithDepth(data any, depth int) (any, error) {
 #### Cache Memory Protection
 ```go
 // Cache configuration:
-securityCacheHighWatermark: 8000     // Fixed threshold for validation cache (independent of MaxCacheSize)
-evictionStrategy: frequency-aware LRU // Evicts the lowest-frequency (hits) entry among the 5 LRU-tail candidates
+securityCacheHighWatermark: 8000     // Fixed threshold for the validation cache (independent of MaxCacheSize)
+validation-cache eviction: oldest-25% by insertion age // entry-watermark + byte-budget pressure, not frequency-based (security_cache.go)
+result-cache eviction: frequency-aware LRU // Evicts the lowest-frequency (hits) entry among the 5 LRU-tail candidates (internal/cache.go)
 
 // Key handling: result-cache keys are the comparable struct CacheKey{Op, JSONHash, Path, OptHash}
 // (internal/cache.go) — built without allocation, no string formatting, no truncation step.
 // The validation cache additionally caps cached INPUTS: validationCacheMaxInputSize (2MB)
 // per entry within a 32MB bytes budget; larger inputs simply revalidate every use.
+//
+// RESULT-cache memory ceiling (Set-path admission gate): a write whose GROWTH over the
+// current running estimate would push it past maxMemory (64MB–1GB, derived from MaxCacheSize)
+// is refused — the value is simply not cached and the next Get recomputes it, matching the
+// validation cache's "larger inputs revalidate" policy. Inserts charge their full size,
+// updates only their delta over the replaced entry; same-size/shrinking updates need no
+// headroom and always proceed in place. Without this gate the entry-count LRU bound alone
+// capped COUNT, not bytes: MaxCacheSize entries of near-MaxJSONSize values could accumulate
+// multi-GB resident memory. The parse cache (whole decoded documents) is additionally
+// sensitive-data gated: a document carrying PAN/credential-style keys is never pinned in the
+// cache regardless of size. Parse entries are also SIZE-FLOORED: the estimator's bounded
+// walk cannot see bulk parked past its node budget, so the write charges at least the
+// source document's byte length (a decoded tree costs at least roughly the JSON bytes) —
+// without the floor a 57MB document was accounted as ~5KB, letting the ceiling be exceeded
+// by orders of magnitude with silent success.
 ```
 
 ### Integer Overflow Protection
@@ -1646,7 +1742,7 @@ func (r AccessResult) AsInt() (int, error) {
     // (bool rejection is done here in AsInt, not in convertToInt)
     switch r.Value.(type) {
     case bool:
-        return 0, fmt.Errorf("cannot convert bool to int")
+        return 0, fmt.Errorf("%w: cannot convert bool to int", ErrTypeMismatch)
     }
     // Delegates to convertToInt() which handles:
     // - int64 overflow checks (platform-adaptive minInt/maxInt)
@@ -1654,7 +1750,7 @@ func (r AccessResult) AsInt() (int, error) {
     // - float64 precision loss detection
     result, ok := convertToInt(r.Value)
     if !ok {
-        return 0, fmt.Errorf("cannot convert %T to int", r.Value)
+        return 0, fmt.Errorf("%w: cannot convert %T to int", ErrTypeMismatch, r.Value)
     }
     return result, nil
 }
@@ -1666,8 +1762,8 @@ func (r AccessResult) AsInt() (int, error) {
 ```go
 // Parallel processing coordination:
 workerCount:   config.MaxConcurrency // Worker count driven by Config (default: 50 — DefaultMaxConcurrency is also the fallback when MaxConcurrency <= 0, never a hardcoded 4); capped at the input length
-semaphorePool: chan struct{}         // Limit concurrent goroutines (ParallelIterator's sem channel only)
-hasError:      atomic.Int32          // First-error flag; does not track task counts
+workerPool:    fixed worker pool     // Bounded by a jobs channel: workers drain jobs until closed (ParallelIterator)
+hasError:      int32 (atomic CAS)    // First-error flag; does not track task counts
 // Note: Processor-level in-flight operations are counted by the atomic int64
 // activeOps, a counting semaphore rather than a channel.
 
@@ -1694,19 +1790,15 @@ perShardMutex: sync.RWMutex    // Fine-grained locking
 type Config struct {
     // Size Limits
     MaxJSONSize              int64  // Default: 100MB
-    MaxSecurityValidationSize int64 // Default: 10MB
 
     // Depth Limits
     MaxNestingDepthSecurity  int    // Default: 200
-    MaxPathDepth             int    // Default: 50
 
     // Object Limits
     MaxObjectKeys            int    // Default: 100,000
     MaxArrayElements         int    // Default: 100,000
 
     // Validation Modes
-    EnableValidation         bool   // Default: true
-    StrictMode               bool   // Default: false
     FullSecurityScan         bool   // Default: false
 
     // Concurrency
@@ -1746,8 +1838,8 @@ The library caches validation results to avoid redundant security scans:
 // validationKey struct {length, h1}. PERFORMANCE: the seeded identity hash replaces the former
 // FNV-1a key (a full software scan of every input). Returning a fixed-size struct (rather
 // than a formatted string) avoids a per-op heap allocation in the hot path. SECURITY: the key
-// alone is never trusted — isValidationCached compares the exact stored input before treating
-// an entry as validated, so a collision merely causes one redundant revalidation, never
+// alone is never trusted — the validation-cache lookup compares the exact stored input before
+// treating an entry as validated, so a collision merely causes one redundant revalidation, never
 // a false "already validated".
 
 // validationCacheKeyFor computes the validation-cache key (internal,
@@ -1762,15 +1854,16 @@ func validationCacheKeyFor(jsonStr string) validationKey {
 
 #### Cache Eviction Strategy
 ```go
-// LRU (Least Recently Used) eviction:
+// Validation-cache eviction (oldest-inserted first — the read path never
+// refreshes timestamps, so this is insertion order, not true LRU):
 // - Triggers at 8,000 entries (fixed threshold for the validation cache)
 // - Removes oldest 25% of entries
 // - Prevents memory spikes
 
 const securityCacheHighWatermark = 8000  // Fixed threshold for validation cache (independent of MaxCacheSize)
 
-func (sv *securityValidator) evictLRUEntries() {
-    // Sort by lastAccess time
+func (vc *validationCache) evictLRU(incomingBytes int) {
+    // Evict entries with the oldest timestamps (insertion order)
     // Remove oldest 25%
     // Prevents cache thrashing
 }
@@ -1779,7 +1872,7 @@ func (sv *securityValidator) evictLRUEntries() {
 #### Cache Security Guarantees
 1. **Collision Safety**: single 64-bit identity-hash key plus exact-input comparison on every hit — a hash collision cannot skip validation
 2. **Memory Protection**: Proactive eviction at 8,000 entries prevents OOM
-3. **Timing Safety**: The validation-cache read path never updates timestamps (avoiding a write lock on hits); lastAccess is refreshed only on writes and re-validation. Batched MoveToFront updates apply to the result cache (internal/cache.go), not this cache
+3. **Timing Safety**: The validation-cache read path never updates stamps (avoiding a write lock on hits); entries carry a monotonic insertOrder stamped only at insertion and never refreshed. Batched MoveToFront updates apply to the result cache (internal/cache.go), not this cache
 
 ### Optimized Security Scanning
 
@@ -1815,7 +1908,7 @@ For large JSON (>4KB), the library uses optimized scanning:
 // 2. Middle ((len - 4KB) / 2 to (len - 4KB) / 2 + 4KB)
 // 3. End (len - 4KB to len)
 
-// Suspicious characters: < > ( ) ; = &
+// Suspicious characters: < > ( ) = &
 // Threshold per region: 0.5% density triggers full scan
 
 func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool {
@@ -1828,9 +1921,9 @@ func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool 
 ```go
 // Skip expensive checks when all of the following hold:
 // 1. No letters (only numbers/symbols) - safe
-// 2. No indicator characters - the pre-computed set covers '<', '(', ':', '.', '_' plus
-//    the letters used by dangerous patterns (broad enough to make most
-//    XSS/injection patterns impossible)
+// 2. No indicator characters AND no globally registered patterns - the pre-computed
+//    set covers '<', '(', ':', '.', '_' plus the letters used by dangerous patterns
+//    (broad enough to make most XSS/injection patterns impossible)
 // 3. Low suspicious character density
 
 // Critical patterns ALWAYS fully scanned:
@@ -1849,10 +1942,9 @@ const (
 )
 ```
 
-> **Note:** `Config.MaxPathDepth` (default 50, `DefaultMaxPathDepth` in
-> config.go) is metadata only - recorded on the config but never enforced in
-> any path validation. The enforced limits are the internal fixed values
-> above: 5,000 path characters, 100 path segments, array index 1,000,000.
+> **Note:** The enforced path limits are the internal fixed values above:
+> 5,000 path characters, 100 path segments, array index 1,000,000. There is
+> no Config knob for them.
 
 #### Path Security Checks
 ```go
@@ -1868,15 +1960,15 @@ const (
 //    - Null byte detection
 //    - Path traversal detection (../, encoded/overlong variants)
 //    - Zero-width character detection
-//    - Unicode lookalike detection (file-path layer only, file.go; not applied to JSON paths)
+//    - Unicode lookalike detection (file-path layer only, file_path_security.go; not applied to JSON paths)
 //    - Repeated separator detection (:::, [[[, }}})
 ```
 
-### Zero-Width Character Detection
+### Zero-Width Character Detection — Scope and Layer Applicability
 
 The library detects invisible Unicode characters that could bypass pattern
 matching. See the canonical list under
-[Zero-Width Character Detection](#zero-width-character-detection) above \u2014 the
+[Zero-Width Character Detection](#zero-width-character-detection) above — the
 `containsZeroWidthChars` function is used only in the path-validation layer
 (`validatePathSecurity`, security.go); the JSON content-validation layer
 (`validateJSONSecurity`) does not detect zero-width characters; it checks
@@ -1892,7 +1984,9 @@ character (`\uFFFD`).
 
 #### Unix/Linux Protected Paths
 ```go
-blockedPaths := []string{
+// criticalUnixDirs — representative excerpt; see file_path_security.go
+// (criticalUnixDirs) for the complete list.
+criticalUnixDirs := []string{
     "/dev/",       // Device files
     "/proc/",      // Process information
     "/sys/",       // System information
@@ -1902,13 +1996,37 @@ blockedPaths := []string{
     "/etc/hosts",  // Hostname mapping
     "/etc/fstab",  // Filesystem table
     "/etc/crontab", // Cron jobs
+    "/etc/anacrontab", // Anacron jobs
+    "/etc/cron.d/", "/etc/cron.hourly/", "/etc/cron.daily/", // run-parts script persistence
+    "/etc/cron.weekly/", "/etc/cron.monthly/",
+    "/var/spool/cron/", // Per-user crontabs
+    "/etc/udev/rules.d/", // Device-event script execution
+    "/etc/modules-load.d/", // Kernel module loading
+    "/etc/NetworkManager/dispatcher.d/", // Network-event script execution
+    "/etc/network/if-up.d/", "/etc/network/if-down.d/", // Interface hooks
+    "/etc/dhcp/dhclient-enter-hooks.d/", "/etc/dhcp/dhclient-exit-hooks.d/", // DHCP hooks
+    "/etc/rc.local", // Boot-time persistence
+    "/etc/rc.d/",  // Boot scripts
+    "/etc/profile", // Shell startup
+    "/etc/environment", // PAM environment injection
+    "/etc/ld.so.preload", "/etc/ld.so.conf", // Preload/linker paths
+    "/etc/default/", // Pkg service config
+    "/etc/xinetd.conf", "/etc/xinetd.d/", // Legacy service persistence
+    "/etc/inetd.conf", // Legacy service persistence
+    "/etc/exports", // NFS share configuration
+    "/etc/apt/",   // Package sources
+    "/etc/yum.repos.d/", // Package sources
     "/root/",      // Root home
     "/boot/",      // Boot files
     "/var/log/",   // Log files
     "/usr/bin/",   // System binaries
     "/usr/sbin/",  // System binaries
+    "/usr/lib/", "/usr/local/bin/", "/usr/local/sbin/", "/usr/local/lib/", // System trees
     "/sbin/",      // System binaries
     "/bin/",       // System binaries
+    "/lib/", "/lib64/", // System libraries
+    "/etc/init.d/", "/etc/systemd/", // Service persistence
+    "/etc/sudoers.d/", "/etc/profile.d/", "/etc/pam.d/", "/etc/ld.so.conf.d/", "/etc/ssh/", // Auth & shell config
 }
 ```
 
@@ -1917,8 +2035,7 @@ blockedPaths := []string{
 // Reserved device names:
 reservedDevices := []string{
     "CON", "PRN", "AUX", "NUL",
-    "COM0"-"COM99",
-    "LPT0"-"LPT99",
+    // COM0–COM99 and LPT0–LPT99 (device-name prefixes, 4–5 character names)
     "CONIN$", "CONOUT$", "CLOCK$",
 }
 

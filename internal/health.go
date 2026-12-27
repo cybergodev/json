@@ -3,8 +3,23 @@ package internal
 import (
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 )
+
+// fallbackMemStats throttles checkMemoryUsage's direct ReadMemStats fallback: the HealthChecker is built fresh per GetHealthStatus call,
+// so per-checker state cannot carry the throttle;
+// a package-level sample shared under fallbackMemStatsMu bounds the STW pause to one per interval for ALL fallback callers.
+// Staleness parity: the collector-cached path already accepts a 5-second-old sample.
+var (
+	fallbackMemStatsMu     sync.Mutex
+	fallbackMemStatsSample runtime.MemStats
+	fallbackMemStatsAt     time.Time
+)
+
+// fallbackMemStatsInterval aliases the shared ReadMemStats throttle (constants.go) —
+// staleness parity with metrics.go's collector gate is structural, not conventional.
+const fallbackMemStatsInterval = memStatsThrottleInterval
 
 const (
 	defaultMaxMemoryBytes      = 1024 * 1024 * 1024 // 1GB
@@ -22,14 +37,12 @@ type HealthChecker struct {
 type HealthCheckerConfig struct {
 	// MaxMemoryBytes is the memory usage limit for the memory check; <= 0 uses the default (1GB).
 	MaxMemoryBytes uint64
-	// MaxErrorRatePercent is the error rate limit in percent;
-	// outside (0, 100] the default (10%) applies.
+	// MaxErrorRatePercent is the error rate limit in percent; outside (0, 100] the default (10%) applies.
 	MaxErrorRatePercent float64
 }
 
 // NewHealthChecker creates a new health checker with optional custom thresholds.
-// Invalid thresholds are silently replaced by the defaults —
-// MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes,
+// Invalid thresholds are silently replaced by the defaults — MaxMemoryBytes <= 0 falls back to defaultMaxMemoryBytes,
 // and MaxErrorRatePercent outside (0, 100] falls back to defaultMaxErrorRatePercent.
 // The caller cannot distinguish "configured" from "ignored"; there is no error return.
 func NewHealthChecker(metrics *MetricsCollector, config *HealthCheckerConfig) *HealthChecker {
@@ -118,10 +131,16 @@ func (hc *HealthChecker) checkMemoryUsage(snapshot Metrics) CheckResult {
 		// Fallback: direct read when no metrics collector is available, or when the collector
 		// exists but has not recorded an operation yet (RuntimeMemStats is only refreshed
 		// inside RecordOperation) — the cached zero would otherwise report Healthy regardless
-		// of actual usage.
-		var memStats runtime.MemStats
-		runtime.ReadMemStats(&memStats)
-		alloc = memStats.Alloc
+		// of actual usage. THROTTLED: ReadMemStats stops the world, so a
+		// monitoring endpoint polling an idle processor would pay that per poll; the shared
+		// sample bounds it to one STW per interval, matching the collector path's staleness.
+		fallbackMemStatsMu.Lock()
+		if fallbackMemStatsAt.IsZero() || time.Since(fallbackMemStatsAt) >= fallbackMemStatsInterval {
+			runtime.ReadMemStats(&fallbackMemStatsSample)
+			fallbackMemStatsAt = time.Now()
+		}
+		alloc = fallbackMemStatsSample.Alloc
+		fallbackMemStatsMu.Unlock()
 	}
 
 	const mbDivisor = 1024 * 1024

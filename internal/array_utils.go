@@ -14,10 +14,34 @@ func NormalizeIndex(index, length int) int {
 	return index
 }
 
-// ParseArrayIndex parses a string as an array index integer.
-// Returns the index and true if valid, or 0 and false otherwise.
+// ParseArrayIndex parses a string as an array index integer. Returns the index and true if valid, or 0 and false otherwise.
 func ParseArrayIndex(property string) (int, bool) {
 	return ParseIntFast(property)
+}
+
+// SliceSegmentPtrs extracts the [start:end:step] pointer triple from a parsed slice
+// segment: a pointer is set only when the segment explicitly carries the field, and each
+// value gets its own copy (Index stores START for slices — the raw form; the PerformArraySlice
+// family normalizes negatives). The pure-field extraction sites (compiled applySlice,
+// ParseSliceComponents) previously hand-copied this pattern. STEP-0 AND DEFAULT POLICIES
+// STAY AT THE CALL SITES: compiled paths reject step 0 outright, recursive.go's
+// sliceSegmentIndices normalizes 0→1 with a default of 1, and its buildSlicePtrs passes 0
+// through — those two bind caller-RESOLVED baselines, not segment fields, so they
+// deliberately do not route through here.
+func SliceSegmentPtrs(segment PathSegment) (start, end, step *int) {
+	if segment.HasStart() {
+		v := segment.Index // Index stores start for slices
+		start = &v
+	}
+	if segment.HasEnd() {
+		v := segment.End
+		end = &v
+	}
+	if segment.HasStep() {
+		v := segment.Step
+		step = &v
+	}
+	return start, end, step
 }
 
 // ParseSliceComponents parses a slice expression like "1:5:2" into start, end, step pointers.
@@ -30,18 +54,7 @@ func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if seg.HasStart() {
-		v := seg.Index // parseSliceAccess stores start in Index
-		start = &v
-	}
-	if seg.HasEnd() {
-		v := seg.End
-		end = &v
-	}
-	if seg.HasStep() {
-		v := seg.Step
-		step = &v
-	}
+	start, end, step = SliceSegmentPtrs(seg)
 	return start, end, step, nil
 }
 
@@ -102,9 +115,8 @@ func PerformArraySlice(arr []any, start, end, step *int) []any {
 // honoring both positive and negative step (Python-style reverse slicing, e.g. [::-1]).
 //
 // It exists so that opSet/opDelete can apply a value to — or mark for deletion —
-// every element a slice touches without hand-rolling a step-direction-dependent loop.
-// A naive `for i := start; i < end; i += step` panics on negative step —
-// i decrements below 0 and indexes container[-1];
+// every element a slice touches without hand-rolling a step-direction-dependent loop. A naive `for i := start;
+// i < end; i += step` panics on negative step — i decrements below 0 and indexes container[-1];
 // routing through this helper keeps reverse slices safe.
 //
 // All returned indices are guaranteed to be within [0, length).

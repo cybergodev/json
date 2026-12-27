@@ -2,6 +2,8 @@ package internal
 
 import (
 	"bytes"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -74,6 +76,12 @@ func TestMarshalJSON(t *testing.T) {
 			pretty:   false,
 			contains: `"hello"`,
 		},
+		{
+			// boundary: NaN has no JSON encoding — the funnel must error, not emit "NaN".
+			name:    "NaN rejected",
+			value:   math.NaN(),
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -87,6 +95,31 @@ func TestMarshalJSON(t *testing.T) {
 				t.Errorf("marshalJSON() = %v, want to contain %v", result, tt.contains)
 			}
 		})
+	}
+}
+
+// panicMarshaler panics inside MarshalJSON — the MarshalStdSafe family is the recover net for
+// exactly this failure mode (moved here from fast_encoder_test.go, , where it was dead
+// after the boomLiteral tests took over the package-level panic nets).
+type panicMarshaler struct{}
+
+func (panicMarshaler) MarshalJSON() ([]byte, error) { panic("boom: MarshalJSON") }
+
+// TestMarshalStdSafe_PanicNetAndError pins the two failure arms of the safe-marshal family
+// (boundary): a panicking user marshaler surfaces as the panic-net error, and an
+// unencodable value surfaces as stdlib's error — never a process crash.
+func TestMarshalStdSafe_PanicNetAndError(t *testing.T) {
+	_, err := MarshalStdSafe(panicMarshaler{})
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("MarshalStdSafe(panicMarshaler) = %v, want a panic-wrapping error", err)
+	}
+
+	if _, err := MarshalIndentStdSafe(panicMarshaler{}, "", "  "); err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("MarshalIndentStdSafe(panicMarshaler) = %v, want a panic-wrapping error", err)
+	}
+
+	if _, err := MarshalStdSafe(math.NaN()); err == nil {
+		t.Fatal("MarshalStdSafe(NaN) must error (no JSON encoding exists)")
 	}
 }
 

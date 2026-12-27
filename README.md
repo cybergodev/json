@@ -8,7 +8,7 @@
 
 > A thread-safe Go JSON library with `encoding/json`-compatible signatures, path-based
 > access, streaming processing, and input validation on by default
-> (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences-d-002)).
+> (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences)).
 
 **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -55,11 +55,11 @@
 
 ## Features
 
-- **Drop-in compatible** - All `encoding/json` function signatures supported with an optional trailing config parameter; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences-d-002) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
+- **Drop-in compatible** - All `encoding/json` function signatures supported with an optional trailing config parameter; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
 - **Path operations** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
 - **Type safe** - `GetTyped[T]` generics, typed getters with defaults, `AccessResult` conversions
 - **Streaming** - File iteration, stream iterators, JSONL/NDJSON processing, parallel workers
-- **Configurable** - 70+ field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
+- **Configurable** - 56-field `Config` with presets (`DefaultConfig`, `SecurityConfig`, `PrettyConfig`), schema validation, merge modes, hooks
 - **Observable** - Thread-safe processors with stats, health checks, and cache warmup
 
 ---
@@ -70,7 +70,7 @@
 go get github.com/cybergodev/json
 ```
 
-**Requires**: Go 1.26 or later (see `go.mod`).
+**Requires**: Go 1.26 or later (see `go.mod`). For workloads processing **untrusted input**, use **Go 1.27.5 or later** — a stdlib toolchain advisory (GO-2026-7038) is reachable from this library on older patches (see [Security Guide](docs/SECURITY.md#stdlib-toolchain-advisory)).
 
 **Import**:
 
@@ -275,7 +275,6 @@ if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
 compact, _ := json.CompactString(jsonStr)
 
 // Encode is the canonical string-returning encoder
-// (EncodeWithConfig is a deprecated alias kept for compatibility)
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
@@ -375,7 +374,7 @@ cfg.MaxConcurrency = 50
 
 // Processing toggles
 cfg.CreatePaths = true  // Set creates missing intermediate paths (default)
-cfg.CleanupNulls = true // Delete removes leftover nulls (default false)
+cfg.CleanupNulls = true // Delete strips nulls document-wide — every null (pre-existing included) plus ""/[]/{} values (default false)
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -403,8 +402,7 @@ cfg.JSONLMaxMemory = 2 << 30           // cumulative byte budget per streaming
                                         // default 100MB [10MB, 1TiB]
 cfg.JSONLBufferSize = 128 * 1024       // scanner buffer; default 64KB [4KB, 1MB]
 
-// Line handling
-cfg.JSONLSkipEmpty = true              // deprecated: blank lines are ALWAYS skipped (field has no effect)
+// Line handling (blank lines are ALWAYS skipped — no knob needed)
 cfg.JSONLSkipComments = false          // skip '#' / '//' lines (default false)
 cfg.JSONLContinueOnErr = false         // skip bad lines instead of failing (default false)
 
@@ -476,15 +474,15 @@ fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
 ```
 
 > **Note** — multi-field extraction returns an *object* (`map[string]any`), so prefer
-> `Get` / `GetObject`. Calling `GetString` on it falls back to Go's default formatting:
-> `json.GetString(data, "address{city,zip}", "")` returns `"map[city:Metro City zip:12345]"`,
-> not a JSON string. A single field, `{city}`, is different — it returns the raw value
-> (`"Metro City"`), not a wrapped object.
+> `Get` / `GetObject`. `GetString` cannot convert containers — it returns the default
+> value (or `""`) instead, never a rendering of the map. A single field, `{city}`, is
+> different — it returns the raw value (`"Metro City"`), not a wrapped object.
 
 ### Iteration
 
 ```go
-// Basic iteration (error-returning form; the void Foreach is deprecated because it drops errors)
+// Basic iteration (error-returning form; the void Foreach drops errors by contract —
+// both forms are supported, prefer this one when errors matter)
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     fmt.Printf("Key: %v, Name: %s\n", key, name)
@@ -633,7 +631,7 @@ _ = writer.Write(record2)
 _ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
-// NDJSON file processing (StreamJSONLFile — NDJSONProcessor is deprecated)
+// NDJSON file processing
 proc, _ := json.New(json.DefaultConfig())
 defer proc.Close()
 err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableValue) error {
@@ -648,7 +646,7 @@ err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.I
 })
 
 // Untrusted JSONL sources: opt in to per-line dangerous-pattern + UTF-8 scanning
-// (see docs/COMPATIBILITY.md D-003; document APIs scan by default, stream lines do not)
+// (see docs/COMPATIBILITY.md, Streaming / JSONL Divergences; document APIs scan by default, stream lines do not)
 secCfg := json.DefaultConfig()
 secCfg.JSONLLineSecurityScan = true
 
@@ -925,7 +923,7 @@ import "encoding/json"
 import "github.com/cybergodev/json"
 ```
 
-All standard functions are fully compatible:
+All standard functions are available with matching signatures (plus an optional trailing `Config`):
 - `json.Marshal()` / `json.Unmarshal()`
 - `json.MarshalIndent()`
 - `json.NewEncoder()` / `json.NewDecoder()`
@@ -936,7 +934,7 @@ Compatible types: `Encoder`, `Decoder`, `Number`, `Token`, `Delim`, `SyntaxError
 
 **Note**: `RawMessage` is not currently re-exported. Use `encoding/json.RawMessage` if needed.
 
-**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (stdlib-exact behavior) or `DisableDefaultPatterns: true` (keep size/depth limits, drop content patterns).
+**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (skips the content/UTF-8/path scans — the size and depth baseline limits still apply) or `DisableDefaultPatterns: true` (keep size/depth limits and drop the default content patterns — the critical prototype-pollution trio stays enforced).
 
 See [Compatibility Guide](docs/COMPATIBILITY.md) for full details.
 
@@ -969,7 +967,7 @@ json.RegisterDangerousPattern(json.DangerousPattern{
     Level:   json.PatternLevelCritical,
 })
 
-// List all registered patterns
+// List registered custom patterns (built-in patterns are not included)
 patterns := json.ListDangerousPatterns()
 
 // Safe error reporting (no internal details leaked)
@@ -986,12 +984,18 @@ fmt.Println(len(patterns), safeMsg, redacted)
 ```go
 _, err := json.Get(`not json`, ".") // any error returned by this package
 
-// Sentinel errors for programmatic checks
+// Sentinel errors for programmatic checks (full list: docs/API_REFERENCE.md → Error Types)
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
 errors.Is(err, json.ErrTypeMismatch)
+errors.Is(err, json.ErrInvalidPath)
+errors.Is(err, json.ErrProcessorClosed)
 errors.Is(err, json.ErrSizeLimit)
+errors.Is(err, json.ErrDepthLimit)
+errors.Is(err, json.ErrConcurrencyLimit)
+errors.Is(err, json.ErrRateLimit)
 errors.Is(err, json.ErrSecurityViolation)
+errors.Is(err, json.ErrDuplicateKey)
 
 // Structured error with context
 var jsonErr *json.JsonsError
@@ -1000,7 +1004,7 @@ if errors.As(err, &jsonErr) {
 }
 ```
 
-See [Security Guide](docs/SECURITY.md) for detailed security best practices.
+See the [Error Types](docs/API_REFERENCE.md#error-types) section for the full error-variable reference, and the [Security Guide](docs/SECURITY.md) for detailed security best practices.
 
 ---
 

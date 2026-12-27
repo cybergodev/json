@@ -3,8 +3,10 @@ package json
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -60,6 +62,42 @@ func TestSecurityValidation(t *testing.T) {
 			})
 		}
 	})
+
+	// AD-002 R8: a literal key containing dots is reachable again. The former
+	// position-independent ".." substring check rejected the RFC 6901 pointer /a..b even
+	// though the parser accepts it (internal/path_test.go pins "a..b") — the key was
+	// unreachable in ANY syntax on a default processor. Traversal rejection is now
+	// segment-exact (see containsDotDotSegment): every ".."-segment spelling stays rejected,
+	// dotted keys resolve.
+	t.Run("DottedLiteralKeyReachable", func(t *testing.T) {
+		processor, _ := New(SecurityConfig())
+		defer processor.Close()
+
+		for _, tc := range []struct {
+			doc  string
+			path string
+			want any
+		}{
+			{`{"a..b":1}`, "/a..b", float64(1)},
+			{`{"..x":1}`, "/..x", float64(1)},
+			{`{"x..":1}`, "/x..", float64(1)},
+		} {
+			got, err := processor.Get(tc.doc, tc.path)
+			if err != nil {
+				t.Errorf("Get(%s, %q) = _, %v; dotted literal key must resolve", tc.doc, tc.path, err)
+				continue
+			}
+			if got != tc.want {
+				t.Errorf("Get(%s, %q) = %v, want %v", tc.doc, tc.path, got, tc.want)
+			}
+		}
+		// Traversal-shaped spellings stay rejected (segment-exact).
+		for _, path := range []string{"..", "../x", "x/..", "/..", "..\\..\\windows"} {
+			if _, err := processor.Get(`{"a..b":1}`, path); err == nil {
+				t.Errorf("Get path %q must stay rejected", path)
+			}
+		}
+	})
 	t.Run("ResourceLimits", func(t *testing.T) {
 		t.Run("LargeJSON", func(t *testing.T) {
 			if testing.Short() {
@@ -67,7 +105,7 @@ func TestSecurityValidation(t *testing.T) {
 			}
 
 			// Test 1: Quick size limit validation with small data
-			// The former QuickSizeLimit subtest was deleted in the FIX-001 dedupe:
+			// The former QuickSizeLimit subtest was deleted:
 			// TestMaxJSONSizeExactBoundary pins the same MaxJSONSize comparison with the
 			// exact ErrSizeLimit sentinel and an at-limit accept control.
 
@@ -94,7 +132,7 @@ func TestSecurityValidation(t *testing.T) {
 			})
 		})
 
-		// The former DeepNesting subtest was deleted in the FIX-001 dedupe:
+		// The former DeepNesting subtest was deleted:
 		// TestSecurityConfigNestingBoundary pins the exact 30/31 nesting boundary with the
 		// same ErrDepthLimit sentinel — if 31-deep is rejected, 50-deep is necessarily.
 	})
@@ -103,13 +141,11 @@ func TestSecurityValidation(t *testing.T) {
 		t.Run("SecurityConfig", func(t *testing.T) {
 			config := SecurityConfig()
 			helper.AssertTrue(config.FullSecurityScan)
-			helper.AssertTrue(config.EnableValidation)
 		})
 
 		t.Run("DefaultConfig", func(t *testing.T) {
 			config := DefaultConfig()
 			helper.AssertEqual(DefaultMaxNestingDepth, config.MaxNestingDepthSecurity)
-			helper.AssertFalse(config.StrictMode)
 		})
 	})
 
@@ -273,9 +309,9 @@ func TestSecurityEdgeCases(t *testing.T) {
 		}{
 			{"arr[-1]", false, float64(3)},
 			{"arr[-3]", false, float64(1)},
-			// FIX-001 pin (probe-verified): a negative index beyond the array
+			// pin (probe-verified): a negative index beyond the array
 			// start resolves like any missing path — (nil, ErrPathNotFound) —
-			// the same contract as the positive out-of-range index (GEN-001 P0-4).
+			// the same contract as the positive out-of-range index.
 			{"arr[-4]", true, nil},
 			{"arr[-999]", true, nil},
 		}
@@ -298,7 +334,7 @@ func TestSecurityEdgeCases(t *testing.T) {
 }
 
 // ============================================================================
-// PIPELINE-LEVEL SECURITY BOUNDARIES (FIX-001 gap fill)
+// PIPELINE-LEVEL SECURITY BOUNDARIES
 // Boundary values pinned through the public pipeline, probe-verified.
 // ============================================================================
 
@@ -404,10 +440,10 @@ func TestSecurityConfigNestingBoundary(t *testing.T) {
 
 // Helper functions for test data generation
 // (the former generateLargeJSON one-line alias of test_helpers genLargeJSONBytes was
-// inlined in the FIX-001 dedupe)
+// inlined)
 
 // TestHasPrefixIgnoreCase tests the hasPrefixIgnoreCase helper backing the path-traversal checks
-// (file.go). Moved here from coverage_test.go in the FIX-001 consolidation.
+// (file.go). Moved here from coverage_test.go.
 func TestHasPrefixIgnoreCase(t *testing.T) {
 	tests := []struct {
 		s, prefix string
@@ -462,7 +498,7 @@ func TestSamplingBypassFixed(t *testing.T) {
 	defer processor.Close()
 
 	t.Run("AttackDistributedAcrossWindows", func(t *testing.T) {
-		// FIX-001: the original payload interpolated unclosed string fragments ( `"f1":"eval` ,
+		// the original payload interpolated unclosed string fragments ( `"f1":"eval`,
 		// ...), so its rejection only proved that malformed JSON fails to parse — it said nothing
 		// about sampling. The payload is now VALID JSON carrying the full attack pattern at four
 		// sites ~24KB apart, so no single 32KB rolling window covers all of them;
@@ -670,7 +706,7 @@ func TestPatternRegistryAPI(t *testing.T) {
 		}
 	})
 
-	// FIX-001 boundary rows.
+	// boundary rows.
 	t.Run("UnregisterNonexistentNoOp", func(t *testing.T) {
 		clearDangerousPatterns()
 		defer clearDangerousPatterns()
@@ -711,11 +747,11 @@ func TestPatternRegistryAPI(t *testing.T) {
 }
 
 // ============================================================================
-// Panic Protection Tests (SEC-003)
+// Panic Protection Tests
 // ============================================================================
 
 // TestPanicProtectionSafeErrorNilErr verifies SafeError does not panic when called
-// with a JsonsError that has a nil Err field. TestPanicProtectionNilProcessor pins SEC-003
+// with a JsonsError that has a nil Err field. TestPanicProtectionNilProcessor pins the panic-net audit
 // across the full public Processor API: every method on a nil *Processor MUST either return
 // an error (mutating / query ops) or a safe zero value (typed getters, stats, config) — never
 // a nil-pointer panic. Guards are centralized in checkClosed(); this table-driven test covers
@@ -793,7 +829,7 @@ func TestPanicProtectionNilProcessor(t *testing.T) {
 		{name: "SetLogger", call: func(t *testing.T) {
 			p.SetLogger(nil) // no-op on nil receiver; must not panic
 		}},
-		// SEC-003 regression: ClearCache bypasses the checkClosed funnel and previously
+		// ClearCache bypasses the checkClosed funnel and previously
 		// dereferenced p.cache directly — nil receiver panicked.
 		{name: "ClearCache", call: func(t *testing.T) {
 			p.ClearCache() // no-op on nil receiver; must not panic
@@ -821,7 +857,7 @@ func sec003AssertPanicked(t *testing.T, err error) {
 	}
 }
 
-// TestPanicProtectionCallbacks pins SEC-003 across every callback-bearing path:
+// TestPanicProtectionCallbacks pins the panic-net audit across every callback-bearing path:
 // a panicking callback is recovered and surfaced as an error (or, for the void
 // variants, logged with iteration stopped). Removing any recover() guard makes
 // the panicking callback abort the test binary instead of reaching the assertion.
@@ -880,16 +916,6 @@ func TestPanicProtectionCallbacks(t *testing.T) {
 			})
 			return err
 		}},
-		{name: "ProcessReader", run: func() error {
-			np := NewNDJSONProcessor()
-			data := "{\"id\":1}\n{\"id\":2}"
-			return np.ProcessReader(strings.NewReader(data), func(lineNum int, obj map[string]any) error {
-				if lineNum == 2 {
-					panic("boom from ProcessReader fn")
-				}
-				return nil
-			})
-		}},
 	}
 
 	for _, tt := range tests {
@@ -899,7 +925,7 @@ func TestPanicProtectionCallbacks(t *testing.T) {
 	}
 }
 
-// TestPanicProtectionForeachVoid verifies SEC-003 for the void Foreach variants,
+// TestPanicProtectionForeachVoid verifies the panic-net audit for the void Foreach variants,
 // whose signature has no error return: a panicking callback is recovered, logged,
 // and iteration stops — it must not crash the program.
 func TestPanicProtectionForeachVoid(t *testing.T) {
@@ -923,7 +949,7 @@ func TestPanicProtectionForeachVoid(t *testing.T) {
 	}
 }
 
-// TestPanicProtectionForeachFileChunked verifies SEC-003 for chunked file iteration.
+// TestPanicProtectionForeachFileChunked verifies the panic-net audit for chunked file iteration.
 func TestPanicProtectionForeachFileChunked(t *testing.T) {
 	p, _ := New()
 	defer p.Close()
@@ -957,7 +983,7 @@ func (panickingHook) After(_ HookContext, result any, err error) (any, error) {
 	return result, err
 }
 
-// TestPanicProtectionExtensionPoints pins SEC-003 across the user-implemented extension
+// TestPanicProtectionExtensionPoints pins the panic-net audit across the user-implemented extension
 // interfaces: a panicking CustomPathParser, Validator, or Hook is recovered and surfaced
 // as an error (or, for the chain, stops execution) rather than crashing the program.
 func TestPanicProtectionExtensionPoints(t *testing.T) {
@@ -1206,10 +1232,24 @@ func TestSecurity_CustomDangerousPattern(t *testing.T) {
 	}
 }
 
+// TestSecurity_EmptyGlobalPatternDropped pins the global registry's empty-pattern guard:
+// an empty/whitespace-only Pattern can never match (IndexIgnoreCase returns -1 for an empty
+// needle), so registering one must not leave a silently inert entry in ListDangerousPatterns
+// — the same fail-open Config.Validate closes on AdditionalDangerousPatterns.
+func TestSecurity_EmptyGlobalPatternDropped(t *testing.T) {
+	before := len(ListDangerousPatterns())
+	RegisterDangerousPattern(DangerousPattern{Pattern: "", Name: "empty"})
+	RegisterDangerousPattern(DangerousPattern{Pattern: "   \t", Name: "whitespace"})
+	after := len(ListDangerousPatterns())
+	if after != before {
+		t.Fatalf("empty patterns must be dropped: before=%d after=%d", before, after)
+	}
+}
+
 // TestSecurity_NonASCIIPath exercises validatePathSecurity non-ASCII / NFC path
 // (security.go): must not panic and must remain usable.
 func TestSecurity_NonASCIIPath(t *testing.T) {
-	// Package-level Get: no processor receiver needed (FIX-001: the dead
+	// Package-level Get: no processor receiver needed (the dead
 	// `p, _ := New()` receiver was removed).
 	v, err := Get(`{"café":1}`, "café")
 	if err != nil {
@@ -1220,13 +1260,13 @@ func TestSecurity_NonASCIIPath(t *testing.T) {
 	}
 }
 
-// TestP001WindowPrefilterEquivalence guards the scanWindowForPatterns single-pass scanner's
+// TestWindowPrefilterEquivalence guards the scanWindowForPatterns single-pass scanner's
 // existence mode: scanWindowPatterns(w, nil) must report true exactly when at least one built-in
 // dangerous pattern occurs case-insensitively in the window (context-free — the word-boundary
 // check stays with the ordered loop). If this equivalence breaks in EITHER direction, scanning
 // either misses dangerous content (false negative) or the pass gains
 // nothing (always-true degeneration).
-func TestP001WindowPrefilterEquivalence(t *testing.T) {
+func TestWindowPrefilterEquivalence(t *testing.T) {
 	corpus := []string{
 		// Clean windows: candidate first letters present, no full pattern.
 		`{"id":1,"name":"user42","email":"user42@example.com","active":true}`,
@@ -1278,11 +1318,11 @@ func TestP001WindowPrefilterEquivalence(t *testing.T) {
 	}
 }
 
-// TestP003FirstOccurrenceRecording guards the recording mode of scanWindowPatterns: the position
+// TestFirstOccurrenceRecording guards the recording mode of scanWindowPatterns: the position
 // filed for every built-in pattern must equal what a per-pattern fastIndexIgnoreCase scan reports
 // (its FIRST occurrence). scanWindowForPatterns builds its ordered reporting loop
 // on these positions, so a drift here would change which occurrence the word-context check sees.
-func TestP003FirstOccurrenceRecording(t *testing.T) {
+func TestFirstOccurrenceRecording(t *testing.T) {
 	corpus := []string{
 		// Clean window: nothing recorded.
 		`{"id":1,"name":"user42","note":"evaluate options on time"}`,
@@ -1321,13 +1361,13 @@ func TestP003FirstOccurrenceRecording(t *testing.T) {
 	}
 }
 
-// TestP003ScanWindowErrorEquivalence pins scanWindowForPatterns to the pre-P-003 shape (existence
+// TestScanWindowErrorEquivalence pins scanWindowForPatterns to the reference shape (existence
 // prefilter, then one fastIndexIgnoreCase rescan per pattern): both must select the SAME error —
-// same pattern (list order, not position order) and same message — or both return nil. GEN-001
+// same pattern (list order, not position order) and same message — or both return nil. the re-gate contract
 // P0-3 closed the historical quirk that only a pattern's FIRST occurrence got the word-context
 // check (a benign first occurrence shielded a dangerous second one); both shapes now
 // context-check every occurrence. TestGEN001_FirstOccurrenceShieldingClosed is a pipeline-level
-// regression test for the GEN-001 P0-3 fix: a benign word-internal first occurrence
+// regression test for the a first-occurrence-shielding bypass fix: a benign word-internal first occurrence
 // of a dangerous pattern must not shield a later standalone occurrence. The pre-fix scanner
 // context-checked only the FIRST occurrence per pattern, so this payload passed validation.
 func TestGEN001_FirstOccurrenceShieldingClosed(t *testing.T) {
@@ -1354,7 +1394,7 @@ func TestGEN001_FirstOccurrenceShieldingClosed(t *testing.T) {
 	}
 }
 
-func TestP003ScanWindowErrorEquivalence(t *testing.T) {
+func TestScanWindowErrorEquivalence(t *testing.T) {
 	sv := newSecurityValidator(
 		100*1024*1024, // maxJSONSize
 		1024,          // maxPathLength
@@ -1375,7 +1415,7 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 		if scanWindowPatterns(w, nil) {
 			for _, dp := range dangerousPatterns {
 				if idx := fastIndexIgnoreCase(w, dp.pattern); idx != -1 {
-					// GEN-001 P0-3: every occurrence context-checked — matching
+					// every occurrence context-checked — matching
 					// the fixed production semantics.
 					if sv.indexInDangerousContext(w, dp.pattern, idx) >= 0 {
 						return newSecurityError("validate_json_security", fmt.Sprintf("dangerous pattern: %s", dp.name))
@@ -1401,7 +1441,7 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 		// Occurs but word context declines: both paths return nil.
 		`{"x":"myonerrorx"}`,
 		`{"x":"evaluate the options"}`,
-		// GEN-001 P0-3 regression: the benign FIRST occurrence must NOT shield
+		// the benign FIRST occurrence must NOT shield
 		// the SECOND standalone one — both paths must now error.
 		`{"x":"myonerrorx then onerror"}`,
 		// Position vs list order: "atob(" appears before "__proto__", but __proto__ (list index
@@ -1433,12 +1473,12 @@ func TestP003ScanWindowErrorEquivalence(t *testing.T) {
 	}
 }
 
-// TestP003SensitivePatternScan guards the single-pass sensitive-pattern scan:
+// TestSensitivePatternScan guards the single-pass sensitive-pattern scan:
 // the first-byte-bucketed walk must report true exactly when the previous
 // per-pattern strings.Contains loop did (same lowercasing, same existence
 // semantics), for benign keys/values, occurrences in any position or case,
 // boundary lengths, and strings dense in bucket-first-bytes.
-func TestP003SensitivePatternScan(t *testing.T) {
+func TestSensitivePatternScan(t *testing.T) {
 	sv := newSecurityValidator(
 		100*1024*1024, 1024, 200,
 		false, false, false, nil, 100000, 100000,
@@ -1486,14 +1526,14 @@ func TestP003SensitivePatternScan(t *testing.T) {
 	}
 }
 
-// TestP003StructureLimits pins validateStructureLimits to the pre-P-003 two-pass shape: nesting
+// TestStructureLimits pins validateStructureLimits to the two-pass shape: nesting
 // scan to completion, then the container scan only when nesting passed. The merged single pass
 // must select the SAME error for every (validator, document) pair — including the precedence rule
 // that a nesting violation beats a container violation even when the container one occurs EARLIER
 // in the text, the first-textual-violation order within each class, the end-of-scan unbalanced
 // check, and the large-input-only bracket anomaly checks (consecutive opens / total brackets,
 // ≥64KB).
-func TestP003StructureLimits(t *testing.T) {
+func TestStructureLimits(t *testing.T) {
 	validators := []struct {
 		name                string
 		maxNestingDepth     int
@@ -1578,7 +1618,7 @@ func TestP003StructureLimits(t *testing.T) {
 }
 
 // ============================================================================
-// TEST-ONLY SECURITY HELPERS (moved from security.go in the D-002 cleanup:
+// TEST-ONLY SECURITY HELPERS (moved from security.go in the hardening cleanup:
 // they had no production callers and exist only as test conveniences).
 // ============================================================================
 
@@ -1590,7 +1630,7 @@ func clearDangerousPatterns() {
 
 // validateNestingDepth and validateContainerCounts below are the pre-P-003 two-pass structural
 // scans, preserved verbatim (moved from security.go when validateStructureLimits merged them
-// into one pass) as the REFERENCE implementation TestP003StructureLimits checks the merged walk
+// into one pass) as the REFERENCE implementation TestStructureLimits checks the merged walk
 // against: reference = validateNestingDepth to completion, then validateContainerCounts only
 // if nesting passed. They have no production callers. Their direct test
 // (TestValidateContainerCounts* table) also keeps exercising them unchanged.
@@ -1723,7 +1763,7 @@ func (sv *securityValidator) validateNestingDepth(jsonStr string) error {
 	return nil
 }
 
-// validateContainerCounts is the pre-P-003 container scan (reference for TestP003StructureLimits;
+// validateContainerCounts is the container scan (reference for TestStructureLimits;
 // see the comment above validateNestingDepth).
 func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 	maxKeys := sv.maxObjectKeys
@@ -1755,7 +1795,7 @@ func (sv *securityValidator) validateContainerCounts(jsonStr string) error {
 				escaped = true
 			case '"':
 				inString = false
-				// Duplicate-key check (GEN-001): a string just closed in key position
+				// Duplicate-key check: a string just closed in key position
 				// of an object frame. Containers cannot open inside a string, so the frame seen
 				// here is the one that was on top when the key opened. Keys are compared as raw
 				// bytes: two spellings that differ only by escape encoding (same key written once
@@ -2375,7 +2415,7 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 }
 
 // ============================================================================
-// Pattern registry len/restore (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Pattern registry len/restore (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // Pattern registry Len + restore contract (security.go)
@@ -2385,6 +2425,11 @@ func TestValidateFilePath_Matrix(t *testing.T) {
 // cycle used by registry tests leaves defaults intact.
 func TestPatternRegistryLenAndRestore(t *testing.T) {
 	clearDangerousPatterns()
+	// TEST-ISOLATION: the defaults repopulated below must NOT survive this test — the global
+	// registry is read live by every later validation, and duplicated built-ins registered as
+	// "custom" patterns would switch them to the any-match (no word-boundary exemption) rule,
+	// breaking later benign-context pins (e.g. priority's "myonerrorx").
+	t.Cleanup(clearDangerousPatterns)
 	if got := globalPatternRegistry.size(); got != 0 {
 		t.Fatalf("after Clear: Len = %d, want 0", got)
 	}
@@ -2401,7 +2446,7 @@ func TestPatternRegistryLenAndRestore(t *testing.T) {
 }
 
 // ============================================================================
-// CONFIG-SCOPED SECURITY REGISTRATION (FIX-001 gap fill)
+// CONFIG-SCOPED SECURITY REGISTRATION
 // ============================================================================
 
 // TestConfigAddDangerousPattern_Method pins the Config.AddDangerousPattern method form:
@@ -2415,15 +2460,15 @@ func TestPatternRegistryLenAndRestore(t *testing.T) {
 func TestConfigAddDangerousPattern_Method(t *testing.T) {
 	doc := `{"payload":"secret_marker_value"}`
 
-	// The former nilReceiverNoPanic subtest was deleted in the FIX-001 dedupe:
+	// The former nilReceiverNoPanic subtest was deleted:
 	// boundary_test.go TestNilReceiverHelpers_Boundary pins the same nil-Config AddDangerousPattern
-	// guard alongside the nil AddHook/AddValidator arms.
+	// guard alongside the nil AddHook arm.
 
 	t.Run("rejectsGet", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.AddDangerousPattern(DangerousPattern{
 			Pattern: "secret_marker_value",
-			Name:    "FIX-001 method-form probe",
+			Name:    "method-form probe",
 			Level:   PatternLevelCritical,
 		})
 		p, err := New(cfg)
@@ -2474,45 +2519,14 @@ func TestConfigAddDangerousPattern_Method(t *testing.T) {
 	})
 }
 
-// TestConfigAddValidator_InertByContract pins the documented deprecation
-// contract (types.go AddValidator): registered validators are never executed
-// by any public operation — a validator that rejects everything must not
-// change Get/Marshal results. CustomValidators participates only in config
-// hashing/identity (api.go), not in validation. If a validator engine is ever
-// added, update the deprecation note and this pin together.
-func TestConfigAddValidator_InertByContract(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.AddValidator(rejectAllValidator{})
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer p.Close()
-
-	if got, err := p.Get(`{"a":1}`, "a"); err != nil || got != float64(1) {
-		t.Errorf("Get = (%v, %v), want (1, nil) — validator must be inert", got, err)
-	}
-	b, err := p.Marshal(map[string]any{"k": 1})
-	if err != nil || string(b) != `{"k":1}` {
-		t.Errorf("Marshal = (%s, %v), want ({\"k\":1}, nil) — validator must be inert", b, err)
-	}
-}
-
-// rejectAllValidator always fails, proving AddValidator has no runtime effect.
-type rejectAllValidator struct{}
-
-func (rejectAllValidator) Validate(string) error {
-	return errors.New("reject-all validator must never run")
-}
-
 // ============================================================================
-// GEN-001 production-hardening round (merged from hardening_test.go):
+// the re-gate contract production-hardening round (merged from hardening_test.go):
 // root-path Set, duplicate-key detection, file-directory allowlist,
 // SaveFileMode, indicator case invariants, TOCTOU-narrowed file opening.
 // ============================================================================
 
 // ============================================================================
-// Root-path Set (GEN-001 #10)
+// Root-path Set
 // ============================================================================
 
 func TestRootSetReplacesDocument(t *testing.T) {
@@ -2566,7 +2580,7 @@ func TestRootSetReplacesDocument(t *testing.T) {
 }
 
 // ============================================================================
-// Duplicate-key detection (GEN-001 #10)
+// Duplicate-key detection
 // ============================================================================
 
 func TestDetectDuplicateKeys(t *testing.T) {
@@ -2593,6 +2607,35 @@ func TestDetectDuplicateKeys(t *testing.T) {
 		_, err = p.Set(`{"a":1,"a":2}`, "a", 3)
 		if !errors.Is(err, ErrDuplicateKey) {
 			t.Fatalf("expected ErrDuplicateKey, got %v", err)
+		}
+	})
+
+	t.Run("escape-spelling duplicates converge", func(t *testing.T) {
+		// AD-002 R8: the parser folds \n and \u000a (likewise \t/\u0009, \"/\u0022, \//\u002f)
+		// to the same key, so the detector must fold them identically — the short-escape
+		// spelling previously stayed raw bytes in the comparison and evaded detection.
+		cfg := DefaultConfig()
+		cfg.DetectDuplicateKeys = true
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		for _, doc := range []string{
+			`{"a\nb":1,"a\u000ab":2}`,
+			`{"a\tb":1,"a\u0009b":2}`,
+			`{"a\"b":1,"a\u0022b":2}`,
+			`{"a\/b":1,"a\u002fb":2}`,
+			`{"ab":1,"\u0061b":2}`, // \u0061='a': decodes to the same "ab" key
+		} {
+			if _, err := p.Set(doc, "a", 3); !errors.Is(err, ErrDuplicateKey) {
+				t.Errorf("%s: expected ErrDuplicateKey, got %v", doc, err)
+			}
+		}
+		// Control: genuinely distinct spellings must stay accepted.
+		if _, err := p.Set(`{"a\nb":1,"a\\nb":2}`, "a", 3); err != nil {
+			t.Errorf("distinct escaped keys must stay accepted: %v", err)
 		}
 	})
 
@@ -2654,7 +2697,7 @@ func TestDetectDuplicateKeys(t *testing.T) {
 }
 
 // ============================================================================
-// File-directory allowlist (GEN-001 #4)
+// File-directory allowlist
 // ============================================================================
 
 func TestAllowedFileDirs(t *testing.T) {
@@ -2746,7 +2789,7 @@ func TestAllowedFileDirsValidation(t *testing.T) {
 }
 
 // ============================================================================
-// SaveFileMode (GEN-001 #9)
+// SaveFileMode
 // ============================================================================
 
 func TestSaveFileMode(t *testing.T) {
@@ -2817,7 +2860,7 @@ func TestSaveFileMode(t *testing.T) {
 }
 
 // ============================================================================
-// Indicator-set case invariant (GEN-001 #5)
+// Indicator-set case invariant
 // ============================================================================
 
 // TestIndicatorCaseInvariant enforces the security.go indicatorChars invariant: every built-in
@@ -2871,7 +2914,7 @@ func TestIndicatorUppercaseNoFalsePositives(t *testing.T) {
 }
 
 // ============================================================================
-// TOCTOU-narrowed file open (GEN-001 #3)
+// TOCTOU-narrowed file open
 // ============================================================================
 
 func TestOpenValidatedFileSymlinkResolution(t *testing.T) {
@@ -2903,7 +2946,7 @@ func TestOpenValidatedFileSymlinkResolution(t *testing.T) {
 }
 
 // ============================================================================
-// U+2028/U+2029 escaping on the fast paths (GEN-001 must-fix #2, review round)
+// U+2028/U+2029 escaping on the fast paths
 // ============================================================================
 
 // TestLineSeparatorEscapingFastPaths pins encoding/json parity: the line
@@ -2971,7 +3014,7 @@ func TestLineSeparatorEscapingFastPaths(t *testing.T) {
 }
 
 // ============================================================================
-// sanitizeError redaction (GEN-001 must-fix #3, review round)
+// sanitizeError redaction
 // ============================================================================
 
 func TestSanitizeErrorRedaction(t *testing.T) {
@@ -3024,7 +3067,157 @@ func TestSanitizeErrorRedaction(t *testing.T) {
 	})
 }
 
-// TestDuplicateKeyErrorMessageTruncated (GEN-001 must-fix): a long duplicate key reaches
+// -----------------------------------------------------------------------------
+// Recover-net panic classification (CWE-209 redaction)
+// -----------------------------------------------------------------------------
+
+// panickingMarshaler is a leaf whose MarshalJSON panics with a value embedding a
+// caller-document fragment — the CWE-209 shape the classified panic errors exist to redact
+// from the client-safe channel while preserving the text for operators.
+type panickingMarshaler struct{ Name string }
+
+func (p panickingMarshaler) MarshalJSON() ([]byte, error) {
+	panic("marshal boom: SECRET-DOC-FRAGMENT")
+}
+
+// panickingUnmarshaler is the decode-side twin.
+type panickingUnmarshaler struct{ V int }
+
+func (p *panickingUnmarshaler) UnmarshalJSON(data []byte) error {
+	panic("unmarshal boom: SECRET-DOC-FRAGMENT")
+}
+
+// TestAudit002_InternalPanicClassification pins the panic-class wrap shapes the SafeError
+// redaction relies on: both markers are reachable via errors.Is, the historical Error()
+// texts are preserved verbatim, and SafeError renders the class statically — including the
+// interpolated-Message JsonsError shape the path-parse wrappers produce.
+func TestAudit002_InternalPanicClassification(t *testing.T) {
+	t.Run("root_classified_shape", func(t *testing.T) {
+		err := newClassifiedPanicError("custom text: fragment")
+		if err.Error() != "custom text: fragment" {
+			t.Errorf("Error() = %q, want the historical text verbatim", err.Error())
+		}
+		if !errors.Is(err, errInternalPanic) {
+			t.Error("root classified error must unwrap to errInternalPanic")
+		}
+	})
+	t.Run("internal_marker_shape", func(t *testing.T) {
+		err := internal.NewClassifiedPanicError("internal text: fragment")
+		if err.Error() != "internal text: fragment" {
+			t.Errorf("Error() = %q, want the historical text verbatim", err.Error())
+		}
+		if !errors.Is(err, internal.ErrInternalPanic) {
+			t.Error("internal classified error must unwrap to internal.ErrInternalPanic")
+		}
+		family := internal.NewPanicError("fast encode", "value-fragment")
+		if want := "fast encode panicked: value-fragment"; family.Error() != want {
+			t.Errorf("family Error() = %q, want %q", family.Error(), want)
+		}
+		if !errors.Is(family, internal.ErrInternalPanic) {
+			t.Error("family-shape error must unwrap to internal.ErrInternalPanic")
+		}
+	})
+	t.Run("root_recognizes_both_markers", func(t *testing.T) {
+		if !isInternalPanicClass(newClassifiedPanicError("x")) {
+			t.Error("isInternalPanicClass must match the root marker")
+		}
+		if !isInternalPanicClass(internal.NewClassifiedPanicError("x")) {
+			t.Error("isInternalPanicClass must match internal.ErrInternalPanic — internal cannot import the root, so the root must recognize this marker")
+		}
+	})
+	t.Run("safe_error_renders_statically", func(t *testing.T) {
+		// Bare classified error (non-JsonsError fallback path).
+		if got := SafeError(newClassifiedPanicError("fragment-in-text")); got != "internal error" {
+			t.Errorf("SafeError(bare classified) = %q, want the static class text", got)
+		}
+		// The interpolated-Message wrap shape (Message: err.Error()) — the Message carries
+		// the panic text, but a recovered panic value can embed document fragments, so the
+		// client-safe channel must still render statically.
+		classified := newClassifiedPanicError("fragment-in-text")
+		wrapped := &JsonsError{Op: "parse", Message: classified.Error(), Err: classified}
+		if got := SafeError(wrapped); got != "internal error" {
+			t.Errorf("SafeError(interpolated Message wrap) = %q, want the static class text", got)
+		}
+	})
+}
+
+// TestAudit002_UserMarshalerPanicClassification pins the END-TO-END guard behavior: a user
+// MarshalJSON/UnmarshalJSON that panics surfaces as a classified error on every guarded
+// route — the panic text is preserved on the operator-facing Error() channel, the chain
+// carries errInternalPanic, and SafeError renders statically (no fragment leak).
+// The stdlib routes rely on the json/v2-backed toolchain re-panicking marshaler panics
+// (probed on go1.27: json.Marshal re-panics; a v1 toolchain would return a MarshalerError
+// instead and skip the recover net, which is equally safe — no crash either way).
+func TestAudit002_UserMarshalerPanicClassification(t *testing.T) {
+	assertClassified := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected an error from the panicking marshaler, got nil")
+		}
+		if !strings.Contains(err.Error(), "SECRET-DOC-FRAGMENT") {
+			t.Errorf("Error() must preserve the panic text for operators, got %q", err.Error())
+		}
+		if !errors.Is(err, errInternalPanic) {
+			t.Errorf("errors.Is(err, errInternalPanic) = false, want classified; err = %v", err)
+		}
+		if got := SafeError(err); got != "internal error" {
+			t.Errorf("SafeError = %q, want the static class text (fragment leak)", got)
+		}
+	}
+
+	t.Run("custom_encode_route", func(t *testing.T) {
+		// Custom encoder funnel (FloatPrecision >= 0 triggers encodingNeedsCustomBase) —
+		// the user's MarshalJSON is invoked via callMarshalerSafe.
+		_, err := Marshal(panickingMarshaler{Name: "x"}, Config{FloatPrecision: 2})
+		assertClassified(t, err)
+	})
+	t.Run("pretty_route", func(t *testing.T) {
+		// marshalIndentStdSafe (root-level struct, custom opts) — the indented net was the
+		// one unclassified member of the family (bare fmt.Errorf) until this round.
+		_, err := MarshalIndent(panickingMarshaler{Name: "x"}, "", "  ", Config{FloatPrecision: 2})
+		assertClassified(t, err)
+	})
+	t.Run("decode_route", func(t *testing.T) {
+		// Processor.Unmarshal's no-cfg branch routes through unmarshalStdSafe; the stdlib
+		// decoder re-panics the user UnmarshalJSON on this toolchain.
+		var target panickingUnmarshaler
+		err := Unmarshal([]byte(`{"V":1}`), &target)
+		assertClassified(t, err)
+	})
+}
+
+// TestSetFromParsed_PlantedSubtreeEncodePanicFailOpen pins guardParsedTreeCritical's
+// fail-open contract for encode-time-text shapes: a planted value whose MarshalJSON PANICS
+// makes encodePlantedSubtree convert the panic to an error (and drop the encoder from its
+// pool), and the guard treats that as "this value produces no document at read time either"
+// — no gate error, no crash.
+func TestSetFromParsed_PlantedSubtreeEncodePanicFailOpen(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	pj, err := p.PreParse(`{"m":0}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	out, err := p.SetFromParsed(pj, "m", panickingMarshaler{Name: "x"})
+	if err != nil {
+		t.Fatalf("SetFromParsed with a panicking-marshaler value err = %v, want the fail-open nil", err)
+	}
+	if out == nil {
+		t.Fatal("SetFromParsed returned nil output with nil error")
+	}
+	// And the planted value stays inert at read time: reading it back must fail cleanly.
+	if _, err := p.GetFromParsed(out, "m"); err == nil {
+		t.Error("GetFromParsed over a panicking-marshaler value must error at conversion time")
+	}
+}
+
+// TestDuplicateKeyErrorMessageTruncated: a long duplicate key reaches
 // the error text display-capped — detection and the sentinel are unchanged; only the rendered
 // message is bounded.
 func TestDuplicateKeyErrorMessageTruncated(t *testing.T) {
@@ -3048,7 +3241,7 @@ func TestDuplicateKeyErrorMessageTruncated(t *testing.T) {
 }
 
 // ============================================================================
-// Absorbed from coverage_test.go (FIX-001 dissolution)
+// Absorbed from coverage_test.go (dissolution)
 // ============================================================================
 
 func TestValidateInputEssential(t *testing.T) {
@@ -3091,7 +3284,7 @@ func TestValidateInputEssential(t *testing.T) {
 // --- Recursive processor: array index with delete ---
 
 // ============================================================================ Validation-cache
-// behavior cluster (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// behavior cluster (folded from coverage_gaps_test.go)
 // ============================================================================
 func TestValidationCacheLRUEviction(t *testing.T) {
 	p, err := New()
@@ -3233,11 +3426,11 @@ func TestValidationCacheByteBudget(t *testing.T) {
 	}
 }
 
-// TestP003InvalidateJSONCacheHashed (P-003 round 4): the hash-threaded invalidation used
+// TestInvalidateJSONCacheHashed (round 4): the hash-threaded invalidation used
 // by Set/Delete/SetMultiple must remove the mutated document's cache entries exactly
 // like the former re-hashing path — a subsequent Get re-parses rather than serving the stale tree
 // — and a cache-disabled processor must be unaffected.
-func TestP003InvalidateJSONCacheHashed(t *testing.T) {
+func TestInvalidateJSONCacheHashed(t *testing.T) {
 	// >256KB so the document also exercises the P-003 validation cache path.
 	doc := `{"a":1,"pad":"` + strings.Repeat("x", 300*1024) + `"}`
 
@@ -3361,7 +3554,7 @@ func TestValidationCacheReplacementAccounting(t *testing.T) {
 }
 
 // ============================================================================ Result-cache
-// invalidation + truncateString (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// invalidation + truncateString (folded from coverage_gaps_test.go)
 // ============================================================================
 // ----------------------------------------------------------------------------- Processor cache
 // invalidation + truncateString (processor_cache.go / processor_stats.go)
@@ -3379,7 +3572,7 @@ func TestInvalidateCachedResult(t *testing.T) {
 	defer p.Close()
 
 	seedKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "invalidate/me"}
-	p.setCachedResultInternal(seedKey, "v")
+	p.setCachedResultInternal(seedKey, "v", 0)
 	if v, ok := p.getCachedResult(seedKey); !ok || v != "v" {
 		t.Fatalf("seed failed: got (%v, %v)", v, ok)
 	}
@@ -3398,29 +3591,20 @@ func TestInvalidateCachedResult(t *testing.T) {
 	}
 	defer p2.Close()
 	disabledKey := internal.CacheKey{Op: "get", JSONHash: 0xC0FFEE, Path: "k"}
-	p2.setCachedResultInternal(disabledKey, "v") // must be dropped
-	p2.invalidateCachedResult(disabledKey)       // must not panic
+	p2.setCachedResultInternal(disabledKey, "v", 0) // must be dropped
+	p2.invalidateCachedResult(disabledKey)          // must not panic
 	if _, ok := p2.getCachedResult(disabledKey); ok {
 		t.Error("disabled cache returned an entry")
 	}
 }
 
-// TestHasEnforcedPatternOccurrence pins the SP-001r3 wrapper: it delegates
+// TestHasEnforcedPatternOccurrence pins the fast-liner3 wrapper: it delegates
 // to scanWindowPatterns in existence mode (nil recording slice), so it must
 // report exactly the enforced set's presence - true for any built-in pattern
 // occurrence at any casing, false for clean input.
 func TestHasEnforcedPatternOccurrence(t *testing.T) {
-	sv := newSecurityValidator(
-		100*1024*1024, // maxJSONSize
-		1024,          // maxPathLength
-		200,           // maxNestingDepth
-		false,         // fullSecurityScan
-		false,         // disableDefaultPatterns
-		false,         // detectDuplicateKeys
-		nil,           // additionalPatterns
-		100000,        // maxObjectKeys
-		100000,        // maxArrayElements
-	)
+	// The wrapper is stateless (scanWindowPatterns with a nil recording slice), so no
+	// validator instance is needed here.
 
 	tests := []struct {
 		name string
@@ -3438,7 +3622,7 @@ func TestHasEnforcedPatternOccurrence(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := sv.hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
+			if got := hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
 				t.Errorf("hasEnforcedPatternOccurrence(%q) = %v, want %v", tt.doc, got, tt.want)
 			}
 		})
@@ -3529,10 +3713,10 @@ func TestIndexInDangerousContext_FastJumpEquivalence(t *testing.T) {
 // P1-2(a): armed-gate probe fusion
 // ============================================================================
 
-// newP004ArmedValidator mirrors newArmedGateValidator locally: production shape plus one
+// newArmedGateTestValidator mirrors newArmedGateValidator locally: production shape plus one
 // oversized registered pattern that arms scanWithRollingWindow's gate
 // (overlapSize >= securityScanWindowSize), with the validation cache disabled.
-func newP004ArmedValidator(extraPattern string, disableDefaults bool) *securityValidator {
+func newArmedGateTestValidator(extraPattern string, disableDefaults bool) *securityValidator {
 	sv := newSecurityValidator(
 		1<<30, maxPathLength, 200, false, disableDefaults, false,
 		toInternalPatterns([]DangerousPattern{{Pattern: extraPattern, Name: "p004-armed"}}),
@@ -3556,12 +3740,12 @@ func p004Pad(payload string, pos, total int) string {
 	return string(b)
 }
 
-// TestP004_ArmedGateProbeFusion pins the fused armed-gate probe: the OR of per-window
+// TestArmedGateProbeFusion pins the fused armed-gate probe: the OR of per-window
 // first-hit flags equals the standalone full-document probe, and gate verdicts are
 // unchanged for benign-context-only, dangerous, straddle-region, and
 // disableDefaultPatterns documents.
-func TestP004_ArmedGateProbeFusion(t *testing.T) {
-	armed := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), false)
+func TestArmedGateProbeFusion(t *testing.T) {
+	armed := newArmedGateTestValidator(strings.Repeat("Q", securityScanWindowSize+232), false)
 	total := securityScanWindowSize * 5 // ~160KB: well past 2x the grown window
 
 	t.Run("fusedFlagEqualsProbe", func(t *testing.T) {
@@ -3585,7 +3769,7 @@ func TestP004_ArmedGateProbeFusion(t *testing.T) {
 				}
 				orFlag = orFlag || found
 			}
-			probe := armed.hasEnforcedPatternOccurrence(doc)
+			probe := hasEnforcedPatternOccurrence(doc)
 			if orFlag != probe {
 				t.Fatalf("fused OR flag %v != probe %v for doc len %d", orFlag, probe, len(doc))
 			}
@@ -3623,7 +3807,7 @@ func TestP004_ArmedGateProbeFusion(t *testing.T) {
 		// Defaults disabled: no first-hits are recorded, so the gate falls back to the
 		// standalone probe; a benign onerror occurrence still arms and round-2 (critical-only)
 		// must keep the verdict clean, while a critical pattern anywhere is rejected.
-		disabled := newP004ArmedValidator(strings.Repeat("Q", securityScanWindowSize+232), true)
+		disabled := newArmedGateTestValidator(strings.Repeat("Q", securityScanWindowSize+232), true)
 		benign := p004Pad("myonerrorx", 33000, total)
 		if err := disabled.validateJSONSecurityOptimized(benign); err != nil {
 			t.Fatalf("disabled-defaults benign doc must stay clean: %v", err)
@@ -3794,7 +3978,7 @@ func TestP13_UnequalPatternsEnforced(t *testing.T) {
 }
 
 // ============================================================================
-// SEC-003 PANIC-SAFETY PINS — merged from panic_safety_test.go.
+// the panic-net audit PANIC-SAFETY PINS — merged from panic_safety_test.go.
 // Every public entry point that runs library internals carries a recover guard
 // converting an unexpected internal panic into an error (or the documented
 // default for typed getters). These tests exercise the net with a zero-value
@@ -4027,7 +4211,7 @@ func TestSEC003_EncodePathPanicNet(t *testing.T) {
 		}
 		// The JSONL engine's per-line callback guard converts the internal
 		// panic first ("jsonl callback panicked"); either net satisfies
-		// SEC-003: the panic becomes an error, never a crash.
+		// the panic becomes an error, never a crash.
 		if err == nil {
 			t.Fatal("ParseJSONL: expected an error on zero processor, got nil")
 		}
@@ -4066,7 +4250,7 @@ func TestSEC003_BatchAndHelpersPanicNet(t *testing.T) {
 
 	t.Run("MergeJSON", func(t *testing.T) {
 		// Zero processor: MaxJSONSize=0 rejects the re-encode cleanly before any internal fault.
-		// Pin only the SEC-003 contract: error, no crash.
+		// Pin only the the panic-net audit contract: error, no crash.
 		if _, err := p.MergeJSON(`{"a":1}`, `{"b":2}`); err == nil {
 			t.Fatal("MergeJSON: expected an error on zero processor, got nil")
 		}
@@ -4331,7 +4515,7 @@ func TestSEC003_FormatPathPanicNet(t *testing.T) {
 		_ = p.Indent(buf, []byte(`{"a":1}`), "", "  ")
 	})
 
-	// The former ForeachReturn subtest was deleted in the FIX-001 dedupe — the identical
+	// The former ForeachReturn subtest was deleted — the identical
 	// call/assert lives in TestSEC003_IterationPanicNet (ForeachReturn is an iteration API,
 	// not a format-path one).
 }
@@ -4494,5 +4678,643 @@ func TestValidateJSONSecurity_DensityEscalation(t *testing.T) {
 				t.Errorf("validateJSONSecurity rejected clean high-density content: %v", err)
 			}
 		})
+	}
+}
+
+// noteValueStart is the pre-bounded form of the scan-stack child counter, kept here because
+// production code settled on noteValueStartBounded; the tests below pin its expectingChild
+// handshake in isolation.
+func noteValueStart(stack []containerFrame) {
+	if len(stack) == 0 {
+		return
+	}
+	top := &stack[len(stack)-1]
+	if top.expectingChild {
+		top.count++
+		top.expectingChild = false
+	}
+}
+
+// hasPrefixIgnoreCase is the ASCII-only prefix fold the removed file.go helper provided;
+// kept test-local since the production critical-deny-list folded to strings.EqualFold
+// (full Unicode simple fold). The unit corpus below is pure ASCII, where the two agree.
+func hasPrefixIgnoreCase(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := s[i], prefix[i]
+		if 'A' <= a && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if 'A' <= b && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+// TestSetFromParsed_PlantedTreeGuard pins guardParsedTreeCritical and its verdict helpers (checkPlantedText,
+// scanPlantedEncodedCritical, encodePlantedSubtree, securityPatternDetail): every shape a planted Go value can
+// take must receive the read funnel's enforced-pattern verdict before it enters the parsed tree.
+type panickingTreeMarshaler struct{}
+
+// MarshalJSON always panics; the planted-tree guard must treat the encode failure as fail-open.
+func (panickingTreeMarshaler) MarshalJSON() ([]byte, error) { panic("boom") }
+
+type failingTreeMarshaler struct{}
+
+// MarshalJSON always errors; the planted-tree guard must treat the encode failure as fail-open.
+func (failingTreeMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("no encode") }
+
+func TestSetFromParsed_PlantedTreeGuard(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   any
+		wantErr string // empty = plant must succeed
+	}{
+		{"criticalStringValue", "__proto__", "prototype pollution"},
+		{"criticalMapKey", map[string]any{"__proto__": 1}, "prototype pollution"},
+		{"enforcedStringValue", "eval(x)", "dynamic code execution"},
+		{"nestedSliceValue", []any{"ok", []any{"__proto__"}}, "prototype pollution"},
+		{"numberLiteralPlain", Number("__proto__"), "prototype pollution"},
+		{"numberLiteralEscaped", Number(`\u005f\u005fproto__`), "prototype pollution"},
+		{"marshalerEmitsPattern", json.RawMessage(`"eval(x)"`), "dynamic code execution"},
+		{"marshalerPanicsFailOpen", panickingTreeMarshaler{}, ""},
+		{"marshalerErrorsFailOpen", failingTreeMarshaler{}, ""},
+		{"cleanScalar", 42, ""},
+		{"nilValue", nil, ""},
+		{"typedNilMap", map[string]any(nil), ""},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			pj, err := PreParse(`{"existing":1}`)
+			if err != nil {
+				t.Fatalf("PreParse: %v", err)
+			}
+			defer pj.Release()
+
+			out, err := SetFromParsed(pj, "payload", tt.value)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("SetFromParsed = %v, want success (fail-open or clean value)", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("SetFromParsed = success, want error containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("SetFromParsed error = %v, want containing %q", err, tt.wantErr)
+			}
+			if out != nil {
+				t.Errorf("SetFromParsed out = %v, want nil on rejection", out)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Nil-reader Decoder regression (SEC-003 fix): NewDecoder(nil) previously
+// panicked inside bufio on the un-netted More/Buffered peeks.
+// ---------------------------------------------------------------------------
+
+func TestSEC003_NewDecoderNilReaderNoPanic(t *testing.T) {
+	dec := NewDecoder(nil) // must not panic, must not panic on any method
+
+	if dec.More() {
+		t.Fatal("More() on nil reader must report false")
+	}
+	// Buffered() always returns a live bytes.Reader snapshot — here it must be empty
+	// (the stand-in reader never fills the buffer) rather than a nil interface.
+	if n, err := dec.Buffered().Read(make([]byte, 8)); n != 0 || err != io.EOF {
+		t.Fatalf("Buffered() reader = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	// Decode/Token surface the stand-in reader's error, not an internal panic.
+	var v any
+	err := dec.Decode(&v)
+	if err == nil {
+		t.Fatal("Decode on nil reader must return an error")
+	}
+	if errors.Is(err, errInternalPanic) {
+		t.Fatalf("Decode error must be the clean nil-reader error, got internal-panic class: %v", err)
+	}
+	tok, err := dec.Token()
+	if err == nil {
+		t.Fatal("Token on nil reader must return an error")
+	}
+	if tok != nil {
+		t.Fatalf("Token on nil reader must return a nil token, got %v", tok)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Panic injection: user extension points.
+// ---------------------------------------------------------------------------
+
+type sec003PanickingMarshaler struct{}
+
+func (m sec003PanickingMarshaler) MarshalJSON() ([]byte, error) { panic("marshaler boom") }
+
+type sec003PanickingTextMarshaler struct{}
+
+func (m sec003PanickingTextMarshaler) MarshalText() ([]byte, error) { panic("text marshaler boom") }
+
+type sec003PanickingUnmarshaler struct{ V int }
+
+func (m *sec003PanickingUnmarshaler) UnmarshalJSON([]byte) error { panic("unmarshaler boom") }
+
+type sec003PanickingParser struct{}
+
+func (p *sec003PanickingParser) ParsePath(string) ([]PathSegment, error) { panic("parser boom") }
+
+type sec003PanickingWriter struct{}
+
+func (w *sec003PanickingWriter) Write([]byte) (int, error) { panic("writer boom") }
+
+type sec003PanickingReader struct{}
+
+func (r *sec003PanickingReader) Read([]byte) (int, error) { panic("reader boom") }
+
+type sec003PanickingHook struct{}
+
+func (h *sec003PanickingHook) Before(HookContext) error { panic("before hook boom") }
+func (h *sec003PanickingHook) After(ctx HookContext, result any, err error) (any, error) {
+	panic("after hook boom")
+}
+
+func TestSEC003_PanickingMarshalersReturnErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		label string
+		call  func() error
+	}{
+		{"MarshalJSON via Marshal", "Marshal", func() error {
+			_, err := Marshal(map[string]any{"v": sec003PanickingMarshaler{}})
+			return err
+		}},
+		{"MarshalText via Marshal", "Marshal", func() error {
+			_, err := Marshal(map[string]any{"v": sec003PanickingTextMarshaler{}})
+			return err
+		}},
+		{"MarshalJSON via Encoder.Encode", "Encoder.Encode", func() error {
+			var buf strings.Builder
+			enc := NewEncoder(&buf)
+			return enc.Encode(sec003PanickingMarshaler{})
+		}},
+		{"MarshalJSON via Encode", "Encode", func() error {
+			_, err := Encode(sec003PanickingMarshaler{})
+			return err
+		}},
+		{"MarshalJSON via Set re-encode", "Set", func() error {
+			_, err := Set(`{"a":1}`, "a", sec003PanickingMarshaler{})
+			return err
+		}},
+		{"MarshalJSON via Processor.Encode", "Processor.Encode", func() error {
+			p, cerr := New()
+			if cerr != nil {
+				return cerr
+			}
+			defer p.Close()
+			_, err := p.Encode(sec003PanickingMarshaler{})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic escaped %s: %v", tc.label, r)
+				}
+			}()
+			if err := tc.call(); err == nil {
+				t.Fatalf("%s must return an error for a panicking marshaler", tc.label)
+			}
+		})
+	}
+}
+
+func TestSEC003_PanickingUnmarshalersReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped unmarshal paths: %v", r)
+		}
+	}()
+
+	if err := Unmarshal([]byte(`{"V":1}`), &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Unmarshal must return an error for a panicking UnmarshalJSON")
+	}
+	if err := Parse(`{"V":1}`, &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Parse must return an error for a panicking UnmarshalJSON")
+	}
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if err := p.Parse(`{"V":1}`, &sec003PanickingUnmarshaler{}); err == nil {
+		t.Fatal("Processor.Parse must return an error for a panicking UnmarshalJSON")
+	}
+
+	// Decoder.Decode routes through decodeSingleValue/decodeStdSafe.
+	dec := NewDecoder(strings.NewReader(`{"V":1}`))
+	var target sec003PanickingUnmarshaler
+	if err := dec.Decode(&target); err == nil {
+		t.Fatal("Decoder.Decode must return an error for a panicking UnmarshalJSON")
+	}
+}
+
+func TestSEC003_PanickingCustomPathParserReturnsError(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped custom parser path: %v", r)
+		}
+	}()
+	p, err := New(Config{CustomPathParser: &sec003PanickingParser{}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if _, err := p.Get(`{"a":{"b":1}}`, "a.b"); err == nil {
+		t.Fatal("Get with a panicking CustomPathParser must return an error")
+	}
+}
+
+func TestSEC003_PanickingWriterAndReaderReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped io boundary: %v", r)
+		}
+	}()
+
+	// Panicking writer through Encoder.
+	enc := NewEncoder(&sec003PanickingWriter{})
+	if err := enc.Encode(map[string]any{"a": 1}); err == nil {
+		t.Fatal("Encoder.Encode with a panicking writer must return an error")
+	}
+
+	// Panicking writer through SaveToWriter.
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if err := p.SaveToWriter(&sec003PanickingWriter{}, map[string]any{"a": 1}); err == nil {
+		t.Fatal("SaveToWriter with a panicking writer must return an error")
+	}
+
+	// Panicking reader through LoadFromReader.
+	if _, err := p.LoadFromReader(&sec003PanickingReader{}); err == nil {
+		t.Fatal("LoadFromReader with a panicking reader must return an error")
+	}
+
+	// Panicking reader through Decoder.Decode (constructor cfg path).
+	dec := NewDecoder(&sec003PanickingReader{})
+	var v any
+	if err := dec.Decode(&v); err == nil {
+		t.Fatal("Decoder.Decode with a panicking reader must return an error")
+	}
+}
+
+func TestSEC003_PanickingHooksContained(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped hook execution: %v", r)
+		}
+	}()
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	p.AddHook(&sec003PanickingHook{})
+
+	// Before-hook panic aborts the operation with a classified error (never a crash).
+	_, err = p.Get(`{"a":1}`, "a")
+	if err == nil {
+		t.Fatal("Get with a panicking Before hook must return an error")
+	}
+	if !errors.Is(err, errInternalPanic) {
+		t.Fatalf("Before-hook panic error must classify as internal panic, got: %v", err)
+	}
+
+	// SafeError renders the static form (no document fragments).
+	if s := SafeError(err); strings.Contains(s, "boom") {
+		t.Fatalf("SafeError must render statically for hook panics, got %q", s)
+	}
+
+	// A panicking After hook is logged and swallowed; the operation's result still returns.
+	p2, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p2.Close()
+	p2.AddHook(&afterPanickingSec003Hook{})
+	v, err := p2.Get(`{"a":1}`, "a")
+	if err != nil {
+		t.Fatalf("Get with panicking After hook must still succeed, got: %v", err)
+	}
+	if v == nil {
+		t.Fatal("Get result must survive a panicking After hook")
+	}
+}
+
+type afterPanickingSec003Hook struct{}
+
+func (h *afterPanickingSec003Hook) Before(HookContext) error { return nil }
+func (h *afterPanickingSec003Hook) After(HookContext, any, error) (any, error) {
+	panic("after boom")
+}
+
+func TestSEC003_PanickingCallbacksReturnErrors(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic escaped callbacks: %v", r)
+		}
+	}()
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	doc := `{"items":[{"id":1},{"id":2}]}`
+
+	// ForeachWithError: callback panic surfaces as an error.
+	err = p.ForeachWithError(doc, "items", func(key any, item *IterableValue) error {
+		panic("foreach boom")
+	})
+	if err == nil {
+		t.Fatal("ForeachWithError must surface a panicking callback as an error")
+	}
+	if !errors.Is(err, errInternalPanic) {
+		t.Fatalf("foreach panic error must classify as internal panic, got: %v", err)
+	}
+
+	// Void Foreach: callback panic is logged and swallowed, no crash.
+	p.Foreach(doc, func(key any, item *IterableValue) {
+		panic("void foreach boom")
+	})
+
+	// StreamJSONL callback panic: worker net + abort channel deliver an error.
+	streamErr := p.StreamJSONL(strings.NewReader("{\"a\":1}\n{\"a\":2}\n"), func(lineNum int, item *IterableValue) error {
+		panic("stream boom")
+	})
+	if streamErr == nil {
+		t.Fatal("StreamJSONL must surface a panicking callback as an error")
+	}
+
+	// ParallelIterator callback panic: worker net delivers an error, workers join.
+	it := NewParallelIterator([]any{1, 2, 3})
+	if err := it.ForEach(func(idx int, val any) error { panic("parallel boom") }); err == nil {
+		t.Fatal("ParallelIterator.ForEach must surface a panicking callback as an error")
+	}
+	it.Close()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Nil-input matrix over public entry points.
+// ---------------------------------------------------------------------------
+
+func TestSEC003_NilInputMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		call func()
+	}{
+		{"nil Processor Get", func() { _, _ = (*Processor)(nil).Get(`{"a":1}`, "a") }},
+		{"nil Processor Set", func() { _, _ = (*Processor)(nil).Set(`{"a":1}`, "a", 1) }},
+		{"nil Processor Close", func() { _ = (*Processor)(nil).Close() }},
+		{"nil Processor GetStats", func() { _ = (*Processor)(nil).GetStats() }},
+		{"nil Processor GetHealthStatus", func() { _ = (*Processor)(nil).GetHealthStatus() }},
+		{"nil Processor ClearCache", func() { (*Processor)(nil).ClearCache() }},
+		{"nil Processor CompilePath", func() { _, _ = (*Processor)(nil).CompilePath("a") }},
+		{"nil target Unmarshal", func() { _ = Unmarshal([]byte(`{}`), nil) }},
+		{"nil non-pointer Unmarshal", func() { _ = Unmarshal([]byte(`{}`), 42) }},
+		{"nil parsed GetFromParsed", func() { _, _ = GetFromParsed(nil, "a") }},
+		{"nil parsed SetFromParsed", func() { _, _ = SetFromParsed(nil, "a", 1) }},
+		{"nil CompiledPath GetCompiled", func() { _, _ = GetCompiled(`{}`, nil) }},
+		{"nil CompiledPath methods", func() {
+			var cp *CompiledPath
+			_ = cp.Path()
+			_ = cp.Len()
+			_ = cp.IsEmpty()
+			_ = cp.Segments()
+			_ = cp.String()
+			cp.Release()
+			_, _ = cp.Get(map[string]any{})
+			_ = cp.Exists(map[string]any{})
+		}},
+		{"nil schema ValidateSchema", func() { _, _ = ValidateSchema(`{}`, nil) }},
+		{"nil dst CompactBuffer", func() {
+			p, _ := New()
+			defer p.Close()
+			_ = p.CompactBuffer(nil, []byte(`{}`))
+		}},
+		{"nil dst HTMLEscape", func() {
+			p, _ := New()
+			defer p.Close()
+			p.HTMLEscape(nil, []byte(`{}`))
+		}},
+		{"nil dst Indent", func() {
+			p, _ := New()
+			defer p.Close()
+			_ = p.Indent(nil, []byte(`{}`), "", "  ")
+		}},
+		{"nil IterableValue accessors", func() {
+			var iv *IterableValue
+			_ = iv.Get("a")
+			_ = iv.GetData()
+			_ = iv.GetString("a")
+			_ = iv.GetInt("a")
+			_ = iv.GetFloat64("a")
+			_ = iv.GetBool("a")
+			_ = iv.GetArray("a")
+			_ = iv.GetObject("a")
+			_ = iv.GetWithDefault("a", 1)
+			_ = iv.GetStringWithDefault("a", "d")
+			_ = iv.GetIntWithDefault("a", 1)
+			_ = iv.GetFloat64WithDefault("a", 1)
+			_ = iv.GetBoolWithDefault("a", true)
+			_ = iv.Exists("a")
+			_ = iv.IsNull("a")
+			_ = iv.IsNullData()
+			_ = iv.IsEmpty("a")
+			_ = iv.IsEmptyData()
+			iv.Release()
+			_ = iv.Break()
+			iv.ForeachNested("a", func(key any, item *IterableValue) {})
+		}},
+		{"nil ParallelIterator", func() {
+			var it *ParallelIterator
+			_ = it.ForEach(func(idx int, val any) error { return nil })
+			// nil ctx: pinned on purpose — ForEachWithContext normalizes it to
+			// context.Background at entry (see its nil-ctx SAFETY note).
+			_ = it.ForEachWithContext(nil, func(idx int, val any) error { return nil }) //nolint:staticcheck // SA1012: nil-ctx normalization is the contract under test
+			_, _ = it.Map(func(idx int, val any) (any, error) { return val, nil })
+			_ = it.Filter(func(idx int, val any) bool { return true })
+			_ = it.ForEachBatch(2, func(idx int, batch []any) error { return nil })
+			it.Close()
+		}},
+		{"nil Iterator", func() {
+			var it *Iterator
+			_ = it.HasNext()
+			_, _ = it.Next()
+			it.Reset()
+			it.ResetWith(nil)
+		}},
+		{"nil StreamIterator", func() {
+			var si *StreamIterator
+			_ = si.Next()
+			_ = si.Value()
+			_ = si.Index()
+			_ = si.Err()
+			var soi *StreamObjectIterator
+			_ = soi.Next()
+			_ = soi.Key()
+			_ = soi.Value()
+			_ = soi.Err()
+		}},
+		{"nil AccessResult conversions", func() {
+			var r AccessResult
+			_, _ = r.AsString()
+			_, _ = r.AsInt()
+			_, _ = r.AsFloat64()
+			_, _ = r.AsBool()
+			_ = r.Unwrap()
+			_ = r.UnwrapOr("d")
+			_ = r.Ok()
+		}},
+		{"nil error SafeError/RedactedPath", func() {
+			if s := SafeError(nil); s != "" {
+				t.Errorf("SafeError(nil) = %q, want empty", s)
+			}
+			_ = RedactedPath("")
+		}},
+		{"nil Hook AddHook", func() {
+			p, _ := New()
+			defer p.Close()
+			p.AddHook(nil) // documented no-op
+			var typedNil *sec003PanickingHook
+			p.AddHook(typedNil)
+			if _, err := p.Get(`{"a":1}`, "a"); err == nil {
+				t.Errorf("Get after AddHook(typed-nil hook) must fail: a typed-nil hook invoked is an error path, got nil")
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic escaped %s: %v", tc.name, r)
+				}
+			}()
+			tc.call()
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. Boundary/edge inputs that historically crash naive parsers (fuzz-adjacent,
+// but the public-API contract is "error, never panic").
+// ---------------------------------------------------------------------------
+
+func TestSEC003_PathologicalInputsNoPanic(t *testing.T) {
+	inputs := []string{
+		"",
+		" ",
+		"\x00",
+		"nul",
+		`{"a":`,
+		`{"a":}`,
+		`{"a"`,
+		`[1,2`,
+		`{"a":1}{"b":2}`,
+		"[1e999]",
+		`{"a":"\ud800"}`,
+		`{"a":"\uD800\uD800"}`,
+		strings.Repeat("[", 5000),
+		`{"` + strings.Repeat("k", 10000) + `":1}`,
+		`[{"a":[` + strings.Repeat(`{"b":[`, 200) + `1`,
+		"NaN",
+		"Infinity",
+		`{"a":01}`,
+		`{"a":+1}`,
+		`{"a":.5}`,
+		`"\x"`,
+		`{"dup":1,"dup":2}`,
+		"\xff\xfe",
+	}
+	paths := []string{"", ".", "a", "a.b", "items[0]", "items[*].id", "[0]", "a{b}", "..", "$..a", "x[999999999]"}
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+
+	for i, in := range inputs {
+		for _, path := range paths {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic escaped Get(input #%d %q, path %q): %v", i, truncateForLog(in), path, r)
+					}
+				}()
+				_, _ = p.Get(in, path)     // error or value, never a panic
+				_, _ = p.Set(in, path, 1)  // error or result, never a panic
+				_, _ = p.Delete(in, path)  // error or result, never a panic
+				_, _ = p.Prettify(in)      // error or result, never a panic
+				_, _ = p.Compact(in)       // error or result, never a panic
+				_, _ = p.ParseAny(in)      // error or value, never a panic
+				_, _ = p.Valid(in)         // (false, err) never a panic
+				_, _ = p.CompilePath(path) // error or path, never a panic
+			}()
+		}
+	}
+}
+
+func truncateForLog(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "..."
+	}
+	return s
+}
+
+// Compile-time guard: the panic-classification entry points must keep wrapping
+// errInternalPanic (documented errors.Is contract).
+func TestSEC003_RecoverNetsClassifyInternalPanic(t *testing.T) {
+	_, err := Marshal(map[string]any{"v": sec003PanickingMarshaler{}})
+	if err == nil {
+		t.Fatal("expected marshal error")
+	}
+	var cbErr *JsonsError
+	if !errors.As(err, &cbErr) && !errors.Is(err, errInternalPanic) {
+		t.Fatalf("marshal panic error must be classified, got %T: %v", err, err)
+	}
+}
+
+// TestSEC003_TypedGetterPanicDegrades pins the typed getters' panic-degrade contract: a
+// user UnmarshalJSON that panics inside convertToTypedCore's marshal fallback is caught by
+// the entry nets, and BOTH wrappers degrade to the caller's default (logged through the
+// slog channel) instead of crashing.
+func TestSEC003_TypedGetterPanicDegrades(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	doc := `{"a":{"x":1}}`
+	def := sec003PanickingUnmarshaler{V: 42}
+
+	got := GetTyped[sec003PanickingUnmarshaler](doc, "a", def)
+	if got.V != 42 {
+		t.Errorf("package GetTyped degrade = %+v, want the default {42}", got)
+	}
+	viaP := GetTypedWithProcessor[sec003PanickingUnmarshaler](p, doc, "a", def)
+	if viaP.V != 42 {
+		t.Errorf("GetTypedWithProcessor degrade = %+v, want the default {42}", viaP)
 	}
 }

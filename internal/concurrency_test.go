@@ -14,10 +14,10 @@ import (
 // churn notes for the removed global interners are gone with them; these tests
 // target the remaining write-hot internal paths.)
 
-// TestP002_CacheManagerTTLExpiryChurn exercises Get's RLock→Lock upgrade path (TTL-expired
+// TestCacheManagerTTLExpiryChurn exercises Get's RLock→Lock upgrade path (TTL-expired
 // entries are re-validated after the upgrade — the TOCTOU double check), Set's periodic-cleanup
 // spawn (wg.Add under the closed flag), and CleanExpiredCache, all concurrently under a 2ms TTL.
-func TestP002_CacheManagerTTLExpiryChurn(t *testing.T) {
+func TestCacheManagerTTLExpiryChurn(t *testing.T) {
 	cm := NewCacheManager(true, 512, 2*time.Millisecond)
 	defer cm.Close()
 
@@ -83,11 +83,11 @@ func TestP002_CacheManagerTTLExpiryChurn(t *testing.T) {
 	wg.Wait()
 }
 
-// TestP002_ParsePathEvictChurn drives the process-wide path-segment cache past pathCacheMaxSize
+// TestParsePathEvictChurn drives the process-wide path-segment cache past pathCacheMaxSize
 // (10,000) from concurrent goroutines, racing setCachedPathSegments, evictPathCacheEntries,
 // and hot-key reads. Afterwards the size counter must be non-negative and within one eviction
 // slack of the limit, and a hot path must still parse correctly.
-func TestP002_ParsePathEvictChurn(t *testing.T) {
+func TestParsePathEvictChurn(t *testing.T) {
 	hot := "user.profile.name"
 	var wg sync.WaitGroup
 	for g := range 8 {
@@ -119,11 +119,11 @@ func TestP002_ParsePathEvictChurn(t *testing.T) {
 	}
 }
 
-// TestP002_MetricsCollectorResetChurn races RecordOperation/RecordError/ GetMetrics
+// TestMetricsCollectorResetChurn races RecordOperation/RecordError/ GetMetrics
 // against Reset: Reset replaces errorsByType (a sync.Map field) and startTime under errorsMu,
 // while RecordError holds RLock and GetMetrics reads the multi-word time.Time under RLock —
 // the torn-read fix's exact interleaving.
-func TestP002_MetricsCollectorResetChurn(t *testing.T) {
+func TestMetricsCollectorResetChurn(t *testing.T) {
 	mc := NewMetricsCollector()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -164,11 +164,11 @@ func TestP002_MetricsCollectorResetChurn(t *testing.T) {
 	_ = mc.GetMetrics() // final read must not panic
 }
 
-// TestP002_CompiledPathCacheChurn races CompiledPathCache.Get (compile + FIFO insert +
+// TestCompiledPathCacheChurn races CompiledPathCache.Get (compile + FIFO insert +
 // clone-on-return, driving eviction past the 64-entry cap) against Clear (full map replacement +
 // ring reset). Plain-run-safe: fixed loop counts, no sleeps. The race detector is the oracle;
 // at quiescence the FIFO cap must hold exactly and the cache must still serve.
-func TestP002_CompiledPathCacheChurn(t *testing.T) {
+func TestCompiledPathCacheChurn(t *testing.T) {
 	cache := NewCompiledPathCache(64)
 
 	paths := make([]string, 0, 96)

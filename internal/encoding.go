@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -20,16 +21,18 @@ func marshalJSON(value any, pretty bool, prefix, indent string) (string, error) 
 	return string(resultBytes), nil
 }
 
-// MarshalStdSafe wraps a stdlib Marshal call,
-// whose value graph can contain user-implemented MarshalJSON/MarshalText methods.
+// MarshalStdSafe wraps a stdlib Marshal call, whose value graph can contain user-implemented MarshalJSON/MarshalText methods.
 // On json/v2-backed toolchains stdlib RE-PANICS a panic raised inside such a method,
 // so without this guard a misbehaving implementation crashes the caller through the public API.
 // The root package delegates to this single implementation (encoding.go's marshalStdSafe) —
-// keep them wired together.
+// keep them wired together. err reports the encoding failure, with marshaler panics converted to errors.
 func MarshalStdSafe(v any) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+			// NewClassifiedPanicError (not bare fmt.Errorf): a marshaler panic value can embed
+			// arbitrary caller data — classify with the internal-panic marker so the root's
+			// SafeError renders statically (Error() text unchanged).
+			data, err = nil, NewClassifiedPanicError(fmt.Sprintf("json: error encoding type %T: panic: %v", v, r))
 		}
 	}()
 	return json.Marshal(v)
@@ -49,7 +52,10 @@ func MarshalJSONToBytes(value any, pretty bool, prefix, indent string) ([]byte, 
 func MarshalIndentStdSafe(v any, prefix, indent string) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, fmt.Errorf("json: error encoding type %T: panic: %v", v, r)
+			// NewClassifiedPanicError (not bare fmt.Errorf): same classification as MarshalStdSafe —
+			// the pretty path reaches the same root SafeError net, and a bare error would let a
+			// marshaler-panic value render verbatim (Error() text unchanged).
+			data, err = nil, NewClassifiedPanicError(fmt.Sprintf("json: error encoding type %T: panic: %v", v, r))
 		}
 	}()
 	return json.MarshalIndent(v, prefix, indent)
@@ -94,32 +100,27 @@ func PutEncoderBuffer(buf *bytes.Buffer) {
 	}
 }
 
-// StringToBytes converts a string to a byte slice without allocation.
-// The returned slice shares memory with the input string.
+// StringToBytes converts a string to a byte slice without allocation. The returned slice shares memory with the input string.
 //
-// SECURITY WARNING: The returned []byte MUST NOT be modified.
-// Writing to it corrupts the original string, violating Go's string immutability guarantee.
-// This can cause data integrity violations and security bypasses (e.g.,
-// modifying a validated JSON string after validation passes — TOCTOU).
+// SECURITY WARNING: The returned []byte MUST NOT be modified. Writing to it corrupts the original string,
+// violating Go's string immutability guarantee.
+// This can cause data integrity violations and security bypasses (e.g., modifying a validated JSON string after validation passes — TOCTOU).
 func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
-// BytesToString converts a byte slice to a string without allocation —
-// the mirror of StringToBytes. The returned string shares memory with the input.
+// BytesToString converts a byte slice to a string without allocation — the mirror of StringToBytes.
+// The returned string shares memory with the input.
 //
-// SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards.
-// Mutating the backing array mutates the "immutable" string,
+// SECURITY WARNING: The caller's []byte MUST NOT be modified afterwards. Mutating the backing array mutates the "immutable" string,
 // and reintroduces the same TOCTOU window StringToBytes documents (validate-then-mutate).
-// Only pass buffers the caller will not write to again.
+// Only pass buffers the caller does not write to again.
 func BytesToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-// ParseIntFast parses a string as an integer without using strconv.
-// PERFORMANCE: Avoids strconv.Atoi allocation for common cases.
-// SECURITY: Proper overflow detection for both 32-bit and 64-bit systems.
-// Returns (value, true) if successful, (0, false) otherwise.
+// ParseIntFast parses a string as an integer without using strconv. PERFORMANCE: Avoids strconv.Atoi allocation for common cases.
+// SECURITY: Proper overflow detection for both 32-bit and 64-bit systems. Returns (value, true) if successful, (0, false) otherwise.
 func ParseIntFast(s string) (int, bool) {
 	if len(s) == 0 {
 		return 0, false
@@ -172,9 +173,16 @@ func ParseIntFast(s string) (int, bool) {
 				// returning mid-loop would also accept garbage suffixes
 				// ("-9223372036854775808x") and longer overflows
 				// ("-92233720368547758080") as MinInt64.
-				const minInt64 int64 = -9223372036854775808
-				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && int64(int(minInt64)) == minInt64 {
-					return int(minInt64), true
+				// PLATFORM: the gate compares untyped constants, so it compiles on 32-bit too —
+				// the former int64(int(minInt64)) expression was a CONSTANT conversion that is a
+				// compile ERROR wherever int is 32-bit. On 32-bit the branch is statically dead
+				// (MinInt64 does not fit int) and ParseIntFast's post-loop fits-in-int check
+				// rejects the token, same as before.
+				const intIs64Bit = math.MaxInt == math.MaxInt64
+				if i == len(s)-1 && result == cutoff && digit == maxInt64%10+1 && intIs64Bit {
+					const minInt64 int64 = -9223372036854775808
+					var m int64 = minInt64 // non-constant int64→int conversion: compiles on 32-bit
+					return int(m), true
 				}
 			}
 			return 0, false
@@ -195,8 +203,7 @@ func ParseIntFast(s string) (int, bool) {
 	return converted, true
 }
 
-// smallIntStrings contains pre-computed string representations for integers 0-99
-// PERFORMANCE: Avoids strconv.Itoa allocations for common values
+// smallIntStrings contains pre-computed string representations for integers 0-99 PERFORMANCE: Avoids strconv.Itoa allocations for common values
 var smallIntStrings = [100]string{
 	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
 	"10", "11", "12", "13", "14", "15", "16", "17", "18", "19",

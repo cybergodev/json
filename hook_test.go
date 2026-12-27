@@ -68,23 +68,11 @@ type orderRecord struct {
 }
 
 // ============================================================================
-// TestAddHook
+// Hook registration and ordering
 // ============================================================================
 
-func TestAddHook(t *testing.T) {
-	// The former HookFiresDuringGet subtest was deleted in the FIX-001 dedupe:
-	// TestHookChainOrdering drives the same real Get with three hooks and asserts the exact
-	// before/after sequences — if ordering holds, single-hook firing holds a fortiori.
-	t.Run("NilProcessorDoesNotPanic", func(t *testing.T) {
-		var p *Processor
-		// Should not panic. Sole exerciser of AddHook on a nil receiver.
-		p.AddHook(&HookFunc{})
-	})
-
-}
-
 // TestHookChainOrdering merges the former TestAddHook/MultipleHooksExecuteInOrder
-// and TestHookChainExecution/ExecuteAfterReverseOrder (FIX-001 consolidation): with three hooks
+// and TestHookChainExecution/ExecuteAfterReverseOrder (consolidation): with three hooks
 // installed on one processor, a single REAL Get must run the Before hooks in installation order
 // and the After hooks in reverse order.
 func TestHookChainOrdering(t *testing.T) {
@@ -225,7 +213,7 @@ func TestLoggingHook(t *testing.T) {
 		if entry.msg != "operation completed" {
 			t.Errorf("expected msg 'operation completed', got %q", entry.msg)
 		}
-		// GEN-001 P1: the error is logged SANITIZED (as a string, like the library's own logError
+		// the error is logged SANITIZED (as a string, like the library's own logError
 		// redaction), not as the raw error value.
 		found := false
 		for i := 0; i < len(entry.args)-1; i++ {
@@ -240,7 +228,7 @@ func TestLoggingHook(t *testing.T) {
 	})
 
 	t.Run("SensitivePathRedacted", func(t *testing.T) {
-		// GEN-001 P1: LoggingHook must sanitize the path exactly like the library's own logging —
+		// LoggingHook must sanitize the path exactly like the library's own logging —
 		// a path through a credential field must not reach logs verbatim.
 		logger := &mockLogger{}
 		hook := LoggingHook(logger)
@@ -274,7 +262,7 @@ func TestLoggingHook(t *testing.T) {
 // ============================================================================
 
 func TestTimingHook(t *testing.T) {
-	// The former BeforeReturnsNilNoBeforeFn subtest was deleted in the FIX-001 dedupe:
+	// The former BeforeReturnsNilNoBeforeFn subtest was deleted:
 	// TimingHook wraps HookFunc with only AfterFn, so it re-asserted the HookFunc nil-BeforeFn
 	// contract already pinned by TestHookChainExecution/HookFuncNilBeforeFnReturnsNil.
 
@@ -405,7 +393,7 @@ func TestValidationHook(t *testing.T) {
 		}
 	})
 
-	// The former AfterReturnsOriginalResultAndError subtest was deleted in the FIX-001 dedupe:
+	// The former AfterReturnsOriginalResultAndError subtest was deleted:
 	// ValidationHook wraps HookFunc with only BeforeFn, so its After passthrough re-asserted the
 	// HookFunc nil-AfterFn contract pinned by TestHookChainExecution/HookFuncNilAfterFnReturnsOriginal.
 }
@@ -506,7 +494,7 @@ func TestErrorHook(t *testing.T) {
 
 // TestHookChainExecution pins the HookFunc nil-field contract. It is the sole surviving owner
 // of that coverage: the duplicate TestHookFunc rows in coverage_test.go were removed
-// in the FIX-001 consolidation. (The former ExecuteBeforeStopsAtFirstError /
+// . (The former ExecuteBeforeStopsAtFirstError /
 // ExecuteAfterReverseOrder subtests merged
 // into TestValidationHookAbortsBeforeOtherHooks and TestHookChainOrdering.)
 func TestHookChainExecution(t *testing.T) {
@@ -602,11 +590,11 @@ func TestHookIntegrationWithProcessor(t *testing.T) {
 	})
 }
 
-// mustParseMap lives in test_helpers_test.go; assertContains was removed in the FIX-001
+// mustParseMap lives in test_helpers_test.go; assertContains was removed in the
 // consolidation (its only caller strengthened to exact-JSON equality in operation_test.go).
 
 // ============================================================================
-// Hook result coercion (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Hook result coercion (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // executeAfterString (interfaces.go)
@@ -654,40 +642,44 @@ func TestExecuteAfterStringHookResultCoercion(t *testing.T) {
 }
 
 // ============================================================================
-// Boundary additions (FIX-001 round): nil-hook pin, After-panic recovery,
+// Boundary additions (round): nil-hook pin, After-panic recovery,
 // op-level result transforms, and the AddHook/Get race for the -race suite.
 // ============================================================================
 
-// TestAddHookNilPin pins the CURRENT contract of p.AddHook(nil) on a live
-// processor: the nil hook is stored unconditionally (processor_lifecycle.go
-// has no nil guard), and the next operation surfaces the chain's recovered
-// "hook panicked" error instead of crashing the process or silently skipping
-// the hook. Pins current contract; a nil-argument guard is a production
-// decision — if one is ever added, this test is where it shows up.
-func TestAddHookNilPin(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer p.Close()
+// TestAddHookNilPins pins both AddHook nil axes in one table: a nil HOOK on a live
+// processor is IGNORED (processor_lifecycle.go's nil guard — the previous contract stored
+// it unconditionally, after which every operation surfaced a misleading recovered "hook
+// panicked" error), and a nil RECEIVER is a no-op rather than a nil-pointer panic.
+// The former HookFiresDuringGet subtest was deleted as a duplicate: TestHookChainOrdering
+// below drives the same real Get with three hooks and asserts the exact before/after
+// sequences — if ordering holds, single-hook firing holds a fortiori.
+func TestAddHookNilPins(t *testing.T) {
+	t.Run("nil hook ignored on live processor", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer p.Close()
 
-	p.AddHook(nil)
-	p.hooksMu.Lock()
-	stored := len(p.hooks)
-	p.hooksMu.Unlock()
-	if stored != 1 {
-		t.Fatalf("AddHook(nil) stored %d hooks, want 1", stored)
-	}
+		p.AddHook(nil)
+		p.hooksMu.Lock()
+		stored := len(p.hooks)
+		p.hooksMu.Unlock()
+		if stored != 0 {
+			t.Fatalf("AddHook(nil) stored %d hooks, want 0 (nil hooks must be ignored)", stored)
+		}
 
-	// Invoking Before on a nil Hook interface panics; executeBefore recovers
-	// it and returns it as the operation error.
-	_, getErr := p.Get(`{"key":"value"}`, "key")
-	if getErr == nil {
-		t.Fatal("Get with a nil hook in the chain returned nil error; want the recovered panic")
-	}
-	if !strings.Contains(getErr.Error(), "hook panicked") {
-		t.Errorf("Get error = %v, want it to carry the recovered hook panic", getErr)
-	}
+		// With nothing stored, hasHooks stays false and the operation runs normally.
+		if _, getErr := p.Get(`{"key":"value"}`, "key"); getErr != nil {
+			t.Fatalf("Get after AddHook(nil) failed: %v", getErr)
+		}
+	})
+
+	t.Run("nil receiver does not panic", func(t *testing.T) {
+		// Sole exerciser of AddHook on a nil receiver; a panic fails the test.
+		var p *Processor
+		p.AddHook(&HookFunc{})
+	})
 }
 
 // TestAfterHookPanicRecovered drives a panicking After hook through a REAL p.Get: the chain's
@@ -722,7 +714,8 @@ func TestAfterHookPanicRecovered(t *testing.T) {
 // lives in TestExecuteAfterStringHookResultCoercion):
 //   - Get (any result): the After hook's transformed value is what the caller sees.
 //   - Set (string result): executeAfterString uses a string transform verbatim; a non-string
-//     After result is a no-op on the result (original kept).
+//
+// After result is a no-op on the result (original kept).
 func TestHookResultTransformOnOps(t *testing.T) {
 	t.Run("GetResultTransformed", func(t *testing.T) {
 		p, err := New()
@@ -848,4 +841,27 @@ func TestAddHookRaceWithOps(t *testing.T) {
 	if total != hookAdds {
 		t.Errorf("post-churn len(p.hooks) = %d, want %d", total, hookAdds)
 	}
+}
+
+// TestAudit004_AddHookAfterCloseNoop pins the lifecycle guard: AddHook on a closed
+// processor must not store a hook that can never fire (every operation rejects at
+// beginGovernedOp before the hook tail — the stored hook made the registered state a lie).
+func TestAudit004_AddHookAfterCloseNoop(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	p.AddHook(audit004NoopHook{}) // must be a no-op, not a panic and not a stored hook
+	_, err = p.Get(`{"a":1}`, "a")
+	if !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("err = %v, want ErrProcessorClosed", err)
+	}
+}
+
+type audit004NoopHook struct{}
+
+func (audit004NoopHook) Before(HookContext) error { return nil }
+func (audit004NoopHook) After(HookContext, any, error) (any, error) {
+	return nil, nil
 }

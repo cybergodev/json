@@ -8,14 +8,14 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
 
-// validatePathCommon runs the shared steps 1-5 of path validation: basic
-// checks, security patterns, normalization to an absolute path, platform
-// validation on that path, and symlink resolution with restricted-area checks
-// on the physical target. Single implementation, single place to add steps.
+// validatePathCommon runs the shared steps 1-5 of path validation: basic checks, security patterns,
+// normalization to an absolute path, platform validation on that path,
+// and symlink resolution with restricted-area checks on the physical target. Single implementation, single place to add steps.
 func validatePathCommon(filePath string) (absPath string, info os.FileInfo, err error) {
 	// Step 1: Basic validation
 	if err := validatePathBasic(filePath); err != nil {
@@ -49,9 +49,8 @@ func validatePathCommon(filePath string) (absPath string, info os.FileInfo, err 
 
 // validateFilePath provides enhanced security validation for file paths.
 // Uses smaller helper functions for better maintainability and testability.
-// The optional cfg honors a per-call MaxJSONSize for the existing-file size
-// check, matching effectiveReadMaxSize so validation and the actual read
-// agree (see that method's doc comment).
+// The optional cfg honors a per-call MaxJSONSize for the existing-file size check,
+// matching effectiveReadMaxSize so validation and the actual read agree (see that method's doc comment).
 func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 	absPath, info, err := validatePathCommon(filePath)
 	if err != nil {
@@ -64,14 +63,13 @@ func (p *Processor) validateFilePath(filePath string, cfg ...Config) error {
 	}
 
 	// Step 7: File size validation (against the effective per-call limit)
-	return p.validatePathFileSize(absPath, info, p.effectiveReadMaxSize(cfg...))
+	return p.validatePathFileSize(info, p.effectiveReadMaxSize(cfg...))
 }
 
-// validateFilePathForWrite validates a path that is about to be written. It applies the same
-// security checks as validateFilePath but skips the existing-file size check: the size
-// of the file being replaced is irrelevant to the write, and MaxJSONSize applies to the payload
-// being written (enforced by the encoder), not to the stale target file. The optional cfg honors
-// a per-call AllowedFileDirs override, matching validateFilePath.
+// validateFilePathForWrite validates a path that is about to be written.
+// It applies the same security checks as validateFilePath but skips the existing-file size check: the size of the file being replaced is irrelevant to the write,
+// and MaxJSONSize applies to the payload being written (enforced by the encoder), not to the stale target file.
+// The optional cfg honors a per-call AllowedFileDirs override, matching validateFilePath.
 func (p *Processor) validateFilePathForWrite(filePath string, cfg ...Config) error {
 	absPath, _, err := validatePathCommon(filePath)
 	if err != nil {
@@ -146,18 +144,26 @@ func validatePathPlatform(absPath string) error {
 	return nil
 }
 
-// validatePathSymlinks checks for symlink security issues. It returns the leaf's Lstat FileInfo
-// (nil when the path does not exist) so the caller's existing-file size check can reuse it
-// instead of issuing a second, full-walk Stat syscall.
+// validatePathSymlinks checks for symlink security issues.
+// It returns the leaf's Lstat FileInfo (nil when the path does not exist) so the caller's existing-file size check can reuse it instead of issuing a second,
+// full-walk Stat syscall.
 func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	// INTERMEDIATE SYMLINKS: a symlink anywhere in the directory chain redirects the eventual
 	// open() to a different physical location, and the lexical-path platform checks above never
 	// see it (e.g. /home/u/data → /etc makes /home/u/data/config.json read /etc/config.json
 	// while the lexical path passes validation). Resolve the parent directory and re-run
-	// the restricted-area checks on the physical location. Resolution errors (parent doesn't
-	// exist yet, permissions) leave nothing to validate — the leaf checks below still apply.
+	// the restricted-area checks on the physical location. A parent that does not exist yet
+	// is resolved through the nearest existing ancestor (resolveExistingAncestor): a
+	// whole-path ENOENT does NOT mean "nothing to resolve" — an existing prefix component may
+	// be a symlink, and skipping resolution there would let a create-path traverse it
+	// unvalidated. Any other resolution failure (permissions, loops) fails closed, because the
+	// restricted-area check on the physical parent could not run.
 	parent := filepath.Dir(absPath)
-	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil && resolvedParent != parent {
+	resolvedParent, err := resolveExistingAncestor(parent)
+	if err != nil {
+		return nil, newSecurityError("validate_path_symlinks", fmt.Sprintf("parent resolution failed: %v", err))
+	}
+	if resolvedParent != parent {
 		if runtime.GOOS != goosWindows {
 			if err := validateUnixPath(resolvedParent); err != nil {
 				return nil, err
@@ -199,43 +205,26 @@ func validatePathSymlinks(absPath string) (os.FileInfo, error) {
 	return nil, validateWindowsPath(realPath)
 }
 
-// validateFilePathStandalone performs security validation without Processor dependency.
-// This is used by NDJSONProcessor and other standalone types.
-func validateFilePathStandalone(filePath string) error {
-	_, _, err := validatePathCommon(filePath)
-	return err
-}
-
 // validatePathFileSize checks if file size is within limits.
-// maxSize is the effective limit (processor config or per-call cfg — see
-// effectiveReadMaxSize), not always the processor's baked-in value: a per-call
-// Config with a larger MaxJSONSize loosens the read cap here, and the two
-// sources must agree or validation rejects input the read path would accept.
+// maxSize is the effective limit (processor config or per-call cfg — see effectiveReadMaxSize),
+// not always the processor's baked-in value: a per-call Config with a larger MaxJSONSize loosens the read cap here,
+// and the two sources must agree or validation rejects input the read path would accept.
 //
-// info is the leaf's FileInfo from validatePathSymlinks when available: for a non-symlink it
-// carries the same size a separate os.Stat would report, so that syscall is skipped. A symlink
-// leaf still falls back to Stat — its on-disk "size" describes the link, not the target —
-// and a nil info means the path does not exist yet (no size check).
-func (p *Processor) validatePathFileSize(absPath string, info os.FileInfo, maxSize int64) error {
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		statted, err := os.Stat(absPath)
-		if err != nil {
-			// Target of the symlink is not reachable; no size check possible
-			return nil
-		}
-		info = statted
-	}
-
+// info is the leaf's FileInfo from validatePathSymlinks when available: for a non-symlink it carries the same size a separate os.Stat would report,
+// so that syscall is skipped. A symlink leaf arrives as nil info —
+// validatePathSymlinks hands out the target's FileInfo only for non-symlink leaves —
+// so the validate-time size check does NOT run for reads through a leaf symlink;
+// the read-time io.LimitReader in readValidatedFileOp enforces the cap there.
+// nil info also covers a not-yet-existing path (no size check).
+func (p *Processor) validatePathFileSize(info os.FileInfo, maxSize int64) error {
 	if info != nil && info.Size() > maxSize {
 		return newSizeLimitError("validate_file_path", info.Size(), maxSize)
 	}
 	return nil
 }
 
-// containsPathTraversal checks for path traversal patterns comprehensively.
-// Uses case-insensitive matching with Unicode normalization and recursive URL decoding.
-// NOTE: For JSON path validation, see security.go:validatePathSecurity which provides
-// JSON-specific security checks. This function is for file system path validation.
+// containsPathTraversal checks file-system paths for traversal patterns: case-insensitive matching with Unicode normalization and recursive URL decoding.
+// JSON path validation lives in security.go:validatePathSecurity.
 func containsPathTraversal(path string) bool {
 	// SECURITY: Apply Unicode NFC normalization to detect homograph attacks
 	normalized := norm.NFC.String(path)
@@ -346,29 +335,10 @@ func containsUnicodeLookalike(s string) bool {
 	return false
 }
 
-// hasPrefixIgnoreCase checks if s starts with prefix case-insensitively
-func hasPrefixIgnoreCase(s, prefix string) bool {
-	if len(prefix) > len(s) {
-		return false
-	}
-	for i := 0; i < len(prefix); i++ {
-		c1 := s[i]
-		c2 := prefix[i]
-		if c1 >= 'A' && c1 <= 'Z' {
-			c1 += 32
-		}
-		if c2 >= 'A' && c2 <= 'Z' {
-			c2 += 32
-		}
-		if c1 != c2 {
-			return false
-		}
-	}
-	return true
-}
-
 // criticalUnixDirs lists critical system directories blocked by validateUnixPath.
-// Package-level and immutable after init.
+// The list targets the classic persistence vectors alongside the core system trees: per-file entries (/etc/passwd, ...) block that file AND same-prefix siblings (fail-closed over-ban),
+// while trailing-slash entries block the whole directory subtree. An explicit AllowedFileDirs allowlist remains the strong control;
+// this list is the baseline deny set. Package-level and immutable after init.
 var criticalUnixDirs = []string{
 	"/dev/",
 	"/proc/",
@@ -376,28 +346,75 @@ var criticalUnixDirs = []string{
 	"/etc/passwd",
 	"/etc/shadow",
 	"/etc/sudoers",
+	"/etc/sudoers.d/",
+	"/etc/crontab",
+	"/etc/cron.d/",
+	"/etc/cron.hourly/",
+	"/etc/cron.daily/",
+	"/etc/cron.weekly/",
+	"/etc/cron.monthly/",
+	"/etc/anacrontab",
+	"/etc/modules-load.d/",
+	"/etc/udev/rules.d/",
+	"/etc/systemd/",
+	"/etc/init.d/",
+	"/etc/rc.local",
+	"/etc/rc.d/",
+	"/etc/profile",
+	"/etc/profile.d/",
+	"/etc/environment",
+	"/etc/default/",
+	"/etc/pam.d/",
+	"/etc/ld.so.preload",
+	"/etc/ld.so.conf",
+	"/etc/ld.so.conf.d/",
+	"/etc/ssh/",
+	"/etc/xinetd.conf",
+	"/etc/xinetd.d/",
+	"/etc/inetd.conf",
+	"/etc/exports",
+	"/etc/apt/",
+	"/etc/yum.repos.d/",
+	"/etc/NetworkManager/dispatcher.d/",
+	"/etc/network/if-up.d/",
+	"/etc/network/if-down.d/",
+	"/etc/dhcp/dhclient-enter-hooks.d/",
+	"/etc/dhcp/dhclient-exit-hooks.d/",
 	"/etc/hosts",
 	"/etc/fstab",
-	"/etc/crontab",
 	"/root/",
 	"/boot/",
 	"/var/log/",
+	"/var/spool/cron/",
 	"/usr/bin/",
 	"/usr/sbin/",
+	"/usr/lib/",
+	"/usr/local/bin/",
+	"/usr/local/sbin/",
+	"/usr/local/lib/",
 	"/sbin/",
 	"/bin/",
+	"/lib/",
+	"/lib64/",
 }
 
 // validateUnixPath validates Unix-specific path security
 func validateUnixPath(absPath string) error {
 	// Match case-sensitively on case-sensitive filesystems: on Linux,
 	// /Var/log/app/events.json and /ROOT2/… are ordinary directories there,
-	// distinct from /var/log and /root. Windows
-	// and macOS default filesystems are case-insensitive, so the folded match
-	// is kept for them.
-	caseFold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	// distinct from /var/log and /root. Windows and macOS default filesystems
+	// are case-insensitive, so the folded match is kept for them. (Windows never
+	// reaches this function in PRODUCTION — both call sites are guarded by
+	// GOOS != windows — but the windows clause is retained for the unit tests,
+	// which exercise the folded arm on any GOOS; an earlier hardening round review note.)
+	caseFold := runtime.GOOS == goosWindows || runtime.GOOS == goosDarwin
 	for _, dir := range criticalUnixDirs {
-		blocked := caseFold && hasPrefixIgnoreCase(absPath, dir) ||
+		// The folded arm uses strings.EqualFold (full simple fold), NOT the ASCII-only
+		// hasPrefixIgnoreCase: on case-insensitive filesystems an APFS spelling with a
+		// Unicode case variant (e.g. U+017F 'ſ' folding to 's') is the SAME directory, and an
+		// ASCII fold would let it bypass the deny list. pathWithinDir already folds the same
+		// way for the allowlist (strings.EqualFold) — the two comparisons now agree.
+		blocked := caseFold && len(dir) <= len(absPath) && strings.EqualFold(absPath[:len(dir)], dir) ||
 			!caseFold && strings.HasPrefix(absPath, dir)
 		if blocked {
 			return newSecurityError("validate_unix_path", "access to system directory not allowed")
@@ -435,13 +452,46 @@ func validateWindowsPath(absPath string) error {
 				return newSecurityError("validate_windows_path", "alternate data streams not allowed")
 			}
 			// Valid drive letter - both "C:\path" and "C:path" (drive-relative) are allowed.
-			// This is NOT an ADS.
+			// This is NOT an ADS. NOTE (documented contract, deliberately NOT changed): on modern
+			// toolchains IsAbs("C:cfg.json") is FALSE and filepath.Abs anchors a drive-relative
+			// form to the NAMED DRIVE ("C:cfg.json" with CWD on C: anchors to C:'s working
+			// directory; with CWD on another drive it anchors to the C: root — never to the
+			// other drive), so validation and the allowlist run on the
+			// anchored path — the Chdir hazard is covered by that anchoring, not skipped.
+			// TestFilePath_PlatformRejections ("driveRelativePassesValidation") pins
+			// drive-relative paths as VALID — the accept-and-resolve-on-that-drive semantics are
+			// a documented contract, and the allowlist's physical re-resolution still governs the
+			// destination. Callers wanting strict cwd confinement should pass absolute paths (or
+			// configure AllowedFileDirs).
 		} else if colonIdx == 0 {
 			// Colon at position 0 is invalid (e.g., ":stream")
 			return newSecurityError("validate_windows_path", "alternate data streams not allowed")
 		} else if colonIdx > 1 {
 			// Colon not at position 1 (e.g., "file.txt:stream") - this is ADS
 			return newSecurityError("validate_windows_path", "alternate data streams not allowed")
+		}
+	}
+
+	// SECURITY (Win32 trailing trim): the Win32 path normalizer strips trailing spaces and
+	// dots from the FINAL component ("secret.txt ." opens "secret.txt", "dir\.. " resolves to
+	// the parent directory — verified on Windows 11; intermediate components are NOT trimmed).
+	// A leaf that trims to ".." therefore RESOLVES to a directory: os.Open lands on the parent
+	// (the read path's regular-file gate rejects it) and a rename target aims at it. Lexically,
+	// ".."-trimming variants (".. ", ".. .") slip past containsBasicTraversalPattern, which
+	// requires '/' or '\\' immediately after the dots. Reject any element whose Win32-trimmed
+	// form is ".." — fail-closed and behavior-preserving: such elements cannot name a
+	// resolvable file today (they ENOENT or open a directory), so no working caller changes
+	// outcome, only the error class (ErrSecurityViolation instead of a downstream failure).
+	{
+		elemStart := 0
+		for i := 0; i <= len(absPath); i++ {
+			if i == len(absPath) || absPath[i] == '\\' || absPath[i] == '/' {
+				elem := absPath[elemStart:i]
+				if strings.TrimRight(elem, " .") == ".." {
+					return newSecurityError("validate_windows_path", "path traversal detected (trailing space/dot trimmed element resolves to '..')")
+				}
+				elemStart = i + 1
+			}
 		}
 	}
 
@@ -456,6 +506,11 @@ func validateWindowsPath(absPath string) error {
 	if idx := strings.Index(filename, "."); idx > 0 {
 		filename = filename[:idx]
 	}
+	// The "device<spaces>.ext" spelling ("NUL .json") survives both steps above — the leaf
+	// ends in 'n' and the stem keeps the spaces — yet Win32 still resolves the stem to the
+	// device. Strip the stem's trailing spaces/dots too, mirroring the resolution order the
+	// comment describes.
+	filename = strings.TrimRight(filename, " .")
 
 	// Check reserved device names (complete list including extended)
 	for _, name := range windowsReservedDeviceNames {
@@ -464,7 +519,7 @@ func validateWindowsPath(absPath string) error {
 		}
 	}
 
-	// Check COM0-9 and LPT0-9 (expanded range with proper validation)
+	// Check COM/LPT device names: COM0-9/LPT0-9 and the expanded COM10-99/LPT10-99 range are all rejected
 	if len(filename) >= 4 && len(filename) <= 5 {
 		prefix := filename[:3]
 		suffix := filename[3:]
@@ -473,8 +528,16 @@ func validateWindowsPath(absPath string) error {
 			validDevice := false
 			if len(suffix) == 1 && suffix[0] >= '0' && suffix[0] <= '9' {
 				validDevice = true
+			} else if len(suffix) >= 1 && suffix[0] >= utf8.RuneSelf {
+				// Win32's DOS-device matcher also classifies the Unicode superscript digits
+				// ¹²³ (U+00B9/B2/B3) after COM/LPT as device digits — "COM¹.json" still
+				// resolves to the COM1 device. The ASCII byte arms cannot see the multi-byte
+				// spellings; reject them fail-closed (a 3-codepoint false-positive band).
+				if r, _ := utf8.DecodeRuneInString(suffix); r == '¹' || r == '²' || r == '³' {
+					validDevice = true
+				}
 			} else if len(suffix) == 2 {
-				// Allow COM10-COM99, LPT10-LPT99
+				// COM10-COM99, LPT10-LPT99 are reserved too — rejected like the single-digit range
 				if (suffix[0] >= '1' && suffix[0] <= '9') && (suffix[1] >= '0' && suffix[1] <= '9') {
 					validDevice = true
 				}
@@ -500,8 +563,7 @@ func validateWindowsPath(absPath string) error {
 	return nil
 }
 
-// windowsReservedDeviceNames and windowsInvalidPathChars back
-// validateWindowsPath' device-name and invalid-character checks.
+// windowsReservedDeviceNames and windowsInvalidPathChars back validateWindowsPath' device-name and invalid-character checks.
 // Package-level and immutable after init.
 var (
 	windowsReservedDeviceNames = []string{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}

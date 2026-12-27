@@ -250,18 +250,20 @@ func demonstrateSecurityPatterns() {
 
 	// A registered pattern actually blocks input. RegisterDangerousPattern
 	// (above) is process-global; Config.AddDangerousPattern scopes a pattern
-	// to a single processor, leaving the global registry untouched.
+	// to a single processor, leaving the global registry untouched. The needle
+	// is deliberately NOT one of the built-in patterns (unlike "eval(", which
+	// the library ships) so the fired error names OUR registration.
 	patCfg := json.DefaultConfig()
 	patCfg.AddDangerousPattern(json.DangerousPattern{
-		Pattern: "eval(",
-		Name:    "JavaScript eval injection",
+		Pattern: "DROP TABLE users",
+		Name:    "SQL drop-table injection",
 		Level:   json.PatternLevelCritical,
 	})
 	patProc, _ := json.New(patCfg) // OK: DefaultConfig-derived, always valid
 	defer patProc.Close()
 
-	_, err = patProc.Get(`{"code": "eval(alert(1))"}`, "code")
-	fmt.Printf("\n   Per-Config pattern blocks 'eval(': %v\n", err)
+	_, err = patProc.Get(`{"sql": "DROP TABLE users"}`, "sql")
+	fmt.Printf("\n   Per-Config pattern blocks 'DROP TABLE users': %v\n", err)
 	fmt.Printf("   classified as ErrSecurityViolation: %t\n",
 		errors.Is(err, json.ErrSecurityViolation))
 }

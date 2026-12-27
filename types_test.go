@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -20,7 +23,7 @@ import (
 func BenchmarkConvertToFloat64(b *testing.B) {
 	input := 3.14
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToFloat64(input)
 	}
 }
@@ -28,7 +31,7 @@ func BenchmarkConvertToFloat64(b *testing.B) {
 func BenchmarkConvertToInt(b *testing.B) {
 	input := 42
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToInt(input)
 	}
 }
@@ -36,7 +39,7 @@ func BenchmarkConvertToInt(b *testing.B) {
 func BenchmarkConvertToInt64(b *testing.B) {
 	input := int64(42)
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = convertToInt64(input)
 	}
 }
@@ -44,7 +47,7 @@ func BenchmarkConvertToInt64(b *testing.B) {
 func BenchmarkPathSegmentSlicePool(b *testing.B) {
 	b.Run("reuse-empty", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			seg := internal.GetPathSegmentSlice(8)
 			internal.PutPathSegmentSlice(seg)
 		}
@@ -52,7 +55,7 @@ func BenchmarkPathSegmentSlicePool(b *testing.B) {
 
 	b.Run("reuse-with-append", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			seg := internal.GetPathSegmentSlice(8)
 			*seg = append(*seg, internal.PathSegment{Type: internal.PropertySegment, Key: "x"})
 			internal.PutPathSegmentSlice(seg)
@@ -63,7 +66,7 @@ func BenchmarkPathSegmentSlicePool(b *testing.B) {
 func BenchmarkUnifiedTypeConversion(b *testing.B) {
 	input := 42
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, _ = unifiedTypeConversion[int64](input)
 	}
 }
@@ -131,66 +134,10 @@ func TestAdvancedPathOperations(t *testing.T) {
 	})
 }
 
-// TestConfigConstantsComprehensive consolidates configuration and constants tests
-// This replaces: config_constants_test.go
-func TestConfigConstantsComprehensive(t *testing.T) {
-	helper := newTestHelper(t)
-
-	t.Run("ConfigGetters", func(t *testing.T) {
-		config := DefaultConfig()
-
-		helper.AssertTrue(config.EnableCache)
-		helper.AssertTrue(config.MaxCacheSize > 0)
-		helper.AssertTrue(config.CacheTTL > 0)
-		helper.AssertTrue(config.MaxJSONSize > 0)
-		helper.AssertTrue(config.MaxPathDepth > 0)
-		helper.AssertTrue(config.MaxConcurrency > 0)
-		helper.AssertTrue(config.MaxNestingDepthSecurity >= 0)
-	})
-
-	t.Run("ConfigPresets", func(t *testing.T) {
-		sec := SecurityConfig()
-		// The security preset tightens limits and turns on strict scanning.
-		helper.AssertTrue(sec.FullSecurityScan)
-		helper.AssertTrue(sec.StrictMode)
-		helper.AssertTrue(sec.MaxJSONSize <= DefaultConfig().MaxJSONSize)
-	})
-
-	t.Run("EncodeConfigPresets", func(t *testing.T) {
-		config := DefaultConfig()
-
-		pretty := PrettyConfig()
-		helper.AssertTrue(pretty.Pretty)
-
-		// Default config is compact (Pretty = false)
-		helper.AssertFalse(config.Pretty)
-
-		cloned := (&config).Clone()
-		helper.AssertFalse(cloned.Pretty)
-	})
-
-	t.Run("ConfigValidation", func(t *testing.T) {
-		config := DefaultConfig()
-		err := config.Validate()
-		helper.AssertNoError(err)
-
-		// Negative cache size should be clamped to 0 and cache disabled
-		configWithNegativeCache := DefaultConfig()
-		configWithNegativeCache.MaxCacheSize = -1
-		err = configWithNegativeCache.Validate()
-		helper.AssertNoError(err)
-		helper.AssertEqual(0, configWithNegativeCache.MaxCacheSize)
-		helper.AssertFalse(configWithNegativeCache.EnableCache)
-	})
-
-	t.Run("Constants", func(t *testing.T) {
-		helper.AssertTrue(defaultCacheSize > 0)
-		helper.AssertTrue(DefaultMaxJSONSize > 0)
-		helper.AssertTrue(DefaultMaxNestingDepth > 0)
-		helper.AssertTrue(maxPathLength > 0)
-	})
-
-}
+// TestConfigConstantsComprehensive was folded away: its ConfigGetters/ConfigPresets/
+// ConfigValidation rows duplicate core_test.go TestConfiguration and
+// TestConfigValidate_Clamps, its EncodeConfigPresets row duplicates TestEncodingConfiguration,
+// and its unique Constants block moved into TestConfiguration/Constants.
 
 // TestconvertToBool tests boolean conversion
 func TestConvertToBool(t *testing.T) {
@@ -242,7 +189,7 @@ func TestConvertToBool(t *testing.T) {
 			expected:      false,
 			shouldSucceed: true,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToBoolArms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToBoolArms :
 		// the float32 arms (zero/non-zero) are their own conversion switch cases.
 		{
 			name:          "from float32 non-zero",
@@ -461,7 +408,7 @@ func TestConvertToFloat64(t *testing.T) {
 			shouldSucceed: true,
 			wantNaN:       true,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToFloat64Arms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToFloat64Arms :
 		// string NaN/Inf are parse failures (unlike the math.Inf/NaN pass-through rows above),
 		// and the library Number type converts like json.Number.
 		{
@@ -482,7 +429,7 @@ func TestConvertToFloat64(t *testing.T) {
 			expected:      4.5,
 			shouldSucceed: true,
 		},
-		// Folded from TestHelpers_Conversions/convertToFloat64Arms (FIX-001): the bare
+		// Folded from TestHelpers_Conversions/convertToFloat64Arms : the bare
 		// `uint` case is its own conversion switch arm, distinct from the uint64 row above.
 		{
 			name:          "from uint",
@@ -514,6 +461,13 @@ func TestConvertToFloat64(t *testing.T) {
 
 // TestconvertToInt tests integer conversion with various types
 func TestConvertToInt(t *testing.T) {
+	// The >MaxInt32 probe values exist as int64 VARIABLES: int(...) of a typed constant
+	// overflows the 32-bit compile, while a runtime variable conversion is legal there
+	// (same pattern as internal/encoding.go's ParseInt64Fast 64-bit gate).
+	bigPlatformInt64 := int64(2147483648)
+	bigPlatformNegInt64 := int64(-2147483649)
+	platformInt64Fits := math.MaxInt == math.MaxInt64
+
 	tests := []struct {
 		name          string
 		input         any
@@ -551,16 +505,20 @@ func TestConvertToInt(t *testing.T) {
 			shouldSucceed: true,
 		},
 		{
+			// int64 VARIABLES: int(int64(<const>)) is a constant-folded conversion that
+			// overflows the 32-bit compile; through variables the conversion is runtime,
+			// and shouldSucceed follows the platform width (the value fits int only on
+			// 64-bit — convertToInt bounds-checks and rejects it on 32-bit).
 			name:          "from int64 in range positive (platform-dependent)",
-			input:         int64(2147483648), // > MaxInt32 but fits in int on 64-bit
-			expected:      int(int64(2147483648)),
-			shouldSucceed: true,
+			input:         int64(2147483648), //nolint:gosec // deliberate >MaxInt32 probe value
+			expected:      int(bigPlatformInt64),
+			shouldSucceed: platformInt64Fits,
 		},
 		{
 			name:          "from int64 in range negative (platform-dependent)",
-			input:         int64(-2147483649), // < MinInt32 but fits in int on 64-bit
-			expected:      int(int64(-2147483649)),
-			shouldSucceed: true,
+			input:         int64(-2147483649),
+			expected:      int(bigPlatformNegInt64),
+			shouldSucceed: platformInt64Fits,
 		},
 		{
 			name:          "from uint in range",
@@ -772,7 +730,7 @@ func TestConvertToUint64(t *testing.T) {
 			expected:      0,
 			shouldSucceed: false,
 		},
-		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToUint64Arms (FIX-001):
+		// Rows folded from boundary_test.go TestHelpers_Conversions/convertToUint64Arms :
 		// the float32 arms, the 1e30 overflow rejection, the MaxUint64 Number literal, and the
 		// negative-Number rejection.
 		{
@@ -929,7 +887,7 @@ func TestErrorMessages(t *testing.T) {
 	})
 }
 
-// The former TestErrorRecovery was removed in the FIX-001 consolidation: it asserted
+// The former TestErrorRecovery was removed: it asserted
 // an always-true property (sequential independent GetString calls); the default-on-missing
 // contract it relied on is pinned by TestTypedGetters_DefaultContract (coverage_test.go).
 
@@ -1032,7 +990,7 @@ func TestErrorScenarios(t *testing.T) {
 
 		t.Run("GetAsNull", func(t *testing.T) {
 			// GetTyped returns the default for a JSON null
-			result := GetTyped[string](testData, "null_value", "")
+			result := GetTyped(testData, "null_value", "")
 			if result != "" {
 				t.Errorf("GetTyped on null = %q, want the default", result)
 			}
@@ -1103,69 +1061,10 @@ func TestErrorScenarios(t *testing.T) {
 }
 
 // TestGetStatsWithResourceManager and TestHealthCheckSystem were folded
-// into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the FIX-001
+// into TestProcessorConcurrencyComprehensive ("Stats" / "HealthStatus" subtests) in the
 // consolidation; the cannot-fail HealthCheckWithLoad subtest was dropped.
 
-// TestInvalidUnmarshalError tests the InvalidUnmarshalError type
-func TestInvalidUnmarshalError(t *testing.T) {
-	// Test nil type
-	err1 := &InvalidUnmarshalError{Type: nil}
-	if err1.Error() != "json: Unmarshal(nil)" {
-		t.Errorf("Error() with nil Type = %q, want %q", err1.Error(), "json: Unmarshal(nil)")
-	}
-
-	// Test non-pointer type
-	strType := reflect.TypeOf("")
-	err2 := &InvalidUnmarshalError{Type: strType}
-	if err2.Error() != "json: Unmarshal(non-pointer string)" {
-		t.Errorf("Error() with non-pointer = %q, want %q", err2.Error(), "json: Unmarshal(non-pointer string)")
-	}
-
-	// Test nil pointer
-	type MyStruct struct{ Field int }
-	ptrType := reflect.TypeOf(&MyStruct{})
-	err3 := &InvalidUnmarshalError{Type: ptrType}
-	if err3.Error() != "json: Unmarshal(nil *json.MyStruct)" {
-		t.Errorf("Error() with nil pointer = %q, want %q", err3.Error(), "json: Unmarshal(nil *json.MyStruct)")
-	}
-}
-
-// TestMarshalerError pins the MarshalerError message and Unwrap chain.
-func TestMarshalerError(t *testing.T) {
-	type TestType struct{}
-	testType := reflect.TypeOf(TestType{})
-	wrappedErr := errors.New("marshal failed")
-
-	err1 := &MarshalerError{
-		Type:       testType,
-		Err:        wrappedErr,
-		sourceFunc: "",
-	}
-
-	expectedMsg1 := "json: error calling MarshalJSON for type json.TestType: marshal failed"
-	if err1.Error() != expectedMsg1 {
-		t.Errorf("Error() with empty sourceFunc = %q, want %q", err1.Error(), expectedMsg1)
-	}
-
-	// Test Unwrap
-	if err1.Unwrap() != wrappedErr {
-		t.Errorf("Unwrap() should return wrapped error")
-	}
-
-	// Test with custom sourceFunc
-	err2 := &MarshalerError{
-		Type:       testType,
-		Err:        wrappedErr,
-		sourceFunc: "MarshalText",
-	}
-
-	expectedMsg2 := "json: error calling MarshalText for type json.TestType: marshal failed"
-	if err2.Error() != expectedMsg2 {
-		t.Errorf("Error() with custom sourceFunc = %q, want %q", err2.Error(), expectedMsg2)
-	}
-}
-
-// TestStringers_Table covers every small Stringer in one table. FIX-001
+// TestStringers_Table covers every small Stringer in one table.
 // consolidation of TestOperation_String (types_test.go),
 // TestDelim_TypeMethods (core_test.go), TestPatternLevel (coverage_test.go),
 // and TestMergeMode_String (production_readiness_test.go).
@@ -1240,7 +1139,6 @@ func TestStringers_Table(t *testing.T) {
 // This replaces: processor_concurrency_test.go, concurrency_test.go
 func TestProcessorConcurrencyComprehensive(t *testing.T) {
 	helper := newTestHelper(t)
-	generator := newTestDataGenerator()
 
 	t.Run("Processoroperations", func(t *testing.T) {
 		processor, _ := New()
@@ -1316,7 +1214,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 	t.Run("Concurrentoperations", func(t *testing.T) {
 		t.Run("ConcurrentReads", func(t *testing.T) {
-			jsonStr := generator.generateComplexJSON()
+			jsonStr := generateComplexJSON()
 			concurrencyTester := newConcurrencyTester(t, 20, 100)
 
 			concurrencyTester.run(func(workerID, iteration int) error {
@@ -1354,11 +1252,11 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 		t.Run("Mixedoperations", func(t *testing.T) {
 			baseJSON := `{"data": {"counter": 0}, "array": [1, 2, 3]}`
-			var operations int64
+			var operations atomic.Int64
 
 			concurrencyTester := newConcurrencyTester(t, 15, 100)
 			concurrencyTester.run(func(workerID, iteration int) error {
-				atomic.AddInt64(&operations, 1)
+				operations.Add(1)
 				switch iteration % 3 {
 				case 0:
 					_, err := Get(baseJSON, "data.counter")
@@ -1373,14 +1271,14 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 				return nil
 			})
 
-			helper.AssertTrue(atomic.LoadInt64(&operations) > 0)
+			helper.AssertTrue(operations.Load() > 0)
 		})
 
 		t.Run("SharedProcessor", func(t *testing.T) {
 			processor, _ := New()
 			defer processor.Close()
 
-			jsonStr := generator.generateComplexJSON()
+			jsonStr := generateComplexJSON()
 			concurrencyTester := newConcurrencyTester(t, 25, 200)
 
 			concurrencyTester.run(func(workerID, iteration int) error {
@@ -1402,28 +1300,26 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 
 			jsonStr := `{"test": "value", "number": 42}`
 			var wg sync.WaitGroup
-			var totalOps, totalErrors int64
+			var totalOps, totalErrors atomic.Int64
 
-			for i := 0; i < numProcessors; i++ {
-				wg.Add(1)
-				go func(processorID int) {
-					defer wg.Done()
+			for range numProcessors {
+				wg.Go(func() {
 					processor, _ := New()
 					defer processor.Close()
 
-					for j := 0; j < operationsPerProcessor; j++ {
-						atomic.AddInt64(&totalOps, 1)
+					for range operationsPerProcessor {
+						totalOps.Add(1)
 						_, err := processor.Get(jsonStr, "test")
 						if err != nil {
-							atomic.AddInt64(&totalErrors, 1)
+							totalErrors.Add(1)
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
-			helper.AssertEqual(int64(numProcessors*operationsPerProcessor), atomic.LoadInt64(&totalOps))
-			helper.AssertEqual(int64(0), atomic.LoadInt64(&totalErrors))
+			helper.AssertEqual(int64(numProcessors*operationsPerProcessor), totalOps.Load())
+			helper.AssertEqual(int64(0), totalErrors.Load())
 		})
 
 		t.Run("CacheThreadSafety", func(t *testing.T) {
@@ -1439,18 +1335,16 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			const operationsPerWorker = 100
 
 			var wg sync.WaitGroup
-			for i := 0; i < numWorkers; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := 0; j < operationsPerWorker; j++ {
+			for range numWorkers {
+				wg.Go(func() {
+					for j := range operationsPerWorker {
 						if j%2 == 0 {
 							processor.Get(jsonStr, "cached")
 						} else {
 							processor.Get(jsonStr, fmt.Sprintf("dynamic_%d", j))
 						}
 					}
-				}()
+				})
 			}
 
 			wg.Wait()
@@ -1473,17 +1367,15 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			var wg sync.WaitGroup
 			errors := make(chan error, concurrency*iterations)
 
-			for i := 0; i < concurrency; i++ {
-				wg.Add(1)
-				go func(workerID int) {
-					defer wg.Done()
-					for j := 0; j < iterations; j++ {
+			for range concurrency {
+				wg.Go(func() {
+					for j := range iterations {
 						_, err := proc.Get(testData, fmt.Sprintf("users[%d]", j%100))
 						if err != nil {
 							errors <- err
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
@@ -1503,17 +1395,15 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			var wg sync.WaitGroup
 			results := make(chan string, concurrency*iterations)
 
-			for i := 0; i < concurrency; i++ {
-				wg.Add(1)
-				go func(workerID int) {
-					defer wg.Done()
-					for j := 0; j < iterations; j++ {
-						result, err := Set(testData, "counter", workerID*iterations+j)
+			for i := range concurrency {
+				wg.Go(func() {
+					for j := range iterations {
+						result, err := Set(testData, "counter", i*iterations+j)
 						if err == nil {
 							results <- result
 						}
 					}
-				}(i)
+				})
 			}
 
 			wg.Wait()
@@ -1767,7 +1657,7 @@ func TestProcessorConcurrencyComprehensive(t *testing.T) {
 			proc, _ := New(DefaultConfig())
 			defer proc.Close()
 
-			testData := newTestDataGenerator().generateComplexJSON()
+			testData := generateComplexJSON()
 
 			concurrency := 50
 			operations := 1000
@@ -1897,7 +1787,7 @@ func TestResourceManager(t *testing.T) {
 // TestSchemaComprehensive pins DefaultSchema's zero-constraint contract.
 // The former "constraint fields" / "mutable constraint updates" /
 // "exclusive with numeric constraints" subtests asserted Go struct-literal
-// semantics (write a field, read it back) and were removed (FIX-001).
+// semantics (write a field, read it back) and were removed .
 func TestSchemaComprehensive(t *testing.T) {
 	s := DefaultSchema()
 	if s == nil {
@@ -1910,20 +1800,119 @@ func TestSchemaComprehensive(t *testing.T) {
 	}
 }
 
-// TestSyntaxError tests the SyntaxError type
-func TestSyntaxError(t *testing.T) {
-	err := &SyntaxError{
-		msg:    "invalid character 'a' looking for beginning of value",
-		Offset: 42,
+// TestErrorTypeMessages pins the exact Error() wording (stdlib parity where the type
+// mirrors encoding/json) plus the Unwrap/field contracts of every public error type.
+// One table replaces the former per-type tests; a wording regression surfaces as the
+// named row alone.
+func TestErrorTypeMessages(t *testing.T) {
+	type TestType struct{}
+	wrapped := errors.New("wrapped error")
+	marshalFailed := errors.New("marshal failed")
+	fn := func() {}
+
+	tests := []struct {
+		name  string
+		err   error
+		want  string
+		check func(t *testing.T, err error) // field/Unwrap pins beyond the message
+	}{
+		{
+			name: "SyntaxError",
+			err:  &SyntaxError{msg: "invalid character 'a' looking for beginning of value", Offset: 42},
+			want: "invalid character 'a' looking for beginning of value",
+			check: func(t *testing.T, err error) {
+				if err.(*SyntaxError).Offset != 42 {
+					t.Errorf("Offset = %d, want 42", err.(*SyntaxError).Offset)
+				}
+			},
+		},
+		{
+			name: "UnsupportedTypeError",
+			err:  &UnsupportedTypeError{Type: reflect.TypeOf(make(chan int))},
+			want: "json: unsupported type: chan int",
+		},
+		{
+			name: "UnsupportedValueError",
+			err:  &UnsupportedValueError{Value: reflect.ValueOf(fn), Str: "func()"},
+			want: "json: unsupported value: func()",
+		},
+		{
+			name: "UnmarshalTypeError bare",
+			err:  &UnmarshalTypeError{Value: "number", Type: reflect.TypeFor[int](), Offset: 10},
+			want: "json: cannot unmarshal number into Go value of type int",
+			check: func(t *testing.T, err error) {
+				if err.(*UnmarshalTypeError).Unwrap() != nil {
+					t.Error("Unwrap() with nil Err should return nil")
+				}
+			},
+		},
+		{
+			name: "UnmarshalTypeError struct field",
+			err: &UnmarshalTypeError{Value: "string", Type: reflect.TypeFor[int](), Offset: 20,
+				Struct: "MyStruct", Field: "Field"},
+			want: "json: cannot unmarshal string into Go struct field MyStruct.Field of type int",
+		},
+		{
+			name: "UnmarshalTypeError wrapped",
+			err:  &UnmarshalTypeError{Value: "bool", Type: reflect.TypeFor[string](), Offset: 5, Err: wrapped},
+			want: "json: cannot unmarshal bool into Go value of type string",
+			check: func(t *testing.T, err error) {
+				if err.(*UnmarshalTypeError).Unwrap() != wrapped {
+					t.Error("Unwrap() should return the wrapped error")
+				}
+			},
+		},
+		{
+			name: "MarshalerError default sourceFunc",
+			err:  &MarshalerError{Type: reflect.TypeFor[TestType](), Err: marshalFailed},
+			want: "json: error calling MarshalJSON for type json.TestType: marshal failed",
+			check: func(t *testing.T, err error) {
+				if err.(*MarshalerError).Unwrap() != marshalFailed {
+					t.Error("Unwrap() should return the wrapped error")
+				}
+			},
+		},
+		{
+			name: "MarshalerError custom sourceFunc",
+			err:  &MarshalerError{Type: reflect.TypeFor[TestType](), Err: marshalFailed, sourceFunc: "MarshalText"},
+			want: "json: error calling MarshalText for type json.TestType: marshal failed",
+		},
+		{
+			name: "ValidationError with path",
+			err:  &ValidationError{Path: "user.name", Message: "is required"},
+			want: "validation error at path 'user.name': is required",
+		},
+		{
+			name: "ValidationError without path",
+			err:  &ValidationError{Path: "", Message: "invalid format"},
+			want: "validation error: invalid format",
+		},
+		{
+			name: "InvalidUnmarshalError nil type",
+			err:  &InvalidUnmarshalError{Type: nil},
+			want: "json: Unmarshal(nil)",
+		},
+		{
+			name: "InvalidUnmarshalError non-pointer",
+			err:  &InvalidUnmarshalError{Type: reflect.TypeFor[string]()},
+			want: "json: Unmarshal(non-pointer string)",
+		},
+		{
+			name: "InvalidUnmarshalError nil pointer",
+			err:  &InvalidUnmarshalError{Type: reflect.TypeFor[*TestType]()},
+			want: "json: Unmarshal(nil *json.TestType)",
+		},
 	}
 
-	expectedMsg := "invalid character 'a' looking for beginning of value"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-
-	if err.Offset != 42 {
-		t.Errorf("Offset = %d, want 42", err.Offset)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+			if tt.check != nil {
+				tt.check(t, tt.err)
+			}
+		})
 	}
 }
 
@@ -2027,7 +2016,7 @@ func TestAccessResultConversions(t *testing.T) {
 }
 
 // TestResult_Ok / TestResult_Unwrap / TestResult_UnwrapOr were merged
-// into TestAccessResultOkUnwrapUnwrapOr (bottom of this file) in the FIX-001 consolidation: one
+// into TestAccessResultOkUnwrapUnwrapOr (bottom of this file): one
 // scenario table drives both result twins, Result[T] and AccessResult.
 
 // TestUnifiedResourceManager tests the internal pool functionality
@@ -2111,7 +2100,7 @@ func TestUnifiedResourceManager(t *testing.T) {
 }
 
 // TestUnifiedTypeConversion tests generic type conversion. The former
-// TestUnifiedTypeConversion_Boundary was merged here in the FIX-001
+// TestUnifiedTypeConversion_Boundary was merged here in the
 // consolidation (nil/direct-assertion/failure rows were duplicates; the array
 // unwrap and pointer-target rows are unique and kept).
 func TestUnifiedTypeConversion(t *testing.T) {
@@ -2158,16 +2147,20 @@ func TestUnifiedTypeConversion(t *testing.T) {
 			shouldSucceed: true,
 		},
 		{
+			// a JSON null is NOT a conversion success — reporting success let a
+			// null wrapped in a single-element array bypass getTypedWithDefault's default
+			// while a bare null took it. nil now reports false so the caller's default
+			// (or the fallback's type-mismatch error) applies.
 			name:          "nil to string",
 			input:         nil,
 			expected:      "",
-			shouldSucceed: true,
+			shouldSucceed: false,
 		},
 		{
 			name:          "nil to int",
 			input:         nil,
 			expected:      0,
-			shouldSucceed: true,
+			shouldSucceed: false,
 		},
 		{
 			name:          "invalid conversion",
@@ -2245,99 +2238,40 @@ func TestUnifiedTypeConversion(t *testing.T) {
 	})
 }
 
-// TestUnmarshalTypeError tests the UnmarshalTypeError type
-func TestUnmarshalTypeError(t *testing.T) {
-	// Test without Struct/Field
-	err1 := &UnmarshalTypeError{
-		Value:  "number",
-		Type:   reflect.TypeOf(0),
-		Offset: 10,
+// The single-element unwrap loop is depth-capped at deepCopyMaxDepth: a self-referential
+// []any terminates with a not-ok verdict (the marshal fallback's error path) instead of
+// spinning forever, and a chain beyond the tree-depth bound is treated as unreachable
+// scalar. A chain within the bound still unwraps.
+func TestUnifiedTypeConversion_UnwrapLoopBounded(t *testing.T) {
+	self := make([]any, 1)
+	self[0] = self
+	if _, ok := unifiedTypeConversion[string](self); ok {
+		t.Error("cyclic []any: want not-ok, got ok")
 	}
-	expectedMsg1 := "json: cannot unmarshal number into Go value of type int"
-	if err1.Error() != expectedMsg1 {
-		t.Errorf("Error() without Struct/Field = %q, want %q", err1.Error(), expectedMsg1)
-	}
-
-	// Test with Struct and Field
-	err2 := &UnmarshalTypeError{
-		Value:  "string",
-		Type:   reflect.TypeOf(0),
-		Offset: 20,
-		Struct: "MyStruct",
-		Field:  "Field",
-	}
-	expectedMsg2 := "json: cannot unmarshal string into Go struct field MyStruct.Field of type int"
-	if err2.Error() != expectedMsg2 {
-		t.Errorf("Error() with Struct/Field = %q, want %q", err2.Error(), expectedMsg2)
+	if _, ok := unifiedTypeConversion[int](self); ok {
+		t.Error("cyclic []any (int target): want not-ok, got ok")
 	}
 
-	// Test Unwrap with nil error
-	if err1.Unwrap() != nil {
-		t.Errorf("Unwrap() with nil Err should return nil")
+	deep := any(42)
+	for i := 0; i < deepCopyMaxDepth+10; i++ {
+		deep = []any{deep}
+	}
+	if _, ok := unifiedTypeConversion[int](deep); ok {
+		t.Error("single-element chain beyond deepCopyMaxDepth: want not-ok, got ok")
 	}
 
-	// Test Unwrap with error
-	wrappedErr := errors.New("wrapped error")
-	err3 := &UnmarshalTypeError{
-		Value:  "bool",
-		Type:   reflect.TypeOf(""),
-		Offset: 5,
-		Err:    wrappedErr,
+	within := any(42)
+	for i := 0; i < 10; i++ {
+		within = []any{within}
 	}
-	if err3.Unwrap() != wrappedErr {
-		t.Errorf("Unwrap() should return wrapped error")
+	got, ok := unifiedTypeConversion[int](within)
+	if !ok || got != 42 {
+		t.Errorf("single-element chain within bound: got (%d, %v), want (42, true)", got, ok)
 	}
-}
-
-// TestUnsupportedTypeError tests the UnsupportedTypeError type
-func TestUnsupportedTypeError(t *testing.T) {
-	chType := reflect.TypeOf(make(chan int))
-	err := &UnsupportedTypeError{Type: chType}
-
-	expectedMsg := "json: unsupported type: chan int"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-}
-
-// TestUnsupportedValueError tests the UnsupportedValueError type
-func TestUnsupportedValueError(t *testing.T) {
-	// Create a function value (which is unsupported)
-	fn := func() {}
-	val := reflect.ValueOf(fn)
-
-	err := &UnsupportedValueError{
-		Value: val,
-		Str:   "func()",
-	}
-
-	expectedMsg := "json: unsupported value: func()"
-	if err.Error() != expectedMsg {
-		t.Errorf("Error() = %q, want %q", err.Error(), expectedMsg)
-	}
-}
-
-// TestValidationError tests ValidationError.Error method
-func TestValidationError(t *testing.T) {
-	t.Run("with path", func(t *testing.T) {
-		ve := &ValidationError{Path: "user.name", Message: "is required"}
-		expected := "validation error at path 'user.name': is required"
-		if got := ve.Error(); got != expected {
-			t.Errorf("ValidationError.Error() = %v, want %v", got, expected)
-		}
-	})
-
-	t.Run("without path", func(t *testing.T) {
-		ve := &ValidationError{Path: "", Message: "invalid format"}
-		expected := "validation error: invalid format"
-		if got := ve.Error(); got != expected {
-			t.Errorf("ValidationError.Error() = %v, want %v", got, expected)
-		}
-	})
 }
 
 // ---------------------------------------------------------------------------
-// FIX-001: typed map/slice conversion coverage (helpers.go convertToMapWithDepth,
+// typed map/slice conversion coverage (helpers.go convertToMapWithDepth,
 // convertToSliceWithDepth) exercised through the generic GetTyped[T] API.
 // ---------------------------------------------------------------------------
 
@@ -2492,6 +2426,33 @@ func TestSafeError(t *testing.T) {
 	}
 }
 
+// SafeError must not leak filesystem paths carried by OS-shaped errors (CWE-209):
+// *fs.PathError / *os.LinkError — including when a JSONL engine wraps them in a plain
+// fmt.Errorf — render as the static "file operation failed", while the full Error()
+// channel keeps the operator-facing detail.
+func TestSafeError_OSShapedErrorsRedacted(t *testing.T) {
+	pathErr := &fs.PathError{Op: "open", Path: filepath.Join("C:", "secret", "data.json"), Err: errors.New("permission denied")}
+	linkErr := &os.LinkError{Op: "rename", Old: filepath.Join("C:", "secret", "a"), New: filepath.Join("C:", "secret", "b"), Err: errors.New("file exists")}
+
+	for name, err := range map[string]error{"fs.PathError": pathErr, "os.LinkError": linkErr} {
+		if got := SafeError(err); got != "file operation failed" {
+			t.Errorf("SafeError(%s) = %q, want the static redaction", name, got)
+		}
+		wrapped := fmt.Errorf("jsonl line 3: %w", err)
+		if got := SafeError(wrapped); got != "file operation failed" {
+			t.Errorf("SafeError(wrapped %s) = %q, want the static redaction", name, got)
+		}
+	}
+
+	// Dual-channel contract: the operator-facing Error() output still carries the path.
+	if !strings.Contains(pathErr.Error(), "data.json") {
+		t.Fatal("test setup: PathError.Error() should embed the path")
+	}
+	if got := SafeError(pathErr); strings.Contains(got, "secret") || strings.Contains(got, "data.json") {
+		t.Errorf("SafeError leaked the path: %q", got)
+	}
+}
+
 // TestRedactedPath verifies path redaction for safe logging.
 func TestRedactedPath(t *testing.T) {
 	tests := []struct {
@@ -2517,7 +2478,7 @@ func TestRedactedPath(t *testing.T) {
 // ============================================================================
 // HELPERS BOUNDARY TESTS (merged from helpers_boundary_test.go)
 // Targets helpers.go: isEmptyOrZero, convertToInt64, containerGetProperty,
-// safeCopyResult + deepCopy family, unifiedTypeConversion.
+// copyResultForCaller + deepCopy family, unifiedTypeConversion.
 // ============================================================================
 
 // TestIsEmptyOrZero_Boundary exercises isEmptyOrZero (helpers.go).
@@ -2547,7 +2508,7 @@ func TestIsEmptyOrZero_Boundary(t *testing.T) {
 		{"bool_false", false, true},
 		{"bool_true", true, false},
 		{"number_zero", Number("0"), true},
-		// Rows folded from boundary_test.go isEmptyOrZeroArms (FIX-001): the fractional-zero
+		// Rows folded from boundary_test.go isEmptyOrZeroArms : the fractional-zero
 		// literal and the malformed-Number negative.
 		{"number_fractional_zero", Number("0.0"), true},
 		{"number_nonzero", Number("5"), false},
@@ -2637,19 +2598,25 @@ func TestContainerGetProperty(t *testing.T) {
 	})
 }
 
-// TestSafeCopyResult exercises safeCopyResult + the deepCopy family (helpers.go).
-func TestSafeCopyResult(t *testing.T) {
+// TestDeepCopySubtree exercises deepCopySubtree + the deepCopy family (helpers.go) —
+// the copy engine copyResultForCaller (Get/GetCompiled/GetFromParsed's shared tail) routes through.
+func TestDeepCopySubtree(t *testing.T) {
 	t.Run("primitive_returned_as_is", func(t *testing.T) {
-		if got := safeCopyResult(float64(42)); got != float64(42) {
-			t.Errorf("primitive not returned as-is: %v", got)
+		got, err := deepCopySubtree(float64(42))
+		if err != nil || got != float64(42) {
+			t.Errorf("primitive not returned as-is: (%v, %v)", got, err)
 		}
-		if got := safeCopyResult(Number("42")); got != Number("42") {
-			t.Errorf("Number not returned as-is: %v", got)
+		got, err = deepCopySubtree(Number("42"))
+		if err != nil || got != Number("42") {
+			t.Errorf("Number not returned as-is: (%v, %v)", got, err)
 		}
 	})
 	t.Run("container_deep_copied", func(t *testing.T) {
 		orig := map[string]any{"a": []any{1, 2, 3}}
-		got := safeCopyResult(orig)
+		got, err := deepCopySubtree(orig)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		cp, ok := got.(map[string]any)
 		if !ok {
 			t.Fatalf("expected map, got %T", got)
@@ -2657,17 +2624,53 @@ func TestSafeCopyResult(t *testing.T) {
 		// Mutating the copy must not affect the original.
 		cp["a"].([]any)[0] = 99
 		if orig["a"].([]any)[0] == 99 {
-			t.Error("safeCopyResult returned a shallow reference, not a deep copy")
+			t.Error("deepCopySubtree returned a shallow reference, not a deep copy")
 		}
 	})
-	t.Run("depth_limit_returns_nil", func(t *testing.T) {
+	t.Run("depth_limit_returns_error", func(t *testing.T) {
 		// Build a structure nested deeper than deepCopyMaxDepth (200).
 		deep := any(map[string]any{"v": 1})
 		for i := 0; i < 210; i++ {
 			deep = map[string]any{"n": deep}
 		}
-		if got := safeCopyResult(deep); got != nil {
-			t.Error("expected nil from safeCopyResult on pathologically deep input")
+		got, err := deepCopySubtree(deep)
+		// The error must propagate; the value side is a nil (or typed-nil, which an
+		// interface comparison reports as non-nil) container — never a populated copy.
+		if err == nil {
+			t.Fatal("expected an error on pathologically deep input, got nil")
+		}
+		if got != nil && !reflect.ValueOf(got).IsNil() {
+			t.Errorf("expected a nil container alongside the error, got %v", got)
+		}
+	})
+	t.Run("typed_nil_containers_stay_null", func(t *testing.T) {
+		// A typed-nil map/slice is JSON null (containerIsMap): the copy must preserve
+		// the typed null, not rewrite it into an empty container.
+		got, err := deepCopySubtree(map[string]any(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok || m != nil {
+			t.Errorf("typed-nil map rewritten: got %#v, want typed-nil map", got)
+		}
+		got, err = deepCopySubtree([]any(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s, ok := got.([]any)
+		if !ok || s != nil {
+			t.Errorf("typed-nil slice rewritten: got %#v, want typed-nil slice", got)
+		}
+		got, err = deepCopySubtree(map[string]any{"m": map[string]any(nil), "s": []any(nil)})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		top := got.(map[string]any)
+		nm, okM := top["m"].(map[string]any)
+		ns, okS := top["s"].([]any)
+		if !okM || nm != nil || !okS || ns != nil {
+			t.Errorf("nested typed-nil containers rewritten: %#v", got)
 		}
 	})
 }
@@ -2716,7 +2719,7 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 }
 
 // ============================================================================ AccessResult
-// Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// Ok/Unwrap/UnwrapOr (folded from coverage_gaps_test.go)
 // ============================================================================
 // ----------------------------------------------------------------------------- AccessResult.Ok /
 // Unwrap / UnwrapOr (types.go)
@@ -2725,7 +2728,7 @@ func TestDeepCopySubtreeWithDepth_Boundary(t *testing.T) {
 // TestAccessResultOkUnwrapUnwrapOr covers the Ok/Unwrap/UnwrapOr accessors of both result twins —
 // Result[T] (types.go) and AccessResult — through one scenario table, plus their interaction
 // with a real SafeGet result. It absorbed the former TestResult_Ok / TestResult_Unwrap /
-// TestResult_UnwrapOr in the FIX-001 consolidation. The twins differ in exactly one place:
+// TestResult_UnwrapOr. The twins differ in exactly one place:
 // Result.Ok additionally requires Error == nil.
 func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 	scenarios := []struct {
@@ -2851,7 +2854,7 @@ func TestAccessResultOkUnwrapUnwrapOr(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // ============================================================================
-// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go in the FIX-001 consolidation)
+// deepCopySliceWithDepth bounds (folded from coverage_gaps_test.go)
 // ============================================================================
 // -----------------------------------------------------------------------------
 // deepCopySliceWithDepth (helpers.go)
@@ -2881,7 +2884,7 @@ func TestDeepCopySliceWithDepth(t *testing.T) {
 }
 
 // ============================================================================ deepCopy helper
-// tables (folded from boundary_test.go and coverage_test.go in the FIX-001 consolidation)
+// tables (folded from boundary_test.go and coverage_test.go)
 // ============================================================================
 
 // TestDeepCopyValueWithDepth_Types covers the type-specific fast paths and the marshal/unmarshal
@@ -2956,7 +2959,7 @@ func TestDeepCopy_FastPathAndFallback(t *testing.T) {
 // TestDeepCopySliceBranch verifies deepCopy produces deep (not shallow) copies of arrays
 // with nested containers. The copy flows through the deepCopySubtree fast path (Get's cache
 // isolation uses this). The deepCopySliceWithDepth fallback branch is unreachable for []any —
-// the fast path succeeds first — see the GEN-001 dead-code finding in changes.log.
+// the fast path succeeds first — see the the re-gate contract dead-code finding in changes.log.
 func TestDeepCopySliceBranch(t *testing.T) {
 	original := []any{
 		1, "two", 3.5, true, nil,
@@ -2987,5 +2990,47 @@ func TestDeepCopySliceBranch(t *testing.T) {
 				t.Errorf("deepCopy is not deep: mutating the copy changed the original (k=%q)", m["k"])
 			}
 		}
+	}
+}
+
+// String renders the operation enum; kept beside the test that pins it — production code
+// routes op names through the opName* constants directly.
+func (op operation) String() string {
+	switch op {
+	case opGet:
+		return opNameGet
+	case opSet:
+		return opNameSet
+	case opDelete:
+		return opNameDelete
+	default:
+		return "unknown"
+	}
+}
+
+// TestDefaultSchemaConfig pins the DefaultSchemaConfig constructor: the additional-properties default is a
+// pointer to true, and the returned config is accepted by NewSchema unchanged.
+func TestDefaultSchemaConfig(t *testing.T) {
+	cfg := DefaultSchemaConfig()
+	if cfg.AdditionalProperties == nil {
+		t.Fatal("AdditionalProperties = nil, want pointer to true")
+	}
+	if !*cfg.AdditionalProperties {
+		t.Errorf("*AdditionalProperties = false, want true")
+	}
+
+	// Exercise the schema built from the default config through the public validation funnel.
+	schema := NewSchema(cfg)
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer p.Close()
+	violations, err := p.ValidateSchema(`{"name":"x"}`, schema)
+	if err != nil {
+		t.Fatalf("ValidateSchema = %v, want success", err)
+	}
+	if len(violations) != 0 {
+		t.Errorf("violations = %v, want none (additionalProperties defaults to allowed)", violations)
 	}
 }

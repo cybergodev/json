@@ -128,13 +128,15 @@ func demonstrateErrorClassification() {
 			return err
 		}},
 		{"Security violation", func() error {
+			// Non-builtin needle so the fired error names OUR registration,
+			// not the built-in "eval(" pattern the library already ships.
 			pat := json.DefaultConfig()
 			pat.AddDangerousPattern(json.DangerousPattern{
-				Pattern: "eval(",
-				Name:    "JavaScript eval injection",
+				Pattern: "DROP TABLE users",
+				Name:    "SQL drop-table injection",
 				Level:   json.PatternLevelCritical,
 			})
-			_, err := json.Get(`{"code": "eval(alert(1))"}`, "code", pat)
+			_, err := json.Get(`{"sql": "DROP TABLE users"}`, "sql", pat)
 			return err
 		}},
 	}

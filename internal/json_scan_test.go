@@ -1,116 +1,134 @@
 package internal
 
-// JSONScanState tests: every event class, the string/escape discipline, and depth accounting.
-// The state machine is the shared walker core for security.go's structure validation
-// and file.go's NDJSON depth check — the event stream contract between them is pinned here.
-
 import "testing"
 
-// TestJSONScanState_StepTable drives representative byte sequences and pins
-// the full event stream plus final depth for each.
-func TestJSONScanState_StepTable(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     string
-		want      []JSONScanEvent
-		wantDepth int
-	}{
-		{
-			name:      "object with string value",
-			input:     `{"a":"b"}`,
-			want:      []JSONScanEvent{JSONScanContainerOpen, JSONScanQuoteOpen, JSONScanInString, JSONScanStringClose, JSONScanColon, JSONScanQuoteOpen, JSONScanInString, JSONScanStringClose, JSONScanContainerClose},
-			wantDepth: 0,
-		},
-		{
-			name:      "nested arrays",
-			input:     `[{},[]]`,
-			want:      []JSONScanEvent{JSONScanContainerOpen, JSONScanContainerOpen, JSONScanContainerClose, JSONScanComma, JSONScanContainerOpen, JSONScanContainerClose, JSONScanContainerClose},
-			wantDepth: 0,
-		},
-		{
-			name:      "escaped quote inside string stays in string",
-			input:     `"a\"b"`,
-			want:      []JSONScanEvent{JSONScanQuoteOpen, JSONScanInString, JSONScanStringSkip, JSONScanStringSkip, JSONScanInString, JSONScanStringClose},
-			wantDepth: 0,
-		},
-		{
-			name:      "escaped backslash pair then close",
-			input:     `"\\x"`,
-			want:      []JSONScanEvent{JSONScanQuoteOpen, JSONScanStringSkip, JSONScanStringSkip, JSONScanInString, JSONScanStringClose},
-			wantDepth: 0,
-		},
-		{
-			name:      "container brackets inside string are inert",
-			input:     `{"[":"]"}`,
-			want:      []JSONScanEvent{JSONScanContainerOpen, JSONScanQuoteOpen, JSONScanInString, JSONScanStringClose, JSONScanColon, JSONScanQuoteOpen, JSONScanInString, JSONScanStringClose, JSONScanContainerClose},
-			wantDepth: 0,
-		},
-		{
-			name:      "backslash outside string",
-			input:     `\`,
-			want:      []JSONScanEvent{JSONScanEscapeOutside},
-			wantDepth: 0,
-		},
-		{
-			name:      "whitespace and literals are Other",
-			input:     " null ",
-			want:      []JSONScanEvent{JSONScanOther, JSONScanOther, JSONScanOther, JSONScanOther, JSONScanOther, JSONScanOther},
-			wantDepth: 0,
-		},
-		{
-			name:      "digits are Other",
-			input:     "123",
-			want:      []JSONScanEvent{JSONScanOther, JSONScanOther, JSONScanOther},
-			wantDepth: 0,
-		},
-		{
-			name:      "unterminated string leaves depth flat",
-			input:     `{"a":"unterminated`,
-			want:      []JSONScanEvent{JSONScanContainerOpen, JSONScanQuoteOpen, JSONScanInString, JSONScanStringClose, JSONScanColon, JSONScanQuoteOpen, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString, JSONScanInString},
-			wantDepth: 1,
-		},
+// TestJSONScanTablesMatchStep pins the scan tables to Step across EVERY (phase, byte)
+// pair: the event and the resulting phase must equal a Step call on the matching
+// {inString, escaped} state, so the hot table walker cannot silently diverge from the
+// shared state machine the security and file walkers consume.
+func TestJSONScanTablesMatchStep(t *testing.T) {
+	phaseFor := func(s JSONScanState) uint8 {
+		switch {
+		case s.escaped:
+			return jsonScanPhaseEscaped
+		case s.inString:
+			return jsonScanPhaseInString
+		default:
+			return jsonScanPhaseOutside
+		}
+	}
+	stateFor := func(phase uint8) JSONScanState {
+		switch phase {
+		case jsonScanPhaseOutside:
+			return JSONScanState{}
+		case jsonScanPhaseInString:
+			return JSONScanState{inString: true}
+		case jsonScanPhaseEscaped:
+			return JSONScanState{inString: true, escaped: true}
+		}
+		t.Fatalf("unknown phase %d", phase)
+		return JSONScanState{}
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var s JSONScanState
-			for i := 0; i < len(tt.input); i++ {
-				got := s.Step(tt.input[i])
-				if got != tt.want[i] {
-					t.Fatalf("Step(%q) at %d = %v, want %v", tt.input[i], i, got, tt.want[i])
-				}
+	if JSONScanPhaseInitial != jsonScanPhaseOutside {
+		t.Fatalf("JSONScanPhaseInitial = %d, want the outside phase (%d)", JSONScanPhaseInitial, jsonScanPhaseOutside)
+	}
+
+	for phase := uint8(0); phase < 3; phase++ {
+		for c := 0; c < 256; c++ {
+			tableEvent, tableNext := JSONScanStepTable(phase, byte(c))
+
+			s := stateFor(phase)
+			stepEvent := s.Step(byte(c))
+			stepNext := phaseFor(s)
+
+			if tableEvent != stepEvent {
+				t.Errorf("phase %d byte %#02x: table event %d != Step event %d", phase, c, tableEvent, stepEvent)
 			}
-			if d := s.Depth(); d != tt.wantDepth {
-				t.Errorf("final Depth() = %d, want %d", d, tt.wantDepth)
+			if tableNext != stepNext {
+				t.Errorf("phase %d byte %#02x: table next phase %d != Step next phase %d", phase, c, tableNext, stepNext)
 			}
-		})
+		}
 	}
 }
 
-// TestJSONScanState_DepthTracking pins depth accounting across open/close
-// boundaries, including the documented invariant that Depth() is already
-// final for the byte when the caller acts on the event.
-func TestJSONScanState_DepthTracking(t *testing.T) {
+// TestJSONScanStateDepth pins Depth's tracking: container opens increment, closes decrement, and strings
+// never affect the count.
+func TestJSONScanStateDepth(t *testing.T) {
 	var s JSONScanState
+	input := `{"a":[{"b":1}]}` + `["x{y}"]`
+	for i := 0; i < len(input); i++ {
+		s.Step(input[i])
+	}
+	if got := s.Depth(); got != 0 {
+		t.Errorf("Depth after balanced input = %d, want 0", got)
+	}
 
-	// Depth rises on open: the open event already carries the new depth.
-	if ev := s.Step('['); ev != JSONScanContainerOpen || s.Depth() != 1 {
-		t.Fatalf("after '[': event=%v depth=%d, want %v/1", ev, s.Depth(), JSONScanContainerOpen)
+	var open JSONScanState
+	for _, c := range []byte(`{"a":[`) {
+		open.Step(c)
 	}
-	if ev := s.Step('{'); ev != JSONScanContainerOpen || s.Depth() != 2 {
-		t.Fatalf("after '{': event=%v depth=%d, want %v/2", ev, s.Depth(), JSONScanContainerOpen)
+	if got := open.Depth(); got != 2 {
+		t.Errorf("Depth = %d, want 2 after { and [", got)
 	}
-	// Depth falls on close, also before the event returns.
-	if ev := s.Step('}'); ev != JSONScanContainerClose || s.Depth() != 1 {
-		t.Fatalf("after '}': event=%v depth=%d, want %v/1", ev, s.Depth(), JSONScanContainerClose)
+	open.Step('"')
+	if got := open.Depth(); got != 2 {
+		t.Errorf("Depth in string = %d, want unchanged 2", got)
 	}
-	if ev := s.Step(']'); ev != JSONScanContainerClose || s.Depth() != 0 {
-		t.Fatalf("after ']': event=%v depth=%d, want %v/0", ev, s.Depth(), JSONScanContainerClose)
+}
+
+// TestJSONScanLocateStringBodyEndParity pins the SWAR single-pass scan to a naive
+// byte-loop reference across hand-picked boundaries (empty, short, 8/9/16-byte edges,
+// high-bit bytes that false-positive the zero detector) and pseudo-random bodies: the
+// first '"' or '\\' must be returned exactly, -1 on a body holding neither.
+func TestJSONScanLocateStringBodyEndParity(t *testing.T) {
+	reference := func(body []byte) int {
+		for i, c := range body {
+			if c == '"' || c == '\\' {
+				return i
+			}
+		}
+		return -1
 	}
-	// A byte inside a string must not touch depth even if it is a bracket.
-	s.Step('"')
-	s.Step('[')
-	if s.Depth() != 0 {
-		t.Errorf("in-string '[' changed depth to %d, want 0", s.Depth())
+	cases := [][]byte{
+		{},
+		{'"'},
+		{'\\'},
+		{'a', '"'},
+		{'a', '\\', 'n'},
+		{'a', 'b', 'c', 'd', 'e', 'f', 'g', '"'},
+		{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', '"'},
+		{0xC3, 0xA9, '"', 'x'},                     // high-bit UTF-8 before the quote
+		{0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01}, // borrow-trick corner bytes
+	}
+	// Deterministic pseudo-random bodies over the full byte range (0x80+ bytes exercise
+	// the SWAR false-positive path; quotes/backslashes are seeded at random offsets).
+	state := uint32(0x9E3779B9)
+	next := func() uint32 {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		return state
+	}
+	for round := 0; round < 200; round++ {
+		n := int(next()%64) + 8
+		body := make([]byte, n)
+		for i := range body {
+			body[i] = byte(next() % 256)
+		}
+		if next()%2 == 0 && n > 2 {
+			body[next()%uint32(n)] = '"'
+		}
+		if next()%3 == 0 && n > 4 {
+			body[next()%uint32(n)] = '\\'
+		}
+		cases = append(cases, body)
+	}
+	for ci, body := range cases {
+		want := reference(body)
+		got := JSONScanLocateStringBodyEnd(body)
+		if got != want {
+			t.Fatalf("case %d body %q: JSONScanLocateStringBodyEnd = %d, want %d", ci, body, got, want)
+		}
 	}
 }

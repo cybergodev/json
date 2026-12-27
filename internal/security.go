@@ -5,14 +5,13 @@ func IsWordChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
-// IsValidJSONPrimitive checks if a string represents a valid JSON primitive (true, false, null,
-// or number)
+// IsValidJSONPrimitive checks if a string represents a valid JSON primitive (true, false, null, or number)
 func IsValidJSONPrimitive(s string) bool {
 	return s == "true" || s == "false" || s == "null" || IsValidJSONNumber(s)
 }
 
-// IsValidJSONNumber validates if a string represents a valid JSON number format,
-// according to RFC 8259. Supports integers, decimals, and scientific notation.
+// IsValidJSONNumber validates if a string represents a valid JSON number format, according to RFC 8259.
+// Supports integers, decimals, and scientific notation.
 func IsValidJSONNumber(s string) bool {
 	if len(s) == 0 {
 		return false

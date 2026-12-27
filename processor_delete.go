@@ -2,15 +2,19 @@ package json
 
 import (
 	"errors"
+	"fmt"
 )
 
-// Delete removes a value from JSON at the specified path.
-// Like Set, the mutation output honors the effective EscapeHTML option
-// (default true — see Set's SECURITY note).
+// Delete removes a value from JSON at the specified path. Like Set,
+// the mutation output honors the effective EscapeHTML option (default true — see Set's SECURITY note).
+// Error conditions mirror Set: a closed processor, input-validation failures, and path errors;
+// internal panics surface as errors carrying the original input.
 func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Delete error contract),
-	// never as a process crash. Registered first so the whole method is covered.
+	// never as a process crash. Registered first so the whole method is covered; the
+	// opEpilogue below converts an in-flight panic for hooks/metrics before this
+	// net re-converts it (see opEpilogue's panic-accuracy note).
 	defer func() {
 		if r := recover(); r != nil {
 			result = jsonStr
@@ -47,18 +51,16 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.Delete(jsonStr, path)
 	}
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics.
-	if tail.metrics != nil {
-		defer func() { tail.metrics.endOpMetrics(p, opNameDelete, path, err != nil) }()
-	}
-	// Run registered hooks around the operation. A Before hook may abort; an After hook may
-	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
-	// (hooksForOptions — done inside the funnel).
+	// Shared epilogue (opEpilogue): hooks unwind first and see the raw result (After hooks may
+	// observe or transform the (string) result/error — per-call cfg.Hooks merged with the
+	// processor's hooks inside the funnel), then metrics record the final error flag.
+	// Conditional registration — see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameDelete, path, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Determine cleanup options — replacement semantics: a supplied cfg
@@ -79,7 +81,9 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		m, isObj, err := unmarshalRootObject(jsonStr)
 		if err != nil {
 			p.incrementErrorCount()
-			return jsonStr, newOperationPathError("delete", path, err.Error(), ErrInvalidJSON)
+			// Same "failed to parse JSON:" prefix as parseJSON's wrap — one parse failure,
+			// one Message shape on every route of this method.
+			return jsonStr, newOperationPathError("delete", path, fmt.Sprintf("failed to parse JSON: %v", err), ErrInvalidJSON)
 		}
 		if isObj {
 			if _, exists := m[path]; !exists {
@@ -91,17 +95,17 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 			// below: mutation output honors the effective EscapeHTML option.
 			// The fast path requires len(cfg)==0, so the effective value is
 			// the processor's baked setting (not the default singleton's).
-			result, err := mutationResultString(m, p.config.EscapeHTML)
+			result, err := mutationResultString(m, p.config.EscapeHTML, p.effectiveMutationEncodeDepth())
 			if err != nil {
 				p.incrementErrorCount()
 				return jsonStr, newOperationPathError("delete", path, "failed to marshal result", err)
 			}
-			// Defense-in-depth only — deletion output is at most
-			// input-sized (the no-cfg fast path implies the input was already
-			// validated against the same baked limit), so this cannot fire
-			// outside pathological float-reformat growth at the exact limit.
-			if err := p.checkMutationOutputSize(result, p.config.MaxJSONSize, "delete", path); err != nil {
-				p.incrementErrorCount()
+			// Shared family output gates (see guardMutationOutput): size gate —
+			// defense-in-depth only, deletion usually shrinks the document but the
+			// EscapeHTML re-encode can GROW it (each raw <, >, & re-emits as a six-byte
+			// \u00XX escape) — plus the result guard, kept for future Delete routes
+			// that may gain insertion semantics.
+			if err := p.guardMutationOutput("delete", path, result, options, false, true); err != nil {
 				return jsonStr, err
 			}
 			return result, nil
@@ -155,7 +159,7 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 
 	// Convert back to JSON string — see mutationResultString (fused HTML
 	// escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		return jsonStr, &JsonsError{
@@ -166,23 +170,26 @@ func (p *Processor) Delete(jsonStr, path string, cfg ...Config) (result string, 
 		}
 	}
 
-	// See Set — output honors the effective MaxJSONSize, gated on the final
-	// (already HTML-escaped) bytes. Defensive here: deletion can only shrink
-	// the document, but the check keeps every mutation path uniform.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "delete", path); err != nil {
-		p.incrementErrorCount()
+	// Shared family output gates (see guardMutationOutput): size gate on the final
+	// (already HTML-escaped) bytes — deletion usually shrinks the document, but the
+	// EscapeHTML re-encode can grow it (raw <>& re-emit as six-byte escapes) — plus the
+	// result guard, kept as defense-in-depth per doc.go's re-gate contract.
+	if err := p.guardMutationOutput("delete", path, result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
 	}
 
 	return result, nil
 }
 
-// DeleteClean removes a value from JSON.
-// It also cleans up the resulting null placeholders and empty array slots.
-// It is a convenience wrapper:
-// DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'),
-// where cfg' is cfg with CleanupNulls and CompactArrays forced to true.
+// DeleteClean removes a value from JSON. It also cleans up the resulting null placeholders and empty array slots.
+// It is a convenience wrapper: DeleteClean(s, p, cfg) is exactly Delete(s, p, cfg'),
+// where cfg' is cfg with CleanupNulls and CompactArrays forced to true. The error surface is Delete's.
 func (p *Processor) DeleteClean(jsonStr, path string, cfg ...Config) (string, error) {
+	// SAFETY: see SetCreate — guard the nil receiver before mergeOptionsWithOverride;
+	// the original jsonStr is returned, matching Delete's failure contract.
+	if err := p.checkClosed(); err != nil {
+		return jsonStr, err
+	}
 	cleanupOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CleanupNulls = true
 		o.CompactArrays = true

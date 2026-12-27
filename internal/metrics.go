@@ -1,7 +1,6 @@
 package internal
 
 import (
-	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -27,8 +26,7 @@ type MetricsCollector struct {
 	maxConcurrentOps      int64
 	errorsByType          sync.Map
 	startTime             time.Time
-	// errorsMu protects errorsByType during Reset to prevent data race
-	// Uses RWMutex so RecordError (RLock) and Reset (Lock) are properly synchronized
+	// errorsMu protects errorsByType during Reset to prevent data race Uses RWMutex so RecordError (RLock) and Reset (Lock) are properly synchronized
 	errorsMu sync.RWMutex
 	// Cached runtime memory stats to avoid STW on every GetMetrics call.
 	// Refreshed lazily in maybeRefreshMemStats with a minimum interval.
@@ -47,7 +45,8 @@ func NewMetricsCollector() *MetricsCollector {
 
 // memStatsRefreshInterval is the minimum interval between runtime.ReadMemStats calls.
 // This avoids frequent STW pauses while still providing reasonably fresh data.
-const memStatsRefreshInterval = int64(5 * time.Second)
+// Aliases the shared throttle (constants.go) — staleness parity with health.go's fallback sampler is structural.
+const memStatsRefreshInterval = int64(memStatsThrottleInterval)
 
 // RecordOperation records a completed operation
 func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool, memoryUsed int64) {
@@ -80,9 +79,8 @@ func (mc *MetricsCollector) RecordOperation(duration time.Duration, success bool
 	mc.maybeRefreshMemStats()
 }
 
-// maybeRefreshMemStats refreshes the cached runtime.MemStats if enough time has
-// elapsed since the last refresh. Uses CAS to ensure only one goroutine performs
-// the refresh, avoiding duplicate STW pauses.
+// maybeRefreshMemStats refreshes the cached runtime.MemStats if enough time has elapsed since the last refresh.
+// Uses CAS to ensure only one goroutine performs the refresh, avoiding duplicate STW pauses.
 func (mc *MetricsCollector) maybeRefreshMemStats() {
 	now := time.Now().UnixNano()
 	last := mc.lastMemStats.Load()
@@ -94,7 +92,16 @@ func (mc *MetricsCollector) maybeRefreshMemStats() {
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	mc.cachedMemStats.Store(&ms)
+	// Serialize the publish with Reset(): a Reset that runs during ReadMemStats clears
+	// lastMemStats to 0 and nils the cache under errorsMu. Re-checking our own CAS
+	// timestamp under that same lock drops a snapshot that predates the reset —
+	// without this, Reset could be followed indefinitely by a pre-Reset
+	// process-memory figure (the refresh only re-arms on the next RecordOperation).
+	mc.errorsMu.Lock()
+	if mc.lastMemStats.Load() == now {
+		mc.cachedMemStats.Store(&ms)
+	}
+	mc.errorsMu.Unlock()
 }
 
 // RecordCacheHit records a cache hit
@@ -118,8 +125,9 @@ func (mc *MetricsCollector) EndConcurrentOperation() {
 	atomic.AddInt64(&mc.activeConcurrentOps, -1)
 }
 
-// RecordError records an error by type.
-// Uses RLock to synchronize with Reset() which replaces the entire map.
+// RecordError records an error by type. Uses RLock to synchronize with Reset() which replaces the entire map.
+// Currently TEST-ONLY: no production path calls a recording variant (see processor_logging.go's disclosure),
+// so Metrics.ErrorsByType is empty in production; wire incrementErrorCount here if that ever changes.
 func (mc *MetricsCollector) RecordError(errorType string) {
 	mc.errorsMu.RLock()
 	defer mc.errorsMu.RUnlock()
@@ -201,59 +209,24 @@ func (mc *MetricsCollector) Reset() {
 	// a cumulative total. Resetting it to 0 while operations are still running would push
 	// the counter negative on every subsequent EndConcurrentOperation.
 	atomic.StoreInt64(&mc.maxConcurrentOps, 0)
-	// Drop the cached runtime.MemStats snapshot and its refresh timestamp: GetMetrics
-	// otherwise keeps reporting the pre-Reset process memory indefinitely — the refresh
-	// is driven by RecordOperation's interval check, so with no post-Reset operations
-	// the stale snapshot is never replaced. Storing 0 lets the next maybeRefreshMemStats
-	// CAS succeed immediately.
+	// Drop the cached runtime.MemStats snapshot and its refresh timestamp, replace
+	// errorsByType and startTime — all in ONE critical section (two adjacent Lock
+	// windows let a concurrent GetMetrics observe the new startTime with the old
+	// errorsByType). The memstats drop pairs with maybeRefreshMemStats's publish-side
+	// re-check: a refresh whose ReadMemStats was in flight during this Reset re-checks the
+	// timestamp under the same lock and drops its pre-Reset snapshot instead of republishing
+	// it. GetMetrics otherwise keeps reporting the pre-Reset process memory indefinitely —
+	// the refresh is driven by RecordOperation's interval check, so with no post-Reset
+	// operations the stale snapshot is never replaced. Storing 0 lets the next
+	// maybeRefreshMemStats CAS succeed immediately. GetMetrics() reads errorsByType and
+	// startTime under errorsMu.RLock(), so the writes must occur under the matching Lock to
+	// avoid a torn read of the multi-word time.Time (DATA RACE).
+	mc.errorsMu.Lock()
 	mc.lastMemStats.Store(0)
 	mc.cachedMemStats.Store(nil)
-	// Replace errorsByType and startTime atomically. GetMetrics() reads
-	// both under errorsMu.RLock(), so the writes must occur under the matching Lock to avoid
-	// a torn read of the multi-word time.Time (DATA RACE).
-	mc.errorsMu.Lock()
 	mc.errorsByType = sync.Map{}
 	mc.startTime = time.Now()
 	mc.errorsMu.Unlock()
-}
-
-// getSummary returns a formatted summary of metrics
-//
-// Currently test-only: the root package renders its own Stats.
-func (mc *MetricsCollector) getSummary() string {
-	metrics := mc.GetMetrics()
-
-	return fmt.Sprintf(`Metrics Summary:
-  Operations: %d total (%d successful, %d failed)
-  Cache: %d hits, %d misses (%.2f%% hit rate)
-  Performance: avg %v, max %v, min %v
-  Memory: %d bytes allocated, %d peak usage
-  Concurrency: %d active, %d max concurrent
-  Uptime: %v`,
-		metrics.TotalOperations,
-		metrics.SuccessfulOps,
-		metrics.FailedOps,
-		metrics.CacheHits,
-		metrics.CacheMisses,
-		getCacheHitRate(metrics.CacheHits, metrics.CacheMisses),
-		metrics.AvgProcessingTime,
-		metrics.MaxProcessingTime,
-		metrics.MinProcessingTime,
-		metrics.TotalMemoryAllocated,
-		metrics.PeakMemoryUsage,
-		metrics.ActiveConcurrentOps,
-		metrics.MaxConcurrentOps,
-		metrics.Uptime,
-	)
-}
-
-// getCacheHitRate calculates cache hit rate
-func getCacheHitRate(hits, misses int64) float64 {
-	total := hits + misses
-	if total == 0 {
-		return 0.0
-	}
-	return float64(hits) / float64(total) * 100.0
 }
 
 // Metrics represents collected performance metrics
@@ -298,8 +271,7 @@ type Metrics struct {
 	ErrorsByType map[string]int64 `json:"errors_by_type"`
 }
 
-// minProcessingTimeToDuration converts the stored min value to time.Duration.
-// Returns 0 if no operations have been recorded yet (sentinel: -1).
+// minProcessingTimeToDuration converts the stored min value to time.Duration. Returns 0 if no operations have been recorded yet (sentinel: -1).
 func minProcessingTimeToDuration(val int64) time.Duration {
 	if val < 0 {
 		return 0

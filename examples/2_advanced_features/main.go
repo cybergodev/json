@@ -162,9 +162,9 @@ func demonstrateMultiFieldExtraction(data string) {
 	fmt.Printf("   Second member {name,role}: %v\n", second)
 
 	// Note: multi-field extraction returns an object (map[string]any), so prefer
-	// Get/GetObject. Calling GetString would format the map via Go's default
-	// formatting, not return JSON. A single field like {name} is different — it
-	// returns the raw value, not a wrapped object.
+	// Get/GetObject. GetString cannot convert containers — it returns the default
+	// value (or "") instead, never a rendering of the map. A single field like
+	// {name} is different — it returns the raw value, not a wrapped object.
 }
 
 func demonstrateFlatExtraction(data string) {
@@ -214,8 +214,9 @@ func demonstrateDeepModifications(data string) {
 	allMembers, _ := json.Get(updated2, "departments[0].teams[0].members{name}")
 	fmt.Printf("   Backend members after addition: %v\n", allMembers)
 
-	// SetCreate adds a nested path that doesn't exist yet (auto-creates
-	// intermediate objects), with no manual Config needed.
+	// SetCreate adds a nested path that doesn't exist yet, auto-creating
+	// intermediate objects even when a custom Config turns CreatePaths off
+	// (DefaultConfig enables CreatePaths, so plain Set auto-creates too).
 	updated3, _ := json.SetCreate(data, "departments[0].budget.allocated", 1000000)
 	budget, _ := json.Get(updated3, "departments[0].budget")
 	fmt.Printf("   New budget path: %v\n", budget)

@@ -2,6 +2,7 @@ package json
 
 import (
 	"bytes"
+	"context"
 	stdjson "encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/json/internal"
 )
 
 // ============================================================================
@@ -21,44 +24,43 @@ import (
 // of the Processor API.
 //
 // Two invariants are guarded:
-//   1. Backward compatibility — calling without cfg behaves exactly
-//      as before (drop-in encoding/json compatible).
-//   2. Mirror — package Foo(v, cfg) produces the same result as p.Foo(v, cfg).
+// 1. Backward compatibility — calling without cfg behaves exactly
+// as before (drop-in encoding/json compatible).
+// 2. Mirror — package Foo(v, cfg) produces the same result as p.Foo(v, cfg).
 //
 // Notes on test data:
-//   - Byte-equality with encoding/json uses structs, not maps. Both libraries
-//     encode structs in field-declaration order, so the comparison is stable.
-//     Map key order is NOT guaranteed byte-identical (this library defaults
-//     SortKeys=false; encoding/json sorts), so maps are only compared by value.
-//   - stdjson aliases encoding/json to avoid shadowing the package's own name.
+// - Byte-equality with encoding/json uses structs, not maps. Both libraries
+// encode structs in field-declaration order, so the comparison is stable.
+// Map key order is NOT guaranteed byte-identical (this library defaults
+// SortKeys=false; encoding/json sorts), so maps are only compared by value.
+// - stdjson aliases encoding/json to avoid shadowing the package's own name.
 //
-// FIX-001 consolidation: the 52 standalone TestUnify_* functions were folded
+// the 52 standalone TestUnify_* functions were folded
 // into the table-driven families below (rows are named after their source
 // tests; assertion bodies are unchanged):
 //
-//	TestUnify_NoConfig_StdlibParity            <- *_NoConfig_MatchesStdlib / *_BehaviorUnchanged
-//	    (Marshal, Unmarshal, MarshalIndent, Valid, CompareJSON)
-//	TestUnify_PerCallConfig_Effect             <- *_WithConfig_AppliesCfg / *_Succeeds / *_AcceptsCfg
-//	    (Marshal, Unmarshal, MarshalIndent, Valid)
-//	TestUnify_PackageMirrorsProcessor          <- *_MethodMirror / *_Mirror / *_Family_ProcessorPerCallCfg
-//	    / *_ReplacesWithConfig / _WithConfig_AgreesWithNoConfig / _MirrorsProcessor
-//	TestUnify_PerCallCfg_Enforced              <- *_EnforcesPerCallCfg / _PackageForwardsCfg / _PerCallCfg
-//	    (Valid, Get, Parse, Set, ForeachWithError, StreamJSONL)
-//	TestUnify_NoCfg_IndependentOfProcessorCfg  <- _NoCfg_Path_UnaffectedByProcessorConfig
-//	    / _Encode_DeprecatedStillWorks / _CompactString_RemovesWhitespace
-//	    / _Compact_BufferVsString_Distinct / _Encode_Canonical
-//	TestUnify_Foreach_Family                   <- _PackageForwardsCfg / _FamilyAcceptsCfg
-//	    / _Deprecated_VariantsSurfaceErrors
-//	TestUnify_JSONL_Family                     <- _StreamJSONL_NoCfg_BehaviorUnchanged
-//	    / _CollectJSONL_AcceptsCfgAndMirrors
-//	    / _ToJSONL_EmptyData_NoProcessorInteraction / _StreamJSONLChunked_PerCallCfgEffect
-//	TestJSONLFamilyCfgParity                   <- _JSONL_Family_ProcessorPerCallCfg
-//	    + _JSONL_FamilyAcceptsCfg (every JSONL wrapper × both API layers; FIX-001 round 2)
-//	TestUnify_D006_BakedConfigWins             <- _D006_* (MergeJSON, Encode, ProcessBatch, SetMultiple)
-//	TestUnify_D007_CfgOverridesBaked           <- _D007_* (MergeMode, MaxBatchSize, EncodePretty)
-//	TestUnify_Mirror_Composites                <- _GetTypedWithProcessor_Mirror
-//	    / _StreamLinesIntoWithProcessor_Mirror / _StreamLinesIntoWithProcessor_NoCfg_UsesBakedConfig
-//	    / _PreParseAndCompiledPath_Mirror
+//	TestUnify_NoConfig_StdlibParity   <- *_NoConfig_MatchesStdlib / *_BehaviorUnchanged
+//	 (Marshal, Unmarshal, MarshalIndent, Valid, CompareJSON)
+//	TestUnify_PerCallConfig_Effect    <- *_WithConfig_AppliesCfg / *_Succeeds / *_AcceptsCfg
+//	 (Marshal, Unmarshal, MarshalIndent, Valid)
+//	TestUnify_PackageMirrorsProcessor   <- *_MethodMirror / *_Mirror / *_Family_ProcessorPerCallCfg
+//	 / *_ReplacesWithConfig / _WithConfig_AgreesWithNoConfig / _MirrorsProcessor
+//	TestUnify_PerCallCfg_Enforced    <- *_EnforcesPerCallCfg / _PackageForwardsCfg / _PerCallCfg
+//	 (Valid, Get, Parse, Set, ForeachWithError, StreamJSONL)
+//	TestUnify_NoCfg_IndependentOfProcessorCfg <- _NoCfg_Path_UnaffectedByProcessorConfig
+//	 / _CompactString_RemovesWhitespace
+//	 / _Compact_BufferVsString_Distinct / _Encode_Canonical
+//	TestUnify_Foreach_Family     <- _PackageForwardsCfg / _FamilyAcceptsCfg
+//	TestUnify_JSONL_Family      <- _StreamJSONL_NoCfg_BehaviorUnchanged
+//	 / _CollectJSONL_AcceptsCfgAndMirrors
+//	 / _ToJSONL_EmptyData_NoProcessorInteraction / _StreamJSONLChunked_PerCallCfgEffect
+//	TestJSONLFamilyCfgParity     <- _JSONL_Family_ProcessorPerCallCfg
+//	 + _JSONL_FamilyAcceptsCfg (every JSONL wrapper × both API layers; round 2)
+//	TestUnify_D006_BakedConfigWins    <- _D006_* (MergeJSON, Encode, ProcessBatch, SetMultiple)
+//	TestUnify_D007_CfgOverridesBaked   <- _D007_* (MergeMode, MaxBatchSize, EncodePretty)
+//	TestUnify_Mirror_Composites    <- _GetTypedWithProcessor_Mirror
+//	 / _StreamLinesIntoWithProcessor_Mirror / _StreamLinesIntoWithProcessor_NoCfg_UsesBakedConfig
+//	 / _PreParseAndCompiledPath_Mirror
 // ============================================================================
 
 // unifyUser is a struct with deterministic field order in both libraries.
@@ -446,7 +448,7 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 		},
 		{
 			// Merged from the former CompactString_MirrorsProcessor + CompactString_Mirror rows
-			// (FIX-001 round 2). Guards both the cfg'd mirror json.CompactString(s, cfg) ≡
+			// (round 2). Guards both the cfg'd mirror json.CompactString(s, cfg) ≡
 			// p.Compact(s, cfg) and the D-005 Phase 2 alias json.CompactString(s) ≡
 			// p.CompactString(s) ≡ p.Compact(s). Byte-compare is safe here: the input
 			// is a single-key object, so the compacted output has deterministic token order
@@ -580,38 +582,6 @@ func TestUnify_PackageMirrorsProcessor(t *testing.T) {
 				}
 				if len(proc) != 1 {
 					t.Errorf("p.ParseJSONL len = %d, want 1", len(proc))
-				}
-			},
-		},
-		{
-			// Guards that NewSchema(cfg) and the deprecated
-			// NewSchemaWithConfig(cfg) behave identically.
-			name: "NewSchema_ReplacesWithConfig",
-			run: func(t *testing.T) {
-				newSchema := func(ctor func(SchemaConfig) *Schema) *Schema {
-					cfg := DefaultSchemaConfig()
-					cfg.Type = "object"
-					cfg.Required = []string{"name"}
-					return ctor(cfg)
-				}
-
-				p, err := New()
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				defer p.Close()
-
-				for name, ctor := range map[string]func(SchemaConfig) *Schema{
-					"NewSchema":           NewSchema,
-					"NewSchemaWithConfig": NewSchemaWithConfig,
-				} {
-					violations, err := p.ValidateSchema(`{"age": 30}`, newSchema(ctor), DefaultConfig())
-					if err != nil {
-						t.Fatalf("%s: ValidateSchema: %v", name, err)
-					}
-					if len(violations) == 0 {
-						t.Errorf("%s: expected required-field violation", name)
-					}
 				}
 			},
 		},
@@ -859,26 +829,6 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_Encode_DeprecatedStillWorks locks in that Encode (deprecated in Phase 2
-			// as identical to EncodeWithConfig) still functions and stays a mirror
-			// of EncodeWithConfig. Removal is deferred to a future major version.
-			name: "Encode_DeprecatedStillWorks",
-			run: func(t *testing.T) {
-				v := unifyUser{Name: "Alice", Age: 30}
-				out, err := Encode(v)
-				if err != nil {
-					t.Fatalf("Encode: %v", err)
-				}
-				want, err := EncodeWithConfig(v)
-				if err != nil {
-					t.Fatalf("EncodeWithConfig: %v", err)
-				}
-				if out != want {
-					t.Errorf("Encode diverged from EncodeWithConfig:\n Encode=%q\n EWC   =%q", out, want)
-				}
-			},
-		},
-		{
 			name: "CompactString_RemovesWhitespace",
 			run: func(t *testing.T) {
 				in := "{\n\t\"name\": \"Alice\",\n\t\"age\": 30\n}"
@@ -931,8 +881,8 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_Encode_Canonical locks decision D1: Encode is canonical
-			// and EncodeWithConfig (now deprecated) stays byte-identical on both layers.
+			// TestUnify_Encode_Canonical locks decision D1: the package-level Encode and the
+			// Processor method stay byte-identical.
 			name: "Encode_Canonical",
 			run: func(t *testing.T) {
 				v := unifyUser{Name: "Alice", Age: 30, Active: true}
@@ -940,10 +890,6 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 				pkgCanon, err := Encode(v, PrettyConfig())
 				if err != nil {
 					t.Fatalf("Encode: %v", err)
-				}
-				pkgDeprecated, err := EncodeWithConfig(v, PrettyConfig())
-				if err != nil {
-					t.Fatalf("EncodeWithConfig: %v", err)
 				}
 
 				p, err := New()
@@ -955,14 +901,9 @@ func TestUnify_NoCfg_IndependentOfProcessorCfg(t *testing.T) {
 				if err != nil {
 					t.Fatalf("p.Encode: %v", err)
 				}
-				procDeprecated, err := p.EncodeWithConfig(v, PrettyConfig())
-				if err != nil {
-					t.Fatalf("p.EncodeWithConfig: %v", err)
-				}
 
-				if pkgCanon != pkgDeprecated || pkgDeprecated != procCanon || procCanon != procDeprecated {
-					t.Errorf("encode forms diverged:\n pkg=%s\npkgDep=%s\nproc=%s\nprocDep=%s",
-						pkgCanon, pkgDeprecated, procCanon, procDeprecated)
+				if pkgCanon != procCanon {
+					t.Errorf("encode forms diverged:\n pkg=%s\nproc=%s", pkgCanon, procCanon)
 				}
 
 				// No-cfg Encode stays the compact default.
@@ -1042,7 +983,7 @@ func TestUnify_Foreach_Family(t *testing.T) {
 				voidCalled := 0
 				Foreach(data, func(key any, item *IterableValue) { voidCalled++ }, DefaultConfig())
 				if voidCalled != 2 {
-					t.Errorf("deprecated Foreach visited %d items, want 2", voidCalled)
+					t.Errorf("void Foreach visited %d items, want 2", voidCalled)
 				}
 
 				if called != 2 {
@@ -1051,17 +992,18 @@ func TestUnify_Foreach_Family(t *testing.T) {
 			},
 		},
 		{
-			// TestUnify_ForeachDeprecated_VariantsSurfaceErrors locks decision D2: the *WithError
-			// replacements visit the same items and, unlike the void forms, surface failures.
-			name: "ForeachDeprecated_VariantsSurfaceErrors",
+			// TestUnify_Foreach_VariantsSurfaceErrors locks decision D2: the *WithError
+			// counterparts visit the same items and, unlike the void forms, surface failures.
+			// The void forms remain supported convenience wrappers.
+			name: "Foreach_VariantsSurfaceErrors",
 			run: func(t *testing.T) {
 				valid := `{"users":[{"n":1},{"n":2}]}`
 				invalid := `{"users":[}`
 
-				// Same visit count as the deprecated void form: Foreach iterates the root
-				// container, so the exact replacement is ForeachWithError(jsonStr, ".", fn).
+				// Same visit count as the void form: Foreach iterates the root
+				// container, so the error-returning counterpart is ForeachWithError(jsonStr, ".", fn).
 				voidCount := 0
-				Foreach(valid, func(_ any, _ *IterableValue) { voidCount++ }) //nolint:staticcheck // deprecated form under test
+				Foreach(valid, func(_ any, _ *IterableValue) { voidCount++ })
 
 				errCount := 0
 				if err := ForeachWithError(valid, ".", func(_ any, _ *IterableValue) error {
@@ -1254,7 +1196,7 @@ func TestUnify_JSONL_Family(t *testing.T) {
 }
 
 // ============================================================================
-// JSONL family cfg parity (FIX-001 round 2)
+// JSONL family cfg parity (round 2)
 //
 // TestJSONLFamilyCfgParity merges the former JSONL_Family_ProcessorPerCallCfg row (processor
 // layer, lived in TestUnify_PackageMirrorsProcessor) and the JSONL_FamilyAcceptsCfg row (package
@@ -1294,7 +1236,7 @@ func (l jsonlParityLayer) String() string {
 }
 
 // TestJSONLFamilyCfgParity asserts every JSONL wrapper forwards the per-call
-// cfg identically on both API layers (9 wrappers × 2 layers).
+// cfg identically on both API layers (13 wrappers × 2 layers).
 func TestJSONLFamilyCfgParity(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1303,6 +1245,38 @@ func TestJSONLFamilyCfgParity(t *testing.T) {
 		// it visited (FirstJSONL: 1 on a match) and the wrapper's error.
 		run func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error)
 	}{
+		{
+			name: "StreamJSONL",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				count := 0
+				fn := func(_ int, _ *IterableValue) error { count++; return nil }
+				var err error
+				if layer == jsonlPackageLayer {
+					err = StreamJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+				} else {
+					err = p.StreamJSONL(strings.NewReader(jsonlParityData), fn, jsonlParitySkipCfg())
+				}
+				return count, err
+			},
+		},
+		{
+			// Parallel engine: callbacks run concurrently on worker goroutines,
+			// so the counter is atomic.
+			name: "StreamJSONLParallelWithContext",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				var count atomic.Int64
+				fn := func(_ int, _ *IterableValue) error { count.Add(1); return nil }
+				var err error
+				if layer == jsonlPackageLayer {
+					err = StreamJSONLParallelWithContext(context.Background(), strings.NewReader(jsonlParityData), 2, fn, jsonlParitySkipCfg())
+				} else {
+					err = p.StreamJSONLParallelWithContext(context.Background(), strings.NewReader(jsonlParityData), 2, fn, jsonlParitySkipCfg())
+				}
+				return int(count.Load()), err
+			},
+		},
 		{
 			name: "MapJSONL",
 			want: 2,
@@ -1448,6 +1422,47 @@ func TestJSONLFamilyCfgParity(t *testing.T) {
 				return count, streamErr
 			},
 		},
+		{
+			// Segmented file variant forwards cfg too (fixture written per run);
+			// small files delegate to a single pass, so the callback still runs.
+			name: "StreamJSONLFileSegmented",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				path := filepath.Join(t.TempDir(), "parity-segmented.jsonl")
+				if err := os.WriteFile(path, []byte(jsonlParityData), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				count := 0
+				fn := func(_ int, _ *IterableValue) error { count++; return nil }
+				var streamErr error
+				if layer == jsonlPackageLayer {
+					streamErr = StreamJSONLFileSegmented(path, fn, jsonlParitySkipCfg())
+				} else {
+					streamErr = p.StreamJSONLFileSegmented(path, fn, jsonlParitySkipCfg())
+				}
+				return count, streamErr
+			},
+		},
+		{
+			// Parallel segmented file variant, same fixture policy as above.
+			name: "StreamJSONLParallelFileSegmented",
+			want: 2,
+			run: func(t *testing.T, layer jsonlParityLayer, p *Processor) (int, error) {
+				path := filepath.Join(t.TempDir(), "parity-parallel-segmented.jsonl")
+				if err := os.WriteFile(path, []byte(jsonlParityData), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				var count atomic.Int64
+				fn := func(_ int, _ *IterableValue) error { count.Add(1); return nil }
+				var streamErr error
+				if layer == jsonlPackageLayer {
+					streamErr = StreamJSONLParallelFileSegmented(context.Background(), path, 2, fn, jsonlParitySkipCfg())
+				} else {
+					streamErr = p.StreamJSONLParallelFileSegmented(context.Background(), path, 2, fn, jsonlParitySkipCfg())
+				}
+				return int(count.Load()), streamErr
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1480,9 +1495,9 @@ func TestJSONLFamilyCfgParity(t *testing.T) {
 //
 // The JSONL/stream Processor methods now accept the same trailing cfg as their package-level
 // counterparts; p.CompactString / p.ToJSONL / p.ToJSONLString / p.ParseJSONL join the mirror set;
-// NewSchema replaces NewSchemaWithConfig; Encode becomes the canonical encoder (EncodeWithConfig
-// deprecated, decision D1); the void Foreach/ForeachNested forms are deprecated in favor
-// of the *WithError variants (decision D2).
+// Encode is the canonical encoder (decision D1, the EncodeWithConfig alias removed); the
+// *WithError iterate forms are the error-returning counterparts of the void
+// Foreach/ForeachNested, which remain supported (decision D2).
 // ============================================================================
 
 // unifyLine captures one JSONL callback visit for mirror comparisons.
@@ -1676,9 +1691,9 @@ func TestUnify_D006_BakedConfigWins(t *testing.T) {
 // ============================================================================ [D-007] Regression
 // round — locks the two directions of the no-cfg/cfg rule separately, so neither the baked
 // fallback nor the replace semantics can silently drift:
-//   1. Per-call cfg REPLACES the baked setting (including loosening it).
-//   2. EncodePretty does not force Pretty on an explicit cfg (historical
-//      contract; Pretty is forced only on the no-cfg path).
+// 1. Per-call cfg REPLACES the baked setting (including loosening it).
+// 2. EncodePretty does not force Pretty on an explicit cfg (historical
+// contract; Pretty is forced only on the no-cfg path).
 // ============================================================================
 
 // TestUnify_D007_CfgOverridesBaked locks the replace direction of the no-cfg/cfg rule per API.
@@ -1812,8 +1827,8 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 					{"null-uses-default", "nul", "dflt", "dflt"},
 				}
 				for _, tc := range cases {
-					pkg := GetTyped[string](data, tc.path, tc.def)
-					proc := GetTypedWithProcessor[string](p, data, tc.path, tc.def)
+					pkg := GetTyped(data, tc.path, tc.def)
+					proc := GetTypedWithProcessor(p, data, tc.path, tc.def)
 					if pkg != tc.want || proc != tc.want {
 						t.Errorf("%s: pkg=%q proc=%q want=%q", tc.name, pkg, proc, tc.want)
 					}
@@ -1846,7 +1861,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 				}
 
 				// Nil processor returns the default rather than panicking.
-				if got := GetTypedWithProcessor[string](nil, data, "name", "dflt"); got != "dflt" {
+				if got := GetTypedWithProcessor(nil, data, "name", "dflt"); got != "dflt" {
 					t.Errorf("nil processor: got %q, want default %q", got, "dflt")
 				}
 			},
@@ -1891,7 +1906,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 
 				// Callback receives the same items in the same order.
 				var seen []int
-				if _, err := StreamLinesIntoWithProcessor[map[string]any](p, strings.NewReader(input), func(_ int, m map[string]any) error {
+				if _, err := StreamLinesIntoWithProcessor(p, strings.NewReader(input), func(_ int, m map[string]any) error {
 					seen = append(seen, int(m["n"].(float64)))
 					return nil
 				}, cfg); err != nil || !slices.Equal(seen, []int{1, 2}) {
@@ -1940,7 +1955,7 @@ func TestUnify_Mirror_Composites(t *testing.T) {
 
 				// Same processor, explicit cfg disabling the skip: the comment line is now
 				// data and must fail the unmarshal — a supplied cfg REPLACES the baked
-				// setting (D-006), including an explicitly-default one.
+				// setting, including an explicitly-default one.
 				_, err = StreamLinesIntoWithProcessor[map[string]any](p, strings.NewReader(input), nil, DefaultConfig())
 				if err == nil {
 					t.Error("explicit DefaultConfig did not replace baked JSONLSkipComments")
@@ -2197,11 +2212,11 @@ func TestHashCustomEscapes(t *testing.T) {
 // ============================================================================
 // IS DEFAULT CONFIG TESTS
 // ============================================================================
-// (The former TestConfigFieldsEqual was removed in the FIX-001 consolidation:
+// (The former TestConfigFieldsEqual was removed:
 // TestConfigFieldSync's per-field loop below is its superset — it asserts
 // configFieldsEqual on every modified field plus hash-sync and identity.)
 
-// TestIsDefaultConfig and TestHashConfig were folded into TestConfigFieldSync (FIX-001):
+// TestIsDefaultConfig and TestHashConfig were folded into TestConfigFieldSync :
 // their modified-field rows are strict subsets of the per-field loop; the unique survivors
 // (default/zero-config identity and hash determinism) live in its closing subtests.
 
@@ -2251,7 +2266,7 @@ func Test_processRecursivelyWithOptions_Comprehensive(t *testing.T) {
 	})
 
 	t.Run("Set root replaces document", func(t *testing.T) {
-		// GEN-001: root Set returns the new value as the result.
+		// root Set returns the new value as the result.
 		data := map[string]any{"key": "value"}
 		result, err := rp.processRecursivelyWithOptions(data, "", opSet, "newroot", false)
 		if err != nil {
@@ -2331,12 +2346,10 @@ func TestConfigFieldSync(t *testing.T) {
 
 		// Size limits
 		{"MaxJSONSize", func(c *Config) { c.MaxJSONSize = 999 }},
-		{"MaxPathDepth", func(c *Config) { c.MaxPathDepth = 99 }},
 		{"MaxBatchSize", func(c *Config) { c.MaxBatchSize = 99 }},
 
 		// Security limits
 		{"MaxNestingDepthSecurity", func(c *Config) { c.MaxNestingDepthSecurity = 99 }},
-		{"MaxSecurityValidationSize", func(c *Config) { c.MaxSecurityValidationSize = 999 }},
 		{"MaxObjectKeys", func(c *Config) { c.MaxObjectKeys = 99 }},
 		{"MaxArrayElements", func(c *Config) { c.MaxArrayElements = 99 }},
 		{"FullSecurityScan", func(c *Config) { c.FullSecurityScan = !c.FullSecurityScan }},
@@ -2346,18 +2359,13 @@ func TestConfigFieldSync(t *testing.T) {
 		{"ParallelThreshold", func(c *Config) { c.ParallelThreshold = 99 }},
 
 		// Processing options
-		{"EnableValidation", func(c *Config) { c.EnableValidation = !c.EnableValidation }},
-		{"StrictMode", func(c *Config) { c.StrictMode = !c.StrictMode }},
 		{"CreatePaths", func(c *Config) { c.CreatePaths = !c.CreatePaths }},
 		{"CleanupNulls", func(c *Config) { c.CleanupNulls = !c.CleanupNulls }},
 		{"CompactArrays", func(c *Config) { c.CompactArrays = !c.CompactArrays }},
 		{"ContinueOnError", func(c *Config) { c.ContinueOnError = !c.ContinueOnError }},
 
 		// Input/Output options
-		{"AllowComments", func(c *Config) { c.AllowComments = !c.AllowComments }},
 		{"PreserveNumbers", func(c *Config) { c.PreserveNumbers = !c.PreserveNumbers }},
-		{"ValidateInput", func(c *Config) { c.ValidateInput = !c.ValidateInput }},
-		{"ValidateFilePath", func(c *Config) { c.ValidateFilePath = !c.ValidateFilePath }},
 		{"SkipValidation", func(c *Config) { c.SkipValidation = !c.SkipValidation }},
 
 		// Encoding options
@@ -2366,7 +2374,6 @@ func TestConfigFieldSync(t *testing.T) {
 		{"Prefix", func(c *Config) { c.Prefix = "  " }},
 		{"EscapeHTML", func(c *Config) { c.EscapeHTML = !c.EscapeHTML }},
 		{"SortKeys", func(c *Config) { c.SortKeys = !c.SortKeys }},
-		{"ValidateUTF8", func(c *Config) { c.ValidateUTF8 = !c.ValidateUTF8 }},
 		{"MaxDepth", func(c *Config) { c.MaxDepth = 99 }},
 		{"DisallowUnknown", func(c *Config) { c.DisallowUnknown = !c.DisallowUnknown }},
 		{"FloatPrecision", func(c *Config) { c.FloatPrecision = 10 }},
@@ -2380,7 +2387,6 @@ func TestConfigFieldSync(t *testing.T) {
 
 		// Observability
 		{"EnableMetrics", func(c *Config) { c.EnableMetrics = !c.EnableMetrics }},
-		{"EnableHealthCheck", func(c *Config) { c.EnableHealthCheck = !c.EnableHealthCheck }},
 
 		// CustomEscapes
 		{"CustomEscapes", func(c *Config) { c.CustomEscapes = map[rune]string{'<': "\\u003c"} }},
@@ -2414,7 +2420,7 @@ func TestConfigFieldSync(t *testing.T) {
 		})
 	}
 
-	// Survivors of the folded TestIsDefaultConfig / TestHashConfig (FIX-001):
+	// Survivors of the folded TestIsDefaultConfig / TestHashConfig :
 	// the identity rows the per-field loop cannot express, plus hash determinism.
 	t.Run("isDefaultConfig identity rows", func(t *testing.T) {
 		if !isDefaultConfig(DefaultConfig()) {
@@ -2503,11 +2509,8 @@ func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 
 	// Known reference-type fields that are cleared in releaseConfig/prepareOptions
 	knownRefFields := map[string]bool{
-		"CustomEncoder":               true,
 		"CustomPathParser":            true,
 		"CustomEscapes":               true,
-		"CustomTypeEncoders":          true,
-		"CustomValidators":            true,
 		"AdditionalDangerousPatterns": true,
 		"AllowedFileDirs":             true,
 		"Hooks":                       true,
@@ -2523,19 +2526,18 @@ func TestReleaseConfigCoversAllReferenceFields(t *testing.T) {
 }
 
 // --- Typed getter default-value branches --- The former TestTypedGetters_Defaults was removed
-// in the FIX-001 consolidation: its GetInt type-mismatch row is a row
+//: its GetInt type-mismatch row is a row
 // of TestTypedGetters_DefaultContract (coverage_test.go).
 
 // --- getProcessorWithConfig cache paths --- The former TestGetProcessorWithConfig_CacheBehavior
-// was removed in the FIX-001 consolidation: both of its subtests (same-config cache hit,
+// was removed: both of its subtests (same-config cache hit,
 // different-config miss) are subsumed by TestGetProcessorWithConfig in coverage_test.go.
 
 // TestPackageHelpers_ErrorPathsAndConfigHashArms pins the package-level helper arms the main
 // suites miss: every withProcessor/withTypedGetter wrapper must fail (or fall back
 // to the default) when the global processor is shut down, the config hash/equal arms
-// for func-typed fields (CustomEncoder, CustomTypeEncoders, AdditionalDangerousPatterns) must
-// be exercised, and HTMLEscape must still escape via the internal fallback when no
-// default processor exists.
+// for the AdditionalDangerousPatterns field must be exercised, and HTMLEscape must
+// still escape via the internal fallback when no default processor exists.
 func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 	t.Run("globalProcessorAutoRevives", func(t *testing.T) {
 		ShutdownGlobalProcessor()
@@ -2564,14 +2566,10 @@ func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 	})
 
 	t.Run("configHashArmsForFuncTypedFields", func(t *testing.T) {
-		enc := &noopCustomEncoder{}
-		typEnc := &noopTypeEncoder{}
 		pat := DangerousPattern{Pattern: "zzz-custom", Level: PatternLevelCritical}
 
 		mk := func() Config {
 			c := DefaultConfig()
-			c.CustomEncoder = enc
-			c.CustomTypeEncoders = map[reflect.Type]TypeEncoder{reflect.TypeOf(0): typEnc}
 			c.AdditionalDangerousPatterns = []DangerousPattern{pat}
 			return c
 		}
@@ -2585,17 +2583,7 @@ func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 			t.Error("func-typed configs with identical shape must hash identically")
 		}
 
-		// Differing configs: every func-typed arm must be able to distinguish.
-		diffEnc := mk()
-		diffEnc.CustomEncoder = nil
-		if configFieldsEqual(a, diffEnc) {
-			t.Error("CustomEncoder presence must affect equality")
-		}
-		diffTypes := mk()
-		diffTypes.CustomTypeEncoders = map[reflect.Type]TypeEncoder{}
-		if configFieldsEqual(a, diffTypes) {
-			t.Error("CustomTypeEncoders length must affect equality")
-		}
+		// Differing configs: the func-typed arm must be able to distinguish.
 		diffPats := mk()
 		diffPats.AdditionalDangerousPatterns = nil
 		if configFieldsEqual(a, diffPats) {
@@ -2605,17 +2593,65 @@ func TestPackageHelpers_ErrorPathsAndConfigHashArms(t *testing.T) {
 			t.Error("AdditionalDangerousPatterns presence must affect the hash")
 		}
 	})
+
+	t.Run("configHashArmsForSliceAndFuncFields", func(t *testing.T) {
+		// AllowedFileDirs: the non-empty hash loop and allowedDirsEqual both run only
+		// when a config carries an explicit list.
+		dirs := []string{t.TempDir(), t.TempDir()}
+		withDirs := DefaultConfig()
+		withDirs.AllowedFileDirs = dirs
+		sameDirs := DefaultConfig()
+		sameDirs.AllowedFileDirs = dirs
+		otherDirs := DefaultConfig()
+		otherDirs.AllowedFileDirs = []string{t.TempDir()}
+		if hashConfig(withDirs) != hashConfig(sameDirs) {
+			t.Error("configs sharing the same AllowedFileDirs must hash identically")
+		}
+		if hashConfig(withDirs) == hashConfig(otherDirs) {
+			t.Error("differing AllowedFileDirs must affect the hash")
+		}
+		if hashConfig(withDirs) == hashConfig(DefaultConfig()) {
+			t.Error("AllowedFileDirs presence must affect the hash")
+		}
+
+		// Hooks: length-mismatch and type-mismatch equality arms plus the hash loop —
+		// the hash intentionally keys on the hook TYPE only (a Hook implemented as a
+		// func type is not comparable with ==).
+		oneHook := DefaultConfig()
+		oneHook.Hooks = []Hook{&HookFunc{}}
+		twoHooks := DefaultConfig()
+		twoHooks.Hooks = []Hook{&HookFunc{}, &HookFunc{}}
+		otherType := DefaultConfig()
+		otherType.Hooks = []Hook{testMarkerHook{}}
+		sameShape := DefaultConfig()
+		sameShape.Hooks = []Hook{&HookFunc{}}
+		if hashConfig(oneHook) != hashConfig(sameShape) {
+			t.Error("configs with the same hook TYPE (distinct instances) must hash identically — the hash keys on type, not identity")
+		}
+		if hashConfig(oneHook) == hashConfig(twoHooks) {
+			t.Error("hook count must affect the hash")
+		}
+		if hashConfig(oneHook) == hashConfig(otherType) {
+			t.Error("hook type must affect the hash")
+		}
+
+		// CustomPathParser: identity by nil-ness only (func values are not comparable).
+		withParser := DefaultConfig()
+		withParser.CustomPathParser = fix001Parser{}
+		if hashConfig(withParser) == hashConfig(DefaultConfig()) {
+			t.Error("CustomPathParser presence must affect the hash")
+		}
+	})
 }
 
-// noopCustomEncoder / noopTypeEncoder satisfy the encoder interfaces with inert bodies; only
-// their presence/absence in Config is under test here.
-type noopCustomEncoder struct{}
+// testMarkerHook is a distinct Hook implementation type used to pin the
+// type-differentiation arm of the config hash/equality table.
+type testMarkerHook struct{}
 
-func (noopCustomEncoder) Encode(v any) (string, error) { return "", nil }
-
-type noopTypeEncoder struct{}
-
-func (noopTypeEncoder) Encode(v reflect.Value) (string, error) { return "", nil }
+func (testMarkerHook) Before(HookContext) error { return nil }
+func (testMarkerHook) After(_ HookContext, result any, err error) (any, error) {
+	return result, err
+}
 
 // TestProcessor_PerCallParserDelegateErrorArms pins the two per-call error arms that sit outside
 // the happy-path suites: a per-call CustomPathParser whose delegated one-shot processor fails
@@ -2641,6 +2677,762 @@ func TestProcessor_PerCallParserDelegateErrorArms(t *testing.T) {
 	t.Run("iteration propagates a failing root Get", func(t *testing.T) {
 		if _, err := p.ForeachReturn(`{invalid`, func(key any, item *IterableValue) {}); err == nil {
 			t.Fatal("ForeachReturn on invalid JSON must error")
+		}
+	})
+}
+
+// --- GetCompiled parse-cache reuse (2026-12-25) ---
+
+// TestGetCompiled_ParseCacheReuse pins the GetCompiled parse-cache funnel: the first call
+// misses and populates the shared parse entry; the second and later calls on the same
+// document must HIT instead of re-validating and re-unmarshaling (Get and GetCompiled share
+// one parse entry — a Get after a GetCompiled hits too).
+func TestGetCompiled_ParseCacheReuse(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("user.name")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	doc := `{"user":{"name":"Alice"}}`
+
+	before := p.cache.GetStats()
+	v1, err := p.GetCompiled(doc, cp)
+	if err != nil || v1 != "Alice" {
+		t.Fatalf("first GetCompiled = (%v, %v)", v1, err)
+	}
+	afterFirst := p.cache.GetStats()
+	if afterFirst.MissCount != before.MissCount+1 || afterFirst.HitCount != before.HitCount {
+		t.Fatalf("first call counters: miss %d->%d hit %d->%d, want exactly one miss",
+			before.MissCount, afterFirst.MissCount, before.HitCount, afterFirst.HitCount)
+	}
+
+	v2, err := p.GetCompiled(doc, cp)
+	if err != nil || v2 != "Alice" {
+		t.Fatalf("second GetCompiled = (%v, %v)", v2, err)
+	}
+	afterSecond := p.cache.GetStats()
+	if afterSecond.HitCount != afterFirst.HitCount+1 {
+		t.Fatalf("second call must hit the parse cache: hit %d -> %d", afterFirst.HitCount, afterSecond.HitCount)
+	}
+
+	// Cross-entry sharing: Get on the same document rides the parse entry GetCompiled filled.
+	before = p.cache.GetStats()
+	if v, err := p.Get(doc, "user.name"); err != nil || v != "Alice" {
+		t.Fatalf("Get after GetCompiled = (%v, %v)", v, err)
+	}
+	if after := p.cache.GetStats(); after.HitCount != before.HitCount+1 {
+		t.Fatalf("Get must share GetCompiled's parse entry: hit %d -> %d", before.HitCount, after.HitCount)
+	}
+}
+
+// TestGetCompiled_CallerMutationDoesNotPoisonCache pins the defensive copy: the parsed tree
+// is shared with every cache consumer, so a caller mutation of the RETURNED subtree must not
+// change what later GetCompiled calls serve. Without copyResultForCaller the first call's
+// returned container IS the cached tree and the mutation poisons every later read.
+func TestGetCompiled_CallerMutationDoesNotPoisonCache(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("obj")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	doc := `{"obj":{"k":1,"nested":{"v":2}}}`
+
+	first, err := p.GetCompiled(doc, cp)
+	if err != nil {
+		t.Fatalf("first GetCompiled: %v", err)
+	}
+	m1, ok := first.(map[string]any)
+	if !ok {
+		t.Fatalf("GetCompiled(obj) returned %T, want map", first)
+	}
+	m1["k"] = 999
+	if nested, ok := m1["nested"].(map[string]any); ok {
+		nested["v"] = 888
+	}
+
+	second, err := p.GetCompiled(doc, cp)
+	if err != nil {
+		t.Fatalf("second GetCompiled: %v", err)
+	}
+	m2 := second.(map[string]any)
+	if m2["k"] != float64(1) {
+		t.Fatalf("caller mutation poisoned the parse cache: k = %v, want 1", m2["k"])
+	}
+	if m2["nested"].(map[string]any)["v"] != float64(2) {
+		t.Fatalf("caller mutation poisoned the parse cache: nested.v = %v, want 2", m2["nested"].(map[string]any)["v"])
+	}
+}
+
+// TestGetCompiled_InvalidationCoherence pins cache coherence around mutation: Set on a
+// document invalidates that document's parse entry (DeleteByJSONHash), so GetCompiled must
+// still serve the ORIGINAL document correctly (re-parse), and the Set result — a different
+// document hash — gets its own correct entry.
+func TestGetCompiled_InvalidationCoherence(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("a.b")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	doc := `{"a":{"b":1}}`
+	if v, err := p.GetCompiled(doc, cp); err != nil || v != float64(1) {
+		t.Fatalf("GetCompiled(doc) = (%v, %v)", v, err)
+	}
+
+	updated, err := p.Set(doc, "a.b", 9)
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	// The original document must still read correctly after its parse entry was invalidated.
+	if v, err := p.GetCompiled(doc, cp); err != nil || v != float64(1) {
+		t.Fatalf("GetCompiled(doc) after invalidation = (%v, %v), want 1", v, err)
+	}
+	// The mutated document is a different hash and must serve the new value.
+	if v, err := p.GetCompiled(updated, cp); err != nil || v != float64(9) {
+		t.Fatalf("GetCompiled(updated) = (%v, %v), want 9", v, err)
+	}
+}
+
+// TestGetCompiled_SkipValidationNoCache pins the skip-mode contract: under SkipValidation
+// validateAndCacheKey returns the zero key, so GetCompiled re-parses per call and stores
+// nothing — no entry may appear in the cache.
+func TestGetCompiled_SkipValidationNoCache(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SkipValidation = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("user.name")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	doc := `{"user":{"name":"Alice"}}`
+	for i := 0; i < 3; i++ {
+		if v, err := p.GetCompiled(doc, cp); err != nil || v != "Alice" {
+			t.Fatalf("GetCompiled #%d = (%v, %v)", i+1, v, err)
+		}
+	}
+	if got := p.cache.GetStats().Entries; got != 0 {
+		t.Fatalf("skip mode must not cache parse entries, got %d", got)
+	}
+}
+
+// Lease-contract pins for the config processor cache: the handout→release pairing,
+// retirement's deferred close, the immediate close when no lease exists, the release
+// no-op for non-cache processors, and the evictionLeaseFallbackDelay backstop for a
+// leaked lease. The retirement protocol requires the cache entry to be detached BEFORE
+// the retire decision, so every retirement subtest deletes its key first.
+func TestConfigProcessorLeaseContracts(t *testing.T) {
+	waitClosed := func(t *testing.T, p *Processor, timeout time.Duration) bool {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if p.IsClosed() {
+				return true
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		return p.IsClosed()
+	}
+	// Distinct MaxCacheSize values isolate each subtest's processor in the global cache.
+	leaseCfg := func(size int) Config {
+		cfg := DefaultConfig()
+		cfg.MaxCacheSize = size
+		return cfg
+	}
+
+	t.Run("LeaseReleasePairing", func(t *testing.T) {
+		cfg := leaseCfg(7771)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		if !p.cacheLeased {
+			t.Fatal("cache-resident processor must be marked cacheLeased")
+		}
+		if got := p.leaseCount.Load(); got != 1 {
+			t.Fatalf("handout lease count = %d, want 1", got)
+		}
+		releaseProcessorLease(p)
+		if got := p.leaseCount.Load(); got != 0 {
+			t.Fatalf("lease count after release = %d, want 0", got)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+	})
+
+	t.Run("RetirementDeferredUntilLastRelease", func(t *testing.T) {
+		cfg := leaseCfg(7772)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+
+		// The handout lease is live: retirement must defer the close.
+		retireOrCloseCacheProcessor(p)
+		if p.IsClosed() {
+			t.Fatal("retired processor with a live lease must stay open")
+		}
+		if !p.retiredByEviction.Load() {
+			t.Fatal("retire decision must mark the processor retiredByEviction")
+		}
+		// No spurious ErrProcessorClosed: the holder can still run operations.
+		if _, err := p.Get(`{"a":1}`, "a"); err != nil {
+			t.Fatalf("operation on retired+leased processor: %v", err)
+		}
+
+		// The last release performs the close retirement deferred.
+		releaseProcessorLease(p)
+		if !waitClosed(t, p, 2*time.Second) {
+			t.Fatal("last lease release must close the retired processor")
+		}
+	})
+
+	t.Run("NoLeaseRetireClosesImmediately", func(t *testing.T) {
+		cfg := leaseCfg(7773)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+		releaseProcessorLease(p)
+
+		retireOrCloseCacheProcessor(p)
+		if !waitClosed(t, p, 2*time.Second) {
+			t.Fatal("retiring an unleased processor must close it immediately")
+		}
+	})
+
+	t.Run("ReleaseNonCacheProcessorIsNoop", func(t *testing.T) {
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		releaseProcessorLease(p)
+		if p.IsClosed() {
+			t.Fatal("releaseProcessorLease must not close a non-cache processor")
+		}
+	})
+
+	t.Run("FallbackTimerClosesLeakedLease", func(t *testing.T) {
+		orig := evictionLeaseFallbackDelay
+		evictionLeaseFallbackDelay = 60 * time.Millisecond
+		defer func() { evictionLeaseFallbackDelay = orig }()
+
+		cfg := leaseCfg(7774)
+		p, err := getProcessorWithConfig(cfg)
+		if err != nil {
+			t.Fatalf("getProcessorWithConfig: %v", err)
+		}
+		configProcessorCache.Delete(hashConfig(cfg))
+
+		// Lease never released: the backstop timer is the leak-proof close.
+		retireOrCloseCacheProcessor(p)
+		if !waitClosed(t, p, 3*time.Second) {
+			t.Fatal("fallback timer must close a retired processor whose lease never drains")
+		}
+	})
+}
+
+// ============================================================================
+// Governance, mutation guards, and iterator entry arms
+// ============================================================================
+
+// TestSetGlobalProcessor_SamePointerReinstallNoop pins the same-pointer reinstall guard:
+// reinstalling the processor that is already global must NOT close it (an earlier form
+// closed the processor the call had just reinstalled, leaving global operations dead).
+func TestSetGlobalProcessor_SamePointerReinstallNoop(t *testing.T) {
+	p := getDefaultProcessor()
+	if p == nil {
+		t.Fatal("default processor unavailable")
+	}
+	SetGlobalProcessor(p)
+	if p.IsClosed() {
+		t.Fatal("SetGlobalProcessor(same pointer) closed the live global processor")
+	}
+	if getDefaultProcessor() != p {
+		t.Error("global processor must still resolve to the same instance")
+	}
+}
+
+// TestProcessor_GovernanceCloseTimedOutTeardown pins the deferred-teardown trigger that
+// fires when the LAST in-flight op drains while the processor is in the CloseTimedOut
+// state — the protocol Close's drain relies on when it gives up waiting. endGovernedOp
+// and abandonGovernedOp both own the trigger; the white-box state flip mirrors
+// TestProcessorCloseDrainTimeout (a real 5s drain is skipped there for speed).
+func TestProcessor_GovernanceCloseTimedOutTeardown(t *testing.T) {
+	t.Run("endGovernedOpTriggersTeardown", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.beginGovernedOp(); err != nil {
+			t.Fatalf("beginGovernedOp: %v", err)
+		}
+		atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+		p.endGovernedOp()
+		if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+			t.Errorf("state after last-op drain = %d, want processorStateClosed (deferred teardown must run)", got)
+		}
+	})
+	t.Run("abandonGovernedOpTriggersTeardown", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.beginGovernedOp(); err != nil {
+			t.Fatalf("beginGovernedOp: %v", err)
+		}
+		atomic.StoreInt32(&p.state, processorStateCloseTimedOut)
+		p.abandonGovernedOp()
+		if got := atomic.LoadInt32(&p.state); got != processorStateClosed {
+			t.Errorf("state after abandon = %d, want processorStateClosed (abandon must mirror the teardown tail)", got)
+		}
+	})
+}
+
+// TestSet_MutationGuardArms pins guardMutationOutput's two inner arms on the Set route
+// (countErrors=true): the encode-funnel size gate over an oversized mutation result, and
+// the critical-pattern re-gate over a planted __proto__ key.
+// TestSet_PerCallDepthCap_ReencodeParity pins the AD-002 R8 fix: the mutation re-encode
+// depth cap honors a per-call MaxNestingDepthSecurity — the same effective cap the
+// input-side validation enforces. The former baked-only cap let a per-call-loosened cfg
+// pass validation and then fail at the output re-encode (ErrDepthLimit), while Get on the
+// same document with the same cfg succeeded.
+func TestSet_PerCallDepthCap_ReencodeParity(t *testing.T) {
+	p, err := New(SecurityConfig()) // baked MaxNestingDepthSecurity = 30
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// A 40-level document: inside the per-call cap (50), outside the baked cap (30).
+	const depth = 40
+	doc := strings.Repeat(`{"a":`, depth) + "1" + strings.Repeat("}", depth)
+	deepPath := strings.Repeat("a.", depth-1) + "a"
+
+	perCall := DefaultConfig()
+	perCall.MaxNestingDepthSecurity = 50
+
+	// Parity precondition: Get with the same cfg reads the full depth.
+	got, err := p.Get(doc, deepPath, perCall)
+	if err != nil {
+		t.Fatalf("Get with per-call cap 50 must read the 40-level document: %v", err)
+	}
+	if got != float64(1) {
+		t.Fatalf("Get innermost a = %v, want 1", got)
+	}
+
+	// Set must re-encode under the SAME effective cap — the per-call one.
+	out, err := p.Set(doc, deepPath, 2, perCall)
+	if err != nil {
+		t.Fatalf("Set with per-call cap 50 must re-encode the 40-level document: %v", err)
+	}
+	if !strings.Contains(out, `:2}`) {
+		t.Errorf("Set output missing the written innermost value: %.80s…", out)
+	}
+
+	// Control: without the per-call cfg the baked cap (30) still rejects the same write.
+	if _, err := p.Set(doc, deepPath, 2); err == nil {
+		t.Error("Set without the per-call cfg must stay under the baked cap 30")
+	}
+}
+
+func TestSet_MutationGuardArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	t.Run("oversizedMutationResultRejected", func(t *testing.T) {
+		_, err := p.Set(`{"a":{"x":"value"}}`, "a.b", strings.Repeat("v", 200), Config{MaxJSONSize: 32})
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized mutation err = %v, want the size gate", err)
+		}
+	})
+	t.Run("plantedCriticalPatternRejected", func(t *testing.T) {
+		_, err := p.Set(`{"a":{}}`, "a.b", map[string]any{"__proto__": 1})
+		if err == nil {
+			t.Fatal("Set planting a __proto__ key must be rejected by the output guard")
+		}
+	})
+}
+
+// TestProcessor_CompilePath_CustomParserArms pins the custom-parser branch of
+// CompilePath: the shared length bound applies to custom syntaxes, a parser error
+// propagates, and a successful custom parse builds a working CompiledPath.
+func TestProcessor_CompilePath_CustomParserArms(t *testing.T) {
+	p, err := New(Config{CustomPathParser: passthroughPathParser{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	long := strings.Repeat("a.", internal.MaxPathLength/2+10)
+	if _, err := p.CompilePath(long); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Errorf("CompilePath overlong custom path err = %v, want the length bound", err)
+	}
+
+	cp, err := p.CompilePath("a.b")
+	if err != nil {
+		t.Fatalf("CompilePath happy path: %v", err)
+	}
+	defer cp.Release()
+	out, err := p.GetCompiled(`{"a":{"b":42}}`, cp)
+	if err != nil {
+		t.Fatalf("GetCompiled: %v", err)
+	}
+	if out.(float64) != 42 {
+		t.Errorf("GetCompiled = %v, want 42", out)
+	}
+}
+
+// TestProcessor_GetCompiled_ErrorArms pins GetCompiled's error arms: a closed processor
+// rejects before validation, and invalid JSON surfaces from the parse funnel.
+func TestProcessor_GetCompiled_ErrorArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := p.CompilePath("a")
+	if err != nil {
+		t.Fatalf("CompilePath: %v", err)
+	}
+	defer cp.Release()
+
+	t.Run("closedProcessorRejected", func(t *testing.T) {
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := p.GetCompiled(`{"a":1}`, cp); err == nil {
+			t.Error("GetCompiled on a closed processor must error")
+		}
+	})
+
+	p2, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	t.Run("invalidJSONRejected", func(t *testing.T) {
+		if _, err := p2.GetCompiled(`{invalid`, cp); err == nil {
+			t.Error("GetCompiled over invalid JSON must error")
+		}
+	})
+}
+
+// TestProcessor_Foreach_EntryArms pins iterRoot's entry arms (via ForeachWithPath, the
+// family's error-returning form): a closed processor rejects at the check, and a Get
+// failure propagates to the caller without invoking the callback.
+func TestProcessor_Foreach_EntryArms(t *testing.T) {
+	t.Run("closedProcessorRejected", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		called := false
+		err = p.ForeachWithPath(`{"a":1}`, "a", func(_ any, _ *IterableValue) { called = true })
+		if err == nil {
+			t.Error("ForeachWithPath on a closed processor must error")
+		}
+		if called {
+			t.Error("callback must not run on a closed processor")
+		}
+	})
+	t.Run("getFailurePropagates", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		called := false
+		err = p.ForeachWithPath(`{"a":1}`, "missing", func(_ any, _ *IterableValue) { called = true })
+		if err == nil {
+			t.Error("ForeachWithPath over a missing path must surface the Get error")
+		}
+		if called {
+			t.Error("callback must not run when the root cannot be resolved")
+		}
+	})
+
+	t.Run("closedProcessorRejectedRootIterators", func(t *testing.T) {
+		// The root-iterator entries share iterRoot: its checkClosed arm must reject
+		// each of them before any callback runs.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		var calls int
+		// Foreach is void: the closed-processor rejection is observable only via the
+		// callback not running (the error is swallowed by the void signature).
+		p.Foreach(`{"a":1}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("Foreach callback must not run on a closed processor")
+		}
+		if _, err := p.ForeachReturn(`{"a":1}`, func(_ any, _ *IterableValue) { calls++ }); err == nil {
+			t.Error("ForeachReturn on a closed processor must error")
+		}
+		p.ForeachNested(`{"a":{"b":1}}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("void iterators must not run callbacks on a closed processor")
+		}
+	})
+
+	t.Run("sharedCacheRootIsDeepCopied", func(t *testing.T) {
+		// iterRoot's CacheSharedResults branch: the shared cached tree must be deep-copied
+		// before callbacks run (mutation callbacks would otherwise poison concurrent readers).
+		// iterRoot consults the PROCESSOR's baked config, so the shared-cache mode must be
+		// baked at construction, not passed per call.
+		baked := DefaultConfig()
+		baked.EnableCache = true
+		baked.CacheResults = true
+		baked.CacheSharedResults = true
+		p, err := New(baked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		// Warm the cache so the shared-tree branch is actually taken.
+		if _, err := p.Get(`{"a":{"n":1}}`, "a"); err != nil {
+			t.Fatalf("warm-up Get: %v", err)
+		}
+		out, err := p.ForeachReturn(`{"a":{"n":1}}`, func(_ any, _ *IterableValue) {})
+		if err != nil {
+			t.Fatalf("ForeachReturn under shared-cache mode: %v", err)
+		}
+		if !strings.Contains(out, `"n"`) {
+			t.Fatalf("ForeachReturn output lost the document: %q", out)
+		}
+	})
+
+	t.Run("invalidInputPropagatesRootIterators", func(t *testing.T) {
+		// iterRoot's Get-error arm: unparseable input surfaces as the family's normal
+		// error, callbacks never run.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		var calls int
+		p.Foreach(`{invalid}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("Foreach callback ran on invalid input")
+		}
+		if _, err := p.ForeachReturn(`{invalid}`, func(_ any, _ *IterableValue) { calls++ }); err == nil {
+			t.Error("ForeachReturn over invalid JSON must error")
+		}
+		p.ForeachNested(`{invalid}`, func(_ any, _ *IterableValue) { calls++ })
+		if calls != 0 {
+			t.Error("ForeachNested callback ran on invalid input")
+		}
+	})
+}
+
+// TestStreamIterator_ConfigClampsAndTruncation pins newStreamDecoder's hand-built-config
+// clamps (buffer floor/ceiling, stream size ceiling — this entry bypasses Config.Validate)
+// and the truncated-array epilogue: consumeContainerCloser must propagate the closing
+// token's decode error instead of ending clean.
+func TestStreamIterator_ConfigClampsAndTruncation(t *testing.T) {
+	t.Run("oversizeCfgClampedStillIterates", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1 << 40 // above the ceiling — clamped to DefaultMaxJSONSize
+		cfg.BufferSize = 1 << 30  // above the 1MB buffer ceiling
+		iter := NewStreamIterator(strings.NewReader(`[1,2,3]`), cfg)
+		n := 0
+		for iter.Next() {
+			n++
+		}
+		if err := iter.Err(); err != nil {
+			t.Errorf("clamped-cfg iteration err = %v", err)
+		}
+		if n != 3 {
+			t.Errorf("iterated %d elements, want 3", n)
+		}
+	})
+	t.Run("tinyBufferClampedUp", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.BufferSize = 100 // below the 4KB floor — clamped up
+		iter := NewStreamIterator(strings.NewReader(`[{"a":1}]`), cfg)
+		n := 0
+		for iter.Next() {
+			n++
+		}
+		if err := iter.Err(); err != nil {
+			t.Errorf("small-buffer iteration err = %v", err)
+		}
+		if n != 1 {
+			t.Errorf("iterated %d elements, want 1", n)
+		}
+	})
+	t.Run("truncatedArraySurfacesError", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(`[1,2`))
+		for iter.Next() {
+		}
+		if iter.Err() == nil {
+			t.Error("truncated array must surface the closer's decode error, not a clean end")
+		}
+	})
+	t.Run("emptyStreamCleanEnd", func(t *testing.T) {
+		iter := NewStreamIterator(strings.NewReader(``))
+		if iter.Next() {
+			t.Error("empty stream must report no elements")
+		}
+		if iter.Err() != nil {
+			t.Errorf("empty stream err = %v, want a clean end", iter.Err())
+		}
+	})
+	t.Run("singleScalarYieldsOneElement", func(t *testing.T) {
+		// Documented tolerance: a non-array document is yielded as a one-element stream
+		// (the array start token check accepts any first token as the single value).
+		iter := NewStreamIterator(strings.NewReader(`42`))
+		if !iter.Next() {
+			t.Error("single scalar stream must yield one element")
+		}
+		if iter.Next() {
+			t.Error("single scalar stream must end after one element")
+		}
+		if iter.Err() != nil {
+			t.Errorf("single scalar stream err = %v, want nil", iter.Err())
+		}
+	})
+	t.Run("objectIteratorRejectsNonObject", func(t *testing.T) {
+		iter := NewStreamObjectIterator(strings.NewReader(`42`))
+		if iter.Next() {
+			t.Error("non-object document must yield no elements")
+		}
+		if iter.Err() == nil {
+			t.Error("non-object document must end with an error")
+		}
+	})
+}
+
+// TestHTMLEscape_NilDestination pins the library-wide nil-tolerance convention at both
+// layers (package helper and processor method): a nil dst is a no-op rather than the
+// previously documented nil-pointer panic — the void signature has no error channel, so
+// the ClearCache/iterator convention applies. A positive escape arm keeps the nil arms
+// from hiding a dead function.
+func TestHTMLEscape_NilDestination(t *testing.T) {
+	src := []byte(`{"url":"<script>"}`)
+
+	t.Run("package-level nil dst", func(t *testing.T) {
+		HTMLEscape(nil, src) // must not panic
+	})
+
+	t.Run("processor-method nil dst", func(t *testing.T) {
+		processor, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer processor.Close()
+		processor.HTMLEscape(nil, src) // must not panic
+	})
+
+	t.Run("real dst still escapes", func(t *testing.T) {
+		var buf bytes.Buffer
+		HTMLEscape(&buf, src)
+		if !strings.Contains(buf.String(), `\u003c`) {
+			t.Errorf("HTMLEscape output %q does not escape '<'", buf.String())
+		}
+	})
+}
+
+// TestSetFromParsed_GuardArms pins the SetFromParsed pre-flight guard arms the happy-path
+// FromParsed tests never reach: per-call custom-parser delegation, the planted-cycle
+// depth rejection, path- and value-side critical patterns, and the engine-error wrap.
+func TestSetFromParsed_GuardArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	pj, err := p.PreParse(`{"a":{"b":0}}`)
+	if err != nil {
+		t.Fatalf("PreParse: %v", err)
+	}
+	defer pj.Release()
+
+	t.Run("nilHandleRejected", func(t *testing.T) {
+		if _, err := SetFromParsed(nil, "a", 1); err == nil || !strings.Contains(err.Error(), "parsed JSON is nil") {
+			t.Errorf("SetFromParsed(nil) err = %v, want the nil-handle error", err)
+		}
+		if _, err := GetFromParsed(nil, "a"); err == nil {
+			t.Error("GetFromParsed(nil) must error")
+		}
+	})
+	t.Run("perCallParserDelegates", func(t *testing.T) {
+		out, err := p.SetFromParsed(pj, "a.b", 2, Config{CustomPathParser: passthroughPathParser{}})
+		if err != nil {
+			t.Fatalf("delegated SetFromParsed: %v", err)
+		}
+		got, err := GetFromParsed(out, "a.b", Config{CustomPathParser: passthroughPathParser{}})
+		if err != nil {
+			t.Fatalf("delegated GetFromParsed: %v", err)
+		}
+		if got != 2 {
+			t.Errorf("delegated read = %v, want 2", got)
+		}
+	})
+	t.Run("plantedCycleRejected", func(t *testing.T) {
+		cycle := map[string]any{}
+		cycle["self"] = cycle
+		_, err := p.SetFromParsed(pj, "a.b", cycle)
+		if err == nil || !strings.Contains(err.Error(), "planted value rejected") {
+			t.Fatalf("planted cycle err = %v, want the depth/cycle rejection", err)
+		}
+	})
+	t.Run("criticalPathRejected", func(t *testing.T) {
+		_, err := p.SetFromParsed(pj, "user.__proto__.isAdmin", true)
+		if err == nil || !strings.Contains(err.Error(), "dangerous pattern") {
+			t.Fatalf("critical path err = %v, want the pattern rejection", err)
+		}
+	})
+	t.Run("criticalPlantedValueRejected", func(t *testing.T) {
+		_, err := p.SetFromParsed(pj, "a.b", map[string]any{"__proto__": map[string]any{"x": 1}})
+		if err == nil {
+			t.Fatal("planted __proto__ key must be rejected at the tree gate")
+		}
+	})
+	t.Run("engineErrorWrapped", func(t *testing.T) {
+		noCreate := DefaultConfig()
+		noCreate.CreatePaths = false
+		_, err := p.SetFromParsed(pj, "missing.deep", 1, noCreate)
+		if err == nil || !strings.Contains(err.Error(), "path not found") {
+			t.Fatalf("missing-path SetFromParsed err = %v, want the wrapped engine error", err)
 		}
 	})
 }

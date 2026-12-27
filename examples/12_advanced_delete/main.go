@@ -104,7 +104,7 @@ func demonstrateBasicDelete() {
 	fmt.Println("\n   After deleting user.password:")
 	fmt.Println("   " + deleted)
 
-	// Verify deletion
+	// Verify deletion (error expected: the path was just deleted, which is the point)
 	password, _ := json.Get(deleted, "user.password")
 	fmt.Printf("\n   user.password value: %v (should be nil/missing)\n", password)
 }

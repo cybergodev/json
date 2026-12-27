@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+// extractJSON renders a Get result as canonical JSON for assertJSONEqual (nil renders as
+// the JSON null literal so `Get ... == null` rows assert against "null").
+func extractJSON(v any) string {
+	if v == nil {
+		return "null"
+	}
+	b, err := Marshal(v)
+	if err != nil {
+		return "<unmarshalable>"
+	}
+	return string(b)
+}
+
 // helperRP creates a Processor and its recursiveProcessor, returning both. The caller
 // must defer processor.Close().
 func helperRP(t *testing.T) (*Processor, *recursiveProcessor) {
@@ -109,7 +122,7 @@ func TestRecursiveProcessor_GetOperation_Table(t *testing.T) {
 			want: []any{3, 4},
 		},
 		// Rows folded from TestRecursiveProcessor_SliceWithStep and
-		// TestRecursiveProcessor_ArraySliceOnMap (FIX-001), tightened from len-only
+		// TestRecursiveProcessor_ArraySliceOnMap , tightened from len-only
 		// assertions to exact values.
 		{
 			name: "slice with step visits every step-th index",
@@ -265,7 +278,7 @@ func TestRecursiveProcessor_SetOperation_Table(t *testing.T) {
 			},
 		},
 		{
-			// GEN-001: root Set replaces the document; the new root arrives as the operation
+			// root Set replaces the document; the new root arrives as the operation
 			// result (the in-place data cannot express it).
 			name:  "set root replaces document",
 			data:  map[string]any{"key": "value"},
@@ -550,7 +563,7 @@ func TestRecursiveProcessor_SliceSet_HonorsStep(t *testing.T) {
 // Wildcard segment operations
 // ============================================================================
 
-// TestRecursiveProcessor_Wildcard_Table was removed in the FIX-001 test consolidation:
+// TestRecursiveProcessor_Wildcard_Table was removed in the test consolidation:
 // the public-API TestRecursive_WildcardArray below pins the same wildcard Get/Set behavior
 // at the JSON level (plus Delete and nested paths).
 
@@ -691,12 +704,11 @@ func TestRecursiveProcessor_NilInput(t *testing.T) {
 	defer processor.Close()
 
 	t.Run("nil data with get", func(t *testing.T) {
-		result, err := rp.processRecursively(nil, "path", opGet, nil)
-		if err != nil {
-			t.Errorf("get on nil data: unexpected error %v", err)
-		}
-		if result != nil {
-			t.Errorf("get on nil data: result = %v, want nil", result)
+		// engine parity: descent through JSON null reports the compiled engine's
+		// ErrPathNotFound ("nil value in path") — the former (nil, nil) tolerance is gone.
+		_, err := rp.processRecursively(nil, "path", opGet, nil)
+		if err == nil {
+			t.Errorf("get on nil data: want an error, got nil")
 		}
 	})
 
@@ -807,13 +819,12 @@ func TestRecursiveProcessor_MixedTypeNesting(t *testing.T) {
 			},
 		}
 
-		result, err := rp.processRecursively(data, "departments.teams{name}", opGet, nil)
-		if err != nil {
-			t.Fatalf("error: %v", err)
+		// engine parity: the root is an array, so the property segment "departments" no
+		// longer broadcasts across it — the type error replaces the former collect.
+		_, err := rp.processRecursively(data, "departments.teams{name}", opGet, nil)
+		if err == nil {
+			t.Fatal("want a type error for the property segment over the array root, got nil")
 		}
-		// departments (array of one object) -> teams (array of two objects)
-		// -> {name} collects one name per team: ["Alpha", "Beta"].
-		compareResults(t, []any{"Alpha", "Beta"}, result)
 	})
 }
 
@@ -846,7 +857,7 @@ func TestRecursiveProcessor_EmptyContainers(t *testing.T) {
 			data:    []any{},
 			path:    "[0]",
 			op:      opGet,
-			wantErr: true, // GEN-001 P0-4: out of bounds now returns ErrPathNotFound
+			wantErr: true, // out of bounds now returns ErrPathNotFound
 		},
 		{
 			name: "slice empty array",
@@ -1021,7 +1032,7 @@ func TestRecursiveProcessor_DeepNestingExtended(t *testing.T) {
 // ============================================================================
 
 // TestRecursiveProcessor_SliceWithStep and TestRecursiveProcessor_ArraySliceOnMap were
-// folded into TestRecursiveProcessor_GetOperation_Table as exact-value rows (FIX-001).
+// folded into TestRecursiveProcessor_GetOperation_Table as exact-value rows .
 
 // ============================================================================
 // Error paths and type mismatches
@@ -1044,7 +1055,7 @@ func TestRecursiveProcessor_ErrorPaths(t *testing.T) {
 			data:    "string_value",
 			path:    "key",
 			op:      opGet,
-			wantErr: false, // Returns nil for get on non-container
+			wantErr: true, // engine parity: the compiled engine's ErrTypeMismatch, not a silent nil
 		},
 		{
 			name:    "array index on string",
@@ -1066,14 +1077,14 @@ func TestRecursiveProcessor_ErrorPaths(t *testing.T) {
 			data:    []any{1, 2, 3},
 			path:    "[100]",
 			op:      opGet,
-			wantErr: true, // GEN-001 P0-4: returns ErrPathNotFound, matching errors.go's contract
+			wantErr: true, // returns ErrPathNotFound, matching errors.go's contract
 		},
 		{
 			name:    "slice on non-array type",
 			data:    map[string]any{"key": "value"},
 			path:    "[0:1]",
 			op:      opGet,
-			wantErr: false, // Returns nil for get on non-array
+			wantErr: true, // engine parity: "cannot slice non-array", not a silent nil
 		},
 		{
 			name:    "extract from non-container",
@@ -1195,7 +1206,7 @@ func TestRecursiveProcessor_DistributedArrayOps(t *testing.T) {
 	})
 
 	// "delete via extract then slice" moved to TestRecursive_ExtractThenSlice
-	// (FIX-001 consolidation: one home for the extract-then-slice DELETE
+	// (one home for the extract-then-slice DELETE
 	// semantics, now pinned instead of accept-anything).
 }
 
@@ -1549,7 +1560,7 @@ func TestRecursiveProcessor_ExtractMultipleFieldsFromMap(t *testing.T) {
 			fields: []string{"a", ""},
 			want:   map[string]any{"a": 1},
 		},
-		// Rows folded from TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases (FIX-001).
+		// Rows folded from TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases .
 		{
 			name:   "empty source map returns nil",
 			source: map[string]any{},
@@ -1603,9 +1614,9 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 		wantErr bool
 		wantNil bool
 	}{
-		{"property get on int", "key", opGet, nil, false, true},
+		{"property get on int", "key", opGet, nil, true, true}, // engine parity: ErrTypeMismatch, not a silent nil
 		{"property set on int", "key", opSet, "val", true, false},
-		{"wildcard get on int", "*", opGet, nil, false, true},
+		{"wildcard get on int", "*", opGet, nil, true, true}, // engine parity: "wildcard requires array or object"
 		{"wildcard set on int", "*", opSet, "val", true, false},
 	}
 	for _, tt := range tests {
@@ -1626,13 +1637,13 @@ func TestRecursiveProcessor_SegmentOnNonContainer(t *testing.T) {
 
 // ============================================================================
 // Array slice segment on non-array types
-// (TestRecursiveProcessor_ArraySliceOnMap folded into GetOperation_Table, FIX-001)
+// (TestRecursiveProcessor_ArraySliceOnMap folded into GetOperation_Table)
 // ============================================================================
 
 // ============================================================================
 // extractMultipleFieldsFromMap edge cases
 // (TestRecursiveProcessor_ExtractMultipleFieldsFromMap_EdgeCases folded into the main
-// table below, FIX-001)
+// table below)
 // ============================================================================
 
 // ============================================================================
@@ -1678,28 +1689,22 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 		assertJSONEqual(t, `{"matrix":[99,[3,4]]}`, result)
 	})
 
-	t.Run("get from map with array values", func(t *testing.T) {
+	t.Run("index on map values is a type error (broadcast removed)", func(t *testing.T) {
 		json := `{"data":{"a":[1,2],"b":[3,4]}}`
-		result, err := Get(json, "data[0]")
-		if err != nil {
-			t.Fatalf("Get error: %v", err)
-		}
-		// Should get first element from each array
-		arr, ok := result.([]any)
-		if !ok {
-			t.Fatalf("result is %T, want []any", result)
-		}
-		if len(arr) != 2 || arr[0] != float64(1) || arr[1] != float64(3) {
-			t.Errorf("data[0] = %#v, want first element of each array [1 3]", arr)
+		_, err := Get(json, "data[0]")
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("Get data[0] err = %v, want ErrTypeMismatch (cannot access index on non-array)", err)
 		}
 	})
 
-	t.Run("out of bounds in distributed", func(t *testing.T) {
-		// Every sub-array contains an object, so an index op on this shape is DISTRIBUTED for Get
-		// (shouldUseDistributedArrayOp): Get skips the sub-array whose index is out of bounds
-		// and keeps the in-bounds element. Set resolves the same simple "matrix[1]" path
-		// through the plain fast path instead — in-bounds outer index — and replaces the whole
-		// sub-array (Get distributes, Set plain-sets; pinned split).
+	t.Run("nested-array index reads plainly (navigator parity)", func(t *testing.T) {
+		// AUDIT-003 parity: a pure property/index path has no collection producer, so the
+		// path-shape gate keeps the index segment OFF the distributed arm even when the
+		// container shape (every sub-array containing an object) matches the heuristic.
+		// Get("matrix[1]") returns the second sub-array itself — the same value GetCompiled
+		// returns — instead of the former distributed row collection ([{"v":3}] with the OOB
+		// sub-array silently skipped). Set keeps resolving the simple path through the plain
+		// fast path (unchanged pin).
 		json := `{"matrix":[[{"v":1}],[{"v":2},{"v":3}]]}`
 
 		result, err := Get(json, "matrix[1]")
@@ -1710,17 +1715,14 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 		if !ok {
 			t.Fatalf("result is %T, want []any", result)
 		}
-		// Sub-array 0 has length 1, so index 1 is skipped there; sub-array 1
-		// contributes its element 1 ({"v":3}).
-		if len(arr) != 1 {
-			t.Fatalf("distributed matrix[1] length = %d, want 1 (%#v)", len(arr), result)
+		if len(arr) != 2 || !equalValues(arr[1].(map[string]any)["v"], float64(3)) {
+			t.Errorf("matrix[1] = %#v, want the whole second sub-array [{v:2},{v:3}]", result)
 		}
-		first, ok := arr[0].(map[string]any)
-		if !ok {
-			t.Fatalf("arr[0] is %T, want map", arr[0])
-		}
-		if !equalValues(first["v"], float64(3)) {
-			t.Errorf("arr[0][\"v\"] = %v, want 3", first["v"])
+
+		// Out-of-bounds on a pure path surfaces the navigator's verdict instead of the
+		// former silent empty collection.
+		if _, err := Get(json, "matrix[9]"); !errors.Is(err, ErrPathNotFound) {
+			t.Errorf("Get matrix[9] err = %v, want ErrPathNotFound", err)
 		}
 
 		set, err := Set(json, "matrix[1]", 99)
@@ -1732,7 +1734,7 @@ func TestRecursiveProcessor_DistributedArrayIndex(t *testing.T) {
 }
 
 // TestRecursiveProcessor_WildcardOps folds the former TestRecursiveProcessor_WildcardArray
-// and TestRecursiveProcessor_WildcardMap into one exact-output table (FIX-001) over
+// and TestRecursiveProcessor_WildcardMap into one exact-output table  over
 // handleWildcardSegmentUnified: every Get row asserts values, not just length, and the
 // formerly result-discarded array delete pins the emptied container.
 func TestRecursiveProcessor_WildcardOps(t *testing.T) {
@@ -1815,14 +1817,17 @@ func TestRecursiveProcessor_ExtractThenSlice(t *testing.T) {
 // handleArraySliceSegmentUnified defensive branches.
 func TestRecursiveProcessor_ArrayIndex_Boundary(t *testing.T) {
 	t.Run("index_on_map_no_panic", func(t *testing.T) {
-		// Array index access on a non-array (object) must not panic; it surfaces
-		// as a not-found result (nil and/or error) rather than crashing.
+		// engine parity: an array index over a map of scalars reports the compiled engine's
+		// "cannot access index on non-array" — no panic, no silent empty collection.
 		v, err := Get(`{"a":1}`, "[0]")
-		if err == nil && v != nil {
-			t.Errorf("expected nil-or-error for array index on object, got (%v, %v)", v, err)
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("Get [0] over map err = %v, want ErrTypeMismatch", err)
+		}
+		if v != nil {
+			t.Errorf("expected nil result, got %#v", v)
 		}
 	})
-	// The former oob_index_extends_with_createPaths subtest was deleted in the FIX-001
+	// The former oob_index_extends_with_createPaths subtest was deleted in the
 	// dedupe — a[5] extension is pinned exactly (three times over) by TestSetArrayExtension.
 	t.Run("slice_delete", func(t *testing.T) {
 		r, err := Delete(`{"a":[1,2,3]}`, "a[0:1]")
@@ -1972,7 +1977,7 @@ func TestRecursiveProcessor_Extract_Boundary(t *testing.T) {
 }
 
 // TestRecursiveProcessor_EmptyPath_Boundary exercises processRecursivelyWithOptions empty-path
-// handling (recursive.go): Set with an empty path replaces the whole document (GEN-001); Delete
+// handling (recursive.go): Set with an empty path replaces the whole document; Delete
 // with an empty path must still error.
 func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 	result, err := Set(`{"a":1}`, "", 99)
@@ -1989,8 +1994,8 @@ func TestRecursiveProcessor_EmptyPath_Boundary(t *testing.T) {
 // semantics of the recursive engine via the public API: Get collects a slice per row, Set/Delete
 // write per row, a property tail after the slice resolves against the sliced rows, and an index
 // tail fails on the sliced element type. Complements
-// TestAD002_R6_DistributedSliceSetDeleteRejected, which pins the write-back rejection
-// for the object-distributed shape.
+// TestDistributedSlice_SetDeleteTailRejected, which pins the write-back rejection
+// for the extraction-result (object-distributed) shape.
 func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 	const doc = `{"m":[[1,2],[3,4]]}`
 	p, err := New()
@@ -2030,19 +2035,18 @@ func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 		assertJSONEqual(t, `{"m":[[2],[4]]}`, out)
 	})
 
-	t.Run("property tail after slice resolves on rows", func(t *testing.T) {
+	t.Run("property tail after slice skips non-matching rows", func(t *testing.T) {
 		const doc2 = `{"m":[[{"v":1},{"v":2}],[{"v":3},{"v":4}]]}`
+		// m[*][0:1] slices each row to its first element; the .v tail then fails on those
+		// scalar rows, and under the wildcard the failing element is SKIPPED — the collected
+		// result is empty, not an error (verified verdict, engine parity).
 		got, err := p.Get(doc2, "m[*][0:1].v")
 		if err != nil {
 			t.Fatalf("Get m[*][0:1].v: %v", err)
 		}
-		results := got.([]any)
-		if len(results) != 2 {
-			t.Fatalf("result = %v, want 2 collected rows", got)
-		}
-		first := results[0].([]any)
-		if len(first) != 1 || first[0] != float64(1) {
-			t.Errorf("row 0 = %v, want [1]", results[0])
+		results, ok := got.([]any)
+		if !ok || len(results) != 0 {
+			t.Fatalf("result = %v, want an empty collected slice (failing rows skipped)", got)
 		}
 	})
 
@@ -2053,8 +2057,31 @@ func TestRecursiveProcessor_WildcardSliceOps(t *testing.T) {
 	})
 }
 
+// TestDistributedSlice_SetDeleteTailRejected pins the extraction-result (object-distributed)
+// shape's write-back rejection: a container shaped like an extraction wrapper routes the slice
+// to the distributed arm, whose per-row PerformArraySlice copies have no parent write-back —
+// a Set/Delete bracket tail after that slice is rejected, while Get keeps full tail recursion.
+func TestDistributedSlice_SetDeleteTailRejected(t *testing.T) {
+	const doc = `[[[1,2]]]`
+
+	if _, err := Set(doc, "[0:1][0]", 99); err == nil {
+		t.Fatal("Set bracket tail after a distributed slice must be rejected")
+	}
+	if _, err := Delete(doc, "[0:1][0]"); err == nil {
+		t.Fatal("Delete bracket tail after a distributed slice must be rejected")
+	}
+
+	got, err := Get(doc, "[0:1][0]")
+	if err != nil {
+		t.Fatalf("Get bracket tail after a distributed slice: %v", err)
+	}
+	if got == nil {
+		t.Fatal("Get bracket tail after a distributed slice returned nil")
+	}
+}
+
 // ============================================================================
-// FIX-001 boundary arms: create-path security limits, distributed-array
+// boundary arms: create-path security limits, distributed-array
 // contracts, flat-extract two-phase flow, extract-then-index deletes.
 // ============================================================================
 
@@ -2125,22 +2152,41 @@ func TestRecursiveProcessor_CreatePathLimits(t *testing.T) {
 	})
 
 	t.Run("wildcard fan-out exhausts the aggregated create budget", func(t *testing.T) {
-		// Each row allocates a maxArrayExtension-sized array for x[999999];
-		// the second allocation must trip the operation-wide budget
+		// Each row allocates a ceiling-sized array (100000 elements — the largest index the
+		// per-extension MaxArrayElements bound allows: x[99999] pre-sizes index+1); the
+		// eleventh allocation must trip the operation-wide budget
 		// (SECURITY: bounds memory amplification across fan-out).
-		data := map[string]any{"items": []any{map[string]any{}, map[string]any{}}}
-		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[999999]", opSet, "v", true)
+		items := make([]any, 12)
+		for i := range items {
+			items[i] = map[string]any{}
+		}
+		data := map[string]any{"items": items}
+		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[99999]", opSet, "v", true)
 		if err == nil || !strings.Contains(err.Error(), "aggregated create-path allocation exceeds") {
 			t.Errorf("err = %v, want aggregated budget rejection", err)
+		}
+	})
+
+	t.Run("wildcard fan-out over the per-extension ceiling rejects", func(t *testing.T) {
+		// x[999999] pre-sizes 1000000 elements — past the MaxArrayElements ceiling even
+		// though it is within the legacy maxArrayExtension hard cap. The FIRST row must
+		// reject (the policy bound fires before the aggregated budget).
+		data := map[string]any{"items": []any{map[string]any{}, map[string]any{}}}
+		_, err := rp.processRecursivelyWithOptions(data, "items[*].x[999999]", opSet, "v", true)
+		if err == nil || !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("err = %v, want ErrSizeLimit ceiling rejection", err)
 		}
 	})
 }
 
 // TestRecursiveProcessor_DistributedContracts pins the distributed array-op arms
-// of handleArrayIndexSegmentUnified / handleArraySliceSegmentUnified for the arrays-of-objects
-// shape the engine classifies as an extraction result: per-element writes, per-element error
-// collection on writes, Get's skip-misses contract, and the distributed slice Get/set-rejection
-// split. Write rows go through the engine directly: the processor-level fast path intercepts
+// of handleArrayIndexSegmentUnified / handleArraySliceSegmentUnified. AUDIT-003 added the
+// path-shape gate: distribution now requires a collection producer (wildcard/extract/slice/
+// recursive/filter) somewhere in the path, so pure property/index paths — leading [0] on the
+// engine route included — read and write PLAINLY (navigator parity for Get, walker parity for
+// SetFromParsed); the former engine-level fan-out pins on the pure leading-index shape were
+// the divergence the gate removes. The collection-route arms below pin what the gate keeps.
+// Write rows go through the engine directly: the processor-level fast path intercepts
 // simple write paths before the recursive engine sees them.
 func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 	processor, rp := helperRP(t)
@@ -2155,10 +2201,19 @@ func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 		}
 	}
 
-	t.Run("get with tail keeps hits and skips misses without failing", func(t *testing.T) {
-		got, err := rp.processRecursivelyWithOptions(newDoc(), "[0].a", opGet, nil, false)
+	t.Run("plain index tail is a type error; wildcard tail keeps hits", func(t *testing.T) {
+		// engine parity: a PLAIN index selection ([0]) no longer broadcasts the tail across
+		// the selected row — ".a" over the row (an array) reports the type error. The
+		// skip-misses contract survives under the wildcard form.
+		_, err := rp.processRecursivelyWithOptions(newDoc(), "[0].a", opGet, nil, false)
+		if err == nil {
+			t.Fatal("Get [0].a: want a type error (property tail over non-object), got nil")
+		}
+
+		got, err := rp.processRecursivelyWithOptions(
+			[]any{map[string]any{"a": 1.0}, map[string]any{"b": 3.0}}, "[*].a", opGet, nil, false)
 		if err != nil {
-			t.Fatalf("Get [0].a: %v", err)
+			t.Fatalf("Get [*].a: %v", err)
 		}
 		results, ok := got.([]any)
 		if !ok || len(results) != 1 || results[0] != float64(1) {
@@ -2166,25 +2221,34 @@ func TestRecursiveProcessor_DistributedContracts(t *testing.T) {
 		}
 	})
 
-	t.Run("set on last segment writes every inner array", func(t *testing.T) {
+	t.Run("pure leading index write replaces the outer slot", func(t *testing.T) {
+		// AUDIT-003 parity: a pure leading-index path has no collection producer, so the
+		// engine no longer fans the write across every inner array — SetFromParsed("[0]")
+		// now lands like Set("m[0]") does through the walker's plain fast path (the
+		// TestRecursiveProcessor_DistributedArrayIndex pin).
 		data := newDoc()
 		if _, err := rp.processRecursivelyWithOptions(data, "[0]", opSet, 9.0, false); err != nil {
 			t.Fatalf("Set [0]: %v", err)
 		}
-		rows := data
-		if rows[0].([]any)[0] != 9.0 || rows[1].([]any)[0] != 9.0 {
-			t.Errorf("data = %#v, want index 0 of both inner arrays set to 9", data)
+		if data[0] != 9.0 {
+			t.Errorf("data[0] = %#v, want 9 (outer slot replaced)", data[0])
+		}
+		row1, ok := data[1].([]any)
+		if !ok || row1[0].(map[string]any)["b"] != float64(3) {
+			t.Errorf("data[1] = %#v, want the untouched [{b:3}] row", data[1])
 		}
 	})
 
-	t.Run("delete on last segment marks every inner array", func(t *testing.T) {
+	t.Run("pure leading index delete marks the outer slot", func(t *testing.T) {
 		data := newDoc()
 		if _, err := rp.processRecursivelyWithOptions(data, "[0]", opDelete, nil, false); err != nil {
 			t.Fatalf("Delete [0]: %v", err)
 		}
-		rows := data
-		if rows[0].([]any)[0] != deletedMarker || rows[1].([]any)[0] != deletedMarker {
-			t.Errorf("data = %#v, want index 0 of both inner arrays marked for deletion", data)
+		if data[0] != deletedMarker {
+			t.Errorf("data[0] = %#v, want the deleted marker on the outer slot", data[0])
+		}
+		if _, ok := data[1].([]any); !ok {
+			t.Errorf("data[1] = %#v, want the untouched inner array", data[1])
 		}
 	})
 
@@ -2328,5 +2392,585 @@ func TestRecursiveProcessor_ExtractIndexedDelete(t *testing.T) {
 			t.Fatalf("Delete items{name}[0]: %v", err)
 		}
 		assertJSONEqual(t, `{"items":[{"v":1}]}`, out)
+	})
+}
+
+// ============================================================================
+// {extract}[slice] boundary arms — Get/Set/Delete through the public API
+// (the recursive engine is the default engine, so these pin engine arms that
+// the happy-path tables never reach)
+// ============================================================================
+
+// TestRecursive_ExtractThenSlice_BoundaryArms pins the {extract}[slice] handler's
+// rejection guards, container-shape arms, the Get-vs-Set operand asymmetry (Get slices the
+// extraction LIST, Set slices each extracted array), missing-field creation and the
+// existing-non-array skip.
+func TestRecursive_ExtractThenSlice_BoundaryArms(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	noCreate := DefaultConfig()
+	noCreate.CreatePaths = false
+
+	getTests := []struct {
+		name    string
+		doc     string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{"multiFieldPlusSliceRejected", `{"items":[{"id":1,"name":"a"}]}`, "items{id,name}[0:2]", "", "multi-field extraction cannot be combined with a slice segment"},
+		{"mapContainerExtractsSingleValue", `{"cfg":{"tags":[7,8,9]}}`, "cfg{tags}[0:2]", `[[7,8,9]]`, ""},
+		{"scalarContainerYieldsNull", `{"n":42}`, "n{tags}[0]", `null`, ""},
+		{"emptyExtractionYieldsEmptyArray", `{"items":[{"a":1},{"a":2}]}`, "items{tags}[0:2]", `[]`, ""},
+		{"sliceBeyondExtractionListIsEmpty", `{"items":[{"tags":[1]}]}`, "items{tags}[5:10]", `[]`, ""},
+		{"tailSegmentAfterSlice", `{"items":[{"tags":[1,2,3]},{"tags":[4,5,6]}]}`, "items{tags}[0:1][0]", `[1]`, ""},
+		{"nullElementSkipsExtraction", `{"items":[null,{"tags":"x"}]}`, "items{tags}[0:1]", `["x"]`, ""},
+	}
+	for _, tt := range getTests {
+		t.Run("Get/"+tt.name, func(t *testing.T) {
+			got, err := p.Get(tt.doc, tt.path)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Get(%s) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Get(%s): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, extractJSON(got))
+		})
+	}
+
+	setTests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		want    string
+		wantErr string
+	}{
+		{"sliceWritesEachExtractedArray", `{"items":[{"tags":[1,2]},{"tags":[3,4]}]}`, "items{tags}[0:1]", 99, `{"items":[{"tags":[99,2]},{"tags":[99,4]}]}`, ""},
+		{"reverseSliceWritesAllIndices", `{"items":[{"tags":[1,2]},{"tags":[3,4]}]}`, "items{tags}[::-1]", 7, `{"items":[{"tags":[7,7]},{"tags":[7,7]}]}`, ""},
+		{"tailSegmentRejectedForSet", `{"items":[{"tags":[1,2]}]}`, "items{tags}[0:1].x", 9, "", "not supported for set/delete"},
+		{"missingFieldCreatedWhenCreatePaths", `{"items":[{"a":1}]}`, "items{tags}[0:1]", 5, `{"items":[{"a":1,"tags":[5]}]}`, ""},
+		{"existingNonArrayFieldSkipped", `{"items":[{"tags":"str"},{"tags":[1]}]}`, "items{tags}[0:1]", 5, `{"items":[{"tags":"str"},{"tags":[5]}]}`, ""},
+	}
+	for _, tt := range setTests {
+		t.Run("Set/"+tt.name, func(t *testing.T) {
+			got, err := p.Set(tt.doc, tt.path, tt.value)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Set(%s) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Set(%s): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, got)
+		})
+	}
+	t.Run("Set/missingFieldFailsWithoutCreatePaths", func(t *testing.T) {
+		if _, err := p.Set(`{"items":[{"a":1}]}`, "items{tags}[0:1]", 5, noCreate); err == nil || !strings.Contains(err.Error(), "path not found: tags") {
+			t.Fatalf("Set without createPaths err = %v, want containing %q", err, "path not found: tags")
+		}
+	})
+
+	deleteTests := []struct {
+		name    string
+		doc     string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{"tailSegmentRejectedForDelete", `{"items":[{"tags":[1,2]}]}`, "items{tags}[0:1].x", "", "not supported for set/delete"},
+		{"mapContainerSliceDelete", `{"cfg":{"tags":[1,2,3]}}`, "cfg{tags}[0:1]", `{"cfg":{"tags":[2,3]}}`, ""},
+		{"missingFieldIdempotent", `{"items":[{"a":1}]}`, "items{tags}[0:1]", `{"items":[{"a":1}]}`, ""},
+	}
+	for _, tt := range deleteTests {
+		t.Run("Delete/"+tt.name, func(t *testing.T) {
+			got, err := p.Delete(tt.doc, tt.path)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Delete(%s) err = %v, want containing %q", tt.path, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Delete(%s): %v", tt.path, err)
+			}
+			assertJSONEqual(t, tt.want, got)
+		})
+	}
+}
+
+// TestRecursive_Extract_TypedNilGuards pins the typed-nil (planted JSON null) guards of the
+// extract engine with the data AT THE ROOT of the walk. Mid-path they are unreachable: the
+// engine property handler materializes exists-but-null for Set, and the FromParsed route's
+// SetFromParsed value preprocessing (encode/decode round-trip) normalizes planted typed nils
+// to untyped null before they reach the engine — the guards pin the direct-walk
+// (root/iterator) contract.
+func TestRecursive_Extract_TypedNilGuards(t *testing.T) {
+	processor, rp := helperRP(t)
+	defer processor.Close()
+
+	t.Run("Set extract over typed-nil array root", func(t *testing.T) {
+		_, err := rp.processRecursively([]any(nil), "{a}", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'a' on JSON null") {
+			t.Fatalf("Set on nil []any err = %v, want the shared null wording", err)
+		}
+	})
+
+	t.Run("Set extract over typed-nil array element", func(t *testing.T) {
+		healthy := map[string]any{"a": 1}
+		tree := []any{map[string]any(nil), healthy}
+		_, err := rp.processRecursively(tree, "{a}", opSet, 9)
+		if err == nil || !strings.Contains(err.Error(), "JSON null") {
+			t.Fatalf("Set over nil element err = %v, want the null wording", err)
+		}
+		// The healthy sibling element is still written in place before the combined
+		// error surfaces — the error reports the failure, it does not roll back writes.
+		if healthy["a"] != 9 {
+			t.Errorf("healthy element a = %v, want 9", healthy["a"])
+		}
+	})
+
+	t.Run("Set multi-field over typed-nil array root", func(t *testing.T) {
+		_, err := rp.processRecursively([]any(nil), "{a,b}", opSet, map[string]any{"a": 1})
+		if err == nil || !strings.Contains(err.Error(), "cannot set fields on JSON null") {
+			t.Fatalf("multi-field Set on nil []any err = %v, want the null wording", err)
+		}
+	})
+
+	t.Run("Set multi-field over typed-nil array element", func(t *testing.T) {
+		healthy := map[string]any{"a": 1}
+		tree := []any{map[string]any(nil), healthy}
+		_, err := rp.processRecursively(tree, "{a,b}", opSet, map[string]any{"a": 5, "b": 6})
+		if err == nil || !strings.Contains(err.Error(), "cannot set fields on JSON null element") {
+			t.Fatalf("multi-field Set over nil element err = %v, want the null wording", err)
+		}
+		if got := healthy["a"]; got != 5 {
+			t.Errorf("healthy element a = %v, want 5 (written before the combined error)", got)
+		}
+		if got := healthy["b"]; got != 6 {
+			t.Errorf("healthy element b = %v, want 6", got)
+		}
+	})
+
+	t.Run("Set terminal extract over typed-nil map root", func(t *testing.T) {
+		_, err := rp.processRecursively(map[string]any(nil), "{a}", opSet, 9)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'a' on JSON null") {
+			t.Fatalf("Set on nil map err = %v, want the shared null wording", err)
+		}
+	})
+
+	t.Run("Set extract-then-slice over scalar root", func(t *testing.T) {
+		_, err := rp.processRecursively(42, "{tags}[0:1]", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot extract from type int") {
+			t.Fatalf("Set on scalar err = %v, want the type wording", err)
+		}
+	})
+
+	// AD-002 R8: the shared apply path's onMissing was the extract family's last unguarded
+	// write point — a typed-nil map item reached `itemMap[key] = arr` and panicked
+	// (assignment to entry in nil map), surfacing as the recover net's generic
+	// internal-panic classification instead of the family's type error.
+	t.Run("Set extract-then-slice over typed-nil map element", func(t *testing.T) {
+		tree := []any{map[string]any(nil)}
+		_, err := rp.processRecursively(tree, "{b}[0:2]", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'b' on JSON null") {
+			t.Fatalf("extract-then-slice Set over nil map element err = %v, want the null wording", err)
+		}
+	})
+
+	t.Run("Set extract-then-slice over typed-nil map root", func(t *testing.T) {
+		_, err := rp.processRecursively(map[string]any(nil), "{b}[0:2]", opSet, 1)
+		if err == nil || !strings.Contains(err.Error(), "cannot set property 'b' on JSON null") {
+			t.Fatalf("extract-then-slice Set on nil map root err = %v, want the null wording", err)
+		}
+	})
+}
+
+// TestRecursive_IndexFanOut_EmptyMapSetErrors pins the AD-002 R8 silent-loss fix: an index
+// fan-out over an EMPTY map container (double-bracket paths route here) previously iterated
+// zero times and reported SUCCESS while writing nothing — the shape every sibling guard
+// (wildcard on empty object, out-of-range slice, typed-nil arms) rejects explicitly.
+func TestRecursive_IndexFanOut_EmptyMapSetErrors(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.Set(`{"a":{}}`, "a[0][0]", 1); err == nil || !strings.Contains(err.Error(), "matches no entries in empty object") {
+		t.Fatalf("Set into empty map fan-out err = %v, want the silent-loss rejection", err)
+	}
+	// Delete on the same shape errors at the walker's pre-check gate (pre-existing contract,
+	// untouched by the Set guard) — also not a silent no-op.
+	if _, err := p.Delete(`{"a":{}}`, "a[0][0]"); err == nil {
+		t.Fatal("Delete on empty map fan-out: pre-existing walker gate must keep erroring")
+	}
+	// Healthy control: a NON-empty map on the same double-bracket engine route still
+	// distributes the two-level index write into every nested-array-valued entry.
+	out, err := p.Set(`{"a":{"k1":[[7]],"k2":[[8]]}}`, "a[0][0]", 9)
+	if err != nil {
+		t.Fatalf("healthy fan-out Set: %v", err)
+	}
+	assertJSONEqual(t, `{"a":{"k1":[[9]],"k2":[[9]]}}`, out)
+}
+
+// TestRecursive_Extract_MapArmsAndMultiFieldOps pins the extract engine's map-container
+// Set arms (missing-field create/fail, exists-but-null materialization) and the multi-field
+// Set/Delete arms the Get-only tables never reach.
+func TestRecursive_Extract_MapArmsAndMultiFieldOps(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	noCreate := DefaultConfig()
+	noCreate.CreatePaths = false
+
+	t.Run("missingExtractFieldFailsWithoutCreatePaths", func(t *testing.T) {
+		if _, err := p.Set(`{"a":{}}`, "a{b}.c", 5, noCreate); err == nil || !strings.Contains(err.Error(), "path not found: b") {
+			t.Fatalf("err = %v, want containing %q", err, "path not found: b")
+		}
+	})
+	t.Run("missingExtractFieldCreated", func(t *testing.T) {
+		out, err := p.Set(`{"a":{}}`, "a{b}.c", 5)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		assertJSONEqual(t, `{"a":{"b":{"c":5}}}`, out)
+	})
+	t.Run("existsButNullMaterializesForSet", func(t *testing.T) {
+		out, err := p.Set(`{"a":{"b":null}}`, "a{b}.c", 5)
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		assertJSONEqual(t, `{"a":{"b":{"c":5}}}`, out)
+	})
+	t.Run("wildcardTailCreateRejected", func(t *testing.T) {
+		if _, err := p.Set(`{"items":[{}]}`, "items{a}[*]", 9); err == nil || !strings.Contains(err.Error(), "wildcard") {
+			t.Fatalf("err = %v, want the wildcard-create rejection", err)
+		}
+	})
+	t.Run("setRecursionErrorCombinesAcrossElements", func(t *testing.T) {
+		if _, err := p.Set(`{"items":[{"tags":{"c":1}},{"tags":{}}]}`, "items{tags}.c.d", 9, noCreate); err == nil || !strings.Contains(err.Error(), "path not found") {
+			t.Fatalf("err = %v, want combined path-not-found errors", err)
+		}
+	})
+	t.Run("getSwallowsPerElementRecursionErrors", func(t *testing.T) {
+		// Documented tolerance: Get collects per-element failures into errs but returns the
+		// (empty) results list — the silent-skip contract for heterogeneous elements.
+		got, err := p.Get(`{"items":[{"tags":1}]}`, "items{tags}.x")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got := extractJSON(got); got != "[]" {
+			t.Errorf("Get = %s, want [] (silent skip)", got)
+		}
+	})
+	t.Run("deleteArrayExtractedValueIndexError", func(t *testing.T) {
+		if _, err := p.Delete(`{"items":[{"tags":[1,2]}]}`, "items{tags}[5]"); err == nil {
+			t.Fatal("Delete items{tags}[5] on a 2-element array must error")
+		}
+	})
+	t.Run("getCollectedResultsRecursionErrorSurfaces", func(t *testing.T) {
+		// The collected-results path (extract followed by an array index) returns the
+		// recursion error instead of swallowing it — the tail property over the indexed
+		// scalar is a hard failure, unlike the per-element collect above.
+		if _, err := p.Get(`{"items":[{"tags":"x"}]}`, "items{tags}[0].q"); err == nil {
+			t.Fatal("Get items{tags}[0].q over a scalar field must error")
+		}
+	})
+
+	// Multi-field Set/Delete arms.
+	setMulti := map[string]any{"b": 9}
+	tests := []struct {
+		name    string
+		doc     string
+		path    string
+		value   any
+		want    string
+		wantErr string
+	}{
+		{"setValueMustBeMap", `{"items":[{"a":1}]}`, "items{a,b}", 42, "", "requires a map[string]any value"},
+		{"setTailRejected", `{"items":[{"a":1,"b":2}]}`, "items{a,b}.c", setMulti, "", "not supported for set/delete"},
+		{"setIntoEachArrayElement", `{"items":[{"a":1},{"a":2}]}`, "items{a,b}", setMulti, `{"items":[{"a":1,"b":9},{"a":2,"b":9}]}`, ""},
+		{"setIntoMapContainer", `{"o":{"a":1}}`, "o{a,b}", setMulti, `{"o":{"a":1,"b":9}}`, ""},
+		{"setOnScalarRejected", `{"n":42}`, "n{a,b}", setMulti, "", "cannot set multi-field extract on type"},
+		{"deleteTailRejected", `{"items":[{"a":1,"b":2}]}`, "items{a,b}.c", nil, "", "not supported for set/delete"},
+		{"deleteFromEachArrayElement", `{"items":[{"a":1,"b":2,"c":3}]}`, "items{a,c}", nil, `{"items":[{"b":2}]}`, ""},
+		{"deleteFromMapContainer", `{"o":{"a":1,"b":2}}`, "o{a}", nil, `{"o":{"b":2}}`, ""},
+		{"deleteOnScalarIsNoOp", `{"n":42}`, "n{a,b}", nil, `{"n":42}`, ""},
+		{"getOnScalarIsNull", `{"n":42}`, "n{a,b}", nil, `null`, ""},
+		{"getAllMissingWithTailSurfacesTailError", `{"o":{"x":1}}`, "o{y,z}.q", nil, "", "path not found"},
+		{"getAllMissingYieldsEmptyObject", `{"o":{"x":1}}`, "o{y,z}", nil, `{}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			switch {
+			case strings.HasPrefix(tt.name, "set"):
+				got, err := p.Set(tt.doc, tt.path, tt.value)
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("Set err = %v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+				assertJSONEqual(t, tt.want, got)
+			case strings.HasPrefix(tt.name, "delete"):
+				got, err := p.Delete(tt.doc, tt.path)
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("Delete err = %v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Delete: %v", err)
+				}
+				assertJSONEqual(t, tt.want, got)
+			default:
+				got, err := p.Get(tt.doc, tt.path)
+				if tt.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+						t.Fatalf("Get err = %v, want containing %q", err, tt.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				if tt.want == "null" {
+					if got != nil {
+						t.Errorf("Get = %v, want nil", got)
+					}
+					return
+				}
+				assertJSONEqual(t, tt.want, extractJSON(got))
+			}
+		})
+	}
+}
+
+// TestRecursive_Extract_DistributedFlatten pins the >=3-extract-segment deep-flatten
+// heuristic: three chained extractions ending in an array index flatten the nested result
+// WITHIN each top-level group (one flattened group per team) instead of returning the
+// grouped lists the 1-2-extract paths produce. The group boundary survives — teams are
+// not merged into one flat list.
+func TestRecursive_Extract_DistributedFlatten(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	doc := `{"teams":[{"members":[{"name":[["Alice","Bob"],["Carol"]]}]}]}`
+	got, err := p.Get(doc, "teams{members}{name}[0]")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	assertJSONEqual(t, `[["Alice","Bob","Carol"]]`, extractJSON(got))
+}
+
+// TestSet_EmptyContainerFanOutFailsClosed pins the four fan-out Set arms' empty-container
+// guards. The shapes are driven through SetFromParsed, the ENGINE-ONLY route: the package
+// Set dot-walker intercepts the simple property/slice spellings with its own pre-existing
+// type errors (a revert of the engine guards would NOT fail those assertions). Each case
+// pins the exact guard error text, so the specific arm under test is identified — not just
+// "some error".
+func TestSet_EmptyContainerFanOutFailsClosed(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	cases := []struct {
+		name      string
+		doc       string
+		path      string
+		errSubstr string
+	}{
+		{"property over empty array", `{"a":[]}`, "a.b", "property 'b' matches no elements in empty array"},
+		{"slice over empty object", `{"a":{"b":{}}}`, "a.b[*][0:2]", "wildcard [*] matches no entries in empty object"},
+		{"slice over empty object bracket", `{"a":{"b":{}}}`, "a.b[0:2]", "array slice [0:2] matches no entries in empty object"},
+		{"single-field extract over empty array", `{"a":[]}`, "a{x}", "property 'x' matches no elements in empty array"},
+		{"multi-field extract over empty array", `{"a":[]}`, "a{x,y}", "multi-field extract matches no elements in empty array"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pj, err := p.PreParse(tc.doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pj.Release()
+			_, err = p.SetFromParsed(pj, tc.path, map[string]any{"v": 1})
+			if err == nil {
+				t.Fatalf("SetFromParsed(%s, %s) over an empty container must fail closed, got success", tc.doc, tc.path)
+			}
+			if !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Fatalf("want guard text %q, got: %v", tc.errSubstr, err)
+			}
+		})
+	}
+
+	// Get and Delete keep their documented shapes over the same containers:
+	// extract-Get keeps collection semantics (empty collection, nil error — the
+	// "extract from empty array" contract pinned above), property-Get keeps the
+	// compiled-engine type-mismatch verdict, Delete keeps the idempotent no-op.
+	if v, err := Get(`{"a":[]}`, "a{x}"); err != nil {
+		t.Fatalf("extract-Get over empty array must stay a clean collection: %v", err)
+	} else {
+		if arr, ok := v.([]any); !ok || len(arr) != 0 {
+			t.Fatalf("extract-Get over empty array = %v (%T), want empty collection", v, v)
+		}
+	}
+	if _, err := Delete(`{"a":[]}`, "a{b}"); err != nil {
+		t.Fatalf("extract-Delete over empty array must stay an idempotent no-op: %v", err)
+	}
+}
+
+// TestSet_ExtractThenSliceEmptyFailsClosed pins the extract-then-slice Set guards:
+// {field}[slice] over an EMPTY container array (zero apply targets) and over elements whose
+// extracted array is EMPTY (or a slice range clamping to nothing) must error instead of
+// reporting success while writing nothing — the same silent-loss class the terminal
+// slice-Set arm's "matches no elements" contract rejects. Delete keeps its idempotent
+// no-op; the index form (items{tags}[0]) was already loud via the extract-arm guard and
+// the index arm's out-of-bounds error.
+func TestSet_ExtractThenSliceEmptyFailsClosed(t *testing.T) {
+	if _, err := Set(`{"items":[]}`, "items{tags}[0:2]", "v"); err == nil {
+		t.Fatal("Set over empty outer container must fail closed")
+	}
+	if _, err := Set(`{"items":[{"tags":[]}]}`, "items{tags}[0:2]", "v"); err == nil {
+		t.Fatal("Set over an empty extracted array must fail closed")
+	}
+	// Healthy shape keeps working.
+	out, err := Set(`{"items":[{"tags":["a","b"]}]}`, "items{tags}[0:2]", "v")
+	if err != nil {
+		t.Fatalf("healthy extract-then-slice set must succeed: %v", err)
+	}
+	want := `{"items":[{"tags":["v","v"]}]}`
+	if out != want {
+		t.Fatalf("out=%s, want %s", out, want)
+	}
+	// Delete keeps its idempotent no-op over the same empty shapes.
+	if _, err := Delete(`{"items":[]}`, "items{tags}[0:2]"); err != nil {
+		t.Fatalf("Delete over empty container must stay a no-op: %v", err)
+	}
+}
+
+// TestRecursive_DistributedIndexCollectionArms pins handleArrayIndexSegmentUnified's
+// DISTRIBUTED arm — the one an index segment takes when an extraction (or wildcard/slice)
+// sits upstream and the resulting rows are arrays of objects. In-bounds rows resolve per
+// element array; OOB reads are SKIPPED (the documented divergence from the
+// non-distributed arm's missing-path error); OOB writes error per slot; delete plants
+// markers the package layer cleans up.
+func TestRecursive_DistributedIndexCollectionArms(t *testing.T) {
+	processor, rp := helperRP(t)
+	defer processor.Close()
+
+	newTree := func(t *testing.T) map[string]any {
+		t.Helper()
+		var v any
+		if err := Unmarshal([]byte(`{"items":[{"t":[1,2]},{"t":[3,4]},{"t":[5,6]}]}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v.(map[string]any)
+	}
+
+	t.Run("read fans across extracted rows", func(t *testing.T) {
+		got, err := rp.processRecursively(newTree(t), "items[*]{t}[1]", opGet, nil)
+		if err != nil {
+			t.Fatalf("distributed read: %v", err)
+		}
+		rows, ok := got.([]any)
+		if !ok || len(rows) != 3 || rows[0] != float64(2) || rows[1] != float64(4) || rows[2] != float64(6) {
+			t.Fatalf("distributed read = %#v, want [2 4 6]", got)
+		}
+	})
+
+	t.Run("OOB read skipped without error", func(t *testing.T) {
+		got, err := rp.processRecursively(newTree(t), "items[*]{t}[9]", opGet, nil)
+		if err != nil {
+			t.Fatalf("OOB distributed read must not error (divergence pinned): %v", err)
+		}
+		if rows, ok := got.([]any); !ok || len(rows) != 0 {
+			t.Fatalf("OOB distributed read = %#v, want an empty collection", got)
+		}
+	})
+
+	t.Run("write fans one value into every slot", func(t *testing.T) {
+		tree := newTree(t)
+		if _, err := rp.processRecursively(tree, "items[*]{t}[1]", opSet, float64(9)); err != nil {
+			t.Fatalf("distributed write: %v", err)
+		}
+		out, err := Marshal(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != `{"items":[{"t":[1,9]},{"t":[3,9]},{"t":[5,9]}]}` {
+			t.Fatalf("distributed write result = %s, want every row's slot updated", out)
+		}
+	})
+
+	t.Run("OOB write errors without mutating", func(t *testing.T) {
+		tree := newTree(t)
+		_, err := rp.processRecursively(tree, "items[*]{t}[9]", opSet, float64(9))
+		// combineErrors aggregates one error per slot, newline-joined.
+		if err == nil || strings.Count(err.Error(), "array index 9 out of bounds (length 2)") != 3 {
+			t.Fatalf("OOB distributed write err = %q, want one per-slot bounds error for each of the 3 slots", err)
+		}
+		out, merr := Marshal(tree)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if string(out) != `{"items":[{"t":[1,2]},{"t":[3,4]},{"t":[5,6]}]}` {
+			t.Fatalf("failed OOB write mutated the tree: %s", out)
+		}
+	})
+
+	t.Run("index-before-collection fans rows (matrix[0][*])", func(t *testing.T) {
+		// The index segment runs while a downstream collection segment keeps the path in
+		// the distributed regime: index 0 of every element array, wildcard per result.
+		var v any
+		if err := Unmarshal([]byte(`{"matrix":[[{"v":1},{"v":2}],[{"v":3},{"v":4}],[{"v":5},{"v":6}]]}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		got, err := rp.processRecursively(v.(map[string]any), "matrix[0][*]", opGet, nil)
+		if err != nil {
+			t.Fatalf("index-before-collection read: %v", err)
+		}
+		out, merr := Marshal(got)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if string(out) != "[[1],[3],[5]]" {
+			t.Fatalf("index-before-collection read = %s, want [[1],[3],[5]]", out)
+		}
+	})
+
+	t.Run("delete plants markers for cleanup", func(t *testing.T) {
+		tree := newTree(t)
+		if _, err := rp.processRecursively(tree, "items[*]{t}[0]", opDelete, nil); err != nil {
+			t.Fatalf("distributed delete: %v", err)
+		}
+		rows := tree["items"].([]any)
+		for i, item := range rows {
+			if item.(map[string]any)["t"].([]any)[0] != deletedMarker {
+				t.Fatalf("row %d = %#v, want the deleted marker at index 0", i, item)
+			}
+		}
 	})
 }

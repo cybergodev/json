@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in the FIX-001
+// TestPathSegment / TestPathSegmentType / TestCompilePath were consolidated in the
 // cleanup: constructor×flag behavior now lives in TestPathSegment_Constructors
 // (array_utils_test.go), TypeString coverage in TestPathSegmentType_String (array_utils_test.go —
 // the superset with the unknown-type row), and parse/compile agreement
@@ -44,6 +44,33 @@ func TestCompiledPath_Methods(t *testing.T) {
 		defer emptyCp.Release()
 		if !emptyCp.IsEmpty() {
 			t.Error("Empty path should be empty")
+		}
+	})
+
+	t.Run("NilReceiverDefaults", func(t *testing.T) {
+		// Every accessor documents a nil-safe default; a regression here panics at
+		// callers that legitimately hold a nil *CompiledPath.
+		var nilCp *CompiledPath
+		if nilCp.Segments() != nil {
+			t.Error("nil Segments() = non-nil, want nil")
+		}
+		if nilCp.Path() != "" {
+			t.Errorf("nil Path() = %q, want empty", nilCp.Path())
+		}
+		if nilCp.String() != "" {
+			t.Errorf("nil String() = %q, want empty", nilCp.String())
+		}
+		if nilCp.Len() != 0 {
+			t.Errorf("nil Len() = %d, want 0", nilCp.Len())
+		}
+		if !nilCp.IsEmpty() {
+			t.Error("nil IsEmpty() = false, want true")
+		}
+	})
+
+	t.Run("Len", func(t *testing.T) {
+		if cp.Len() != 3 {
+			t.Errorf("Len() = %d, want 3", cp.Len())
 		}
 	})
 }
@@ -260,7 +287,7 @@ func TestCompiledPathCache_GetErrorNotCached(t *testing.T) {
 	}
 }
 
-// TestCompiledPath_NavigateRejectsUnsupportedSegments pins the D-002 fix
+// TestCompiledPath_NavigateRejectsUnsupportedSegments pins the hardening fix
 // (compiled_path.go:261-269): Extract/Append/Recursive/Filter segments used to fall
 // through navigate SILENTLY, returning the value from before the segment. Compiled-path
 // navigation must reject them with ErrInvalidPath instead.
@@ -302,7 +329,7 @@ func TestCompiledPath_NavigateRejectsUnsupportedSegments(t *testing.T) {
 // ============================================================================
 
 // TestCompiledPathError (weak `!= ""` assertions) was folded into the exact-message table
-// below in the FIX-001 cleanup.
+// below in the cleanup.
 
 // ============================================================================
 // PATH VALIDATION TESTS
@@ -404,17 +431,17 @@ func TestPathSegment_IsArrayAccess(t *testing.T) {
 }
 
 // ============================================================================
-// ARRAY INDEX LAYERS (shared matrix, FIX-001 item 22)
+// ARRAY INDEX LAYERS (shared matrix, item 22)
 // ============================================================================
 
 // TestArrayIndexLayers exercises the array-index handling layers on one shared
 // row set (0/-1/10/-10 on length 5) plus each layer's unique boundaries.
 // Layers, raw value first:
 //
-//	parse     ParseArrayIndex                string→int, no bounds (-1 stays -1)
-//	normalize NormalizeIndex                 int+length→wrapped; OOB returned as-is
-//	validate  validateNumericIndex           string+max→syntax/range error
-//	pav       ParseAndValidateArrayIndex     string+length→(idx, ok)
+//	parse  ParseArrayIndex    string→int, no bounds (-1 stays -1)
+//	normalize NormalizeIndex     int+length→wrapped; OOB returned as-is
+//	validate validateNumericIndex   string+max→syntax/range error
+//	pav  ParseAndValidateArrayIndex  string+length→(idx, ok)
 func TestArrayIndexLayers(t *testing.T) {
 	const length = 5
 	type row struct {
@@ -614,7 +641,7 @@ func TestUnescapePathSegment(t *testing.T) {
 }
 
 // TestValidateNumericIndex was merged into TestArrayIndexLayers (validate
-// layer) in the FIX-001 cleanup.
+// layer) in the cleanup.
 
 // ===========================================================================
 // Compiled-path boundary tests (consolidated from compiled_path_boundary_test.go)
@@ -872,6 +899,57 @@ func TestCompiledPath_Navigate_Boundary(t *testing.T) {
 			t.Fatalf("wildcard on array got %v", v)
 		}
 	})
+
+	// Non-terminal wildcard distribution over scalars (boundary, compiled_path.go
+	// isNavigationContainer): a tail starting with a property/slice/wildcard keeps a NIL SLOT
+	// for non-container elements (the recursive engine's positional-correspondence contract),
+	// skips elements whose tail navigation fails, and keeps successful nils.
+	t.Run("nonTerminalWildcard_scalarsKeepNilSlots", func(t *testing.T) {
+		cp := mustCompile("arr.*.n")
+		v, err := cp.Get(map[string]any{"arr": []any{1, "x", nil, map[string]any{"n": 5}}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 4 || got[0] != nil || got[1] != nil || got[2] != nil || got[3] != int64(5) && got[3] != float64(5) && got[3] != 5 {
+			t.Fatalf("distribution over scalars = %#v, want [nil nil nil 5]", v)
+		}
+	})
+	t.Run("nonTerminalWildcard_failedTailElementSkipped", func(t *testing.T) {
+		cp := mustCompile("arr.*.n")
+		v, err := cp.Get(map[string]any{"arr": []any{map[string]any{"n": 1}, map[string]any{"m": 2}}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 1 || got[0] != int64(1) && got[0] != float64(1) && got[0] != 1 {
+			t.Fatalf("failed-tail element = %#v, want [1] (m-element skipped)", v)
+		}
+	})
+	t.Run("nonTerminalWildcard_sliceTailOverScalars", func(t *testing.T) {
+		// A slice TAIL (`[0:1]`, the ArraySliceSegment type) is in the nil-slot set:
+		// non-container elements keep positional nils (boundary).
+		cp := mustCompile("arr[*][0:1]")
+		v, err := cp.Get(map[string]any{"arr": []any{1, "x"}})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		got, ok := v.([]any)
+		if !ok || len(got) != 2 || got[0] != nil || got[1] != nil {
+			t.Fatalf("slice tail over scalars = %#v, want [nil nil]", v)
+		}
+	})
+	t.Run("mapNumericKeyFallback", func(t *testing.T) {
+		// [0] over a map with a "0" key falls back to key semantics (boundary).
+		cp := mustCompile("[0]")
+		v, err := cp.Get(map[string]any{"0": "x"})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if v != "x" {
+			t.Fatalf("numeric-key fallback = %v, want x", v)
+		}
+	})
 }
 
 // --- CompilePath error branch (compiled_path.go) ---
@@ -901,7 +979,7 @@ func TestPathCacheGlobalEvictionValve(t *testing.T) {
 
 	// Seed entries until every shard holds at least one (hash placement is effectively random,
 	// so a bounded loop guarantees the precondition).
-	for i := 0; i < pathCacheShardCount*16; i++ {
+	for i := range pathCacheShardCount * 16 {
 		setCachedPathSegments(fmt.Sprintf("valve/seed/%d", i), segments)
 		allNonEmpty := true
 		for j := range pathCacheShards {
@@ -968,10 +1046,10 @@ func countShardItems() int {
 // ============================================================================
 // Compiled-path engine, segment pools, and validator/parser agreement — merged
 // from compiled_path_test.go, pools_test.go, and path_differential_test.go
-// (FIX-001 file consolidation: one test file per path-family production file).
+// (file consolidation: one test file per path-family production file).
 // ============================================================================
 
-// AD-002 P0: Release previously skipped released-marking and field clearing in the large-cap (>32
+// Release previously skipped released-marking and field clearing in the large-cap (>32
 // segments) branch, so a contract violation after Release handed back a fully populated object
 // while the pooled branch handed back an empty one. Both branches now clear symmetrically;
 // idempotence is unchanged.
@@ -1082,23 +1160,21 @@ func TestPoolsConcurrent(t *testing.T) {
 	const goroutines = 50
 	var wg sync.WaitGroup
 
-	wg.Add(goroutines)
-	for i := 0; i < goroutines; i++ {
-		go func() {
-			defer wg.Done()
+	for range goroutines {
+		wg.Go(func() {
 			seg := GetPathSegmentSlice(4)
 			PutPathSegmentSlice(seg)
-		}()
+		})
 	}
 	wg.Wait()
 }
 
-// TestPathValidateParseAgreement machine-checks the tokenizer-convergence invariant (AD-002 P2,
+// TestPathValidateParseAgreement machine-checks the tokenizer-convergence invariant (an earlier hardening round,
 // invariant form): the escape model and grammar acceptance of the path layer previously lived in
 // FOUR independent implementations that drifted apart — the CR2/P0 and MJ-P1/P2/P3 defect classes
 // all came from validator-accepts-parser-rejects windows. The invariant:
 //
-//	ValidatePath(path) == nil  MUST imply  ParsePath(path) succeeds.
+//	ValidatePath(path) == nil MUST imply ParsePath(path) succeeds.
 //
 // Any future grammar change that reopens the window fails here first. The reverse direction
 // (parser accepts, validator rejects — M13's stricter stray-']' policy) is deliberately allowed.
@@ -1163,4 +1239,164 @@ func TestCompiledPathCache_NegativeMaxSizeClamped(t *testing.T) {
 	if _, err := c.Get("user.profile.name"); err != nil {
 		t.Fatalf("second Get: %v", err)
 	}
+}
+
+// TestValidatePath_LengthGate pins the MaxPathLength ceiling inside ValidatePath: the global
+// compiled-path cache inserts via CompilePath → ValidatePath, so an oversize path must be
+// rejected — and never cached — even though no processor funnel pre-checked it (the
+// processor-independent IterableValue route feeds the cache directly).
+func TestValidatePath_LengthGate(t *testing.T) {
+	atLimit := strings.Repeat("k", MaxPathLength)
+	if err := ValidatePath(atLimit); err != nil {
+		t.Fatalf("path at the %d-byte limit rejected: %v", MaxPathLength, err)
+	}
+	oversize := atLimit + "x"
+	if err := ValidatePath(oversize); err == nil {
+		t.Fatalf("path of %d bytes accepted (max %d)", len(oversize), MaxPathLength)
+	}
+	// The cache entry point (CompilePath) inherits the gate.
+	if _, err := CompilePath(oversize); err == nil {
+		t.Fatal("CompilePath accepted an oversize path")
+	}
+	if _, err := GetGlobalCompiledPathCache().Get(oversize); err == nil {
+		t.Fatal("global compiled-path cache accepted an oversize path")
+	}
+}
+
+// TestSplitJSONPointer pins the canonical JSON Pointer tokenizer: property and array-index tokens round trip
+// in decimal spelling, the root pointer yields one empty key, and overflow or malformed paths error.
+func TestSplitJSONPointer(t *testing.T) {
+	t.Run("roundTrip", func(t *testing.T) {
+		tokens, err := SplitJSONPointer("/users/0/name")
+		if err != nil {
+			t.Fatalf("SplitJSONPointer: %v", err)
+		}
+		want := []string{"users", "0", "name"}
+		if len(tokens) != len(want) {
+			t.Fatalf("tokens = %v, want %v", tokens, want)
+		}
+		for i := range want {
+			if tokens[i] != want[i] {
+				t.Errorf("tokens[%d] = %q, want %q", i, tokens[i], want[i])
+			}
+		}
+	})
+
+	t.Run("rootPointerIsEmptyKey", func(t *testing.T) {
+		tokens, err := SplitJSONPointer("/")
+		if err != nil {
+			t.Fatalf("SplitJSONPointer(/): %v", err)
+		}
+		if len(tokens) != 1 || tokens[0] != "" {
+			t.Errorf("tokens = %q, want [\"\"]", tokens)
+		}
+	})
+
+	t.Run("overflowIndexErrors", func(t *testing.T) {
+		if _, err := SplitJSONPointer("/99999999999999999999"); err == nil {
+			t.Error("overflow index token accepted")
+		}
+	})
+
+	t.Run("negativeIndexCanonicalSpelling", func(t *testing.T) {
+		// A negative index token comes back in its canonical decimal spelling, matching what
+		// validation classifies as a canonical token.
+		tokens, err := SplitJSONPointer("/items/-1")
+		if err != nil {
+			t.Fatalf("SplitJSONPointer(/items/-1): %v", err)
+		}
+		if len(tokens) != 2 || tokens[1] != "-1" {
+			t.Errorf("tokens = %q, want [items -1]", tokens)
+		}
+	})
+}
+
+// TestCompiledPath_ExecutionRejections pins the navigator's execution-time rejections: an extract tail after a
+// wildcard propagates ErrInvalidPath (instead of being per-element skipped) and a wildcard over a scalar stays
+// a type mismatch.
+func TestCompiledPath_ExecutionRejections(t *testing.T) {
+	t.Run("wildcardWithExtractTailPropagates", func(t *testing.T) {
+		cp, err := CompilePath("*.{a}")
+		if err != nil {
+			t.Fatalf("CompilePath(*.{a}): %v", err)
+		}
+		data := []any{map[string]any{"a": 1}, map[string]any{"a": 2}}
+		_, err = cp.Get(data)
+		if err == nil {
+			t.Fatal("Get = nil error, want ErrInvalidPath for extract tail after wildcard")
+		}
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("Get error = %v, want ErrInvalidPath chain", err)
+		}
+	})
+}
+
+// ============================================================================
+// TEST-ONLY SEGMENT HELPERS — merged from path_test_helpers_test.go. None of
+// these has a production caller (the parser builds segments via struct
+// literals and reads flags/fields directly). Same package, so their callers in
+// path_test.go / array_utils_test.go are unaffected.
+// ============================================================================
+
+// hasEscapeSequence checks if path contains backslash escape sequences. Test-only:
+// the parser scans escapes inline. PERFORMANCE: Single scan, returns early on first match
+func hasEscapeSequence(path string) bool {
+	pathLen := len(path)
+	for i := 0; i < pathLen; i++ {
+		if path[i] == '\\' && i+1 < pathLen {
+			next := path[i+1]
+			// Support escaping: . \ [ ] { }
+			if next == '.' || next == '\\' || next == '[' || next == ']' || next == '{' || next == '}' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isNegativeIndex reports whether Index is negative. Test-only
+// (production reads the FlagIsNegative bit directly).
+func (ps *PathSegment) isNegativeIndex() bool { return ps.Flags&FlagIsNegative != 0 }
+
+// isWildcardSegment returns true for WildcardSegment. Test-only
+// (production checks Type directly).
+func (ps *PathSegment) isWildcardSegment() bool { return ps.Flags&FlagIsWildcard != 0 }
+
+// getStart returns the start value and whether it was set. Test-only
+// (production reads HasStart/Index directly).
+func (ps *PathSegment) getStart() (int, bool) { return ps.Index, ps.HasStart() }
+
+// getEnd returns the end value and whether it was set. Test-only
+// (production reads HasEnd/End directly).
+func (ps *PathSegment) getEnd() (int, bool) { return ps.End, ps.HasEnd() }
+
+// getStep returns the step value and whether it was set. Test-only
+// (production reads HasStep/Step directly).
+func (ps *PathSegment) getStep() (int, bool) { return ps.Step, ps.HasStep() }
+
+// newPropertySegment creates a property access segment. Test-only convenience.
+func newPropertySegment(key string) PathSegment {
+	return PathSegment{
+		Type: PropertySegment,
+		Key:  key,
+	}
+}
+
+// newArrayIndexSegment creates an array index access segment. Test-only convenience.
+func newArrayIndexSegment(index int) PathSegment {
+	var flags PathSegmentFlags
+	if index < 0 {
+		flags |= FlagIsNegative
+	}
+	return PathSegment{
+		Type:  ArrayIndexSegment,
+		Index: index,
+		Flags: flags,
+	}
+}
+
+// isArrayAccess returns true if this segment accesses an array. Test-only
+// (production switches on Type directly).
+func (ps PathSegment) isArrayAccess() bool {
+	return ps.Type == ArrayIndexSegment || ps.Type == ArraySliceSegment || ps.Type == WildcardSegment
 }

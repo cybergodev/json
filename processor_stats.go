@@ -1,6 +1,7 @@
 package json
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -8,25 +9,12 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// checkClosed returns an error if the processor is closed or closing.
-// Returns ErrProcessorClosed when called on a nil Processor to prevent
-// nil-pointer panics on every public method that delegates here.
-func (p *Processor) checkClosed() error {
-	if p == nil {
-		return &JsonsError{Op: "check_closed", Message: "processor is nil", Err: ErrProcessorClosed}
-	}
-	state := atomic.LoadInt32(&p.state)
-	if state != processorStateActive {
-		msg := "processor is closed"
-		if state == processorStateClosing {
-			msg = "processor is closing"
-		}
-		return &JsonsError{Op: "check_closed", Message: msg, Err: ErrProcessorClosed}
-	}
-	return nil
-}
-
 // ProcessBatch processes multiple operations in a single batch
+//
+// Lifecycle: the batch holds no governed slot across its operations — each Get/Set/Delete registers its own slot,
+// so a concurrent Close interleaving between two operations surfaces as per-operation ErrProcessorClosed entries inside BatchResult.Error,
+// not as a batch-level error.
+// Long-lived callers that park a batch mid-run should inspect per-op errors to distinguish a teardown from data failures.
 func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (results []BatchResult, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -42,6 +30,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 
 	options, err := p.prepareOptions(cfg...)
 	if err != nil {
+		p.incrementErrorCount() // mirrors Set/SetMultiple's prepareOptions-failure accounting
 		return nil, err
 	}
 	defer releaseConfig(options)
@@ -49,17 +38,10 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 	// Batch size bound. Per-call cfg overrides; otherwise the processor's
 	// baked MaxBatchSize applies — the same no-cfg rule as Set's CreatePaths
 	// and the security limits.
-	maxBatchSize := p.config.MaxBatchSize
-	if len(cfg) > 0 {
-		maxBatchSize = options.MaxBatchSize
-	}
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(operations) > maxBatchSize {
 		p.incrementErrorCount() // batch-level rejections surface in GetStats().ErrorCount — SetMultiple's byte-identical check counts
-		return nil, &JsonsError{
-			Op:      "process_batch",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d", len(operations), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return nil, newBatchSizeLimitError("process_batch", len(operations), maxBatchSize)
 	}
 
 	results = make([]BatchResult, len(operations))
@@ -76,11 +58,28 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 			result.Result, result.Error = p.Delete(op.JSONStr, op.Path, cfg...)
 		case opNameValidate:
 			valid, err := p.Valid(op.JSONStr, cfg...)
+			if err != nil {
+				// Valid does not self-count; without this the batch's validate failures are
+				// invisible to GetStats().ErrorCount while every other branch counts. The
+				// sibling branches' methods exempt lifecycle rejections (ErrProcessorClosed /
+				// ErrConcurrencyLimit) from error counting in their own funnels — apply the
+				// same filter here so one batch closed mid-run does not split the semantics:
+				// Get entries' closed-errors uncounted, validate entries' counted.
+				if !errors.Is(err, ErrProcessorClosed) && !errors.Is(err, ErrConcurrencyLimit) {
+					p.incrementErrorCount()
+				}
+			}
 			result.Result = map[string]any{"valid": valid}
 			result.Error = err
 		default:
 			p.incrementErrorCount() // same accounting as the size bound above
-			result.Error = fmt.Errorf("unknown operation type: %s", op.Type)
+			// *JsonsError parity: every other library failure path is errors.As-able with Op/Path;
+			// the bare fmt.Errorf here was the one exception.
+			result.Error = &JsonsError{
+				Op:      "process_batch",
+				Message: fmt.Sprintf("unknown operation type: %s", op.Type),
+				Err:     fmt.Errorf("unknown operation type: %s", op.Type),
+			}
 		}
 
 		results[i] = result
@@ -89,7 +88,9 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 	return results, nil
 }
 
-// WarmupCache pre-loads commonly used paths into cache to improve first-access performance
+// WarmupCache pre-loads commonly used paths into cache to improve first-access performance.
+// err reports processor-level failures (closed processor, invalid input);
+// per-path outcomes are counted in the returned WarmupResult.
 func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (result *WarmupResult, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {
@@ -111,19 +112,10 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 
-	if len(paths) == 0 {
-		return &WarmupResult{
-			TotalPaths:  0,
-			Successful:  0,
-			Failed:      0,
-			SuccessRate: 100.0,
-			FailedPaths: nil,
-		}, nil // Nothing to warmup
-	}
-
 	// Prepare options
 	options, err := p.prepareOptions(cfg...)
 	if err != nil {
+		p.incrementErrorCount() // mirrors Set/SetMultiple's prepareOptions-failure accounting
 		return nil, &JsonsError{
 			Op:      "warmup_cache",
 			Message: "invalid options for cache warmup",
@@ -131,6 +123,14 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 	defer releaseConfig(options)
+
+	// Batch size bound, matching SetMultiple/ProcessBatch: an unbounded path list is the
+	// same memory-exhaustion vector (each path pays a validation scan plus a Get).
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
+	if len(paths) > maxBatchSize {
+		p.incrementErrorCount()
+		return nil, newBatchSizeLimitError("warmup_cache", len(paths), maxBatchSize)
+	}
 
 	// Track warmup statistics
 	successCount := 0
@@ -202,6 +202,19 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		}
 	}
 
+	// Empty path list: nothing to warm up. Checked AFTER cfg and input validation so this
+	// path cannot accept invalid JSON or an invalid cfg just because it carries no paths —
+	// the same ordering rule GetMultiple/SetMultiple document for their no-op lists.
+	if len(paths) == 0 {
+		return &WarmupResult{
+			TotalPaths:  0,
+			Successful:  0,
+			Failed:      0,
+			SuccessRate: 100.0,
+			FailedPaths: nil,
+		}, nil // Nothing to warmup
+	}
+
 	// Preload each path into cache
 	for _, path := range validPaths {
 		// Try to get the value (this will cache it if successful). Forward the caller's cfg ONLY
@@ -218,9 +231,12 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 		if getErr != nil {
 			errorCount++
 			// No p.incrementErrorCount() here — the delegated p.Get already counted its own
-			// failure internally, so this site's increment would double-count warmup Get
-			// failures. Only the validation-loop site above (validatePath does not self-count)
-			// needs the explicit increment.
+			// VALIDATION/parse/navigation failure internally, so this site's increment would
+			// double-count those. Only the validation-loop site above (validatePath does not
+			// self-count) needs the explicit increment. Lifecycle rejections of the inner Get
+			// (ErrConcurrencyLimit / ErrProcessorClosed) are NOT counted by Get, so they appear
+			// in WarmupResult.Failed but not in GetStats().ErrorCount — a disclosed gap, not a
+			// double-count.
 			failedPaths = append(failedPaths, path)
 			lastError = &JsonsError{
 				Op:      "warmup_cache",
@@ -262,10 +278,21 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 // GetStats returns processor performance statistics.
 //
 // Coverage note: OperationCount/ErrorCount cover the governed path operations (Get, GetMultiple,
-// Set, SetMultiple, Delete, the StreamJSONL family) — the parsed-document shortcuts
-// (PreParse/GetFromParsed/SetFromParsed/GetCompiled, governed like the path operations),
-// and the Foreach variants are deliberately excluded from these counters.
-// Do not use OperationCount for billing on workloads that lean on those shortcuts.
+// Set, SetMultiple, Delete, the StreamJSONL family).
+// The Foreach variants count only via the inner Get that iterRoot routes through (their own iteration work adds nothing;
+// ForeachReturn's re-encode/guard tail likewise runs OUTSIDE the governed drain window — safe by construction,
+// see its GOVERNANCE NOTE), and StreamJSONL counts per stream, not per line. EXCEPTION:
+// StreamLinesInto/StreamLinesIntoWithProcessor is governed (it takes a drain slot)
+// but NOT counted —
+// it predates the family's per-stream bookkeeping and its error exits pair neither counter;
+// treat it like the parsed-document family for billing. The parsed-document family —
+// PreParse/ GetFromParsed/SetFromParsed/GetCompiled — is governed (they take a drain slot)
+// but NOT counted:
+// they deliberately skip the operation bookkeeping (see GetFromParsed's governance exemption;
+// GetCompiled's parse runs through the Get/PreParse funnel — Parse itself on the cache-disabled fallback — none of which does bookkeeping either).
+// Do not use OperationCount for billing on workloads that lean on the parsed-document shortcuts.
+// Context cancellation (context.Canceled/DeadlineExceeded)
+// is not counted as an operation error by any counted family — it is a lifecycle rejection.
 func (p *Processor) GetStats() Stats {
 	if p == nil {
 		return Stats{}
@@ -358,14 +385,14 @@ func (p *Processor) GetHealthStatus() HealthStatus {
 	}
 }
 
-// incrementOperationCount atomically increments the operation counter with rate limiting
+// incrementOperationCount atomically increments the operation counter (rate limiting
+// lives in checkRateLimit — see the sibling incrementErrorCount).
 func (p *Processor) incrementOperationCount() {
 	atomic.AddInt64(&p.metrics.operationCount, 1)
 }
 
-// checkRateLimit checks if the operation rate is within acceptable limits. Uses CAS loop
-// to prevent TOCTOU race where concurrent goroutines both pass the rate check before either
-// updates the timestamp.
+// checkRateLimit checks if the operation rate is within acceptable limits.
+// Uses CAS loop to prevent TOCTOU race where concurrent goroutines both pass the rate check before either updates the timestamp.
 func (p *Processor) checkRateLimit() error {
 	if p.metrics.operationWindow <= 0 {
 		return nil
@@ -376,14 +403,27 @@ func (p *Processor) checkRateLimit() error {
 
 	for range maxCASRetries {
 		lastOp := atomic.LoadInt64(&p.metrics.lastOperationTime)
-		if lastOp > 0 && now-lastOp < int64(time.Second)/p.metrics.operationWindow {
+		// CLOCK-STEP GUARD: a wall-clock step backward (NTP correction, VM host resume)
+		// would make now-lastOp negative — always < window — and reject every governed
+		// operation until wall time re-passes lastOp+window, a potentially minutes-long
+		// outage. A backward step past the stamped time means the window has no meaningful
+		// history: reset it (admit) instead of rejecting.
+		if lastOp > 0 && now >= lastOp && now-lastOp < int64(time.Second)/p.metrics.operationWindow {
 			return &JsonsError{
 				Op:      "rate_limit",
 				Message: "operation rate limit exceeded",
 				Err:     ErrRateLimit,
 			}
 		}
-		if atomic.CompareAndSwapInt64(&p.metrics.lastOperationTime, lastOp, now) {
+		// STAMP-FORWARD GUARD: only CAS when this call's `now` is FRESHER than the current
+		// stamp. A descheduled goroutine holding a stale `now` would otherwise win the CAS
+		// against a fresher stamp and move it BACKWARD, admitting the next window's callers
+		// early (the throttle loosens by the queueing delay). A stale-`now` caller (now
+		// behind the current stamp) can neither reject nor restamp: it exhausts its retries
+		// and is admitted by the documented fallthrough below — one bounded extra admission,
+		// the same policy as the backward-clock arm, and strictly tighter than the old
+		// backward-writing CAS.
+		if now > lastOp && atomic.CompareAndSwapInt64(&p.metrics.lastOperationTime, lastOp, now) {
 			return nil
 		}
 	}
@@ -391,12 +431,7 @@ func (p *Processor) checkRateLimit() error {
 	return nil
 }
 
-// incrementErrorCount atomically increments the error counter. Rate limiting
-// lives in checkRateLimit.
+// incrementErrorCount atomically increments the error counter. Rate limiting lives in checkRateLimit.
 func (p *Processor) incrementErrorCount() {
 	atomic.AddInt64(&p.metrics.errorCount, 1)
 }
-
-// sanitizeQuoteKeepLen is the maximum quoted-span length sanitizeError keeps
-// verbatim; longer spans are masked whole.
-const sanitizeQuoteKeepLen = 8

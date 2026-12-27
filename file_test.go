@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -16,7 +17,7 @@ import (
 // ============================================================================
 // FILE OPERATIONS TESTS
 // Tests for file.go: LoadFromFile, SaveToFile, MarshalToFile,
-// UnmarshalFromFile, NDJSONProcessor
+// UnmarshalFromFile
 // ============================================================================
 
 // TestLoadFromFile tests the LoadFromFile method
@@ -43,13 +44,8 @@ func TestLoadFromFile(t *testing.T) {
 		}
 	})
 
-	t.Run("NonExistentFile", func(t *testing.T) {
-		_, err := processor.LoadFromFile("/non/existent/file.json")
-		if err == nil {
-			t.Error("Expected error for non-existent file")
-		}
-	})
-
+	// The missing-file error shape (*JsonsError, Op load_from_file) is pinned by
+	// TestAD002_P2_M6_OpenValidatedFileErrorShapes; no duplicate row here .
 	t.Run("EmptyFilePath", func(t *testing.T) {
 		_, err := processor.LoadFromFile("")
 		if err == nil {
@@ -203,8 +199,8 @@ func TestSaveToWriter(t *testing.T) {
 // TestSEC003_LoadFromReaderSaveToWriterPanicNet pins the method-form recover nets on
 // LoadFromReader / SaveToWriter (file.go): a panic escaping the caller's io.Reader /
 // io.Writer surfaces as an errInternalPanic error — never crashes the caller. The
-// package-level wrappers and NDJSONProcessor.ProcessReader are netted separately
-// (TestSEC003_ReadPathPanicNet family); this covers the method forms.
+// package-level wrappers are netted separately (TestSEC003_ReadPathPanicNet family);
+// this covers the method forms.
 func TestSEC003_LoadFromReaderSaveToWriterPanicNet(t *testing.T) {
 	processor, err := New()
 	if err != nil {
@@ -324,126 +320,16 @@ func TestPackageFileAPI(t *testing.T) {
 }
 
 // TestDefaultConfigLargeFile tests that DefaultConfig has proper large file settings.
-// config-default guard; see also TestConfigValidation in core_test.go
+// config-default guard; see also TestConfiguration/TestConfigValidate_Clamps in core_test.go
 func TestDefaultConfigLargeFile(t *testing.T) {
 	config := DefaultConfig()
 
-	if config.ChunkSize <= 0 {
-		t.Error("ChunkSize should be positive")
-	}
 	if config.MaxMemory <= 0 {
 		t.Error("MaxMemory should be positive")
 	}
 	if config.BufferSize <= 0 {
 		t.Error("BufferSize should be positive")
 	}
-}
-
-// ============================================================================
-// NDJSON PROCESSOR TESTS
-// ============================================================================
-
-// TestNDJSONProcessor tests the NDJSONProcessor
-func TestNDJSONProcessor(t *testing.T) {
-	t.Run("ProcessFile", func(t *testing.T) {
-		tempDir := t.TempDir()
-		filePath := filepath.Join(tempDir, "test.ndjson")
-
-		// Create NDJSON file
-		content := `{"id":1,"name":"first"}
-{"id":2,"name":"second"}
-{"id":3,"name":"third"}
-`
-		if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-			t.Fatalf("Failed to write test file: %v", err)
-		}
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessFile(filePath, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessFile failed: %v", err)
-		}
-		if lines != 3 {
-			t.Errorf("Processed %d lines, want 3", lines)
-		}
-	})
-
-	t.Run("ProcessReader", func(t *testing.T) {
-		content := `{"id":1}
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2", lines)
-		}
-	})
-
-	t.Run("SkipInvalidLines", func(t *testing.T) {
-		content := `{"id":1}
-invalid json
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		cfg := DefaultConfig()
-		cfg.JSONLContinueOnErr = true
-		np := NewNDJSONProcessor(cfg)
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		// Should only process valid lines
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2 (skipping invalid)", lines)
-		}
-	})
-
-	t.Run("SkipEmptyLines", func(t *testing.T) {
-		content := `{"id":1}
-
-{"id":2}
-`
-		reader := strings.NewReader(content)
-
-		np := NewNDJSONProcessor()
-
-		lines := 0
-		err := np.ProcessReader(reader, func(lineNum int, obj map[string]interface{}) error {
-			lines++
-			return nil
-		})
-
-		if err != nil {
-			t.Errorf("ProcessReader failed: %v", err)
-		}
-		if lines != 2 {
-			t.Errorf("Processed %d lines, want 2 (skipping empty)", lines)
-		}
-	})
 }
 
 // ============================================================================
@@ -686,39 +572,19 @@ func TestForeachFileChunked(t *testing.T) {
 		}
 	})
 
-	// chunkSize <= 0 falls back to the default
-	// (folded from TestForeachFileChunked_DefaultChunkSize).
-	t.Run("DefaultChunkSize", func(t *testing.T) {
-		dir := t.TempDir()
-		path := dir + "/arr.json"
-		items := make([]string, 150)
-		for i := range items {
-			items[i] = fmt.Sprintf(`{"id": %d}`, i)
-		}
-		content := "[" + strings.Join(items, ",") + "]"
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatalf("WriteFile error: %v", err)
-		}
-
-		var totalItems int
-		err := processor.ForeachFileChunked(path, 0, func(chunk []*IterableValue) error {
-			totalItems += len(chunk)
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("ForeachFileChunked error: %v", err)
-		}
-		if totalItems != 150 {
-			t.Errorf("totalItems = %d, want 150", totalItems)
-		}
-	})
+	// The chunkSize<=0 clamp contract (0/-1 accepted, positive passthrough) is pinned by
+	// TestForeachFile_WrapperErrors/nonPositiveChunkSizeClamped in jsonl_test.go; the former
+	// DefaultChunkSize subtest duplicated it .
 }
 
 // ============================================================================
 // Additional file coverage tests
 // ============================================================================
 
-// TestForeachFileNested tests the ForeachFileNested processor method
+// TestForeachFileNested pins the ForeachFileNested processor method against the recursive
+// visit contract: every container member in document order, object keys sorted, array
+// elements by index — {"users":[Alice,Bob]} visits the users array itself, then each
+// element and its scalar leaves, for exactly 7 visits.
 func TestForeachFileNested(t *testing.T) {
 	p, _ := New()
 	defer p.Close()
@@ -730,16 +596,23 @@ func TestForeachFileNested(t *testing.T) {
 		t.Fatalf("WriteFile error: %v", err)
 	}
 
-	var count int
+	var keys []string
 	err := p.ForeachFileNested(path, func(key any, item *IterableValue) error {
-		count++
+		keys = append(keys, fmt.Sprintf("%v", key))
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("ForeachFileNested error: %v", err)
 	}
-	if count == 0 {
-		t.Error("ForeachFileNested should iterate at least once")
+	want := []string{"users", "0", "age", "name", "1", "age", "name"}
+	if len(keys) != len(want) {
+		t.Fatalf("visits = %v (%d), want %v (%d)", keys, len(keys), want, len(want))
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("visits = %v, want %v (first divergence at %d: %q vs %q)",
+				keys, want, i, keys[i], want[i])
+		}
 	}
 }
 
@@ -779,12 +652,9 @@ func TestPackageLevel_SaveToFile(t *testing.T) {
 		}
 	})
 
-	t.Run("WriteError", func(t *testing.T) {
-		// Saving onto a directory path must surface the write error, not panic.
-		if err := SaveToFile(tempDir, map[string]any{"a": 1}); err == nil {
-			t.Error("SaveToFile to a directory path should fail")
-		}
-	})
+	// The write-error arm (save onto an existing directory) is pinned by
+	// TestFilePath_WriteValidation/existingDirectoryRejected below — the package wrapper
+	// delegates to the same validator, so no duplicate row here .
 }
 
 // TestForeachFilePackageFunctions covers the package-level ForeachFile family
@@ -796,7 +666,6 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 	if err := os.WriteFile(arrPath, []byte(`[{"n":1},{"n":2},{"n":3}]`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(dir, "missing.json")
 
 	t.Run("ForeachFile", func(t *testing.T) {
 		count := 0
@@ -809,9 +678,8 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 		if count != 3 {
 			t.Errorf("ForeachFile iterated %d items, want 3", count)
 		}
-		if err := ForeachFile(missing, func(key any, item *IterableValue) error { return nil }); err == nil {
-			t.Error("ForeachFile on missing file should fail")
-		}
+		// The missing-file error row is pinned by TestForeachFile_WrapperErrors/missingFile
+		// in jsonl_test.go (dedupe).
 	})
 
 	t.Run("ForeachFileWithPath", func(t *testing.T) {
@@ -847,21 +715,30 @@ func TestForeachFilePackageFunctions(t *testing.T) {
 	})
 
 	t.Run("ForeachFileNested", func(t *testing.T) {
-		count := 0
+		// Array root [{"n":1},{"n":2},{"n":3}]: each element visit plus its scalar
+		// leaf visit — 6 visits in index order.
+		var keys []string
 		if err := ForeachFileNested(arrPath, func(key any, item *IterableValue) error {
-			count++
+			keys = append(keys, fmt.Sprintf("%v", key))
 			return nil
 		}); err != nil {
 			t.Fatalf("ForeachFileNested failed: %v", err)
 		}
-		if count == 0 {
-			t.Error("ForeachFileNested should iterate at least once")
+		want := []string{"0", "n", "1", "n", "2", "n"}
+		if len(keys) != len(want) {
+			t.Fatalf("visits = %v (%d), want %v (%d)", keys, len(keys), want, len(want))
+		}
+		for i := range want {
+			if keys[i] != want[i] {
+				t.Fatalf("visits = %v, want %v (first divergence at %d: %q vs %q)",
+					keys, want, i, keys[i], want[i])
+			}
 		}
 	})
 }
 
 // ============================================================================
-// PATH-VALIDATION TABLES (FIX-001 gap fill: validateWindowsPath branches,
+// PATH-VALIDATION TABLES (validateWindowsPath branches,
 // validatePathFileSize, validateFilePathForWrite)
 // ============================================================================
 
@@ -915,12 +792,32 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		{"reserved NUL", "NUL.txt"},
 		{"reserved COM range", "COM10.bin"},
 		{"reserved LPT range", "LPT11.log"},
+		// Win32's DOS-device matcher also accepts the Unicode superscript digits
+		// ¹²³ (U+00B9/B2/B3) as device digits after COM/LPT — "COM¹.json" resolves
+		// to the COM1 device at CreateFile despite failing the ASCII digit arms.
+		{"reserved COM superscript", "COM¹.json"},
+		{"reserved LPT superscript lowercase", "lpt².log"},
+		{"reserved COM superscript first-dot stem", "COM³.json.bak"},
 		{"ADS single", "file.txt:stream"},
 		{"ADS drive double colon", `C:\dir\file.txt:s`},
 		{"colon at position 0", ":stream"},
 		{"non-drive letter before colon", `1:\x.json`},
 		{"UNC backslash", `\\srv\share\f.json`},
 		{"UNC slash", "//srv/share/f.json"},
+		// Mixed leading separators evade the raw-form UNC prefix check ("\/" is not
+		// "\\\"), but the CWD anchor folds them into canonical UNC via Abs/Clean
+		// (VolumeName recognizes \\server\share) and the re-validation rejects it.
+		// Pins the anchor's re-validation, not just the raw check (probe-verified
+		// folding behavior on Go 1.26).
+		{"UNC mixed separators", `\/server/share/f.json`},
+		// Win32 trailing-trim traversal (validateWindowsPath element check): an element whose
+		// trailing spaces/dots trim to ".." resolves to the parent directory at the OS layer
+		// (Win32 trims the FINAL component; verified on Windows 11) while slipping past
+		// containsBasicTraversalPattern, which requires a separator right after the dots.
+		{"dot-dot trailing space", `dir\.. \evil.json`},
+		{"dot-dot trailing space dot", `dir\.. .\evil.json`},
+		{"dot-dot trailing space final leaf", `dir\.. `},
+		{"dot-dot trailing space dot final leaf", `dir\.. .`},
 	}
 	for _, tc := range windowsOnly {
 		t.Run("load/"+tc.name, func(t *testing.T) {
@@ -935,12 +832,18 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		})
 	}
 
-	// Allowed-but-nonexistent: a drive-relative path passes the Windows validator (colon
-	// at position 1 is a drive letter, not an ADS) and then fails downstream with a plain file
-	// error, not a security rejection.
+	// Allowed-but-nonexistent: drive-relative and Win32-trim LEAF spellings pass the Windows
+	// validator (the trailing-trim gate only rejects elements that TRIM TO "..", never a leaf
+	// that merely carries trailing spaces/dots — Win32 resolves those to the same file) and
+	// then fail downstream with a plain file error, not a security rejection.
 	t.Run("load/driveRelativePassesValidation", func(t *testing.T) {
 		if err := p.validateFilePath(`C:definitely-missing-file.json`); err != nil {
 			t.Errorf("drive-relative path must pass validateFilePath: %v", err)
+		}
+	})
+	t.Run("load/leafTrailingSpacePassesValidation", func(t *testing.T) {
+		if err := p.validateFilePath(`some-dir\definitely-missing-file.json `); err != nil {
+			t.Errorf("leaf with trailing spaces must pass validateFilePath: %v", err)
 		}
 	})
 }
@@ -1015,6 +918,31 @@ func TestFilePath_SizeLimit(t *testing.T) {
 			t.Errorf("oversize symlink target: err = %v, want ErrSizeLimit", err)
 		}
 	})
+
+	t.Run("perCallCfgOverride", func(t *testing.T) {
+		// Folded from TestLoadFromFileSizeLimit : a per-call cfg tightens the read
+		// cap without baking it into the processor; the same file under the default limit loads.
+		p, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		path := filepath.Join(t.TempDir(), "big.json")
+		content := `{"k":"` + strings.Repeat("a", 2048) + `"}`
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := DefaultConfig()
+		cfg.MaxJSONSize = 1024
+		if _, err := p.LoadFromFile(path, cfg); err == nil {
+			t.Fatal("read above the per-call MaxJSONSize must fail")
+		}
+		if _, err := p.LoadFromFile(path); err != nil {
+			t.Fatalf("same file under the default limit must load: %v", err)
+		}
+	})
 }
 
 // TestFilePath_WriteValidation pins the write-side validator (validateFilePathForWrite)
@@ -1054,13 +982,53 @@ func TestFilePath_WriteValidation(t *testing.T) {
 	})
 }
 
-// errWriter is an io.Writer that always fails, for pinning the write-error
-// paths of the file APIs.
-type errWriter struct{}
+// TestFilePath_CreateThroughSymlinkBypass pins the AD-002 R8 fix: a create-path whose
+// EXISTING prefix contains a symlink must be resolved through the nearest existing ancestor,
+// not skipped as "nothing to resolve". With allowed/link → outside and a not-yet-existing
+// tail (allowed/link/newdir/f.json), the former whole-path-ENOENT skip returned the lexical
+// path: validation passed, the write traversed the link, and the file landed OUTSIDE the
+// allowlisted tree with a nil error — the allowlist's "physical path, links cannot bridge
+// out" contract was unconditionally broken for every create-under-link shape.
+func TestFilePath_CreateThroughSymlinkBypass(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "allowed")
+	outside := filepath.Join(root, "outside")
+	for _, d := range []string{allowed, outside} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatalf("mkdir fixture: %v", err)
+		}
+	}
+	link := filepath.Join(allowed, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink not permitted on this environment: %v", err)
+	}
 
-func (errWriter) Write(p []byte) (int, error) { return 0, errors.New("injected write failure") }
+	cfg := DefaultConfig()
+	cfg.AllowedFileDirs = []string{allowed}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
 
-// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs (FIX-001 gap fill).
+	target := filepath.Join(allowed, "link", "newdir", "f.json")
+	err = p.SaveToFile(target, map[string]any{"k": 1})
+	if err == nil {
+		t.Errorf("SaveToFile through a prefix symlink escaping the allowlist must be rejected")
+	}
+	// Defense in depth: the file must not have landed outside the allowed tree either way.
+	if _, statErr := os.Stat(filepath.Join(outside, "newdir", "f.json")); statErr == nil {
+		t.Errorf("file was created outside AllowedFileDirs via the prefix symlink")
+	}
+	// Control: the same create-shape WITHOUT the symlink still works (the fix must not
+	// turn ordinary fresh-directory creation into a false rejection).
+	plainTarget := filepath.Join(allowed, "newdir", "f.json")
+	if err := p.SaveToFile(plainTarget, map[string]any{"k": 1}); err != nil {
+		t.Errorf("ordinary create under the allowed root must succeed: %v", err)
+	}
+}
+
+// TestFileOps_BoundaryBehaviors pins the boundary behaviors of the file APIs.
 // Each subtest documents the current contract; these are disclosed behaviors,
 // not permanent guarantees.
 func TestFileOps_BoundaryBehaviors(t *testing.T) {
@@ -1094,43 +1062,10 @@ func TestFileOps_BoundaryBehaviors(t *testing.T) {
 		}
 	})
 
-	t.Run("ProcessFileNonexistent", func(t *testing.T) {
-		np := NewNDJSONProcessor()
-		missing := filepath.Join(t.TempDir(), "missing.ndjson")
-		if err := np.ProcessFile(missing, func(int, map[string]interface{}) error { return nil }); err == nil {
-			t.Error("ProcessFile on a nonexistent file must error")
-		}
-	})
-
-	t.Run("NDJSONCallbackErrorAborts", func(t *testing.T) {
-		// JSONLContinueOnErr=false (the default): a callback error aborts the stream
-		// and is returned verbatim; no further lines are processed.
-		cfg := DefaultConfig()
-		cfg.JSONLContinueOnErr = false
-		np := NewNDJSONProcessor(cfg)
-
-		abort := errors.New("callback abort")
-		lines := 0
-		err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n"),
-			func(lineNum int, obj map[string]interface{}) error {
-				lines++
-				if lineNum == 2 {
-					return abort
-				}
-				return nil
-			})
-		if !errors.Is(err, abort) {
-			t.Errorf("callback error = %v, want the injected error propagated", err)
-		}
-		if lines != 2 {
-			t.Errorf("processed %d lines, want 2 (aborted on line 2)", lines)
-		}
-	})
-
 	t.Run("SaveToWriterFailingWriter", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Pretty = false
-		if err := p.SaveToWriter(errWriter{}, map[string]any{"k": 1}, cfg); err == nil {
+		if err := p.SaveToWriter(&failWriter{}, map[string]any{"k": 1}, cfg); err == nil {
 			t.Error("SaveToWriter with a failing writer must error")
 		}
 	})
@@ -1231,32 +1166,6 @@ func TestSaveToWriterStringInput(t *testing.T) {
 	}
 }
 
-// TestLoadFromFileSizeLimit pins the read-side size cap wiring: a file larger than MaxJSONSize
-// must be rejected; the same file under the default limit loads fine.
-func TestLoadFromFileSizeLimit(t *testing.T) {
-	p, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	path := filepath.Join(t.TempDir(), "big.json")
-	content := `{"k":"` + strings.Repeat("a", 2048) + `"}`
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := DefaultConfig()
-	cfg.MaxJSONSize = 1024
-	if _, err := p.LoadFromFile(path, cfg); err == nil {
-		t.Fatal("read above MaxJSONSize must fail")
-	}
-
-	if _, err := p.LoadFromFile(path); err != nil {
-		t.Fatalf("same file under the default limit must load: %v", err)
-	}
-}
-
 // ============================================================================ GAP-005 coverage
 // batch: file API branches (file.go) the existing tables skip: read size limits, allowlist
 // enforcement, write failure arms, and the path-validation helpers.
@@ -1307,7 +1216,7 @@ func TestFileOps(t *testing.T) {
 	})
 
 	// The former validatePathFileSizeArms subtest was folded into
-	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck (FIX-001):
+	// TestValidatePathFileSize_SymlinkModes/unreachableSymlinkTargetSkipsCheck :
 	// its nil-FileInfo arm moved there; the size-bound case duplicated oversizedRegularFileErrors.
 
 	t.Run("pathWithinDirArms", func(t *testing.T) {
@@ -1341,22 +1250,14 @@ func TestFileOps(t *testing.T) {
 	})
 }
 
-// TestNDJSONProcessor_LineSecurityScan pins the deprecated processor's arm
-// of the opt-in per-line security scan (F2).
-func TestNDJSONProcessor_LineSecurityScan(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.JSONLLineSecurityScan = true
-	np := NewNDJSONProcessor(cfg)
-	err := np.ProcessReader(strings.NewReader("{\"a\":1}\n{\"x\":\"__proto__\"}\n"),
-		func(_ int, _ map[string]any) error { return nil })
-	if !errors.Is(err, ErrSecurityViolation) {
-		t.Fatalf("err = %v, want ErrSecurityViolation", err)
-	}
-}
-
-// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box):
-// a symlink FileInfo whose target cannot be statted skips the size check (no error),
-// one whose target IS statted adopts the target's size, and an over-max real file errors.
+// TestValidatePathFileSize_SymlinkModes drives validatePathFileSize directly (white box),
+// pinning its ACTUAL input contract: the only caller passes validatePathSymlinks's FileInfo,
+// which is non-nil ONLY for non-symlink leaves (symlink leaves and missing paths arrive as
+// nil) — so the validate-time size check never runs for reads through a leaf symlink, and the
+// read-time io.LimitReader in readValidatedFileOp enforces the cap there. The former symlink
+// subtests (unreachable-target skip, target-size adoption) drove os.Stat-fallback arms that no
+// production caller can reach; they were removed with that dead branch in favor of
+// the caller-contract invariant pinned in the first subtest.
 func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 	const max = 8
 
@@ -1366,42 +1267,35 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 	}
 	defer func() { _ = proc.Close() }()
 
-	t.Run("unreachableSymlinkTargetSkipsCheck", func(t *testing.T) {
-		// ModeSymlink FileInfo for a path that does not exist: os.Stat fails and the
-		// size check is skipped rather than failing the validation.
-		info := fakeFileInfo{name: "link", size: 999, mode: os.ModeSymlink}
-		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing"), info, max); err != nil {
-			t.Fatalf("unreachable symlink target must skip the size check, got %v", err)
-		}
-		// Folded from TestFileOps/validatePathFileSizeArms (FIX-001): a nil FileInfo also
-		// skips both arms — the only unique arm of the former subtest (its size-bound case
-		// is dominated by oversizedRegularFileErrors below).
-		if err := proc.validatePathFileSize(filepath.Join(t.TempDir(), "missing.json"), nil, max); err != nil {
-			t.Fatalf("nil info must skip the size check, got %v", err)
-		}
-	})
-
-	t.Run("reachableSymlinkTargetAdoptsTargetSize", func(t *testing.T) {
+	t.Run("symlinkLeavesArriveAsNilInfo", func(t *testing.T) {
+		// The invariant that makes the size gate's input shape well-defined: for an existing
+		// leaf symlink and for a missing path, validatePathSymlinks returns nil FileInfo, and
+		// nil info skips the validate-time size check (no error, no Stat).
 		dir := t.TempDir()
 		target := filepath.Join(dir, "target.json")
 		if err := os.WriteFile(target, []byte("0123456789"), 0o600); err != nil { // 10 bytes > max
 			t.Fatal(err)
 		}
-		// On Windows the file itself statts back as a regular file, which is exactly
-		// the statted-info branch we want without needing symlink privileges.
-		info := fakeFileInfo{name: "link", size: 1, mode: os.ModeSymlink}
-		err := proc.validatePathFileSize(target, info, max)
-		if err == nil {
-			t.Fatal("symlink resolving to an over-max target must error")
+		link := filepath.Join(dir, "link.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
 		}
-		if !errors.Is(err, ErrSizeLimit) {
-			t.Fatalf("err = %v, want ErrSizeLimit", err)
+		info, err := validatePathSymlinks(link)
+		if err != nil {
+			t.Fatalf("validatePathSymlinks(link): %v", err)
+		}
+		if info != nil {
+			t.Fatal("validatePathSymlinks must return nil FileInfo for a leaf symlink")
+		}
+		// Nil info (as production supplies it for a leaf symlink) skips the check entirely.
+		if err := proc.validatePathFileSize(nil, max); err != nil {
+			t.Fatalf("nil info must skip the size check, got %v", err)
 		}
 	})
 
 	t.Run("oversizedRegularFileErrors", func(t *testing.T) {
 		info := fakeFileInfo{name: "big.json", size: 999, mode: 0}
-		err := proc.validatePathFileSize("irrelevant", info, max)
+		err := proc.validatePathFileSize(info, max)
 		if !errors.Is(err, ErrSizeLimit) {
 			t.Fatalf("err = %v, want ErrSizeLimit", err)
 		}
@@ -1409,7 +1303,7 @@ func TestValidatePathFileSize_SymlinkModes(t *testing.T) {
 
 	t.Run("withinLimitPasses", func(t *testing.T) {
 		info := fakeFileInfo{name: "ok.json", size: 4, mode: 0}
-		if err := proc.validatePathFileSize("irrelevant", info, max); err != nil {
+		if err := proc.validatePathFileSize(info, max); err != nil {
 			t.Fatalf("within-limit file must pass, got %v", err)
 		}
 	})
@@ -1429,7 +1323,7 @@ func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
 
-// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile (FIX-001):
+// TestUnmarshalFromFileNilTarget moved from core_test.go TestAPI_UnmarshalFromFile :
 // the sole unique row of that test — a nil target into the package-level UnmarshalFromFile
 // must error, not panic. The valid-file and missing-file rows remain pinned by TestLoadFromFile
 // and the processor-level read-failure pin above.
@@ -1441,4 +1335,445 @@ func TestUnmarshalFromFileNilTarget(t *testing.T) {
 	if err := UnmarshalFromFile(path, nil); err == nil {
 		t.Error("UnmarshalFromFile with nil target should return error")
 	}
+}
+
+// TestSaveFileModeResolutionRules pins the per-call override rules of the sibling write
+// options: SaveFileMode uses ZERO-INHERITS (a per-call cfg with mode 0 keeps the
+// processor's baked mode), while SaveFileSync — not externally observable — uses the
+// UNCONDITIONAL replace rule documented on the Config fields. POSIX-only: Windows maps
+// modes to the readonly attribute, so distinct modes are indistinguishable there.
+func TestSaveFileModeResolutionRules(t *testing.T) {
+	if runtime.GOOS == goosWindows {
+		t.Skip("file mode bits are not enforceable on Windows")
+	}
+	dir := t.TempDir()
+
+	assertMode := func(t *testing.T, path string, want os.FileMode) {
+		t.Helper()
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", path, err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Fatalf("created file mode: got %o, want %o", got, want)
+		}
+	}
+
+	t.Run("per-call zero cfg inherits baked mode", func(t *testing.T) {
+		p, err := New(Config{SaveFileMode: 0600})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "inherit.json")
+		if err := p.SaveToFile(path, map[string]any{"a": 1}, PrettyConfig()); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		assertMode(t, path, 0600)
+	})
+
+	t.Run("per-call non-zero mode replaces baked", func(t *testing.T) {
+		p, err := New(Config{SaveFileMode: 0600})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "replace.json")
+		cfg := DefaultConfig()
+		cfg.SaveFileMode = 0640
+		if err := p.SaveToFile(path, map[string]any{"a": 1}, cfg); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		assertMode(t, path, 0640)
+	})
+
+	t.Run("zero baked falls back within 0644", func(t *testing.T) {
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer p.Close()
+		path := filepath.Join(dir, "fallback.json")
+		if err := p.SaveToFile(path, map[string]any{"a": 1}); err != nil {
+			t.Fatalf("SaveToFile: %v", err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if got := fi.Mode().Perm(); got&^0644 != 0 {
+			t.Fatalf("created file mode: got %o, want bits within 0644", got)
+		}
+	})
+}
+
+// ============================================================================
+// Path-security unit and integration arms (file.go / file_path_security.go)
+// ============================================================================
+
+// TestPathWithinDir_Table pins the allowlist prefix match's boundary arms as pure units:
+// empty dir, length gate, case sensitivity per platform, exact match, filesystem-root
+// allowlist entries and the missing-separator rejection.
+func TestPathWithinDir_Table(t *testing.T) {
+	onWindows := runtime.GOOS == "windows"
+	base := `C:\base` // case variants exercise the platform arm on Windows
+	if !onWindows {
+		base = "/base"
+	}
+
+	tests := []struct {
+		name string
+		path string
+		dir  string
+		want bool
+	}{
+		{"emptyDirFailClosed", base + "/f.json", "", false},
+		{"pathShorterThanDir", base, base + "/sub", false},
+		{"prefixMismatchRejected", base + "x/f.json", base, false},
+		{"exactDirMatchAccepted", base, base, true},
+		{"nestedInsideAccepted", base + "/sub/f.json", base, true},
+		{"siblingPrefixRejected", base + "other/f.json", base, false},
+		{"rootWithTrailingSepAcceptsAll", base + string(os.PathSeparator) + "sub/f.json", base + string(os.PathSeparator), true},
+		{"forwardSlashContinuationAccepted", base + "/x.json", base, true},
+		{"platformSeparatorAccepted", base + string(os.PathSeparator) + "x.json", base, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pathWithinDir(tt.path, tt.dir); got != tt.want {
+				t.Errorf("pathWithinDir(%q, %q) = %v, want %v", tt.path, tt.dir, got, tt.want)
+			}
+		})
+	}
+	if onWindows {
+		// Windows compares case-insensitively (matching its filesystem).
+		if !pathWithinDir(`c:\BASE\f.json`, `C:\base`) {
+			t.Error("Windows must match case-insensitively")
+		}
+	}
+}
+
+// TestNormalizeAllowedDirs_Units pins the per-call allowlist normalization: empty entries
+// drop, every survivor resolves to an absolute cleaned path.
+func TestNormalizeAllowedDirs_Units(t *testing.T) {
+	got := normalizeAllowedDirs([]string{"", "  ", "rel/dir"})
+	if len(got) != 1 {
+		t.Fatalf("normalizeAllowedDirs = %v, want one survivor", got)
+	}
+	if !filepath.IsAbs(got[0]) {
+		t.Errorf("survivor %q is not absolute", got[0])
+	}
+	if normalizeAllowedDirs(nil) != nil && len(normalizeAllowedDirs(nil)) != 0 {
+		t.Error("nil input must yield an empty result")
+	}
+}
+
+// TestIsWindowsSharingViolation_Units pins the sharing-violation classifier: errnos 5
+// (ACCESS_DENIED) and 32 (SHARING_VIOLATION) classify on Windows; other errnos and
+// non-errno errors do not; non-Windows platforms always report false.
+func TestIsWindowsSharingViolation_Units(t *testing.T) {
+	onWindows := runtime.GOOS == "windows"
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"errnoAccessDenied", fmt.Errorf("wrap: %w", syscall.Errno(5)), true},
+		{"errnoSharingViolation", fmt.Errorf("wrap: %w", syscall.Errno(32)), true},
+		{"errnoOther", fmt.Errorf("wrap: %w", syscall.Errno(1)), false},
+		{"plainError", errors.New("access is denied"), false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isWindowsSharingViolation(tt.err); got != tt.want && onWindows {
+				t.Errorf("isWindowsSharingViolation = %v, want %v", got, tt.want)
+			}
+			if !onWindows && isWindowsSharingViolation(tt.err) {
+				t.Errorf("non-Windows must report false for %v", tt.err)
+			}
+		})
+	}
+}
+
+// TestFilePath_SecurityArms pins the fail-closed arms of the read/write pipeline that the
+// happy-path tests cannot reach: unresolvable physical locations (a path under an existing
+// FILE), the reader guards, the directory-as-document gates on both directions, the
+// write probe over an unwritable target, and the per-call size-limit clamps.
+func TestFilePath_SecurityArms(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// An existing FILE used as a parent directory: every pipeline stage that must resolve
+	// or inspect the physical location fails closed on it. The exact failure wording is
+	// platform-specific (POSIX hits the resolve stage, Windows the open stage), so these
+	// pin the fail-closed contract itself.
+	fileAsParent := filepath.Join(dir, "blocker.json")
+	if err := os.WriteFile(fileAsParent, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	underFile := filepath.Join(fileAsParent, "child.json")
+
+	t.Run("readUnderFileFailsClosed", func(t *testing.T) {
+		if _, err := p.LoadFromFile(underFile); err == nil {
+			t.Error("LoadFromFile under a file-parent must fail")
+		}
+	})
+	t.Run("writeUnderFileFailsClosed", func(t *testing.T) {
+		if err := p.SaveToFile(underFile, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile under a file-parent must fail")
+		}
+	})
+	t.Run("allowlistUnderFileFailsClosed", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.AllowedFileDirs = []string{dir}
+		pa, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pa.Close()
+		if err := pa.SaveToFile(underFile, map[string]any{"a": 1}); err == nil {
+			t.Error("allowlisted SaveToFile under a file-parent must fail")
+		}
+	})
+	t.Run("symlinkLoopParentFailsClosed", func(t *testing.T) {
+		// A self-referential parent symlink makes the parent's EvalSymlinks fail with a
+		// non-NotExist error: validation must reject with the parent-resolution wording
+		// instead of letting the open proceed on an unverifiable location.
+		loop := filepath.Join(dir, "loop")
+		if err := os.Symlink(loop, loop); err != nil {
+			t.Skipf("symlink not permitted on this environment: %v", err)
+		}
+		_, err := p.LoadFromFile(filepath.Join(loop, "child.json"))
+		if err == nil || !strings.Contains(err.Error(), "parent resolution failed") {
+			t.Errorf("LoadFromFile under a symlink-loop parent err = %v, want the parent-resolution rejection", err)
+		}
+	})
+
+	t.Run("nilReaderRejected", func(t *testing.T) {
+		if _, err := p.LoadFromReader(nil); err == nil || !strings.Contains(err.Error(), "reader cannot be nil") {
+			t.Errorf("LoadFromReader(nil) err = %v, want the nil-reader error", err)
+		}
+	})
+	t.Run("failingReaderWrapped", func(t *testing.T) {
+		_, err := p.LoadFromReader(&errReaderAt{})
+		if err == nil || !strings.Contains(err.Error(), "failed to read") {
+			t.Errorf("LoadFromReader(errReader) err = %v, want a read failure", err)
+		}
+	})
+	t.Run("directoryAsDocumentRejectedOnRead", func(t *testing.T) {
+		_, err := p.LoadFromFile(dir)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("LoadFromFile(dir) err = %v, want the regular-file gate", err)
+		}
+	})
+
+	t.Run("saveOverUnwritableTargetRejected", func(t *testing.T) {
+		// os.WriteFile parity: an existing target the process cannot open for writing
+		// must fail at the probe, not be silently replaced by the rename.
+		target := filepath.Join(dir, "readonly.json")
+		if err := os.WriteFile(target, []byte(`{}`), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SaveToFile(target, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile over a read-only file must error")
+		}
+	})
+	t.Run("saveOntoExistingDirectoryRejected", func(t *testing.T) {
+		sub := filepath.Join(dir, "adir")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SaveToFile(sub, map[string]any{"a": 1}); err == nil {
+			t.Error("SaveToFile onto an existing directory must error")
+		}
+	})
+
+	t.Run("perCallSizeLimitTightensRead", func(t *testing.T) {
+		path := filepath.Join(dir, "small.json")
+		if err := os.WriteFile(path, []byte(`"`+strings.Repeat("x", 64)+`"`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tight := DefaultConfig()
+		tight.MaxJSONSize = 16
+		if _, err := p.LoadFromFile(path, tight); !errors.Is(err, ErrSizeLimit) {
+			t.Errorf("per-call tight limit err = %v, want ErrSizeLimit", err)
+		}
+	})
+	t.Run("perCallSizeLimitAboveCeilingClamps", func(t *testing.T) {
+		// The per-call value caps at DefaultMaxJSONSize (the Validate ceiling); a small file
+		// must still load — the clamp runs on the read layer exactly as on validation.
+		path := filepath.Join(dir, "clamp.json")
+		if err := os.WriteFile(path, []byte(`{"a":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loose := DefaultConfig()
+		loose.MaxJSONSize = int64(DefaultMaxJSONSize) + 1
+		if _, err := p.LoadFromFile(path, loose); err != nil {
+			t.Errorf("clamped per-call limit load err = %v, want nil", err)
+		}
+	})
+}
+
+// errReaderAt fails on the first read, exercising readValidatedReader's I/O-error wrap.
+type errReaderAt struct{}
+
+func (e *errReaderAt) Read([]byte) (int, error) {
+	return 0, errors.New("simulated reader failure")
+}
+
+// TestAudit004_OpenLeafFileSymlinkRefused pins the Windows O_NOFOLLOW emulation
+// (file_leaf_open_windows.go) directly on the leaf-open seam — no race window needed:
+// openLeafFile on a PATH THAT IS a symlink must fail closed on every platform (Windows:
+// the Lstat↔handle SameFile identity mismatch this fix added; POSIX: O_NOFOLLOW ELOOP),
+// while the real file behind the same link opens fine. This is the exact shape a
+// leaf-swap race would leave behind, deterministically.
+func TestAudit004_OpenLeafFileSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	real := dir + "/real.json"
+	if err := os.WriteFile(real, []byte(`{"a":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := dir + "/link.json"
+	if err := os.Symlink(real, link); err != nil {
+		// Symlink creation is privileged on some Windows configurations; the identity
+		// semantics are separately verified (SameFile link-Lstat vs target-Stat = false).
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	// The real file opens and passes the identity check.
+	f, err := openLeafFile(filepath.FromSlash(real))
+	if err != nil {
+		t.Fatalf("openLeafFile(real) = %v, want success", err)
+	}
+	_ = f.Close()
+
+	// The symlink path must refuse: following it lands on a file whose identity
+	// differs from what Lstat saw (Windows) / O_NOFOLLOW fails it (POSIX).
+	f, err = openLeafFile(filepath.FromSlash(link))
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("openLeafFile(symlink) must fail closed")
+	}
+	// POSIX O_NOFOLLOW surfaces ELOOP; Windows surfaces the security error —
+	// both are refusals; just require the fd not to leak a usable handle result.
+	if f != nil {
+		t.Error("refused open must return a nil handle")
+	}
+}
+
+// TestForeachFileChunkedBreakStops pins the chunked foreach file reader's break arm:
+// item.Break() from a chunk callback stops iteration cleanly with a nil error.
+func TestForeachFileChunkedBreakStops(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rows.json")
+	if err := os.WriteFile(path, []byte(`[{"n":1},{"n":2},{"n":3}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	seen := 0
+	err = p.ForeachFileChunked(path, 2, func(chunk []*IterableValue) error {
+		seen += len(chunk)
+		return chunk[0].Break()
+	})
+	if err != nil {
+		t.Fatalf("break must stop cleanly, got: %v", err)
+	}
+	if seen > 2 {
+		t.Errorf("break did not stop after the first chunk: visited %d items", seen)
+	}
+}
+
+// TestParentPin_ClassificationFailsClosed pins the TOCTOU pin's anchor classification:
+// a pin captured on (or re-checked against) a symlink/junction must be rejected — os.SameFile
+// alone would compare the link's own file ID against itself and pass while all I/O follows
+// the attacker's target. Covers the classification helper directly and the write path's
+// pre-temp + per-rename verification with a symlink-shaped parentBefore.
+func TestParentPin_ClassificationFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("helper classifies link-shaped anchors", func(t *testing.T) {
+		realDir := filepath.Join(dir, "real")
+		if err := os.Mkdir(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyParentDirClass(mustLstat(t, realDir)); err != nil {
+			t.Fatalf("real directory must pass classification: %v", err)
+		}
+
+		plainFile := filepath.Join(dir, "file.json")
+		if err := os.WriteFile(plainFile, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(realDir, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if err := verifyParentDirClass(mustLstat(t, link)); err == nil {
+			t.Fatal("symlink anchor must be rejected")
+		}
+		if err := verifyParentDirClass(mustLstat(t, plainFile)); err == nil {
+			t.Fatal("regular-file anchor must be rejected")
+		}
+	})
+
+	t.Run("atomicWriteFile rejects symlink parentBefore before any write", func(t *testing.T) {
+		payloadDir := filepath.Join(dir, "payload")
+		if err := os.Mkdir(payloadDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "swapped")
+		if err := os.Symlink(payloadDir, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		linkInfo := mustLstat(t, link)
+
+		// The pin baseline IS the link: every os.SameFile re-check would pass —
+		// only the classification gate can reject this shape.
+		err := atomicWriteFile(filepath.Join(payloadDir, "out.json"), []byte(`{"k":1}`), 0o600, false, linkInfo)
+		if err == nil {
+			t.Fatal("symlink-shaped parentBefore must be rejected")
+		}
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("rejection must carry ErrSecurityViolation, got: %v", err)
+		}
+		entries, rerr := os.ReadDir(payloadDir)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("no artifact may exist before pin verification, found: %v", entries)
+		}
+	})
+
+	t.Run("atomicWriteFile accepts real-dir pin and writes", func(t *testing.T) {
+		outDir := filepath.Join(dir, "legit")
+		if err := os.Mkdir(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outPath := filepath.Join(outDir, "ok.json")
+		if err := atomicWriteFile(outPath, []byte(`{"k":1}`), 0o600, false, mustLstat(t, outDir)); err != nil {
+			t.Fatalf("real-directory pin must pass: %v", err)
+		}
+		if _, err := os.Stat(outPath); err != nil {
+			t.Fatalf("write did not land: %v", err)
+		}
+	})
+}
+
+// mustLstat returns the os.Lstat result for path or fails the test.
+func mustLstat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", path, err)
+	}
+	return fi
 }

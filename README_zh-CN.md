@@ -7,7 +7,7 @@
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
 > 一个线程安全的 Go JSON 库：`encoding/json` 兼容签名、基于路径的访问、流式处理，
-> 默认开启输入校验（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences-d-002)）。
+> 默认开启输入校验（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences)）。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -54,11 +54,11 @@
 
 ## 特性
 
-- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选的末尾配置参数；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences-d-002) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
+- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选的末尾配置参数；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
 - **路径操作** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
 - **类型安全** - `GetTyped[T]` 泛型、带默认值的类型化获取器、`AccessResult` 类型转换
 - **流式处理** - 文件迭代、流式迭代器、JSONL/NDJSON 处理、并行 worker
-- **可配置** - 70+ 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
+- **可配置** - 56 个字段的 `Config`，附预设（`DefaultConfig`、`SecurityConfig`、`PrettyConfig`）、Schema 验证、合并模式、钩子
 - **可观测** - 线程安全的处理器，附带统计、健康检查与缓存预热
 
 ---
@@ -69,7 +69,7 @@
 go get github.com/cybergodev/json
 ```
 
-**要求**: Go 1.26 或更高版本（以 `go.mod` 为准）
+**要求**: Go 1.26 或更高版本（以 `go.mod` 为准）。处理**不受信输入**的场景请使用 **Go 1.27.5 或更高版本**——旧补丁版本上可经由本库触达一个标准库工具链公告（GO-2026-7038，见[安全指南](docs/SECURITY.md#stdlib-toolchain-advisory)）。
 
 **导入**:
 
@@ -271,7 +271,7 @@ if err := json.Compact(&buf, []byte(jsonStr)); err != nil {
 // 或使用 string-in/string-out 形式（直接压缩 JSON 字符串）
 compact, _ := json.CompactString(jsonStr)
 
-// Encode 是规范的字符串编码函数（EncodeWithConfig 是保留兼容的已废弃别名）
+// Encode 是规范的字符串编码函数
 cfg := json.DefaultConfig()
 cfg.Pretty = true
 cfg.SortKeys = true
@@ -370,7 +370,7 @@ cfg.MaxConcurrency = 50
 
 // 处理开关
 cfg.CreatePaths = true  // Set 自动创建缺失中间路径（默认开启）
-cfg.CleanupNulls = true // Delete 后清理残留 null（默认关闭）
+cfg.CleanupNulls = true // Delete 后全文档清理 null——包括既有 null 与 ""/[]/{} 值（默认关闭）
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -398,8 +398,7 @@ cfg.JSONLMaxMemory = 2 << 30           // 单次流式调用的累积字节预�
                                         // 默认 100MB [10MB, 1TiB]
 cfg.JSONLBufferSize = 128 * 1024       // 扫描器缓冲；默认 64KB [4KB, 1MB]
 
-// 行处理
-cfg.JSONLSkipEmpty = true              // 已废弃：纯空白行恒被跳过（该字段无效果）
+// 行处理（纯空白行恒被跳过，无需配置）
 cfg.JSONLSkipComments = false          // 跳过 '#' / '//' 行（默认关）
 cfg.JSONLContinueOnErr = false         // 坏行跳过而非失败（默认关）
 
@@ -470,15 +469,15 @@ fmt.Println(names) // [map[id:1 name:Alice] map[id:2 name:Bob]]
 ```
 
 > **注意** —— 多字段提取返回的是*对象*（`map[string]any`），因此请优先使用
-> `Get` / `GetObject`。对其调用 `GetString` 会回退到 Go 的默认格式化：
-> `json.GetString(data, "address{city,zip}", "")` 返回 `"map[city:Metro City zip:12345]"`，
-> 而非 JSON 字符串。单字段 `{city}` 则不同 —— 它返回原始值（`"Metro City"`），
-> 而非包装后的对象。
+> `Get` / `GetObject`。`GetString` 无法转换容器 —— 它返回默认值（或 `""`），
+> 绝不会返回映射的格式化渲染。单字段 `{city}` 则不同 —— 它返回原始值
+> （`"Metro City"`），而非包装后的对象。
 
 ### 数据迭代
 
 ```go
-// 基础迭代（返回 error 的形式；void 的 Foreach 已废弃，因其丢弃错误）
+// 基础迭代（返回 error 的形式；void 的 Foreach 按契约丢弃错误——两种形式均受支持，
+// 需要错误时优先使用此形式）
 err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
     name := item.GetString("name")
     fmt.Printf("键: %v, 名称: %s\n", key, name)
@@ -625,7 +624,7 @@ _ = writer.Write(record2)
 _ = writer.WriteAll(records)
 stats := writer.Stats() // LinesProcessed, BytesWritten
 
-// NDJSON 文件处理（StreamJSONLFile —— NDJSONProcessor 已废弃）
+// NDJSON 文件处理（StreamJSONLFile）
 proc, _ := json.New(json.DefaultConfig())
 defer proc.Close()
 err = proc.StreamJSONLFile("data.ndjson", func(lineNum int, item *json.IterableValue) error {
@@ -640,7 +639,7 @@ err = proc.StreamJSONLFileSegmented("huge.jsonl", func(lineNum int, item *json.I
 })
 
 // 不受信任的 JSONL 源：显式开启逐行危险模式 + UTF-8 扫描。
-// （见 docs/COMPATIBILITY.md D-003；文档入口默认扫描，流式行默认不扫）
+// （见 docs/COMPATIBILITY.md 的 Streaming / JSONL Divergences 一节；文档入口默认扫描，流式行默认不扫）
 secCfg := json.DefaultConfig()
 secCfg.JSONLLineSecurityScan = true
 
@@ -912,7 +911,7 @@ import "encoding/json"
 import "github.com/cybergodev/json"
 ```
 
-所有标准函数完全兼容：
+所有标准函数签名一致（多一个可选的末尾 `Config` 参数）：
 - `json.Marshal()` / `json.Unmarshal()`
 - `json.MarshalIndent()`
 - `json.NewEncoder()` / `json.NewDecoder()`
@@ -923,7 +922,7 @@ import "github.com/cybergodev/json"
 
 **注意**：`RawMessage` 目前未重新导出。如需使用，请直接使用 `encoding/json.RawMessage`。
 
-**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（与标准库行为完全一致）或 `DisableDefaultPatterns: true`（保留大小/深度限制，仅关闭内容模式）。
+**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（跳过内容/UTF-8/路径扫描——尺寸与深度的底线限制仍然生效）或 `DisableDefaultPatterns: true`（保留大小/深度限制、关闭默认内容模式——临界原型污染三元组仍然强制执行）。
 
 详见 [兼容性指南](docs/COMPATIBILITY.md)。
 
@@ -938,7 +937,7 @@ secureConfig := json.SecurityConfig()
 // - MaxJSONSize 上限 10 MB（默认 100 MB）
 // - 嵌套深度上限 30（默认 200）
 // - MaxObjectKeys / MaxArrayElements 上限 5,000（默认 100,000）
-// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样；
+// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样
 // - 缓存为重复校验调优：256 条目 / 3 分钟 TTL
 
 processor, _ := json.New(secureConfig)
@@ -957,7 +956,7 @@ json.RegisterDangerousPattern(json.DangerousPattern{
     Level:   json.PatternLevelCritical,
 })
 
-// 列出所有已注册的模式
+// 列出已注册的自定义模式（不含内置模式）
 patterns := json.ListDangerousPatterns()
 
 // 安全错误报告（不泄露内部细节）
@@ -974,12 +973,18 @@ fmt.Println(len(patterns), safeMsg, redacted)
 ```go
 _, err := json.Get(`not json`, ".") // 本库返回的任意错误
 
-// 哨兵错误，用于程序化判断
+// 哨兵错误，用于程序化判断（完整清单见 docs/API_REFERENCE.md → Error Types）
 errors.Is(err, json.ErrInvalidJSON)
 errors.Is(err, json.ErrPathNotFound)
 errors.Is(err, json.ErrTypeMismatch)
+errors.Is(err, json.ErrInvalidPath)
+errors.Is(err, json.ErrProcessorClosed)
 errors.Is(err, json.ErrSizeLimit)
+errors.Is(err, json.ErrDepthLimit)
+errors.Is(err, json.ErrConcurrencyLimit)
+errors.Is(err, json.ErrRateLimit)
 errors.Is(err, json.ErrSecurityViolation)
+errors.Is(err, json.ErrDuplicateKey)
 
 // 带上下文的结构化错误
 var jsonErr *json.JsonsError
@@ -988,7 +993,7 @@ if errors.As(err, &jsonErr) {
 }
 ```
 
-详见 [安全指南](docs/SECURITY.md)。
+完整的错误变量参考见 [Error Types](docs/API_REFERENCE.md#error-types) 一节，安全最佳实践见[安全指南](docs/SECURITY.md)。
 
 ---
 

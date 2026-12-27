@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -339,7 +340,7 @@ func TestFastEncoder_EncodeString(t *testing.T) {
 // escapeString arms the round-trip table above cannot express: invalid UTF-8
 // bytes become literal \ufffd escapes (round-trip is intentionally lossy),
 // and U+2028/U+2029 are unconditionally escaped for JS-embedded safety
-// (GEN-001 stdlib parity - including under EscapeHTML(false)).
+// ).
 func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -369,7 +370,7 @@ func TestFastEncoder_EncodeString_LineSeparatorsAndBadUTF8(t *testing.T) {
 }
 
 // TestNeedsEscape was deleted together with the dead needsEscape production function
-// in the FIX-001 cleanup (zero non-test callers; isSafeString is the live
+// in the cleanup (zero non-test callers; isSafeString is the live
 // combined escape+UTF-8 check).
 
 // testRawNumber is a test stand-in for the root package's Number (internal cannot import it):
@@ -427,7 +428,7 @@ func TestFastEncoder_RegisterRawNumberType(t *testing.T) {
 // TestFastEncoder_FusedHTMLEscapeParity pins the fused HTML-escape contract:
 // EncodeString under SetHTMLEscape(true) must be byte-identical to the raw
 // encode followed by the NeedsHTMLEscapeBytes/HTMLEscapeBytes post-pass it
-// replaces (SP-001 fusion). Covers plain, HTML-carrying, quote/backslash,
+// replaces. Covers plain, HTML-carrying, quote/backslash,
 // control-char, U+2028/29, invalid-UTF-8, and mixed shapes, plus the pool
 // contract (checkout-side resetState clears the flag).
 func TestFastEncoder_FusedHTMLEscapeParity(t *testing.T) {
@@ -692,7 +693,7 @@ func TestFastEncoder_EncodeFloat(t *testing.T) {
 
 // TestCommonFloatsTableIntegrity pins every commonFloats entry to its exact IEEE 754 roundtrip:
 // the table previously shipped hand-written 2.x/3.x blocks whose keys were built with a wrong
-// exponent, silently encoding 2.2 as 2.4 on the default encode path (AD-002 C1). The table is now
+// exponent, silently encoding 2.2 as 2.4 on the default encode path. The table is now
 // generated from commonFloatValues via AppendJSONFloat; this test keeps any regression
 // to hand-written keys impossible to miss, including against stdlib.
 func TestCommonFloatsTableIntegrity(t *testing.T) {
@@ -731,7 +732,7 @@ func TestCommonFloatsTableIntegrity(t *testing.T) {
 
 // TestFastEncoder_FloatCrossCheckStdlib cross-checks EncodeFloat against encoding/json over
 // seeded pseudo-random magnitudes, float32-widened values and every table value. Roundtrip-only
-// tests cannot see silent numeric corruption (the AD-002 C1 failure mode: "2.4" parses back
+// tests cannot see silent numeric corruption (a historical silent-corruption failure mode: "2.4" parses back
 // to a valid float).
 func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
 	rng := rand.New(rand.NewSource(1)) // deterministic
@@ -767,7 +768,7 @@ func TestFastEncoder_FloatCrossCheckStdlib(t *testing.T) {
 }
 
 func TestFastEncoder_EncodeFloat_SpecialValues(t *testing.T) {
-	// D-002/R11 (m4): NaN/Inf are not representable in JSON (RFC 8259);
+	// NaN/Inf are not representable in JSON (RFC 8259);
 	// EncodeFloat rejects them like encoding/json's UnsupportedValueError
 	// instead of emitting "null" (the pre-R11 behavior).
 	t.Run("NaN", func(t *testing.T) {
@@ -1021,7 +1022,7 @@ func TestFastEncoder_EncodeTime(t *testing.T) {
 }
 
 func TestFastEncoder_EncodeTime_YearOutOfRange(t *testing.T) {
-	// D-002/R11 (M3): RFC3339 cannot represent years outside [0,9999]; encoding/json errors
+	// RFC3339 cannot represent years outside [0,9999]; encoding/json errors
 	// for them, so the fast path must too instead of emitting an invalid 5-digit-year timestamp
 	// with a nil error.
 	for _, tc := range []struct {
@@ -1139,7 +1140,7 @@ func TestFastParseInt(t *testing.T) {
 }
 
 // TestFastParseFloat and TestFastParseFloat_SpecialValues were deleted
-// together with the dead FastParseFloat production function in the FIX-001
+// together with the dead FastParseFloat production function in the
 // cleanup (zero non-test callers).
 
 // ============================================================================
@@ -1194,9 +1195,192 @@ func TestFastMarshalToString(t *testing.T) {
 }
 
 // ============================================================================
+// FAST MARSHAL VARIANTS — HTML-ESCAPED AND DEPTH-CAPPED (mutation re-encode funnel)
+// ============================================================================
+
+// boomLiteral is a string-kind literal-holder type registered with a panicking
+// extractor for the panic-net tests; nothing else constructs it, so the global
+// registration cannot affect other tests. (panicMarshaler lives in encoding_test.go
+// now — it exercises MarshalStdSafe's recover net there, .)
+type boomLiteral string
+
+func nestedMaps(depth int) map[string]any {
+	leaf := map[string]any{"d": depth}
+	for range depth - 1 {
+		leaf = map[string]any{"n": leaf}
+	}
+	return leaf
+}
+
+// TestFastMarshalToStringHTMLEscapedParity pins the fused-escape contract:
+// output byte-identical to FastMarshalToString followed by the whole-output
+// HTMLEscapeBytes post-pass — including the HTMLFixupNeeded branch (a
+// json.RawMessage carrying raw escapables the fused string escaping cannot cover).
+func TestFastMarshalToStringHTMLEscapedParity(t *testing.T) {
+	v := map[string]any{
+		"s":   `<a> & "b" >`,
+		"n":   1,
+		"raw": json.RawMessage(`{"r":"<x>"}`),
+	}
+	fused, err := FastMarshalToStringHTMLEscaped(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(fused, `\u003c`) {
+		t.Fatalf("fused output missing escaped '<': %s", fused)
+	}
+	raw, err := FastMarshalToString(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := string(HTMLEscapeBytes([]byte(raw))); fused != want {
+		t.Fatalf("fused output not byte-identical to the post-pass:\n got: %s\nwant: %s", fused, want)
+	}
+}
+
+// TestFastMarshal_PanicNetFamily pins the shared panic net on ALL FOUR package-level marshal
+// variants (table-merged from the per-variant tests): a panic escaping EncodeValue
+// surfaces as the "fast marshal panicked" error, never a crash. A panicking MarshalJSON cannot
+// trigger it (encodeSlow's MarshalStdSafe recovers those into errors — see
+// TestMarshalStdSafe_PanicNetAndError in encoding_test.go), so the reachable trigger is a
+// registered raw-literal extractor that panics — the user-facing extension point
+// (RegisterRawNumberType) with no panic net of its own.
+func TestFastMarshal_PanicNetFamily(t *testing.T) {
+	RegisterRawNumberType(reflect.TypeFor[boomLiteral](), func(any) string { panic("boom: literal extract") })
+	input := boomLiteral("1")
+
+	tests := []struct {
+		name string
+		fn   func(any) (string, error)
+	}{
+		{"FastMarshalToString", func(v any) (string, error) { return FastMarshalToString(v) }},
+		{"FastMarshalToStringHTMLEscaped", func(v any) (string, error) { return FastMarshalToStringHTMLEscaped(v) }},
+		{"FastMarshalToStringCapped", func(v any) (string, error) { return FastMarshalToStringCapped(v, 10) }},
+		{"FastMarshalToStringHTMLEscapedCapped", func(v any) (string, error) { return FastMarshalToStringHTMLEscapedCapped(v, 10) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.fn(input)
+			if err == nil || !strings.Contains(err.Error(), "fast marshal panicked") {
+				t.Fatalf("expected panic-net error, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestFastMarshal_ErrorPaths pins the error-return arms of the same family: an unencodable
+// value (NaN) errors with the funnel's own wrapping instead of emitting invalid JSON.
+func TestFastMarshal_ErrorPaths(t *testing.T) {
+	if _, err := fastMarshal(math.NaN()); err == nil {
+		t.Error("fastMarshal(NaN) must error")
+	}
+	if _, err := FastMarshalToString(math.NaN()); err == nil {
+		t.Error("FastMarshalToString(NaN) must error")
+	}
+	if _, err := FastMarshalToStringHTMLEscaped(math.NaN()); err == nil {
+		t.Error("FastMarshalToStringHTMLEscaped(NaN) must error")
+	}
+}
+
+// TestFastMarshalToStringHTMLEscaped_Plain pins the plain-success arm (no RawMessage in the
+// session): the fused output equals FastMarshalToString's raw bytes post-passed.
+func TestFastMarshalToStringHTMLEscaped_Plain(t *testing.T) {
+	v := map[string]any{"plain": "x", "s": "<a>&"}
+	fused, err := FastMarshalToStringHTMLEscaped(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	raw, err := FastMarshalToString(v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := string(HTMLEscapeBytes([]byte(raw))); fused != want {
+		t.Fatalf("fused = %s, want post-passed %s", fused, want)
+	}
+}
+
+// TestFastMarshalToStringCapped pins the per-call depth cap of the mutation
+// re-encode funnel: a deeper tree errors with the effective cap named, a
+// shallower one matches the uncapped output byte-for-byte, and maxDepth <= 0
+// keeps the package default instead of imposing a zero cap.
+func TestFastMarshalToStringCapped(t *testing.T) {
+	deep := nestedMaps(5)
+
+	if _, err := FastMarshalToStringCapped(deep, 2); err == nil || !strings.Contains(err.Error(), "nesting exceeds maximum depth 2") {
+		t.Fatalf("expected depth-2 cap error, got: %v", err)
+	}
+
+	shallow := map[string]any{"a": 1}
+	capped, err := FastMarshalToStringCapped(shallow, 2)
+	if err != nil {
+		t.Fatalf("unexpected error under the cap: %v", err)
+	}
+	uncapped, err := FastMarshalToString(shallow)
+	if err != nil {
+		t.Fatalf("unexpected error uncapped: %v", err)
+	}
+	if capped != uncapped {
+		t.Fatalf("capped output diverges from uncapped: %s vs %s", capped, uncapped)
+	}
+
+	// maxDepth <= 0 must reset to the package default, not cap at zero.
+	if _, err := FastMarshalToStringCapped(nestedMaps(20), 0); err != nil {
+		t.Fatalf("maxDepth 0 must keep the package default, got: %v", err)
+	}
+	if _, err := FastMarshalToStringCapped(nestedMaps(20), -1); err != nil {
+		t.Fatalf("negative maxDepth must keep the package default, got: %v", err)
+	}
+}
+
+// TestFastMarshalToStringHTMLEscapedCapped — both modes fused: escaping applies
+// on success and the cap errors before any bytes are produced.
+func TestFastMarshalToStringHTMLEscapedCapped(t *testing.T) {
+	if _, err := FastMarshalToStringHTMLEscapedCapped(nestedMaps(5), 2); err == nil || !strings.Contains(err.Error(), "nesting exceeds maximum depth 2") {
+		t.Fatalf("expected depth-2 cap error, got: %v", err)
+	}
+	got, err := FastMarshalToStringHTMLEscapedCapped(map[string]any{"s": "<b>"}, 2)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := `{"s":"\u003cb\u003e"}`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+// TestFastEncoderSlowPathUsed pins the mixed-escape detector: a JSON-native-only
+// session never marks it; one typed leaf inside a native root does (its stdlib
+// fallback always HTML-escapes, so SetEscapeHTML(false) callers must re-encode).
+// PutEncoder's resetState must clear the flag before the next checkout.
+func TestFastEncoderSlowPathUsed(t *testing.T) {
+	e := GetEncoder()
+	e.SetHTMLEscape(false)
+
+	if err := e.EncodeValue(map[string]any{"a": 1, "s": "x"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if e.SlowPathUsed() {
+		t.Error("native-only session must not mark the slow path")
+	}
+
+	if err := e.EncodeValue(map[string]any{"a": struct{ X int }{1}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !e.SlowPathUsed() {
+		t.Error("typed leaf inside a native root must mark the slow path")
+	}
+	PutEncoder(e)
+
+	e = GetEncoder()
+	if e.SlowPathUsed() {
+		t.Error("slowPathUsed flag leaked across a pool checkout")
+	}
+	PutEncoder(e)
+}
+
+// ============================================================================
 // ============================================================================
 // TestIsValidUTF8 was deleted together with the dead IsValidUTF8 production
-// function in the FIX-001 cleanup (zero non-test callers).
+// function in the cleanup (zero non-test callers).
 
 // ============================================================================
 // ============================================================================
@@ -1619,9 +1803,9 @@ func TestFastEncoder_EncodeBase64_Large(t *testing.T) {
 
 // the reflect.Struct consumer.
 
-// --- AD-002 P2 audit regression (consolidated from ad002_p2_test.go) ---
+// --- earlier hardening round regression (consolidated from an earlier hardening round test file) ---
 
-// AD-002 P2: GetEncoder rotates across all three pool tiers, so buffers that PutEncoder routed
+// GetEncoder rotates across all three pool tiers, so buffers that PutEncoder routed
 // into medium/large are reachable again — previously those pools had no production exit and grown
 // encoders accumulated there unreusable while every GetEncoder allocated a fresh small object.
 func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
@@ -1641,13 +1825,13 @@ func TestGetEncoderRotatesAcrossTiers(t *testing.T) {
 	}
 }
 
-// --- AD-002 R6 audit regression (consolidated from ad002_r6_test.go) ---
+// --- earlier audit round regression (consolidated from an earlier audit round test file) ---
 
-// --- SP-001-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
+// --- fast-line-R2 audit benchmarks (consolidated from sp001r2_ab_test.go and sp001r2_bench_test.go)
 // ---
 
 // ============================================================================
-// SP-001 round 2 in-process A/B benchmarks.
+// fast-line round 2 in-process A/B benchmarks.
 //
 // Cross-run ns/op comparisons are unreliable on this box (sustained-load
 // thermal throttling, ±10-60% drift between runs — see bench/sp001r2/NOTES);
@@ -1711,8 +1895,8 @@ func TestEncodeTimeAppendFormatParity(t *testing.T) {
 	}
 }
 
-// BenchmarkFastEncoder_WideMap100 covers the >8-key SortedEntries branch with a 100-key map:
-// pooled key buffer + sort.Strings on every encode.
+// BenchmarkFastEncoder_WideMap100 covers the >8-key wide-map tier of encodeSortedMap with a
+// 100-key map: pooled key buffer + slices.Sort on every encode.
 func BenchmarkFastEncoder_WideMap100(b *testing.B) {
 	e := GetEncoder()
 	defer PutEncoder(e)
@@ -1978,4 +2162,293 @@ func TestFastEncoderReflectKinds(t *testing.T) {
 	if got := string(enc.Bytes()); got != "null" {
 		t.Errorf("nil pointer = %s, want null", got)
 	}
+}
+
+// TestFastEncoder_FloatAndRawArms pins the non-finite rejection, sign and integer-float arms of EncodeFloat,
+// the raw-literal validation of json.Number and json.RawMessage, and the Error surface of UnsupportedFloatError.
+func TestFastEncoder_FloatAndRawArms(t *testing.T) {
+	newEnc := func() *FastEncoder { return &FastEncoder{buf: make([]byte, 0, 256)} }
+
+	t.Run("floatSignAndRejectArms", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			n      float64
+			bits   int
+			want   string
+			wantEr bool
+		}{
+			{"positiveZero", 0, 64, "0", false},
+			{"negativeZero", math.Copysign(0, -1), 64, "-0", false},
+			{"negativeIntegerFloat", -42, 64, "-42", false},
+			{"smallIntFloat", 7, 64, "7", false},
+			{"float32PrecisionEdge", float64(float32(16777217)), 32, "16777216", false},
+			{"nan", math.NaN(), 64, "", true},
+			{"inf", math.Inf(1), 64, "", true},
+			{"negInf", math.Inf(-1), 64, "", true},
+		}
+		for _, tt := range cases {
+			e := newEnc()
+			err := e.EncodeFloat(tt.n, tt.bits)
+			if tt.wantEr {
+				if err == nil {
+					t.Errorf("%s: EncodeFloat(%v) = nil error, want unsupported", tt.name, tt.n)
+				} else if !strings.Contains(err.Error(), "unsupported value") {
+					t.Errorf("%s: error = %v, want unsupported-value message", tt.name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s: EncodeFloat(%v): %v", tt.name, tt.n, err)
+				continue
+			}
+			if got := string(e.Bytes()); got != tt.want {
+				t.Errorf("%s: EncodeFloat(%v) = %q, want %q", tt.name, tt.n, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("unsupportedFloatErrorMessage", func(t *testing.T) {
+		err := errUnsupportedFloat(math.Inf(1), 64)
+		if !strings.Contains(err.Error(), "+Inf") {
+			t.Errorf("Error() = %q, want +Inf text", err.Error())
+		}
+	})
+
+	t.Run("invalidJSONNumberRejected", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue(json.Number("1.2.3")); err == nil {
+			t.Error("invalid json.Number accepted")
+		}
+	})
+
+	t.Run("rawMessageArms", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue(json.RawMessage(`{"ok":1}`)); err != nil {
+			t.Errorf("valid RawMessage: %v", err)
+		}
+		if err := e.EncodeValue(json.RawMessage(nil)); err != nil {
+			t.Errorf("nil RawMessage: %v", err)
+		}
+		if err := e.EncodeValue(json.RawMessage(`{bad`)); err == nil {
+			t.Error("invalid RawMessage accepted")
+		}
+		if err := e.EncodeValue(json.RawMessage{}); err == nil {
+			t.Error("empty non-nil RawMessage accepted")
+		}
+	})
+
+	t.Run("sliceArms", func(t *testing.T) {
+		e := newEnc()
+		if err := e.EncodeValue([]any(nil)); err != nil {
+			t.Errorf("nil []any: %v", err)
+		}
+		e2 := newEnc()
+		if err := e2.EncodeValue([]int(nil)); err != nil {
+			t.Errorf("nil []int: %v", err)
+		}
+		// The pre-grow arms (>8 elements) and the error propagation of non-finite floats.
+		big := make([]int, 20)
+		for i := range big {
+			big[i] = i
+		}
+		e3 := newEnc()
+		e3.EncodeIntSlice(big)
+		if got := string(e3.Bytes()); !strings.HasPrefix(got, "[0,1,2") || !strings.HasSuffix(got, ",19]") {
+			t.Errorf("EncodeIntSlice big = %q", got)
+		}
+
+		bigF := make([]float64, 20)
+		for i := range bigF {
+			bigF[i] = float64(i)
+		}
+		e4 := newEnc()
+		if err := e4.EncodeFloatSlice(bigF); err != nil {
+			t.Errorf("EncodeFloatSlice big: %v", err)
+		}
+		if got := string(e4.Bytes()); !strings.HasPrefix(got, "[0,1,2") {
+			t.Errorf("EncodeFloatSlice big = %q", got)
+		}
+
+		e5 := newEnc()
+		if err := e5.EncodeFloatSlice([]float64{1, math.NaN()}); err == nil {
+			t.Error("EncodeFloatSlice NaN accepted")
+		}
+
+		bigS := make([]string, 12)
+		for i := range bigS {
+			bigS[i] = "v"
+		}
+		e6 := newEnc()
+		e6.EncodeStringSlice(bigS)
+		if got := string(e6.Bytes()); !strings.HasPrefix(got, `["v","v"`) {
+			t.Errorf("EncodeStringSlice big = %q", got)
+		}
+
+		bigAny := make([]any, 12)
+		for i := range bigAny {
+			bigAny[i] = i
+		}
+		e7 := newEnc()
+		if err := e7.EncodeArray(bigAny); err != nil {
+			t.Errorf("EncodeArray big: %v", err)
+		}
+		e8 := newEnc()
+		if err := e8.EncodeArray([]any{1, math.Inf(-1)}); err == nil {
+			t.Error("EncodeArray Inf element accepted")
+		}
+	})
+}
+
+// TestEncodeSortedMap_Tiers pins the sorted-output tiers of encodeSortedMap through EncodeMap:
+// len<=1 direct range (no separator), the 8-key stack buffer, and the pooled large tier. The
+// tiers replaced the SortedEntries iterator; key order (sorted, encoding/json-compatible) is
+// the contract every tier must keep.
+func TestEncodeSortedMap_Tiers(t *testing.T) {
+	encodeKeys := func(m map[string]int) string {
+		e := GetEncoder()
+		defer PutEncoder(e)
+		if err := e.EncodeMap(toAnyMap(m)); err != nil {
+			t.Fatalf("EncodeMap: %v", err)
+		}
+		return string(e.Bytes())
+	}
+
+	t.Run("emptyAndSingle", func(t *testing.T) {
+		if got := encodeKeys(map[string]int{}); got != "{}" {
+			t.Errorf("empty map = %q, want {}", got)
+		}
+		if got := encodeKeys(map[string]int{"a": 1}); got != `{"a":1}` {
+			t.Errorf("single key = %q, want {\"a\":1}", got)
+		}
+	})
+
+	t.Run("stackTierSorted", func(t *testing.T) {
+		got := encodeKeys(map[string]int{"b": 1, "a": 2})
+		if got != `{"a":2,"b":1}` {
+			t.Errorf("two keys = %q, want {\"a\":2,\"b\":1}", got)
+		}
+		if got := encodeKeys(map[string]int{"d": 1, "b": 2, "a": 3, "c": 4}); got != `{"a":3,"b":2,"c":4,"d":1}` {
+			t.Errorf("four keys = %q", got)
+		}
+	})
+
+	t.Run("largePooledSorted", func(t *testing.T) {
+		m := make(map[string]int, 40)
+		for i := range 40 {
+			m[fmt.Sprintf("k%02d", 39-i)] = i
+		}
+		want := `{`
+		for i := range 40 {
+			if i > 0 {
+				want += ","
+			}
+			want += fmt.Sprintf(`"k%02d":%d`, i, 39-i)
+		}
+		want += `}`
+		if got := encodeKeys(m); got != want {
+			t.Errorf("pooled tier = %q, want sorted k00..k39", got)
+		}
+	})
+}
+
+// toAnyMap widens map[string]int to map[string]any for EncodeMap.
+func toAnyMap(m map[string]int) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// leafNode/leafNodePtr emit their JSON through methods (value / pointer receivers
+// respectively), so stdlib encodes them as leaves without reflecting into fields.
+type leafNode struct {
+	Next *leafNode
+	S    string
+}
+
+func (leafNode) MarshalJSON() ([]byte, error) { return []byte(`"leaf"`), nil }
+
+type plainNode struct {
+	Next *plainNode
+	S    string
+}
+
+func buildChain[T any](n int, mk func() *T, setNext func(*T, *T)) *T {
+	root := mk()
+	cur := root
+	for i := 1; i < n; i++ {
+		nxt := mk()
+		setNext(cur, nxt)
+		cur = nxt
+	}
+	return root
+}
+
+// TestStdFallbackDepth_MarshalerLeafExemption pins the encode-shortcut exemption in the
+// stdlib-fallback depth pre-walk: a type whose encoded form is a leaf (MarshalJSON /
+// MarshalText — time.Time is the realistic case) must not be walked by field, so it passes
+// at any remaining budget, and a deep chain of such nodes is never falsely rejected. The
+// control arm confirms a NON-marshaler chain of the same depth is still bounded.
+func TestStdFallbackDepth_MarshalerLeafExemption(t *testing.T) {
+	if !stdFallbackDepthOK(time.Time{}, 0) {
+		t.Fatal("time.Time must encode as a leaf regardless of the remaining budget")
+	}
+
+	// leafNode's MarshalJSON emits a bare string — stdlib never reflects into Next,
+	// so a 500-node chain encodes shallow and must pass even with 5 levels of budget.
+	leaf500 := buildChain(500, func() *leafNode { return &leafNode{} }, func(c, n *leafNode) { c.Next = n })
+	if !stdFallbackDepthOK(leaf500, 5) {
+		t.Fatal("marshaler-emitting chain must be exempt from the field walk")
+	}
+
+	// Control: a non-marshaler chain of the same shape is bounded (fails closed).
+	plain10 := buildChain(10, func() *plainNode { return &plainNode{} }, func(c, n *plainNode) { c.Next = n })
+	if stdFallbackDepthOK(plain10, 5) {
+		t.Fatal("non-marshaler deep chain must still be bounded")
+	}
+}
+
+// TestStdFallbackDepthWalk_PointerGuards pins the pointer-chain guards of the depth
+// pre-walk: a self-cycle must terminate via the visited set (not hang, not overflow),
+// a chain beyond stdFallbackMaxPointerHops must report bounded-false, and an interface
+// wrapping the cycle must traverse identically.
+func TestStdFallbackDepthWalk_PointerGuards(t *testing.T) {
+	type node struct {
+		Next *node
+		V    int
+	}
+
+	t.Run("self cycle terminates via visited set", func(t *testing.T) {
+		a := &node{V: 1}
+		a.Next = a
+		// True = the walk found the shared reference and stopped; the encode layer
+		// reports the cycle — the WALK's contract is only "terminate".
+		if !stdFallbackDepthWalk(reflect.ValueOf(a), 100, 0, nil) {
+			t.Fatal("planted self-cycle walk did not terminate via the visited set")
+		}
+	})
+
+	t.Run("chain beyond max pointer hops reports bounded", func(t *testing.T) {
+		head := &node{V: 0}
+		for range stdFallbackMaxPointerHops + 1 {
+			head = &node{Next: head, V: 1}
+		}
+		if stdFallbackDepthWalk(reflect.ValueOf(head), 100, 0, nil) {
+			t.Fatal("pointer chain beyond the hop cap walked to completion")
+		}
+	})
+
+	t.Run("interface wrapped cycle traverses", func(t *testing.T) {
+		a := &node{V: 1}
+		a.Next = a
+		var boxed any = a
+		if !stdFallbackDepthWalk(reflect.ValueOf(boxed), 100, 0, nil) {
+			t.Fatal("interface-wrapped cycle walk did not terminate")
+		}
+		var nilBoxed any
+		if !stdFallbackDepthWalk(reflect.ValueOf(nilBoxed), 100, 0, nil) {
+			t.Fatal("nil interface should be a leaf")
+		}
+	})
 }

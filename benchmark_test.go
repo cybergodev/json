@@ -99,7 +99,7 @@ func BenchmarkStdLib_SimpleArray(b *testing.B) {
 // ----------------------------------------------------------------------------
 // LARGE JSON BENCHMARKS
 // (the former generateLargeJSONArray/generateLargeJSONObject one-line aliases of the
-// test_helpers_test.go generators were inlined in the FIX-001 dedupe)
+// test_helpers_test.go generators were inlined)
 // ----------------------------------------------------------------------------
 
 // BenchmarkLargeJSON_Get consolidates the four same-body large-JSON Get
@@ -228,7 +228,7 @@ func BenchmarkPathParsing_Extract(b *testing.B) {
 }
 
 // BenchmarkValidatePathNormal and BenchmarkValidatePathComplex (moved from security_test.go
-// in the FIX-001 consolidation) measure the file-path security pipeline (validateFilePath)
+// ) measure the file-path security pipeline (validateFilePath)
 // on a plain and a multi-segment path.
 func BenchmarkValidatePathNormal(b *testing.B) {
 	processor, _ := New()
@@ -569,7 +569,7 @@ func BenchmarkDelete_Simple(b *testing.B) {
 }
 
 // BenchmarkRegularSliceIteration and BenchmarkRegularMapIteration (plain Go range loops
-// "for comparison with pooled iterator") were deleted in the FIX-001 cleanup: no pooled-iterator
+// "for comparison with pooled iterator") were deleted in the cleanup: no pooled-iterator
 // benchmark exists to compare against, so they measured only the Go runtime.
 
 // BenchmarkIsSimplePropertyAccess benchmarks simple property detection
@@ -691,7 +691,7 @@ func BenchmarkValidateInput_Distinct(b *testing.B) {
 // in which the rolling-window scan and the armed-gate masking net (security.go, >2×window
 // documents) actually run. The existing ValidateInput_Distinct uses ~80-byte documents,
 // which return at the small-document early-out and never reach the large-document machinery
-// this benchmark guards (SP-001r2 E1 gate workload).
+// this benchmark guards.
 func BenchmarkValidateInput_LargeDoc_NoCache(b *testing.B) {
 	doc := genLargeDoc()
 	cfg := DefaultConfig()
@@ -730,7 +730,7 @@ func BenchmarkSetMultiple_MultiKey(b *testing.B) {
 	}
 }
 
-// BenchmarkEncodeWithConfig_SimpleMap covers the encodeWithConfigToBytes fast
+// BenchmarkEncode_SimpleMap covers the encodeWithConfigToBytes fast
 // path (governance + config handling + FastEncoder single-pass bytes output).
 func BenchmarkEncode_SimpleMap(b *testing.B) {
 	processor, _ := New()
@@ -744,7 +744,7 @@ func BenchmarkEncode_SimpleMap(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = processor.EncodeWithConfig(data)
+		_, _ = processor.Encode(data)
 	}
 }
 
@@ -856,7 +856,7 @@ func BenchmarkValid_Large(b *testing.B) {
 // BenchmarkIndent_Large measures p.Indent, whose gate historically ran a FULL
 // parse into any purely for syntax checking (the parse result was discarded;
 // the re-indent is a byte-preserving pass that never needs the tree).
-// SP-001 candidate: replacing the parse with an allocation-free syntax scan.
+// replacing the parse with an allocation-free syntax scan.
 func BenchmarkIndent_Large(b *testing.B) {
 	doc := genLargeDoc()
 	processor, _ := New()
@@ -889,7 +889,7 @@ func BenchmarkPrettify_Large_NoCache(b *testing.B) {
 }
 
 // BenchmarkCompiledPathCache_Churn drives the global-shape compiled-path cache past its capacity
-// with never-repeating paths: every insert at capacity pays the FIFO eviction. SP-001 candidate:
+// with never-repeating paths: every insert at capacity pays the FIFO eviction. pooling candidate:
 // the eviction is an O(n) shift per insert (copy(order, order[1:])).
 func BenchmarkCompiledPathCache_Churn(b *testing.B) {
 	cache := internal.NewCompiledPathCache(1000)
@@ -907,7 +907,7 @@ func BenchmarkCompiledPathCache_Churn(b *testing.B) {
 
 // BenchmarkParallelIterator_ForEach_10k measures the dispatch cost of the goroutine-per-item
 // design with a trivial callback (pure scheduling overhead, no user work): 10k items, 8 workers.
-// SP-001 candidate: persistent worker pool would amortize per-item goroutine spawn.
+// persistent worker pool would amortize per-item goroutine spawn.
 func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 	data := make([]any, 10000)
 	for i := range data {
@@ -926,10 +926,10 @@ func BenchmarkParallelIterator_ForEach_10k(b *testing.B) {
 	}
 }
 
-// --- SP-001-R2/R3 audit benchmarks ---
+// --- audit benchmarks ---
 
 // ============================================================================
-// SP-001 round 2 benchmarks
+// fast-line round-2 benchmarks
 //
 // These cover paths the existing suite cannot see: mutation-path cache
 // invalidation on a POPULATED cache (the existing Concurrent_Set never
@@ -1062,16 +1062,16 @@ func BenchmarkGet_FlatExtract_ThenSlice(b *testing.B) {
 }
 
 // ============================================================================
-// SP-001 round 3 benchmarks
+// fast-line round-3 benchmarks
 //
 // Each benchmark guards a path the round targets:
 //
-//   BenchmarkValidateInput_ArmedGate     — armed-gate validation workload
-//                                          (Group A: window over-scan regime)
-//   BenchmarkJSONLWriter_Write           — JSONL writer copy chain (Group D)
-//   BenchmarkJSONLWriter_Write_HTMLDirty — writer HTML-escape branch (Group D)
-//   BenchmarkToJSONLString_100           — ToJSONLString final copy (Group D2)
-//   BenchmarkSafeGet                     — SafeGet %T type name (Group E)
+// BenchmarkValidateInput_ArmedGate  — armed-gate validation workload
+// (Group A: window over-scan regime)
+// BenchmarkJSONLWriter_Write   — JSONL writer copy chain (Group D)
+// BenchmarkJSONLWriter_Write_HTMLDirty — writer HTML-escape branch (Group D)
+// BenchmarkToJSONLString_100   — ToJSONLString final copy (Group D2)
+// BenchmarkSafeGet      — SafeGet %T type name (Group E)
 // ============================================================================
 
 // genRealisticTriggerDoc builds a ~170KB flat object of benign English prose. Its size exceeds
@@ -1107,7 +1107,7 @@ func genRealisticTriggerDoc() string {
 	return sb.String()
 }
 
-// armedGatePattern returns a custom pattern long enough to force the D-002 window-growth branch
+// armedGatePattern returns a custom pattern long enough to force the window-growth branch
 // (overlapSize >= securityScanWindowSize arms the gate's masking net on every rolling validation).
 func armedGatePattern() string {
 	return strings.Repeat("A", securityScanWindowSize+232) // 33000 bytes
@@ -1173,7 +1173,7 @@ func BenchmarkJSONLWriter_Write(b *testing.B) {
 }
 
 // BenchmarkJSONLWriter_Write_HTMLDirty measures the writer's HTML-escape branch: values carrying
-// raw <, >, & exercise the fused in-encode HTML escaping (SP-001) — pre-fusion these forced
+// raw <, >, & exercise the fused in-encode HTML escaping — pre-fusion these forced
 // the NeedsHTMLEscapeBytes scan + HTMLEscapeBytes re-copy round trip.
 func BenchmarkJSONLWriter_Write_HTMLDirty(b *testing.B) {
 	line := make(map[string]any, 100)
@@ -1228,9 +1228,9 @@ func BenchmarkSafeGet(b *testing.B) {
 // ----------------------------------------------------------------------------
 // JSONL STREAMING BENCHMARKS
 // The streaming-read engines (StreamJSONL family, StreamLinesInto) had no
-// benchmark coverage before JSONL-001; these anchor the F5a copy-elimination
+// benchmark coverage before the JSONL audit; these anchor the F5a copy-elimination
 // and F3 parallel-decode A/B comparisons (paired alternating-binary protocol,
-// see changes.log SP-001).
+// see changes.log fast-line).
 // ----------------------------------------------------------------------------
 
 // generateJSONLInput builds a deterministic JSONL document of n lines
@@ -1347,11 +1347,26 @@ func BenchmarkStreamLinesInto_100k_PreserveNumbers(b *testing.B) {
 	}
 }
 
+// BenchmarkStreamLinesInto_100k_Default exercises the non-preserve typed decode
+// (map[string]any target → the tryFastLineDecode branch; struct targets would keep
+// the stdlib route).
+func BenchmarkStreamLinesInto_100k_Default(b *testing.B) {
+	input := generateJSONLInput(100000)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := StreamLinesInto[map[string]any](strings.NewReader(input), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkDecodePreservingTypedStages isolates decodePreservingTypedBytes'
 // two stages for non-*any targets: stage A = decode-to-any (Number
 // preserving), stage B = re-encode + preservingUnmarshal into the typed
 // target. The full path's cost minus stage A's cost is the double-encode
-// overhead — the JSONL-002 measurement deciding whether a single-pass typed
+// overhead — the measurement deciding whether a single-pass typed
 // decoder is worth building.
 func BenchmarkDecodePreservingTypedStages(b *testing.B) {
 	line := []byte(`{"id":123,"name":"user-123","tags":["a","b"],"score":12.75,"active":true}`)
@@ -1391,7 +1406,7 @@ func BenchmarkDecodePreservingTypedStages(b *testing.B) {
 // ENCODE BENCHMARKS The root Number (string-kind literal holder) historically detoured
 // through encodeSlow/stdlib per leaf on the fast encoder (internal cannot import the root type).
 // RootNumber vs StdNumber isolates that detour's cost — identical tree shape, only the leaf type
-// differs (SP-001 deferred item analysis).
+// differs.
 // ----------------------------------------------------------------------------
 
 func genNumberLeafMap[V any](n int, f func(i int) V) map[string]any {
@@ -1490,7 +1505,7 @@ func BenchmarkSet_NoPreserve_NumberHeavy(b *testing.B) {
 	}
 }
 
-// --- Benchmarks moved from core_test.go (FIX-001: benchmarks live in benchmark_test.go) ---
+// --- Benchmarks moved from core_test.go (benchmarks live in benchmark_test.go) ---
 
 func BenchmarkHandlePropertyAccess(b *testing.B) {
 	processor, _ := New()
@@ -1513,5 +1528,59 @@ func BenchmarkJSONPointerEscape(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = internal.EscapeJSONPointer(input)
+	}
+}
+
+// BenchmarkGetCompiled_RepeatedAccess measures repeated GetCompiled on one fixed document
+// and one compiled path — the shape GetCompiled exists for. The parse-cache reuse gate
+// (2026-12-25) makes the second and later calls consult the shared parse cache instead of
+// re-validating and re-unmarshaling the document per call.
+func BenchmarkGetCompiled_RepeatedAccess(b *testing.B) {
+	p, err := New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	cp, err := p.CompilePath("user.name")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cp.Release()
+
+	doc := `{"user":{"name":"Alice","age":30},"items":[1,2,3]}`
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.GetCompiled(doc, cp); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCompact_EscapeDense measures Compact on a document whose string body is one long
+// escaped-backslash run: the adversarial input class for the string bulk-copy scan (each escape
+// must not force a rescan of the string tail — the pass must stay linear in the input size).
+func BenchmarkCompact_EscapeDense(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := `{"a":"` + strings.Repeat(`\\`, 100000) + `"}`
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Compact(doc)
+	}
+}
+
+// BenchmarkCompact_CleanString is the control row: same body size, no escapes.
+func BenchmarkCompact_CleanString(b *testing.B) {
+	processor, _ := New()
+	defer processor.Close()
+
+	doc := `{"a":"` + strings.Repeat("x", 200000) + `"}`
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, _ = processor.Compact(doc)
 	}
 }

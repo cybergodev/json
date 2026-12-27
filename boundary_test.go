@@ -17,9 +17,18 @@ import (
 )
 
 // ============================================================================
-// FIX-001 boundary tests: previously uncovered error branches and edge cases.
+// Boundary tests: previously uncovered error branches and edge cases.
 // Each test targets functions that coverage showed at <80%.
 // ============================================================================
+
+// validateJSONInputEssential is the test-only production seam this file exercises: production
+// uses the package-level validateEssentialLimits via validateInputEssentialFor, so the
+// spec-shaped wrapper lives beside its only caller (the relocation convention the registry
+// helpers set in security.go).
+func (sv *securityValidator) validateJSONInputEssential(jsonStr string) error {
+	return validateEssentialLimits(jsonStr, sv.maxJSONSize, sv.maxNestingDepth,
+		sv.maxObjectKeys, sv.maxArrayElements, sv.detectDuplicateKeys)
+}
 
 // Test_validateJSONInputEssential_Boundaries covers every failure branch
 // of validateJSONInputEssential via a validator with tiny limits: size limit, empty input,
@@ -67,7 +76,7 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	min, max, multipleOf := 5.0, 10.0, 2.5
 	exclusive := true
 	build := func(mutate func(s *Schema)) *Schema {
-		s := NewSchemaWithConfig(SchemaConfig{
+		s := NewSchema(SchemaConfig{
 			Type:             "number",
 			Minimum:          &min,
 			Maximum:          &max,
@@ -114,7 +123,7 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	// Every numeric kind must reach the range check (a skipped kind would
 	// silently skip its constraints for that type). A minimum-only schema
 	// keeps the expected error count at exactly one.
-	direct := NewSchemaWithConfig(SchemaConfig{Type: "number", Minimum: &min})
+	direct := NewSchema(SchemaConfig{Type: "number", Minimum: &min})
 	for _, value := range []any{
 		int(2), int8(2), int16(2), int32(2), int64(2),
 		uint(2), uint8(2), uint16(2), uint32(2), uint64(2),
@@ -133,6 +142,73 @@ func TestValidateNumber_Boundaries(t *testing.T) {
 	}
 }
 
+// TestSchema_2To53Granularity_DefaultParse pins the documented float64 granularity of
+// schema numeric constraints on the DEFAULT parse route (AD-002 R8 disclosure in
+// encoding_schema.go): every document literal collapses to float64 BEFORE validation, so a
+// literal ≥ 2^53 arrives rounded — Maximum cannot see the ±1 literal — and enum/const
+// membership and UniqueItems fold identically-rounding literals together. PreserveNumbers
+// restores the exact big.Int bound path; these pins hold that limit steady until a
+// number-preserving schema entry replaces it.
+func TestSchema_2To53Granularity_DefaultParse(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const two53 = 9007199254740992.0 // last exact integer float64 holds
+	maxTwo53 := two53                // SchemaConfig takes *float64
+
+	t.Run("maximumDefaultParseCannotSeePlusOne", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Maximum: &maxTwo53})
+		// Default parse: 9007199254740993 rounds to 2^53 → passes the Maximum.
+		errs, err := p.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("default parse: %d violations (%v), want 0 — the literal collapses to 2^53 before validation", len(errs), errs)
+		}
+		// PreserveNumbers keeps the literal exact → the same input must be rejected.
+		pn := DefaultConfig()
+		pn.PreserveNumbers = true
+		pp, err := New(pn)
+		if err != nil {
+			t.Fatalf("New PreserveNumbers: %v", err)
+		}
+		defer func() { _ = pp.Close() }()
+		errs, err = pp.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema PreserveNumbers: %v", err)
+		}
+		if len(errs) != 1 {
+			t.Errorf("PreserveNumbers: %d violations (%v), want 1 — the exact literal exceeds Maximum", len(errs), errs)
+		}
+	})
+
+	t.Run("enumMembershipFoldsRoundedLiterals", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "number", Enum: []any{two53}})
+		errs, err := p.ValidateSchema(`9007199254740993`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Errorf("enum: %d violations (%v), want 0 — both sides fold to the same float64", len(errs), errs)
+		}
+	})
+
+	t.Run("uniqueItemsSeesRoundedLiteralsAsDuplicates", func(t *testing.T) {
+		schema := NewSchema(SchemaConfig{Type: "array", UniqueItems: true})
+		errs, err := p.ValidateSchema(`[9007199254740992,9007199254740993]`, schema)
+		if err != nil {
+			t.Fatalf("ValidateSchema: %v", err)
+		}
+		if len(errs) != 1 {
+			t.Errorf("uniqueItems: %d violations (%v), want 1 — distinct literals round to one float64 key", len(errs), errs)
+		}
+	})
+}
+
 // TestValidateEmailFormat_Boundaries covers each rejection branch of validateEmailFormat
 // through ValidateSchema with Format "email".
 func TestValidateEmailFormat_Boundaries(t *testing.T) {
@@ -140,8 +216,8 @@ func TestValidateEmailFormat_Boundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
-	emailSchema := NewSchemaWithConfig(SchemaConfig{Type: "string", Format: "email"})
-	schema := NewSchemaWithConfig(SchemaConfig{
+	emailSchema := NewSchema(SchemaConfig{Type: "string", Format: "email"})
+	schema := NewSchema(SchemaConfig{
 		Type:       "object",
 		Properties: map[string]*Schema{"email": emailSchema},
 	})
@@ -211,10 +287,10 @@ func TestValidateStringFormat_Dispatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			schema := NewSchemaWithConfig(SchemaConfig{
+			schema := NewSchema(SchemaConfig{
 				Type: "object",
 				Properties: map[string]*Schema{
-					"v": NewSchemaWithConfig(SchemaConfig{Type: "string", Format: tt.format}),
+					"v": NewSchema(SchemaConfig{Type: "string", Format: tt.format}),
 				},
 			})
 			doc, err := json.Marshal(map[string]string{"v": tt.value})
@@ -232,12 +308,31 @@ func TestValidateStringFormat_Dispatch(t *testing.T) {
 	}
 }
 
+// containsConsecutiveDots reports whether path contains at least minCount consecutive dots.
+// a test-only helper — it has no production caller (traversal detection is
+// covered by containsBasicTraversalPattern and the encoded-pattern list), so it lives only
+// where its tests are (moved from test_helpers_test.go).
+func containsConsecutiveDots(path string, minCount int) bool {
+	dotCount := 0
+	for _, r := range path {
+		if r == '.' {
+			dotCount++
+			if dotCount >= minCount {
+				return true
+			}
+		} else {
+			dotCount = 0
+		}
+	}
+	return false
+}
+
 // TestPathSecurityDetectors is the single host table for the six path-security detector helpers.
-// FIX-001 consolidation: it unions (dedup) the rows of the former TestContainsPathTraversal,
+// it unions (dedup) the rows of the former TestContainsPathTraversal,
 // TestContainsConsecutiveDots, TestContainsPercentEncodingBypassTable and the zero-width half
 // of TestContainsZeroWidthAndOverlong (security_test.go), plus TestContainsUnicodeLookalike_Table
 // and TestContainsOverlongEncoding_Boundary (this file). containsConsecutiveDots is a test-only
-// helper (test_helpers_test.go); its rows pin minCount=3. Zero-width inputs are built from runes
+// helper (above); its rows pin minCount=3. Zero-width inputs are built from runes
 // because those characters cannot appear literally in Go source.
 func TestPathSecurityDetectors(t *testing.T) {
 	dots3 := func(s string) bool { return containsConsecutiveDots(s, 3) }
@@ -405,6 +500,7 @@ func TestGetProcessorWithConfig_Branches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getProcessorWithConfig: %v", err)
 	}
+	releaseProcessorLease(p1)
 	if err := p1.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -412,6 +508,7 @@ func TestGetProcessorWithConfig_Branches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getProcessorWithConfig after close: %v", err)
 	}
+	releaseProcessorLease(p2)
 	if p1 == p2 {
 		t.Error("closed processor must not be handed out again")
 	}
@@ -444,10 +541,10 @@ type fix001Tags struct {
 	NilPtr          *int           `json:"nilPtr"`
 }
 
-// TestEncodeWithConfig_StructTagSemantics pins flattenStructFields and encodeStructCustom: field
+// TestEncode_StructTagSemantics pins flattenStructFields and encodeStructCustom: field
 // promotion, tag handling, and omitempty/null filtering. The no-divergence case must stay
 // byte-identical to encoding/json.
-func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
+func TestEncode_StructTagSemantics(t *testing.T) {
 	v := fix001Tags{
 		Fix001EmbedBase: Fix001EmbedBase{Base: 1},
 		Skip:            "skipped",
@@ -458,9 +555,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 
 	// Default config delegates to encoding/json for structs.
 	want := `{"base":1,"renamed":"r","asInt":"0","anon":7,"nilMap":null,"nilPtr":null}`
-	got, err := EncodeWithConfig(v)
+	got, err := Encode(v)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig: %v", err)
+		t.Fatalf("Encode: %v", err)
 	}
 	if got != want {
 		t.Errorf("default-path encoding:\n got %s\nwant %s", got, want)
@@ -470,25 +567,27 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 	// except where the option itself changes output (IncludeNulls here).
 	custom := DefaultConfig()
 	custom.FloatPrecision = 6
-	gotCustom, err := EncodeWithConfig(v, custom)
+	gotCustom, err := Encode(v, custom)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(custom): %v", err)
+		t.Fatalf("Encode(custom): %v", err)
 	}
 	if gotCustom != want {
 		t.Errorf("custom-path encoding diverged:\n got %s\nwant %s", gotCustom, want)
 	}
 
 	// IncludeNulls=false drops every JSON-null carrier uniformly — nil pointers, nil maps, nil
-	// slices, nil interfaces (AD-002 M13: a typed nil map used to survive as "null" while the nil
+	// slices, nil interfaces (hardening fix M13: a typed nil map used to survive as "null" while the nil
 	// pointer in the same struct was dropped, so "no nulls" output depended on which Go type held
 	// the nil); omitempty drops empty strings.
 	noNulls := DefaultConfig()
 	noNulls.FloatPrecision = 6
 	noNulls.IncludeNulls = false
-	gotNoNulls, err := EncodeWithConfig(v, noNulls)
+	gotNoNulls, err := Encode(v, noNulls)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(noNulls): %v", err)
+		t.Fatalf("Encode(noNulls): %v", err)
 	}
+	// Member order on the custom route matches stdlib's declaration order (pinned by
+	// TestStringTag_PointerFieldParity).
 	wantNoNulls := `{"base":1,"renamed":"r","asInt":"0","anon":7}`
 	if gotNoNulls != wantNoNulls {
 		t.Errorf("IncludeNulls=false:\n got %s\nwant %s", gotNoNulls, wantNoNulls)
@@ -500,9 +599,9 @@ func TestEncodeWithConfig_StructTagSemantics(t *testing.T) {
 		*Fix001EmbedPtr
 	}{Fix001EmbedBase{Base: 2}, &Fix001EmbedPtr{Ptr: 3}}
 	wantPtr := `{"base":2,"ptr":3}`
-	gotPtr, err := EncodeWithConfig(withPtr)
+	gotPtr, err := Encode(withPtr)
 	if err != nil {
-		t.Fatalf("EncodeWithConfig(ptr): %v", err)
+		t.Fatalf("Encode(ptr): %v", err)
 	}
 	if gotPtr != wantPtr {
 		t.Errorf("pointer embedding:\n got %s\nwant %s", gotPtr, wantPtr)
@@ -526,11 +625,11 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 		{"slash raw by default", func(c *Config) {}, "a/b", `"a/b"`},
 		{"U+2028 escaped with EscapeHTML", func(c *Config) {}, "a\u2028b", `"a\u2028b"`},
 		// encoding/json escapes U+2028/U+2029 unconditionally — even under SetEscapeHTML(false) —
-		// because raw JS line terminators reintroduce the JSONP risk (D-002 fix; the old rows
+		// because raw JS line terminators reintroduce the JSONP risk (hardening fix; the old rows
 		// here tested "ab" without any U+2028 rune and were no-ops).
 		{"U+2028 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2028b", `"a\u2028b"`},
 		{"U+2029 escaped even without EscapeHTML", func(c *Config) { c.EscapeHTML = false }, "a\u2029b", `"a\u2029b"`},
-		// AD-002 M19: the custom-escape map may not override the well-formedness floor —
+		// the custom-escape map may not override the well-formedness floor —
 		// a control rune must always emit its \uXXXX escape (a raw <01> inside a quoted string
 		// is invalid JSON), exactly like '"' and '\' can never be remapped. The old row here
 		// pinned the override.
@@ -538,7 +637,7 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 			c.CustomEscapes = map[rune]string{'\x01': `<01>`}
 		}, "a\x01b", `"a\u0001b"`},
 		// EscapeHTML rows (received from coverage_test.go TestCustomEncoderEscapeRune
-		// in the FIX-001 consolidation): <, >, & become \uXXXX sequences when EscapeHTML
+		//): <, >, & become \uXXXX sequences when EscapeHTML
 		// is on and pass through raw when it is off.
 		{"& escaped when EscapeHTML=true", func(c *Config) { c.EscapeHTML = true }, "a&b", `"a\u0026b"`},
 		{"< escaped when EscapeHTML=true", func(c *Config) { c.EscapeHTML = true }, "<tag>", `"\u003ctag\u003e"`},
@@ -551,12 +650,12 @@ func TestEscapeRune_ConfigBranches(t *testing.T) {
 			// Advanced options route strings through the custom encoder.
 			cfg.FloatPrecision = 6
 			tt.cfg(&cfg)
-			got, err := EncodeWithConfig(tt.in, cfg)
+			got, err := Encode(tt.in, cfg)
 			if err != nil {
-				t.Fatalf("EncodeWithConfig: %v", err)
+				t.Fatalf("Encode: %v", err)
 			}
 			if got != tt.want {
-				t.Errorf("EncodeWithConfig(%q) = %s, want %s", tt.in, got, tt.want)
+				t.Errorf("Encode(%q) = %s, want %s", tt.in, got, tt.want)
 			}
 		})
 	}
@@ -680,9 +779,9 @@ func TestForeach_Containers(t *testing.T) {
 //
 // These exercise paths the happy-path tests skip so core coverage (json.go,
 // config.go, types.go) moves toward the >= 90% target:
-//   - JSONLWriter nil-receiver guards and writer/marshal error branches
-//   - Config.Clone nil receiver + full deep-copy of every composite field
-//   - NewSchemaWithConfig optional (pointer) field handling
+// - JSONLWriter nil-receiver guards and writer/marshal error branches
+// - Config.Clone nil receiver + full deep-copy of every composite field
+// - NewSchema optional (pointer) field handling
 // ============================================================================
 
 // errMarshaler always fails JSON marshaling — drives the FastMarshalToString
@@ -691,27 +790,8 @@ type errMarshaler struct{}
 
 func (errMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("marshal boom") }
 
-// alwaysErrWriter is an io.Writer that always fails.
-type alwaysErrWriter struct{}
-
-func (alwaysErrWriter) Write(p []byte) (int, error) { return 0, errors.New("write boom") }
-
-// failAfterNWriter succeeds until the limit-th Write call (inclusive), then fails. Used to reach
-// the JSONLWriter.Write trailing-newline error branch: the data write succeeds but the following
-// newline write fails.
-type failAfterNWriter struct {
-	calls int
-	limit int
-	buf   bytes.Buffer
-}
-
-func (f *failAfterNWriter) Write(p []byte) (int, error) {
-	f.calls++
-	if f.calls >= f.limit {
-		return 0, errors.New("write boom")
-	}
-	return f.buf.Write(p)
-}
+// The per-file failing-writer types were consolidated into the shared failWriter
+// (test_helpers_test.go).
 
 // TestJSONLWriter_NilReceiver_Boundary exercises every nil-receiver guard in the JSONLWriter API.
 // Write/WriteAll/WriteRaw must error; Err/Stats must return their zero values.
@@ -754,7 +834,7 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 	})
 
 	t.Run("writer error on data write", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.Write(map[string]any{"a": 1}); err == nil {
 			t.Error("expected write error")
 		}
@@ -764,18 +844,18 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 	})
 
 	t.Run("writer error on trailing newline write", func(t *testing.T) {
-		// D-002/R9 (m10): data+newline are emitted as ONE Write call, so a writer failing
+		// data+newline are emitted as ONE Write call, so a writer failing
 		// on its first Write fails the whole line — the old "data succeeded, newline failed"
 		// half-line state no longer exists. (The pre-m10 form used limit:2 to fail the second
 		// of two writes.)
-		w := NewJSONLWriter(&failAfterNWriter{limit: 1})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.Write(map[string]any{"a": 1}); err == nil {
 			t.Error("expected newline-write error")
 		}
 	})
 
 	t.Run("WriteRaw writer error then cached error", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.WriteRaw([]byte(`{"a":1}`)); err == nil {
 			t.Error("expected write error")
 		}
@@ -786,7 +866,7 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 	})
 
 	t.Run("WriteAll surfaces first Write failure", func(t *testing.T) {
-		w := NewJSONLWriter(alwaysErrWriter{})
+		w := NewJSONLWriter(&failWriter{})
 		if err := w.WriteAll([]any{
 			map[string]any{"a": 1},
 			map[string]any{"b": 2},
@@ -800,16 +880,8 @@ func TestJSONLWriter_WriteErrors_Boundary(t *testing.T) {
 // Config.Clone — nil receiver and full deep-copy independence.
 // ----------------------------------------------------------------------------
 
-// cloneTestEncoder/Validator/Hook are no-op implementations used only to populate Config
-// composite fields so Clone's deep-copy branches run.
-type cloneTestEncoder struct{}
-
-func (cloneTestEncoder) Encode(reflect.Value) (string, error) { return "null", nil }
-
-type cloneTestValidator struct{}
-
-func (cloneTestValidator) Validate(string) error { return nil }
-
+// cloneTestHook is a no-op implementation used only to populate a Config composite field
+// so Clone's deep-copy branch runs.
 type cloneTestHook struct{}
 
 func (cloneTestHook) Before(HookContext) error { return nil }
@@ -830,10 +902,6 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 
 	t.Run("composite fields are independently copied", func(t *testing.T) {
 		cfg := DefaultConfig()
-		cfg.CustomTypeEncoders = map[reflect.Type]TypeEncoder{
-			reflect.TypeOf(0): cloneTestEncoder{},
-		}
-		cfg.CustomValidators = []Validator{cloneTestValidator{}}
 		cfg.AdditionalDangerousPatterns = []DangerousPattern{
 			{Pattern: "evil", Name: "n", Level: PatternLevelCritical},
 		}
@@ -843,16 +911,6 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 		clone := cfg.Clone()
 
 		// Mutate the clone in every composite field; the original must be unaffected.
-		clone.CustomTypeEncoders[reflect.TypeOf("")] = cloneTestEncoder{}
-		if _, ok := cfg.CustomTypeEncoders[reflect.TypeOf("")]; ok {
-			t.Error("CustomTypeEncoders must be deep-copied, not shared")
-		}
-
-		clone.CustomValidators = append(clone.CustomValidators, cloneTestValidator{})
-		if len(cfg.CustomValidators) != 1 {
-			t.Error("CustomValidators must be deep-copied, not shared")
-		}
-
 		clone.AdditionalDangerousPatterns[0].Pattern = "changed"
 		if cfg.AdditionalDangerousPatterns[0].Pattern != "evil" {
 			t.Error("AdditionalDangerousPatterns elements must be independent copies")
@@ -871,17 +929,17 @@ func TestConfigClone_DeepCopy_Boundary(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// NewSchemaWithConfig — optional (pointer) fields populate value + has-flag.
+// NewSchema — optional (pointer) fields populate value + has-flag.
 // ----------------------------------------------------------------------------
 
-// TestNewSchemaWithConfig_OptionalFields_Boundary drives every `if cfg.X != nil`
-// branch in NewSchemaWithConfig so the optional-field setters run.
-func TestNewSchemaWithConfig_OptionalFields_Boundary(t *testing.T) {
+// TestNewSchema_OptionalFields_Boundary drives every `if cfg.X != nil`
+// branch in NewSchema so the optional-field setters run.
+func TestNewSchema_OptionalFields_Boundary(t *testing.T) {
 	intPtr := func(v int) *int { return &v }
 	floatPtr := func(v float64) *float64 { return &v }
 	boolPtr := func(v bool) *bool { return &v }
 
-	s := NewSchemaWithConfig(SchemaConfig{
+	s := NewSchema(SchemaConfig{
 		MinLength:        intPtr(1),
 		MaxLength:        intPtr(10),
 		Minimum:          floatPtr(0),
@@ -940,14 +998,14 @@ func TestNewSchemaWithConfig_OptionalFields_Boundary(t *testing.T) {
 			{"nil defaults to true", SchemaConfig{AdditionalProperties: nil}, true},
 		}
 		for _, c := range cases {
-			if got := NewSchemaWithConfig(c.cfg).AdditionalProperties; got != c.want {
+			if got := NewSchema(c.cfg).AdditionalProperties; got != c.want {
 				t.Errorf("%s: AdditionalProperties = %v, want %v", c.name, got, c.want)
 			}
 		}
 	})
 
 	t.Run("Type and Properties populate", func(t *testing.T) {
-		s := NewSchemaWithConfig(SchemaConfig{
+		s := NewSchema(SchemaConfig{
 			Type:       "object",
 			Properties: map[string]*Schema{"name": {Type: "string"}},
 		})
@@ -985,7 +1043,7 @@ func TestErrorTypes_NilReceiver_Boundary(t *testing.T) {
 	}
 }
 
-// TestErrorTypes_Branches_Boundary was deleted in the FIX-001 dedupe: every subtest asserted
+// TestErrorTypes_Branches_Boundary was deleted: every subtest asserted
 // only non-empty / Contains, strictly weaker than types_test.go's exact-message pins
 // (TestInvalidUnmarshalError, TestUnmarshalTypeError, TestSyntaxError, TestUnsupportedTypeError,
 // TestUnsupportedValueError, TestMarshalerError). The nil-receiver Error() coverage stays in
@@ -1000,8 +1058,7 @@ func TestErrorTypes_NilReceiver_Boundary(t *testing.T) {
 func TestNilReceiverHelpers_Boundary(t *testing.T) {
 	t.Run("Config nil receivers are safe", func(t *testing.T) {
 		var c *Config
-		c.AddHook(cloneTestHook{})           // must not panic
-		c.AddValidator(cloneTestValidator{}) // must not panic
+		c.AddHook(cloneTestHook{}) // must not panic
 		c.AddDangerousPattern(DangerousPattern{Pattern: "x", Name: "n", Level: PatternLevelCritical})
 	})
 
@@ -1057,7 +1114,7 @@ func TestProcessor_Semaphore_Boundary(t *testing.T) {
 // --- Integer overflow edge cases ---
 
 func TestIntegerOverflow_Boundary(t *testing.T) {
-	// The former "large integer in JSON" subtest was deleted in the FIX-001 dedupe —
+	// The former "large integer in JSON" subtest was deleted —
 	// core_test.go TestBoundaryConditions/NumericBoundaries pins the same MaxInt64 literal
 	// with the exact rounded value.
 	t.Run("large float that can't fit in int", func(t *testing.T) {
@@ -1086,7 +1143,7 @@ func TestDeepNesting_Boundary(t *testing.T) {
 		}
 	})
 
-	// The former "deep path with value assertion" subtest was deleted in the FIX-001
+	// The former "deep path with value assertion" subtest was deleted in the
 	// dedupe — a 5-level fixed path is trivially covered by every happy-path Get table.
 
 	t.Run("chained array indices", func(t *testing.T) {
@@ -1118,7 +1175,7 @@ func TestEmptyInput_Boundary(t *testing.T) {
 		}
 	})
 
-	// The former "null value in JSON" subtest was deleted in the FIX-001 dedupe —
+	// The former "null value in JSON" subtest was deleted —
 	// "Get of a JSON null returns (nil, nil)" is pinned by core_test.go
 	// TestBoundaryConditions/NullValue and TestNullAndMissingFields.
 
@@ -1166,7 +1223,7 @@ func TestPathEdgeCases_Boundary(t *testing.T) {
 	})
 
 	t.Run("large array index", func(t *testing.T) {
-		// GEN-001 P0-4: an out-of-bounds index is a missing path — it returns
+		// an out-of-bounds index is a missing path — it returns
 		// ErrPathNotFound (the errors.go contract; the compiled fast path
 		// already behaved this way) instead of a silent nil.
 		val, err := Get(`{"arr":[1,2,3]}`, "arr[999999]")
@@ -1246,7 +1303,7 @@ func TestEncodingEdgeCases_Boundary(t *testing.T) {
 
 func TestConcurrencyEdgeCases_Boundary(t *testing.T) {
 	// The former "PreParse then concurrent GetFromParsed" subtest was deleted in the
-	// FIX-001 dedupe: lifecycle_test.go TestP002_PreParseSharedTreeContract pins the same
+	// lifecycle_test.go TestPreParseSharedTreeContract pins the same
 	// concurrent read contract with mutation-poisoning and shared-results checks on top.
 
 	t.Run("rapid create and close", func(t *testing.T) {
@@ -1310,6 +1367,13 @@ func TestValidateUnixPath_Boundary(t *testing.T) {
 		{"root blocked", "/root/.bashrc", true},
 		{"var log blocked", "/var/log/syslog", true},
 		{"case-insensitive etc passwd", "/ETC/PASSWD", true},
+		// Persistence-vector deny-list completions: the loader config itself, the
+		// Debian/systemd unit-environment directory, and the xinetd daemon config
+		// (its .d/ sibling and inetd.conf were already listed).
+		{"etc ld.so.conf blocked", "/etc/ld.so.conf", true},
+		{"etc ld.so.conf sibling prefix blocked", "/etc/ld.so.conf.local", true},
+		{"etc default subtree blocked", "/etc/default/app", true},
+		{"etc xinetd.conf blocked", "/etc/xinetd.conf", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1343,17 +1407,17 @@ func TestConfigEdgeCases_Boundary(t *testing.T) {
 		}
 	})
 
-	// The former "MaxCacheSize zero with EnableCache" subtest was deleted in the FIX-001
+	// The former "MaxCacheSize zero with EnableCache" subtest was deleted in the
 	// dedupe: core_test.go TestConfigValidate_Clamps pins the same verbatim-preservation
 	// contract with a MaxCacheSize assertion on top.
 }
 
 // ============================================================================
-// FIX-001 Phase-2 boundary pins: internal helpers with <60% branch coverage.
+// Phase-2 boundary pins: internal helpers with <60% branch coverage.
 // ============================================================================
 
 // panickyUnmarshaler gives decodeStdSafe (path.go) a real recovery subject: a user UnmarshalJSON
-// that panics must surface as an error, never crash the process (SEC-003), including
+// that panics must surface as an error, never crash the process, including
 // on the number-preserving strict-decode path (PreserveNumbers + DisallowUnknown →
 // the decoder.Decode branch).
 type panickyUnmarshaler struct{ V int }
@@ -1417,7 +1481,7 @@ func TestNormalizeMergedNumbers(t *testing.T) {
 }
 
 // TestContainerSetProperty pins the typed-nil container guards: a nil map is JSON null — writing
-// into it must be refused, not panic (AD-002 C6 family).
+// into it must be refused, not panic.
 func TestContainerSetProperty(t *testing.T) {
 	m := map[string]any{}
 	if !containerSetProperty(m, "k", 1) || m["k"] != 1 {
@@ -1521,7 +1585,7 @@ func TestJSONLMemLimit(t *testing.T) {
 // calls are used for unexported pure helpers; everything else goes through the public API.
 // ============================================================================
 
-// TestHelpers_Conversions was folded into types_test.go's conversion tables in the FIX-001
+// TestHelpers_Conversions was folded into types_test.go's conversion tables in the
 // dedupe: its rows were ~60% duplicates of TestConvertToBool / TestConvertToFloat64 /
 // TestConvertToUint64; the unique arms (float32 shapes, 1e30 overflow, MaxUint64 Number,
 // string NaN/Inf, library Number) moved into those tables.
@@ -1628,7 +1692,7 @@ func TestHelpers_CopyAndNormalize(t *testing.T) {
 	})
 
 	// The former isEmptyOrZeroArms subtest was folded into types_test.go
-	// TestIsEmptyOrZero_Boundary (FIX-001): its 30-row zero/nonzero corpus was ~90%
+	// TestIsEmptyOrZero_Boundary : its 30-row zero/nonzero corpus was ~90%
 	// duplicated there; the two unique rows (Number("0.0"), json.Number("junk")) moved.
 }
 
@@ -1675,17 +1739,22 @@ func TestConfig_Warnings(t *testing.T) {
 	})
 
 	t.Run("customEscapesSanitized", func(t *testing.T) {
-		// config.go ValidateWithWarnings: control/quote/backslash runes and quote-bearing
-		// replacements are dropped with warnings.
+		// config.go ValidateWithWarnings: control/quote/backslash runes and replacements that
+		// would break JSON validity or the output safety contract (quote-bearing, raw
+		// HTML-significant bytes, raw U+2028/U+2029, invalid UTF-8) are dropped with warnings.
 		cfg := DefaultConfig()
 		cfg.CustomEscapes = map[rune]string{
-			'\n': "x",   // control rune: dropped
-			'a':  `q"q`, // replacement contains a quote: dropped
-			'b':  "<b>", // kept
+			'\n': "x",             // control rune: dropped
+			'a':  `q"q`,           // replacement contains a quote: dropped
+			'b':  "<b>",           // HTML-significant replacement: dropped
+			'c':  "\u2028",        // raw line separator: dropped
+			'f':  "__proto__",     // pollution-pattern-minting replacement: dropped
+			'd':  "ok",            // kept
+			'e':  `\u003cb\u003e`, // pure \uXXXX escape text stays valid JSON: kept
 		}
 		warnings := cfg.ValidateWithWarnings()
-		if len(warnings) < 2 {
-			t.Fatalf("expected at least 2 CustomEscapes warnings, got %#v", warnings)
+		if len(warnings) < 5 {
+			t.Fatalf("expected at least 5 CustomEscapes warnings, got %#v", warnings)
 		}
 		if _, ok := cfg.CustomEscapes['\n']; ok {
 			t.Fatal("control rune entry must be dropped")
@@ -1693,8 +1762,20 @@ func TestConfig_Warnings(t *testing.T) {
 		if _, ok := cfg.CustomEscapes['a']; ok {
 			t.Fatal("quote-bearing entry must be dropped")
 		}
-		if cfg.CustomEscapes['b'] != "<b>" {
-			t.Fatalf("kept entry = %q", cfg.CustomEscapes['b'])
+		if _, ok := cfg.CustomEscapes['b']; ok {
+			t.Fatal("HTML-significant entry must be dropped")
+		}
+		if _, ok := cfg.CustomEscapes['c']; ok {
+			t.Fatal("raw U+2028 entry must be dropped")
+		}
+		if _, ok := cfg.CustomEscapes['f']; ok {
+			t.Fatal("pollution-pattern-minting entry must be dropped")
+		}
+		if cfg.CustomEscapes['d'] != "ok" {
+			t.Fatalf("kept entry = %q", cfg.CustomEscapes['d'])
+		}
+		if cfg.CustomEscapes['e'] != `\u003cb\u003e` {
+			t.Fatalf("kept \\u-escape entry = %q", cfg.CustomEscapes['e'])
 		}
 	})
 
@@ -1708,7 +1789,7 @@ func TestConfig_Warnings(t *testing.T) {
 			esc  string // replacement text for rune 'e'
 			kept bool
 		}{
-			{"no backslash kept", "<e>", true},
+			{"no backslash kept", "EE", true},
 			{"complete simple escape kept", `\n`, true},
 			{"escaped backslash kept", `\\`, true},
 			{"complete unicode escape kept", `A`, true},
@@ -1926,7 +2007,7 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 	})
 
 	// The former warmupCacheArms subtest was folded into core_test.go
-	// TestWarmupCache_BoundaryPaths (FIX-001): closedProcessorRejected + cfgForwardingMixedResult
+	// TestWarmupCache_BoundaryPaths : closedProcessorRejected + cfgForwardingMixedResult
 	// moved there; its invalid-JSON arm duplicated the existing invalidJSONRejected subtest.
 
 	t.Run("checkRateLimitDisabled", func(t *testing.T) {
@@ -1971,7 +2052,7 @@ func TestProcessor_GovernanceAndLogging(t *testing.T) {
 		if err != nil {
 			t.Fatalf("validateAndCacheKey: %v", err)
 		}
-		p.setCachedResultInternal(key, "not-a-bool")
+		p.setCachedResultInternal(key, "not-a-bool", 0)
 		valid, err := p.Valid(`{"a":1}`)
 		if err != nil || !valid {
 			t.Fatalf("Valid after eviction = %v, %v", valid, err)
@@ -2278,7 +2359,7 @@ func TestFormat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("validateAndCacheKey(%s): %v", op, err)
 			}
-			p.setCachedResultInternal(key, 12345)
+			p.setCachedResultInternal(key, 12345, 0)
 		}
 		if _, err := p.Prettify(doc); err != nil {
 			t.Fatalf("Prettify: %v", err)
@@ -2393,7 +2474,7 @@ func TestSecurity(t *testing.T) {
 		}
 	})
 
-	// The former structureLimits subtest was deleted in the FIX-001 dedupe:
+	// The former structureLimits subtest was deleted:
 	// security_test.go TestValidateContainerCounts_PublicAPI pins the same object-key /
 	// array-element caps with the exact ErrSizeLimit sentinel and at-limit accept controls.
 }
@@ -2471,7 +2552,7 @@ func TestAPI_PackageLevel(t *testing.T) {
 	})
 }
 
-// TestJsonsErrorDisplayCap pins the GEN-001 must-fix: Error() display-
+// TestJsonsErrorDisplayCap pins the re-gate must-fix: Error() display-
 // truncates caller-supplied data (Path, Message); the structured fields keep
 // the full values so errors.Is matching and JSON serialization are unaffected.
 func TestJsonsErrorDisplayCap(t *testing.T) {
@@ -2525,5 +2606,103 @@ func TestNewJSONLLineValidator_Arms(t *testing.T) {
 	}
 	if v.cache.Load() != disabledValidationCache {
 		t.Error("validation cache not disabled")
+	}
+}
+
+// validateFilePathStandalone exercises the no-Processor validation path
+// (validatePathCommon) directly. Production code validates through Processor methods; this
+// form is the test harness for the shared core.
+func validateFilePathStandalone(filePath string) error {
+	_, _, err := validatePathCommon(filePath)
+	return err
+}
+
+// Encode-family depth pins: a self-referential map (reachable through the any-typed
+// Set/SetFromParsed value surface, not expressible in parsed JSON) must surface the
+// pre-validation depth gate as ErrDepthLimit instead of looping or overflowing the stack.
+// MaxDepth=0 falls back to the package encoding cap (MaxNestingDepth, 200) — config.go.
+func TestEncode_CyclicMapDepthCapped(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+
+	_, err := Marshal(m, Config{MaxDepth: 0})
+	if !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("cyclic map with MaxDepth=0: want ErrDepthLimit, got %v", err)
+	}
+
+	_, err = Marshal(m)
+	if !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("cyclic map with the default depth: want ErrDepthLimit, got %v", err)
+	}
+}
+
+// TestEncode_CyclicPointerStruct pins the STRUCT pointer-cycle arm: a planted
+// self-referential pointer must fail with a cycle error (stdlib-compatible verdict)
+// instead of recursing forever — the depth pre-walk's visited set stops the walk and
+// the encoder reports the cycle.
+func TestEncode_CyclicPointerStruct(t *testing.T) {
+	type node struct {
+		Next *node
+		V    int
+	}
+	a := &node{V: 1}
+	a.Next = a
+
+	_, err := Marshal(a)
+	if err == nil {
+		t.Fatal("pointer cycle accepted")
+	}
+	if !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("err = %v, want a cycle verdict", err)
+	}
+}
+
+// TestStringTag_PointerFieldParity pins the custom encode route's struct member order to
+// stdlib's DECLARATION order (stdlib sorts map keys, never struct fields) on a shape with
+// a pointer-to-number ,string field — the parity the custom route's no-unconditional-sort
+// rationale cites.
+func TestStringTag_PointerFieldParity(t *testing.T) {
+	five := 5
+	type stringTagPtr struct {
+		Zeta  int    `json:"zeta"`
+		Alpha *int   `json:"alpha,string"`
+		Beta  string `json:"beta"`
+	}
+	v := stringTagPtr{Zeta: 1, Alpha: &five, Beta: "x"}
+
+	stdOut, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("stdlib Marshal: %v", err)
+	}
+	customOut, err := Marshal(v, Config{IncludeNulls: false})
+	if err != nil {
+		t.Fatalf("custom-route Marshal: %v", err)
+	}
+	// Sorted-key order would scramble this to alpha,beta,zeta.
+	if want := `{"zeta":1,"alpha":"5","beta":"x"}`; string(customOut) != want {
+		t.Errorf("custom route member order:\n got %s\nwant %s", customOut, want)
+	}
+	if string(stdOut) != string(customOut) {
+		t.Errorf("custom route not byte-identical to stdlib:\n stdlib %s\n custom %s", stdOut, customOut)
+	}
+}
+
+// TestMaskQuotedSpans_FailsClosedOnUnterminated pins the log sanitizer's quoted-span
+// masking: an unterminated quote masks the remainder (fail-closed — a truncated message
+// must not leak its tail), spans past the keep length are redacted in place, short spans
+// pass through.
+func TestMaskQuotedSpans_FailsClosedOnUnterminated(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"no quote passthrough", "plain message", "plain message"},
+		{"unterminated masks remainder", `user="alice and the rest`, `user="[REDACTED]`},
+		{"long span redacted", `token="aaaaaaaaaaaaaaaaaaaa" tail`, `token="[REDACTED]" tail`},
+		{"short span kept", `short="ab" kept`, `short="ab" kept`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskQuotedSpans(tc.in); got != tc.want {
+				t.Errorf("maskQuotedSpans(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

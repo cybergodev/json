@@ -8,28 +8,35 @@ import (
 	"github.com/cybergodev/json/internal"
 )
 
-// Set sets a value in JSON at the specified path.
-// A root path ("", ".", or the JSON Pointer root "/") replaces the entire document with value;
+// Set sets a value in JSON at the specified path. A root path ("", ".", or the JSON Pointer root "/") replaces the entire document with value;
 // Delete has no root equivalent.
 //
 // JSON Pointer negative array indices ("/arr/-1") resolve from the end of the array —
 // the same token Get and Delete resolve ("/arr/-1" is the last element on every operation),
 // including intermediate segments. An out-of-range negative index still errors.
 //
+// Write-through-null divergence (route-dependent, AUDIT-003 disclosure):
+// writing through an EXISTING key whose value is JSON null fails with a type error on the property/index routes (Set's walker fast path and the engine's property/index arms — the pre-existing null-navigation contract,
+// pinned by the C6 regression test). The COLLECTION-tail routes —
+// a wildcard fan-out like items[*].b.c or an extract form like a{b}.c —
+// MATERIALIZE the null and write through it.
+// The former "on EVERY Set route" claim covered only the property/index family.
+// The remedial route for null intermediates on the rejecting routes is Delete of the null key first (or SetCreate-style container replacement at the null key itself).
+//
 // SECURITY — HTML escaping: the mutation output honors the effective EscapeHTML option —
-// a supplied cfg's value replaces the setting,
-// otherwise the processor's baked value applies (default true), matching the encode funnel —
-// <, >, & are emitted as <-style escapes and pre-existing escapes in the input are preserved.
-// Set EscapeHTML=false for raw output.
-// See docs/SECURITY.md.
+// a supplied cfg's value replaces the setting, otherwise the processor's baked value applies (default true),
+// matching the encode funnel — <, >, & are emitted as <-style escapes and pre-existing escapes in the input are preserved.
+// Set EscapeHTML=false for raw output. See docs/SECURITY.md.
 //
 // Returns:
-//   - On success: modified JSON string and nil error
-//   - On failure: original unmodified JSON string and error information
+// - On success: modified JSON string and nil error
+// - On failure: original unmodified JSON string and error information
 func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result string, err error) {
 	// SAFETY: an unexpected panic in library internals surfaces as an error
 	// carrying the original input (the documented Set error contract), never
-	// as a process crash. Registered first so the whole method is covered.
+	// as a process crash. Registered first so the whole method is covered; the
+	// opEpilogue below converts an in-flight panic for hooks/metrics before this
+	// net re-converts it (see opEpilogue's panic-accuracy note).
 	defer func() {
 		if r := recover(); r != nil {
 			result = jsonStr
@@ -64,20 +71,17 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.Set(jsonStr, path, value)
 	}
-	// Metrics + slow-operation-log epilogue — see beginOpMetrics/endOpMetrics. Writes on large
-	// documents are the paths most likely to exceed the threshold, so they get the same
-	// Debug/Warn signal reads already emit.
-	if tail.metrics != nil {
-		defer func() { tail.metrics.endOpMetrics(p, opNameSet, path, err != nil) }()
-	}
-	// Run registered hooks around the operation. A Before hook may abort; an After hook may
-	// observe or transform the result/error. Registered last so it unwinds first (hooks see
-	// the raw result). Per-call cfg.Hooks are merged with the processor's hooks
-	// (hooksForOptions — done inside the funnel).
+	// Shared epilogue (opEpilogue): hooks unwind first and see the raw result (After hooks may
+	// observe or transform the (string) result/error — per-call cfg.Hooks merged with the
+	// processor's hooks inside the funnel), then metrics record the final error flag. Writes on
+	// large documents are the paths most likely to exceed the slow-op threshold, so they get the
+	// same Debug/Warn signal reads already emit. Conditional registration — see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameSet, path, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Determine if we should create paths. A per-call Config (when supplied) fully overrides
@@ -99,6 +103,9 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// source and dropping it would turn "invalid JSON + root replace" from an error into a silent
 	// success. Root delete remains unsupported (a document replaced by "nothing" has no JSON
 	// representation); set a fresh value instead.
+	// ROOT NOTE: unlike Delete (which consults CustomPathParser for "/"), "/" is
+	// unconditionally a root replace here — a custom grammar's own "/" semantics are not
+	// asked on the Set path. Documented divergence between the two operations.
 	isRootPath := path == "" || path == "." || path == "/"
 	var data any
 	if !isRootPath || p.effectiveSkipValidation(options) {
@@ -109,8 +116,9 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 	}
 	// Note: We directly modify the parsed data without deep copy.
-	// Parse() always creates fresh data via json.Unmarshal, so the cached
-	// parse results from Get() are never shared with this scope.
+	// parseJSON builds a fresh tree per call (fast-line parser, or the number-preserving
+	// decoder under PreserveNumbers) and never reads a cache, so nothing Get() cached is
+	// shared with this mutation scope.
 	// If the operation fails, the original jsonStr string is returned unchanged.
 
 	if isRootPath {
@@ -126,7 +134,12 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 		data = value
 	} else {
-		err = p.setValueAtPathWithOptions(data, path, value, createPaths)
+		// One shared create-path budget per Set call — the same aggregate cap the recursive
+		// engine applies per operation (reserveCreateBudget). Per-site maxArrayExtension caps
+		// bound one allocation; the budget bounds their SUM across a multi-extension path.
+		// maxArrayCreateBudget carries the +1 index→length slack (see its doc).
+		budget := int64(maxArrayCreateBudget)
+		err = p.setValueAtPathWithOptions(data, path, value, createPaths, &budget)
 	}
 	if err != nil {
 		p.incrementErrorCount()
@@ -149,7 +162,7 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 	// Convert modified data back to JSON string. The mutation re-encode fuses the HTML escape
 	// into the encode pass (encode-funnel parity) and leans on the optimized encoder pools —
 	// see mutationResultString.
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails
@@ -161,36 +174,23 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 	}
 
-	// Output size gate on the final (already HTML-escaped) bytes.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "set", path); err != nil {
-		p.incrementErrorCount()
+	// Shared mutation output tail: the size gate on the final (already HTML-escaped) bytes
+	// plus the critical-pattern result re-gate, each with error accounting.
+	if err := p.guardMutationOutput("set", path, result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
-	}
-
-	// GEN-001: re-gate the mutation RESULT on the critical prototype-pollution patterns
-	// (guardMutationResultCritical). Input validation already rejected the document, so only
-	// this call's path, value, or root-replace can introduce a pattern into the output; without
-	// the gate Set could emit a document the library itself refuses to read back. The
-	// SkipValidation opt-out skips the guard exactly like the input-side critical scan;
-	// DisableDefaultPatterns keeps it enabled (critical-pattern parity).
-	if !p.effectiveSkipValidation(options) {
-		if guardErr := guardMutationResultCritical("set", path, result); guardErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, guardErr
-		}
 	}
 
 	return result, nil
 }
 
-// SetMultiple sets multiple values in JSON using a map of path-value pairs.
-// Unlike Set, a root path ("", ".", "/") is not supported here and still errors —
-// replacing the document is a single-value operation; use Set.
-// Returns:
-//   - On success: modified JSON string and nil error
-//   - On failure: original unmodified JSON string and error information
-//   - With ContinueOnError=true and partial failures: the modified JSON
-//     string (successes applied) and an errors.Join of every failed path
+// SetMultiple sets multiple values in JSON using a map of path-value pairs. Unlike Set,
+// a root path ("", ".", "/") is not supported here and still errors — replacing the document is a single-value operation;
+// use Set. Every update value is deep-copied into the working tree, so a caller-owned
+// map or slice is never mutated by a later update in the same batch, and the same
+// value planted at several paths stays independent per path. Returns:
+// - On success: modified JSON string and nil error
+// - On failure: original unmodified JSON string and error information
+// - With ContinueOnError=true and partial failures: the modified JSON string (successes applied) and an errors.Join of every failed path
 func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...Config) (result string, err error) {
 	// SAFETY: see Set — internal panics surface as an error carrying the original input, never
 	// as a process crash.
@@ -216,20 +216,13 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	}
 	defer releaseConfig(options)
 
-	// Batch size bound, matching ProcessBatch: an unbounded updates map is the same
-	// memory-exhaustion vector MaxBatchSize exists for. No-cfg honors the processor's baked
-	// MaxBatchSize, matching ProcessBatch.
-	maxBatchSize := p.config.MaxBatchSize
-	if len(cfg) > 0 {
-		maxBatchSize = options.MaxBatchSize
-	}
+	// Batch size bound (effectiveMaxBatchSize — the same resolution ProcessBatch/GetMultiple/
+	// WarmupCache use): an unbounded updates map is the same memory-exhaustion vector
+	// MaxBatchSize exists for. No-cfg honors the processor's baked MaxBatchSize.
+	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(updates) > maxBatchSize {
 		p.incrementErrorCount()
-		return jsonStr, &JsonsError{
-			Op:      "set_multiple",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", len(updates), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return jsonStr, newBatchSizeLimitError("set_multiple", len(updates), maxBatchSize)
 	}
 
 	// Hash the document once when the result cache is enabled (mirrors
@@ -257,7 +250,8 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// set_multiple hooks can see the batch contents like single Set hooks do.
 	// NOTE: the label is formatted eagerly (one allocation per call) — accepted for
 	// signature simplicity on this batch entry, where per-update work dominates.
-	tail, err := p.beginSharedOpTail("set_multiple", jsonStr, fmt.Sprintf("(%d updates)", len(updates)), updates, options)
+	label := fmt.Sprintf("(%d updates)", len(updates))
+	tail, err := p.beginSharedOpTail(opNameSetMultiple, jsonStr, label, updates, options)
 	if err != nil {
 		return jsonStr, err
 	}
@@ -265,16 +259,15 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		defer func() { _ = tail.delegate.Close() }() // best-effort cleanup of the temporary per-call parser
 		return tail.delegate.SetMultiple(jsonStr, updates)
 	}
-	if tail.metrics != nil {
-		defer func() {
-			tail.metrics.endOpMetrics(p, "set_multiple", fmt.Sprintf("(%d updates)", len(updates)), err != nil)
-		}()
-	}
+	// Shared epilogue (opEpilogue) — see Set: hooks unwind first (After observes or transforms
+	// the (string) result), then metrics record the final error flag. Conditional registration —
+	// see Get.
+	var applyAfter func()
 	if len(tail.hooks) > 0 {
-		// After observes or transforms the (string) result.
-		defer func() {
-			result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err)
-		}()
+		applyAfter = func() { result, err = tail.hooks.executeAfterString(tail.hookCtx, result, err) }
+	}
+	if tail.metrics != nil || applyAfter != nil {
+		defer p.opEpilogue(tail, opNameSetMultiple, label, func() bool { return err != nil }, applyAfter)()
 	}
 
 	// Empty updates are a validated no-op — checked AFTER cfg and input validation so one
@@ -357,9 +350,40 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	// on the shared tree, and a typed-nil map stored by an earlier update would panic
 	// that navigation (assignment to entry in nil map). Copy-on-write — nil-free values
 	// are stored as passed.
+	// One create-path budget shared across the WHOLE batch (SECURITY: per-update
+	// maxArrayExtension caps bound a single extension, but without an aggregate cap a batch of
+	// N per-site-legal updates — e.g. 2000 × "k[i][999999]" — allocates N × 16MB before the
+	// output-size gate fires; measured 2.14GB from a 50-update rejected batch). The budget is
+	// charged by reserveCreateBudget at every walker extension/creation site and inside the
+	// recursive engine, so the batch cannot allocate more than maxArrayCreateBudget elements
+	// total (the +1 slack covers the index→length conversion — see its doc).
+	batchBudget := int64(maxArrayCreateBudget)
 	for _, path := range sortedPaths {
 		value := normalizeJSONNullContainers(updates[path])
-		err := p.setValueAtPathWithOptions(data, path, value, createPaths)
+		// Batch isolation (SECURITY): each planted value is a budget-charged deep copy
+		// (fanOutSlotCopy — primitives pass through free). Storing a caller-owned container
+		// by reference would let a LATER update in this batch navigate into it and write
+		// there — mutating the caller's map/slice and aliasing one planted object across
+		// multiple paths in the returned document. Single Set plants transiently (the tree
+		// is encoded and discarded within the call), so only the batch loop can ever write
+		// through a planted reference and needs the copy.
+		value, copyErr := fanOutSlotCopy(value, &batchBudget)
+		if copyErr != nil {
+			msg := fmt.Sprintf("failed to set path '%s'", path)
+			lastError = &JsonsError{
+				Op:      "set_multiple",
+				Path:    path,
+				Message: fmt.Sprintf("%s: %v", msg, copyErr),
+				Err:     copyErr,
+			}
+			failures = append(failures, lastError)
+			if !continueOnError {
+				p.incrementErrorCount()
+				return jsonStr, lastError
+			}
+			continue
+		}
+		err := p.setValueAtPathWithOptions(data, path, value, createPaths, &batchBudget)
 		if err != nil {
 			msg := fmt.Sprintf("failed to set path '%s'", path)
 			lastError = &JsonsError{
@@ -384,7 +408,9 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		return jsonStr, &JsonsError{
 			Op:      "set_multiple",
 			Message: fmt.Sprintf("all %d updates failed, last error: %v", len(updates), lastError),
-			Err:     lastError,
+			// errors.Join parity with the partial-failure path below: every failed path stays
+			// errors.Is/As-able, not just the last one.
+			Err: errors.Join(failures...),
 		}
 	}
 
@@ -396,7 +422,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 
 	// Convert modified data back to JSON string — see mutationResultString
 	// (fused HTML escape, encode-funnel parity).
-	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML))
+	result, err = mutationResultString(data, resolveBoolOption(len(cfg) > 0, options.EscapeHTML, p.config.EscapeHTML), p.effectiveMutationEncodeDepthFor(len(cfg) > 0, options))
 	if err != nil {
 		p.incrementErrorCount()
 		// Return original data if marshaling fails
@@ -407,21 +433,13 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 		}
 	}
 
-	// See Set — the size gate on the final (already HTML-escaped) bytes.
-	if err := p.checkMutationOutputSize(result, p.mutationOutputMaxSize(options, len(cfg) > 0), "set_multiple", ""); err != nil {
-		p.incrementErrorCount()
+	// Shared mutation output tail (guardMutationOutput — the size gate plus the critical-pattern
+	// result re-gate, each with error accounting). Placed BEFORE the partial-failure return so a
+	// ContinueOnError batch whose landed updates introduced a pattern returns the ORIGINAL
+	// document plus the guard error — emitting the modified result would ship the poisoned
+	// document and drop the security signal.
+	if err := p.guardMutationOutput("set_multiple", "", result, options, len(cfg) > 0, true); err != nil {
 		return jsonStr, err
-	}
-
-	// GEN-001: same critical-pattern result guard as Set (guardMutationResultCritical). Placed
-	// BEFORE the partial-failure return so a ContinueOnError batch whose landed updates
-	// introduced a pattern returns the ORIGINAL document plus the guard error — emitting the
-	// modified result would ship the poisoned document and drop the security signal.
-	if !p.effectiveSkipValidation(options) {
-		if guardErr := guardMutationResultCritical("set_multiple", "", result); guardErr != nil {
-			p.incrementErrorCount()
-			return jsonStr, guardErr
-		}
 	}
 
 	// Partial failure under ContinueOnError: successes were applied, so the modified document
@@ -436,14 +454,20 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 }
 
 // SetCreate sets a value at the specified path, creating intermediate paths as needed.
-// It is a convenience wrapper:
-// SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'),
+// It is a convenience wrapper: SetCreate(s, p, v, cfg) is exactly Set(s, p, v, cfg'),
 // where cfg' is cfg with CreatePaths forced to true.
 //
 // Example:
 //
 //	result, err := processor.SetCreate(data, "users[0].profile.name", "Alice")
 func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (string, error) {
+	// SAFETY: the no-cfg branch of mergeOptionsWithOverride derefs p.config; guard the nil
+	// receiver here so the wrapper degrades to the delegate's own ErrProcessorClosed. The
+	// original jsonStr is returned, matching Set's failure contract (and the package-level
+	// SetCreate godoc's "on failure the original jsonStr is returned unmodified").
+	if err := p.checkClosed(); err != nil {
+		return jsonStr, err
+	}
 	addOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CreatePaths = true
 	})
@@ -458,6 +482,11 @@ func (p *Processor) SetCreate(jsonStr, path string, value any, cfg ...Config) (s
 //
 //	result, err := processor.SetMultipleCreate(data, map[string]any{"user.name": "Alice", "user.age": 30})
 func (p *Processor) SetMultipleCreate(jsonStr string, updates map[string]any, cfg ...Config) (string, error) {
+	// SAFETY: see SetCreate — guard the nil receiver before mergeOptionsWithOverride;
+	// the original jsonStr is returned, matching SetMultiple's failure contract.
+	if err := p.checkClosed(); err != nil {
+		return jsonStr, err
+	}
 	addOpts := p.mergeOptionsWithOverride(cfg, func(o *Config) {
 		o.CreatePaths = true
 	})

@@ -268,7 +268,7 @@ func TestMergeJSON_PublicSemantics(t *testing.T) {
 // ============================================================================
 
 // TestMergeJSON_ModeKeys folds the former TestMergeJSON_IntersectionMode and
-// TestMergeJSON_DifferenceMode (identical schemas, one mode column; FIX-001).
+// TestMergeJSON_DifferenceMode (identical schemas, one mode column; ).
 // The nested-intersection pin lives in TestMergeJSON_Modes ("intersection keeps
 // only recursively common keys") — the former TestMergeJSON_NestedIntersectionMode
 // was its strict duplicate and is deleted.
@@ -363,7 +363,7 @@ func TestMergeMany_UnionAndOverride(t *testing.T) {
 }
 
 // TestMergeMany_Intersection / TestMergeMany_Difference folded into
-// TestMergeJSON_Modes (FIX-001 consolidation: single mode × arity matrix).
+// TestMergeJSON_Modes (single mode × arity matrix).
 
 func TestMergeMany_InsufficientArgs(t *testing.T) {
 	_, err := MergeMany(nil)
@@ -387,7 +387,7 @@ func TestMergeJSONWithArrays(t *testing.T) {
 		base     string
 		override string
 		mode     MergeMode
-		wantJSON string // exact surviving array (was length-only; exact pins added in FIX-001)
+		wantJSON string // exact surviving array (was length-only; exact pins added in )
 	}{
 		{"union arrays", `{"arr": [1, 2]}`, `{"arr": [2, 3]}`, MergeUnion, `[1,2,3]`},
 		{"intersection arrays", `{"arr": [1, 2, 3]}`, `{"arr": [2, 3, 4]}`, MergeIntersection, `[2,3]`},
@@ -458,7 +458,7 @@ func TestCompareJSON_Matrix(t *testing.T) {
 }
 
 // ============================================================================
-// Merge essential DoS-floor limits (GEN-001 must-fix)
+// Merge essential DoS-floor limits
 // ============================================================================
 
 // mergeNestedObject builds a {"k":{"k":...1...}} document nested `depth` deep.
@@ -490,7 +490,7 @@ func mergeWideObject(keys int) string {
 	return b.String()
 }
 
-// TestMergeJSON_EssentialLimits pins the GEN-001 must-fix: the merge family previously decoded
+// TestMergeJSON_EssentialLimits pins the re-gate must-fix: the merge family previously decoded
 // inputs with no size, depth, or container caps, so a document Get rejects for those limits
 // merged freely. Essential violations keep their sentinels through the argument-position
 // / index wraps.
@@ -575,4 +575,18 @@ func TestMergeJSON_EssentialLimits(t *testing.T) {
 			t.Fatalf("err = %v, want ErrInvalidJSON", err)
 		}
 	})
+}
+
+// TestCompareJSON_ErrorInputs pins the parse-failure arms: invalid JSON on either side
+// returns an error, never a silent unequal.
+func TestCompareJSON_ErrorInputs(t *testing.T) {
+	if _, err := CompareJSON(`{bad`, `{}`); err == nil {
+		t.Fatal("invalid first argument must error")
+	}
+	if _, err := CompareJSON(`{}`, `{bad`); err == nil {
+		t.Fatal("invalid second argument must error")
+	}
+	if _, err := CompareJSON(`{}`, `{}`, SecurityConfig()); err != nil {
+		t.Errorf("security-config compare of valid docs err = %v, want nil", err)
+	}
 }

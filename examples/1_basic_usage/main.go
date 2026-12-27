@@ -147,8 +147,8 @@ func demonstrateSet(data string) {
 	newTheme := json.GetString(updated2, "settings.theme", "")
 	fmt.Printf("   Updated theme: %s\n", newTheme)
 
-	// SetCreate auto-creates intermediate paths (equivalent to Set with Config{CreatePaths:
-	// true}, but without the manual Config).
+	// SetCreate auto-creates intermediate paths even when a custom Config turns
+	// CreatePaths off (DefaultConfig enables it, so plain Set auto-creates too).
 	updated3, _ := json.SetCreate(data, "user.premium.level", "gold")
 	level := json.GetString(updated3, "user.premium.level", "")
 	fmt.Printf("   New premium level (auto-created): %s\n", level)
@@ -256,7 +256,8 @@ func demonstrateCompatibility() {
 	}
 	fmt.Printf("   Unmarshaled: %+v\n", decoded)
 
-	// MarshalIndent (same as encoding/json)
+	// MarshalIndent (same as encoding/json); error elided: a fixed struct literal
+	// always marshals (see example 4 for the full error-handling patterns).
 	prettyJSON, _ := json.MarshalIndent(user, "", "  ")
 	fmt.Printf("   Pretty JSON:\n%s\n", string(prettyJSON))
 

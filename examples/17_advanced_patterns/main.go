@@ -22,7 +22,7 @@ import (
 // - SetCreate and SetMultipleCreate for path auto-creation
 // - DeleteClean for automatic cleanup after deletion
 // - Package-level convenience functions (no Processor needed), including the
-//   PreParse / CompilePath mirrors of the processor-form APIs above
+// PreParse / CompilePath mirrors of the processor-form APIs above
 //
 // Run: go run -tags=example ./examples/17_advanced_patterns
 
@@ -79,7 +79,7 @@ func demonstrateSafeGet() {
 	result = json.SafeGet(testJSON, "settings.theme")
 	fmt.Printf("   settings.theme: exists=%t, value=%v\n", result.Exists, result.Value)
 
-	// SafeGet with invalid path
+	// SafeGet with an empty path (root access — the result wraps the whole document)
 	result = json.SafeGet(testJSON, "")
 	fmt.Printf("   (empty path): exists=%t\n", result.Exists)
 
@@ -161,10 +161,11 @@ func demonstratePreParse() {
 		return
 	}
 
+	// error impossible here: the path was just written by SetFromParsed above
 	val, _ := processor.GetFromParsed(newParsed, "metadata.page")
 	fmt.Printf("\n   After SetFromParsed('metadata.page', 2): %v\n", val)
 
-	// Original parsed data is unchanged
+	// Original parsed data is unchanged (error impossible: the path exists in the sample)
 	origVal, _ := processor.GetFromParsed(parsed, "metadata.page")
 	fmt.Printf("   Original parsed still has: %v\n", origVal)
 }
@@ -187,7 +188,10 @@ func demonstrateCompiledPaths() {
 	defer compiled.Release()
 	fmt.Println("   Compiled path: level1.level2.level3.value")
 
-	// Use compiled path for fast repeated access
+	// Use compiled path for repeated access. COST MODEL: with EnableCache (default) the
+	// document parse is SHARED with Get/PreParse through the parse cache — the second and
+	// later calls on one document pay a validation-cache lookup and a map lookup, plus
+	// navigation without path parsing; see section 5's live measurement.
 	for i := 0; i < 5; i++ {
 		val, err := processor.GetCompiled(testJSON, compiled)
 		if err != nil {
@@ -255,7 +259,9 @@ func demonstratePerformanceComparison() {
 
 	testJSON := `{"users": [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}], "config": {"version": "1.0"}}`
 	path := "users[0].name"
-	iterations := 1000
+	// Enough iterations that each measured window exceeds typical OS timer resolution
+	// (sub-millisecond windows read as exactly 0 on some machines, e.g. Windows).
+	iterations := 20000
 
 	processor, _ := json.New(json.DefaultConfig()) // OK: preset config always valid
 	defer processor.Close()
@@ -301,11 +307,12 @@ func demonstratePerformanceComparison() {
 	}
 	safegetDuration := time.Since(start)
 
+	// Per-op averages: sub-millisecond total wall times read as 0s on some machines.
 	fmt.Printf("   %d iterations, path=%s:\n", iterations, path)
-	fmt.Printf("   Regular Get:     %v\n", regularDuration)
-	fmt.Printf("   CompiledPath:    %v\n", compiledDuration)
-	fmt.Printf("   PreParse:        %v\n", preparseDuration)
-	fmt.Printf("   SafeGet:         %v\n", safegetDuration)
+	fmt.Printf("   Regular Get:     %v/op\n", regularDuration/time.Duration(iterations))
+	fmt.Printf("   CompiledPath:    %v/op\n", compiledDuration/time.Duration(iterations))
+	fmt.Printf("   PreParse:        %v/op\n", preparseDuration/time.Duration(iterations))
+	fmt.Printf("   SafeGet:         %v/op\n", safegetDuration/time.Duration(iterations))
 
 	// Show relative performance
 	fmt.Printf("\n   Relative to Regular Get:\n")
@@ -375,6 +382,7 @@ func demonstratePackageLevelConvenience() {
 		fmt.Printf("   SetFromParsed error: %v\n", err)
 		return
 	}
+	// error impossible here: the path was just written by SetFromParsed above
 	if v, _ := json.GetFromParsed(updatedParsed, "user.name"); v == "Alicia" {
 		fmt.Println("   SetFromParsed: name updated in the parsed tree")
 	}

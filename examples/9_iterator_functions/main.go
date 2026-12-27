@@ -94,8 +94,8 @@ func demonstrateSimpleIteration(data string) {
 
 	fmt.Println("   Iterating over entire JSON:")
 
-	// ForeachWithError instead of the deprecated void Foreach, so iteration
-	// failures surface instead of silently skipping the callback.
+	// ForeachWithError surfaces iteration failures; the void Foreach form drops
+	// errors by contract (both are supported — prefer this one when errors matter).
 	err := json.ForeachWithError(data, ".", func(key any, item *json.IterableValue) error {
 		// Top-level iteration
 		fmt.Printf("   Key: %v, Type: %T\n", key, item.Get(""))
@@ -150,7 +150,8 @@ func demonstrateNestedIteration(data string) {
 
 	fmt.Println("   Recursively iterating all values:")
 
-	// ForeachNestedWithError instead of the deprecated void ForeachNested.
+	// ForeachNestedWithError surfaces nested iteration failures (the void
+	// ForeachNested form drops errors by contract).
 	count := 0
 	err := json.ForeachNestedWithError(data, func(key any, item *json.IterableValue) error {
 		count++
@@ -311,7 +312,7 @@ func demonstrateTransformation(data string) {
 
 	// Find the FIRST active developer and stop early with IteratorBreak.
 	// ForeachWithPathAndControl hands the callback a flow-control return value: IteratorBreak
-	// stops iteration entirely (unlike `break` , which would only exit an inner loop).
+	// stops iteration entirely (unlike `break`, which would only exit an inner loop).
 	// The callback receives the raw value (not an IterableValue), so we type-assert
 	// the user map directly.
 	fmt.Println("\n   Finding first active developer (early exit with IteratorBreak):")

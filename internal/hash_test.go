@@ -215,8 +215,8 @@ func TestHashStringFNV1a(t *testing.T) {
 	}
 }
 
-// TestHashBytesFNV1a tests the HashBytesFNV1a function
-func TestHashBytesFNV1a(t *testing.T) {
+// TesthashBytesFNV1aTestRef tests the hashBytesFNV1aTestRef function
+func TestHashBytesFNV1aTestRef(t *testing.T) {
 	tests := []struct {
 		name string
 		b    []byte
@@ -229,40 +229,40 @@ func TestHashBytesFNV1a(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := HashBytesFNV1a(tt.b)
+			result := hashBytesFNV1aTestRef(tt.b)
 			// Verify deterministic behavior
-			result2 := HashBytesFNV1a(tt.b)
+			result2 := hashBytesFNV1aTestRef(tt.b)
 			if result != result2 {
-				t.Errorf("HashBytesFNV1a is not deterministic")
+				t.Errorf("hashBytesFNV1aTestRef is not deterministic")
 			}
 		})
 	}
 
 	// Distinct inputs must hash differently.
-	if HashBytesFNV1a([]byte{0x41}) == HashBytesFNV1a([]byte{0x42}) {
-		t.Error("HashBytesFNV1a produced identical hashes for distinct inputs")
+	if hashBytesFNV1aTestRef([]byte{0x41}) == hashBytesFNV1aTestRef([]byte{0x42}) {
+		t.Error("hashBytesFNV1aTestRef produced identical hashes for distinct inputs")
 	}
 }
 
-// TestHashBytesFNV1a_StringBytesParity pins the AD-002 M6 invariant:
-// HashBytesFNV1a and HashStringFNV1a must agree byte-for-byte at every
+// TesthashBytesFNV1aTestRef_StringBytesParity pins a hash-parity invariant:
+// hashBytesFNV1aTestRef and HashStringFNV1a must agree byte-for-byte at every
 // length — the fast path (<16) and the 8-byte batch loop (>=16) included —
 // because both feed the same shard selection for one intern table.
-func TestHashBytesFNV1a_StringBytesParity(t *testing.T) {
+func TestHashBytesFNV1aTestRef_StringBytesParity(t *testing.T) {
 	base := []byte("parity-check-across-the-16-byte-boundary!!")
 	for n := 0; n <= len(base); n++ {
 		b := base[:n]
 		want := HashStringFNV1a(string(b))
-		if got := HashBytesFNV1a(b); got != want {
-			t.Errorf("length %d: HashBytesFNV1a = %#x, HashStringFNV1a = %#x (must match)", n, got, want)
+		if got := hashBytesFNV1aTestRef(b); got != want {
+			t.Errorf("length %d: hashBytesFNV1aTestRef = %#x, HashStringFNV1a = %#x (must match)", n, got, want)
 		}
 	}
 }
 
-// TestHashBytesFNV1a_LengthClasses groups the inputs by the branch they
+// TesthashBytesFNV1aTestRef_LengthClasses groups the inputs by the branch they
 // exercise (small fast path, one full 8-byte word, batch loop plus remainder)
 // and asserts distinct inputs stay distinct across the branch boundary.
-func TestHashBytesFNV1a_LengthClasses(t *testing.T) {
+func TestHashBytesFNV1aTestRef_LengthClasses(t *testing.T) {
 	cases := []struct {
 		name string
 		b    []byte
@@ -278,7 +278,7 @@ func TestHashBytesFNV1a_LengthClasses(t *testing.T) {
 	}
 	seen := make(map[uint64]string, len(cases))
 	for _, tt := range cases {
-		h := HashBytesFNV1a(tt.b)
+		h := hashBytesFNV1aTestRef(tt.b)
 		if other, dup := seen[h]; dup {
 			t.Errorf("hash collision between %q and %q (%#x)", tt.name, other, h)
 		}
@@ -316,6 +316,39 @@ func BenchmarkHashStringFNV1a(b *testing.B) {
 	}
 }
 
-// SP-001 身份哈希基准：HashStringIdentity（runtime memhash）对比 FNV-1a 逐块乘法链。
+// fast-line 身份哈希基准：HashStringIdentity（runtime memhash）对比 FNV-1a 逐块乘法链。
 func BenchmarkHashStringIdentity_3KB(b *testing.B) { benchmarkHashIdentity(b, HashStringIdentity) }
 func BenchmarkHashStringFNV1a_3KB(b *testing.B)    { benchmarkHashIdentity(b, HashStringFNV1a) }
+
+// hashBytesFNV1aTestRef is the former internal.HashBytesFNV1a, kept here as the test-only
+// reference implementation: the production copy had no caller outside tests, and every
+// HashStringFNV1a change had to be mirrored into it under a MUST-match constraint. The
+// parity tests pin HashStringFNV1a against THIS reference instead.
+func hashBytesFNV1aTestRef(b []byte) uint64 {
+	h := FNVOffsetBasis
+	n := len(b)
+
+	// Fast path for small inputs — identical arithmetic to HashStringFNV1a's
+	if n < 16 {
+		for i := 0; i < n; i++ {
+			h ^= uint64(b[i])
+			h *= FNVPrime
+		}
+		return h
+	}
+
+	// Process 8 bytes at a time with batch loading
+	for i := 0; i < n-7; i += 8 {
+		h ^= uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+		h *= FNVPrime
+	}
+
+	// Handle remaining bytes
+	for i := (n / 8) * 8; i < n; i++ {
+		h ^= uint64(b[i])
+		h *= FNVPrime
+	}
+
+	return h
+}

@@ -1,6 +1,7 @@
 package json
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 // Test Helper Functions
 // ============================================================================
 
-// equalValues / numericValue moved to test_helpers_test.go (FIX-001 shared hub).
+// equalValues / numericValue moved to test_helpers_test.go.
 
 // ============================================================================
 // Benchmark Tests
@@ -238,7 +239,7 @@ func TestIterableValueTypedGetters(t *testing.T) {
 	})
 }
 
-// TestIterableValue_BackwardCompatibility was removed in the FIX-001 test
+// TestIterableValue_BackwardCompatibility was removed in the test
 // consolidation: its simple-key GetString/GetInt/GetBool/GetArray assertions
 // are rows of TestIterableValueTypedGetters above.
 
@@ -297,7 +298,7 @@ func TestIterableValue_EdgeCases(t *testing.T) {
 	})
 }
 
-// TestIterableValue_ForeachNestedWithPath was removed in the FIX-001 test consolidation:
+// TestIterableValue_ForeachNestedWithPath was removed in the test consolidation:
 // its "ForeachOverArray" subtest was a plain Go range loop (misnamed — not a Foreach API
 // at all) and "ForeachNestedRecursive" duplicated TestIterableValueForeachNested
 // below, which also carries the ForeachNested boundary rows.
@@ -672,7 +673,7 @@ func TestIterableValueForeachNested(t *testing.T) {
 
 	// Boundary rows (absorbing the removed TestIterableValue_ForeachNestedWithPath):
 	// a path that resolves to a scalar yields no callbacks (only arrays/maps are walked);
-	// bracket syntax resolves via the full Get grammar since the AD-002 remainder batch.
+	// bracket syntax resolves via the full Get grammar since the remainder batch.
 	t.Run("path resolving to a scalar yields no callbacks", func(t *testing.T) {
 		iv := newIterableValue(map[string]any{"users": []any{map[string]any{"name": "Alice"}}})
 
@@ -695,7 +696,7 @@ func TestIterableValueForeachNested(t *testing.T) {
 			count++
 		})
 		if count != 1 {
-			t.Errorf("bracket path: got %d callbacks, want 1 (full Get grammar since the AD-002 remainder batch)", count)
+			t.Errorf("bracket path: got %d callbacks, want 1 (full Get grammar since the remainder batch)", count)
 		}
 	})
 }
@@ -924,7 +925,7 @@ func TestForeach_CallbackPanicContracts(t *testing.T) {
 	})
 }
 
-// TestParallelIteratorCloseCoverage was removed in the FIX-001 test consolidation:
+// TestParallelIteratorCloseCoverage was removed in the test consolidation:
 // lifecycle_test.go's TestParallelIteratorClose survives and now asserts
 // the zero-delivery-after-Close contract as well.
 
@@ -1139,7 +1140,7 @@ func TestParallelIteratorForEach(t *testing.T) {
 
 func TestParallelIteratorMap(t *testing.T) {
 	// IndexedDoubles pins the Map mutex removal (moved from regression_test.go's
-	// TestD002R4_ParallelIteratorMapNoMutex in the FIX-001 consolidation):
+	// TestD002R4_ParallelIteratorMapNoMutex):
 	// distinct-index writes are safe without a mutex; the result must be complete
 	// and ordered — every slot is checked, not just the ends.
 	t.Run("IndexedDoubles", func(t *testing.T) {
@@ -1304,9 +1305,31 @@ func TestParallelIteratorForEachBatch(t *testing.T) {
 			t.Errorf("expected 10 total items, got %d", totalItems)
 		}
 	})
+
+	// Non-positive batch size falls back to the internal default (100) instead of
+	// deadlocking or panicking (boundary).
+	t.Run("NonPositiveBatchSizeFallsBack", func(t *testing.T) {
+		iter := NewParallelIterator([]any{1, 2, 3})
+		defer iter.Close()
+
+		calls := 0
+		err := iter.ForEachBatchWithContext(context.Background(), 0, func(_ int, items []any) error {
+			calls++
+			if len(items) == 0 {
+				t.Error("empty batch delivered")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ForEachBatchWithContext(batchSize=0): %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("3 items under the 100-item fallback = %d batches, want 1", calls)
+		}
+	})
 }
 
-// TestParallelIteratorPanicRecovery verifies SEC-003: a panic inside a user-provided callback
+// TestParallelIteratorPanicRecovery verifies the panic-net audit: a panic inside a user-provided callback
 // is recovered and surfaced as an error rather than crashing the process. Mirrors the guarantee
 // already provided by the JSONL worker (see processor_streamjsonl.go). If the recover guard
 // is removed, the panic propagates and the test binary aborts — so this test pins the guard.
@@ -1801,7 +1824,7 @@ func TestBatchIterator(t *testing.T) {
 		}
 	})
 
-	// TotalBatches rows moved to TestBatchIterator_TotalBatches (FIX-001
+	// TotalBatches rows moved to TestBatchIterator_TotalBatches (
 	// consolidation with TestBatchIterator_TotalBatchesEdges).
 
 	t.Run("CurrentIndexAndRemaining", func(t *testing.T) {
@@ -2441,7 +2464,7 @@ func TestIterableValueCanonicalIndexAlignment(t *testing.T) {
 	})
 }
 
-// TestIterableValueNilReceiverSafety pins the SEC-003 nil-receiver contract: every exported
+// TestIterableValueNilReceiverSafety pins the the panic-net audit nil-receiver contract: every exported
 // IterableValue method tolerates a nil receiver (house convention — see Processor/JSONLWriter)
 // and returns the documented zero value instead of panicking. resolveValue/lookup guards cover
 // the whole typed-accessor family; GetData/IsNullData/IsEmptyData/ForeachNested/Release carry
@@ -2509,5 +2532,34 @@ func TestIterableValueNilReceiverSafety(t *testing.T) {
 	iv.Release() // must not panic
 	if iv.Break() == nil {
 		t.Error("nil Break = nil, want the break sentinel")
+	}
+}
+
+// TestStreamIteratorTruncatedContainerCloserError pins the stream epilogue: when the
+// container's closing token is missing (truncated input), consumeContainerCloser must
+// surface the decode error via Err() — iteration must not report a clean end.
+func TestStreamIteratorTruncatedContainerCloserError(t *testing.T) {
+	it := NewStreamIterator(strings.NewReader("[1,2"))
+	count := 0
+	for it.Next() {
+		count++
+	}
+	if count != 2 {
+		t.Errorf("iterated %d values, want 2 before the closer error", count)
+	}
+	if it.Err() == nil {
+		t.Fatal("truncated array container must surface an error via Err(), got nil")
+	}
+
+	soi := NewStreamObjectIterator(strings.NewReader(`{"a":1`))
+	n := 0
+	for soi.Next() {
+		n++
+	}
+	if n != 1 {
+		t.Errorf("object iterator visited %d entries, want 1", n)
+	}
+	if soi.Err() == nil {
+		t.Fatal("truncated object container must surface an error via Err(), got nil")
 	}
 }
