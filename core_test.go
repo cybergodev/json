@@ -4822,3 +4822,69 @@ func isNilish(v any) bool {
 	}
 	return false
 }
+
+// TestSetFromParsed_VerbatimPlantContract pins the ALIASING contract disclosed at
+// SetFromParsed's godoc: the planted value is stored BY REFERENCE (Set's single-slot
+// convention; the engine's first fan-out slot keeps it live), so a caller-side mutation
+// after the plant rewrites the returned document. This is deliberate, NOT a copy
+// isolation bug — SetMultiple is the isolated (deep-copy) member of the mutation family,
+// pinned here as the contrast arm.
+func TestSetFromParsed_VerbatimPlantContract(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	parsed, err := p.PreParse(`{"a":{}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	value := map[string]any{"k": 1, "nested": map[string]any{"x": 1}}
+	out, err := p.SetFromParsed(parsed, "a.planted", value)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate the caller's own reference AFTER the plant — both at top level and nested.
+	value["k"] = 999
+	if nested, ok := value["nested"].(map[string]any); ok {
+		nested["x"] = 999
+	}
+
+	got, err := p.GetFromParsed(out, "a.planted.k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The planted value is the caller's map itself: every reassignment inside it —
+	// top-level key or nested container — is visible through the document.
+	if num, ok := got.(int); !ok || num != 999 {
+		t.Fatalf("verbatim plant must alias the caller's map (documented contract): got %v (%T), want 999", got, got)
+	}
+	got, err = p.GetFromParsed(out, "a.planted.nested.x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if num, ok := got.(int); !ok || num != 999 {
+		t.Fatalf("nested container must alias the caller's map (documented verbatim plant): got %v (%T), want 999", got, got)
+	}
+
+	// Contrast arm: SetMultiple deep-copies every update value (its documented contract),
+	// so the same post-call mutation stays invisible there.
+	batchUpdates := map[string]any{"planted": map[string]any{"k": 1, "nested": map[string]any{"x": 1}}}
+	batchOut, err := p.SetMultiple(`{"a":{}}`, batchUpdates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested, ok := batchUpdates["planted"].(map[string]any)["nested"].(map[string]any); ok {
+		nested["x"] = 999
+	}
+	batchGot, err := Get(batchOut, "planted.nested.x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if num, ok := batchGot.(float64); !ok || num != 1 {
+		t.Fatalf("SetMultiple must deep-copy update values (documented isolation): got %v (%T), want 1", batchGot, batchGot)
+	}
+}

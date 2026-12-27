@@ -490,7 +490,7 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 
 	if schema.hasMinimum {
 		below, atBoundary := num < schema.Minimum, num == schema.Minimum
-		if exact != nil {
+		if exact != nil && isFiniteBound(schema.Minimum) {
 			c := compareBigIntToFloat(exact, schema.Minimum)
 			below, atBoundary = c < 0, c == 0
 		}
@@ -513,7 +513,7 @@ func (p *Processor) validateNumber(value any, schema *Schema, path string, error
 
 	if schema.hasMaximum {
 		above, atBoundary := num > schema.Maximum, num == schema.Maximum
-		if exact != nil {
+		if exact != nil && isFiniteBound(schema.Maximum) {
 			c := compareBigIntToFloat(exact, schema.Maximum)
 			above, atBoundary = c > 0, c == 0
 		}
@@ -584,9 +584,26 @@ func floatToInt64Exact(f float64) (int64, bool) {
 // compareBigIntToFloat compares v exactly against the float64 bound f: big.Rat's float64
 // conversion is exact, and the denominator multiply keeps the comparison in integer
 // arithmetic. Returns -1/0/+1 like big.Int.Cmp.
+// Callers MUST gate on isFiniteBound: SetFloat64 returns nil for non-finite bounds.
 func compareBigIntToFloat(v *big.Int, f float64) int {
 	r := new(big.Rat).SetFloat64(f)
+	if r == nil {
+		// Unreachable via the gated call sites (both guard with isFiniteBound); kept so a
+		// future ungated caller cannot nil-panic (the failure mode this fix removes). No
+		// single return can mean "violates the bound" for both directions (minimum wants
+		// below, maximum wants above), so this returns -1 — minimum-violating — and the
+		// callers' gates remain the real defense.
+		return -1
+	}
 	return new(big.Int).Mul(v, r.Denom()).Cmp(r.Num())
+}
+
+// isFiniteBound reports whether an exact big.Rat comparison is meaningful for a numeric
+// schema bound. SchemaConfig stores any float64, and SetFloat64 returns nil for ±Inf/NaN
+// (documented); non-finite bounds keep the caller's pre-computed float64 verdict instead —
+// mathematically exact for ±Inf, IEEE-semantics for NaN.
+func isFiniteBound(f float64) bool {
+	return !math.IsInf(f, 0) && !math.IsNaN(f)
 }
 
 // exactIntFromAny recovers the exact integer behind value for the numeric kinds

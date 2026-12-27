@@ -1,7 +1,6 @@
 package json
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -215,8 +214,11 @@ func resolvePhysicalPath(path string) (string, error) {
 // working directory at every syscall — a concurrent os.Chdir between validate and open would
 // land the operation in a directory the allowlist never checked. The caller validates the raw
 // form first (its literal traversal/encoding gates see text Abs+Clean would erase); the
-// anchored form is re-validated here (idempotent verdicts; one extra pass on relative inputs
-// only). FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — the
+// anchored form is re-validated here (idempotent verdicts; extra full validate passes on
+// relative inputs — each pass internally re-resolves symlinks more than once, so a relative
+// open costs several directory traversals in total; consolidating those resolution results
+// is a tracked follow-up, not done here because the pass pipeline is security-critical).
+// FAIL-CLOSED: an Abs failure (broken Getwd) means the anchor cannot be pinned — the
 // caller must not proceed on the raw relative path. Keeping both pipelines on this one helper
 // means a future anchoring hardening cannot be applied to one side and missed on the other.
 func anchorValidatedPath(path string, validate func(string) error) (string, error) {
@@ -274,18 +276,26 @@ func openValidatedFile(path string, validate func(string) error, wrapOpen func(e
 	if lerr != nil {
 		return nil, wrapOpen(fmt.Errorf("cannot verify parent directory of %s: %w", RedactedPath(resolved), ErrSecurityViolation))
 	}
+	// A capture landing on a symlink/junction (planted inside the resolve→probe window) would
+	// anchor the pin on the link's own file ID: every later SameFile re-check passes while all
+	// I/O follows the attacker's target. Classify the anchor as a real directory — fail closed.
+	if cerr := verifyParentDirClass(parentBefore); cerr != nil {
+		return nil, wrapOpen(cerr)
+	}
 	// PRE-OPEN TYPE GATE: reject non-regular leaves BEFORE os.Open. On POSIX, opening a
 	// writer-less FIFO blocks inside open(2) itself, so the post-open Stat gate can never
 	// fire for the hang-DoS case it exists to prevent. Lstat the already-resolved leaf and
-	// fail closed (symlinks excluded — they carry no mode signal of their own and neither
-	// arm below can reject them pre-open). wrapOpen gives the rejection each caller's error
-	// shape. TOCTOU: this NARROWS the swap window to the Lstat→Open gap but cannot eliminate
-	// it (path-based API limit) — a leaf swapped to a writer-less FIFO inside that gap still
-	// blocks in open(2).
+	// reject non-regular shapes (symlinks excluded — they carry no mode signal of their own
+	// and neither arm below can reject them pre-open). An Lstat ERROR skips this gate (the
+	// `serr == nil` precondition) — the post-open f.Stat regular-file gate covers that gap.
+	// wrapOpen gives the rejection each caller's error shape. TOCTOU: this NARROWS the swap
+	// window to the Lstat→Open gap but cannot eliminate it (path-based API limit) — a leaf
+	// swapped to a writer-less FIFO inside that gap still blocks in open(2).
 	if fi, serr := os.Lstat(resolved); serr == nil && fi.Mode()&os.ModeType != 0 && fi.Mode()&os.ModeSymlink == 0 {
 		return nil, wrapOpen(fmt.Errorf("not a regular file: %s", RedactedPath(resolved)))
 	}
-	if parentAfter, perr := os.Lstat(filepath.Dir(resolved)); perr != nil || !os.SameFile(parentBefore, parentAfter) {
+	parentAfter, perr := os.Lstat(filepath.Dir(resolved))
+	if perr != nil || verifyParentDirClass(parentAfter) != nil || !os.SameFile(parentBefore, parentAfter) {
 		return nil, wrapOpen(fmt.Errorf("read target parent directory changed during open (possible symlink race): %w", ErrSecurityViolation))
 	}
 	// openLeafFile: POSIX adds O_NOFOLLOW; Windows emulates it post-open (Lstat↔handle
@@ -336,9 +346,11 @@ func pathWithinDir(path, dir string) bool {
 }
 
 // normalizeAllowedDirs applies the per-entry normalization the allowlist check needs: empty entries dropped,
-// every entry resolved to absolute (Clean+Abs) so it can match the physical path.
-// Sole caller: validateFileDirAllowlist's per-call branch (per-call entries bypass Config.Validate). NDJSON gates iterate their processor-level list RAW —
-// Validate already normalized those entries, and all-junk lists stay fail-closed via pathWithinDir.
+// every entry resolved to absolute (Clean+Abs) so it can match the physical path (an entry
+// whose Abs fails is dropped too, silently). Sole caller: validateFileDirAllowlist's per-call
+// branch, which keeps the RAW list when EVERY entry drops — fail-closed. NDJSON gates iterate
+// their processor-level list RAW — Validate already normalized those entries, and all-junk
+// lists stay fail-closed via pathWithinDir.
 func normalizeAllowedDirs(dirs []string) []string {
 	out := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
@@ -367,11 +379,16 @@ func (p *Processor) validateFileDirAllowlist(absPath string, cfg ...Config) erro
 		// the same Abs(Clean()) normalization here.
 		perCall := normalizeAllowedDirs(cfg[0].AllowedFileDirs)
 		// SECURITY: a per-call slice whose entries ALL normalize away must not disable the
-		// allowlist for the call — the processor's list stays in force (fail-closed fallback).
-		// "Empty and unresolvable entries are dropped" holds per entry; the aggregate must not
-		// turn a configured restriction into an unrestricted call.
+		// allowlist for the call. "Empty and unresolvable entries are dropped" holds per
+		// entry; the aggregate must not turn a configured restriction into an unrestricted
+		// call. The processor's list stays in force when one exists; with none, keep the RAW
+		// entries — pathWithinDir rejects "" outright and a relative entry can never
+		// prefix-match the absolute physical path, so every operation fails closed (the same
+		// verdict Config.Validate keeps for an all-junk processor-level list).
 		if len(perCall) > 0 {
 			dirs = perCall
+		} else if len(dirs) == 0 {
+			dirs = cfg[0].AllowedFileDirs
 		}
 	}
 	if len(dirs) == 0 {
@@ -427,7 +444,8 @@ func (p *Processor) LoadFromReader(reader io.Reader, cfg ...Config) (result stri
 //
 // NOTE: like Unmarshal's no-config branch, this pure-I/O path is not registered via beginGovernedOp —
 // it reads only immutable processor config,
-// so Close-drain and the MaxConcurrency slot do not apply (accepted divergence; the governed entry points are the Parse/Get calls layered on top by callers like loadFromReaderAsData).
+// so Close-drain and the MaxConcurrency slot do not apply (accepted divergence; the governed
+// entry points are the Parse/Get calls layered on top of this reader by the public callers).
 func (p *Processor) readValidatedReader(reader io.Reader, cfg ...Config) ([]byte, error) {
 	if err := p.checkClosed(); err != nil {
 		return nil, err
@@ -528,6 +546,20 @@ const (
 	renameSharingBackoff = 50 * time.Millisecond
 )
 
+// verifyParentDirClass classifies a parent-directory probe for the TOCTOU pin: the anchor
+// must be a REAL non-symlink directory. os.Lstat on an attacker-planted symlink reports the
+// link itself (Windows junctions too — Go sets ModeSymlink for IO_REPARSE_TAG_MOUNT_POINT),
+// and os.SameFile would then compare the link's own file ID against itself: every pin
+// re-check passes while all I/O follows the attacker's target. Symlink components of
+// legitimate paths are rewritten away by resolvePhysicalPath before any pin is captured,
+// so a link-shaped anchor here is always adversarial — fail closed.
+func verifyParentDirClass(parent os.FileInfo) error {
+	if parent.Mode()&os.ModeSymlink != 0 || !parent.IsDir() {
+		return fmt.Errorf("pinned parent directory is not a real directory (possible symlink race): %w", ErrSecurityViolation)
+	}
+	return nil
+}
+
 // atomicWriteFile writes data to path atomically: it writes to a sibling temp file in the same directory,
 // then renames it over the target. Rename is atomic on POSIX (rename(2)) and on Windows (MoveFileEx with REPLACE_EXISTING),
 // so a PROCESS crash or I/O error mid-write cannot leave the existing file truncated/half-written.
@@ -596,6 +628,13 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode, syncFile bool, 
 	// span ~0.5s of retries — far wider than a micro-window). A dirfd/openat design would close
 	// the residual in-place-retarget gap fully but has no portable os-level form (POSIX-only);
 	// this pin is the cross-platform mitigation, covering the window from validation time onward.
+	// SECURITY (pin verification, pre-temp): re-verify the parent BEFORE the payload is
+	// written — previously the first re-check lived only in renameWithSharingRetry, so a
+	// parent swapped between capture and CreateTemp received the full payload in the
+	// attacker-chosen directory before any check ran.
+	if parentNow, perr := os.Lstat(dir); perr != nil || verifyParentDirClass(parentNow) != nil || !os.SameFile(parentBefore, parentNow) {
+		return fmt.Errorf("write target parent directory changed during atomic write (possible symlink race): %w", ErrSecurityViolation)
+	}
 	f, err := os.CreateTemp(dir, ".json-tmp-*")
 	if err != nil {
 		return err
@@ -666,7 +705,7 @@ func renameWithSharingRetry(tmp, target, dir string, parentBefore os.FileInfo) e
 		if attempt > 0 {
 			time.Sleep(renameSharingBackoff)
 		}
-		if parentAfter, lerr := os.Lstat(dir); lerr != nil || !os.SameFile(parentBefore, parentAfter) {
+		if parentAfter, lerr := os.Lstat(dir); lerr != nil || verifyParentDirClass(parentAfter) != nil || !os.SameFile(parentBefore, parentAfter) {
 			return fmt.Errorf("write target parent directory changed during atomic write (possible symlink race): %w", ErrSecurityViolation)
 		}
 		err = os.Rename(tmp, target)
@@ -755,6 +794,17 @@ func (p *Processor) atomicWriteFileValidated(op, filePath string, data []byte, m
 				Message: fmt.Sprintf("cannot verify parent directory of %s: %v", RedactedPath(resolved), lerr),
 				Err:     ErrSecurityViolation,
 			}
+		}
+	}
+	// SECURITY (pin classification): reject a parent anchor that is itself a symlink/junction —
+	// planted inside the resolve→mkdir→capture window it would no-op MkdirAll (os.Stat follows
+	// the link), anchor the pin on the link's own file ID and land the write outside the
+	// validated tree with every SameFile re-check passing. Fail closed.
+	if cerr := verifyParentDirClass(parentBefore); cerr != nil {
+		return &JsonsError{
+			Op:      op,
+			Message: fmt.Sprintf("cannot verify parent directory of %s: %v", RedactedPath(resolved), cerr),
+			Err:     ErrSecurityViolation,
 		}
 	}
 	// A successful Lstat above already proves the parent chain exists — no directory
@@ -1016,6 +1066,14 @@ func (p *Processor) UnmarshalFromFile(path string, v any, cfg ...Config) error {
 // pairs) and arrays, while the open byte decides which cap applies. The stack starts in a
 // 512-slot array frame and only a line nested deeper than 512 (already past the 200 default
 // depth gate) spills it to the heap.
+//
+// TWIN: security.go's scanStructureLimits drives the same internal.JSONScanState machine
+// and shares the string-body bulk-skip (JSONScanLocateStringBodyEnd), but keeps its own
+// container bookkeeping — and a KNOWN error-priority divergence: this line gate returns an
+// early container violation immediately, while the document gate defers container errors
+// so a later nesting violation always wins. An escape/counter fix here must be mirrored
+// there (and vice versa) or the JSONL gate and the document gate classify the same shape
+// differently.
 func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElements int) error {
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxNestingDepth
@@ -1075,12 +1133,11 @@ func checkLineStructureLimits(data []byte, maxDepth, maxObjectKeys, maxArrayElem
 				}
 			}
 		case internal.JSONScanQuoteOpen:
-			if q := bytes.IndexByte(data[i+1:], '"'); q >= 0 {
-				if bs := bytes.IndexByte(data[i+1:i+1+q], '\\'); bs >= 0 {
-					i += bs // loop's i++ lands on the backslash
-				} else {
-					i += q // loop's i++ lands on the closing quote
-				}
+			// PERFORMANCE: bulk-skip the string body to its next structural byte — the
+			// closing quote or an escape backslash — at memmove speed (shared
+			// JSONScanLocateStringBodyEnd); -1 on an unterminated body keeps the per-byte walk.
+			if land := internal.JSONScanLocateStringBodyEnd(data[i+1:]); land >= 0 {
+				i += land // loop's i++ lands on the backslash or the closing quote
 			}
 		}
 	}

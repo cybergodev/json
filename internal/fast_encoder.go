@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -484,8 +485,24 @@ func (e *FastEncoder) EncodeValue(v any) error {
 	return nil
 }
 
+// stdFallbackMaxPointerHops bounds consecutive pointer/interface dereferences in the
+// encodeSlow pre-walk (mirrors the root package's maxPointerHops): pointer hops occupy no
+// container level, so the depth counter alone cannot bound a deep finite chain.
+const stdFallbackMaxPointerHops = 1000
+
 // encodeSlow uses standard library for complex types
 func (e *FastEncoder) encodeSlow(v any) error {
+	// SECURITY (depth cap): stdlib marshal has NO depth cap of its own — without this gate a
+	// typed value nested inside a JSON-native root (map[string]any{"x": deepStructChain})
+	// recursed through stdlib until fatal goroutine-stack exhaustion, a crash no recover net
+	// can intercept. Pre-walk the typed subtree against the REMAINING native-depth budget:
+	// this aligns the fast path's total-depth verdict with the full custom-encoder path and
+	// makes stack exhaustion unreachable. All-native trees never reach here — the hot path
+	// pays nothing.
+	remaining := e.effectiveMaxDepth() - e.depth
+	if !stdFallbackDepthOK(v, remaining) {
+		return fmt.Errorf("json: unsupported value: nesting exceeds maximum depth %d (possible reference cycle)", e.effectiveMaxDepth())
+	}
 	// Use stdlib marshal (SECURITY: v may carry a panicking user marshaler —
 	// stdlib re-panics those on json/v2 toolchains; see MarshalStdSafe)
 	data, err := MarshalStdSafe(v)
@@ -499,6 +516,136 @@ func (e *FastEncoder) encodeSlow(v any) error {
 	e.slowPathUsed = true
 	e.buf = append(e.buf, data...)
 	return nil
+}
+
+// stdFallbackDepthOK reports whether value, about to be handed to the stdlib marshal
+// fallback, can encode within remaining container levels. Depth convention mirrors the
+// root package's validateDepth: containers (struct/slice/array/map) occupy a level, leaves
+// none. Marshaler/TextMarshaler implementers are leaves (stdlib invokes the method instead
+// of reflecting into fields — same selection rules: value method, or pointer method on an
+// addressable value). Visited pointer identities keep shared (DAG) subtrees from re-walking
+// exponentially and terminate pointer cycles (stdlib still reports those downstream,
+// verdict unchanged); consecutive pointer hops are bounded separately. Within the budget it
+// only rejects shapes whose ENCODED FORM would recurse past it — a type that emits a leaf
+// through its own Marshaler is exempt from the field walk.
+func stdFallbackDepthOK(value any, remaining int) bool {
+	return stdFallbackDepthWalk(reflect.ValueOf(value), remaining, 0, nil)
+}
+
+// stdMarshalerTypes are the encode-shortcut interfaces, resolved once: a type implementing
+// either emits its JSON through the method — no field recursion to bound.
+var (
+	stdJSONMarshalerType = reflect.TypeFor[json.Marshaler]()
+	stdTextMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// stdFallbackEncodesAsLeaf reports whether stdlib would encode v through a Marshaler /
+// TextMarshaler method instead of reflecting into its fields — mirroring the stdlib
+// encoder's selection: the VALUE type's method, or the POINTER type's method when the
+// value is addressable.
+func stdFallbackEncodesAsLeaf(v reflect.Value) bool {
+	t := v.Type()
+	if t.Implements(stdJSONMarshalerType) || t.Implements(stdTextMarshalerType) {
+		return true
+	}
+	if v.CanAddr() {
+		pt := v.Addr().Type()
+		return pt.Implements(stdJSONMarshalerType) || pt.Implements(stdTextMarshalerType)
+	}
+	return false
+}
+
+func stdFallbackDepthWalk(v reflect.Value, remaining, hops int, visited map[any]bool) bool {
+	if v.IsValid() && stdFallbackEncodesAsLeaf(v) {
+		return true
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if v.IsNil() {
+			return true
+		}
+		if hops >= stdFallbackMaxPointerHops {
+			return false
+		}
+		if v.Kind() == reflect.Pointer {
+			key := v.Interface()
+			if visited[key] {
+				return true
+			}
+			if visited == nil {
+				visited = make(map[any]bool, 8)
+			}
+			visited[key] = true
+		}
+		return stdFallbackDepthWalk(v.Elem(), remaining, hops+1, visited)
+	case reflect.Struct:
+		if remaining <= 0 {
+			return false
+		}
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			field := t.Field(i)
+			// Unexported fields are invisible to stdlib encoding — EXCEPT the unexported
+			// EMBEDDED struct kind: stdlib keeps such a field's exported members (promoted,
+			// read via unsafe offsets — see flattenStructFields' note in the root package).
+			// Skipping those undercounted such subtrees by a container level, so an
+			// encodeSlow route could exceed the MaxDepth verdict this walk pre-computes.
+			// Plain unexported fields and unexported embedded non-structs stay skipped
+			// (stdlib drops both).
+			if field.PkgPath != "" && !(field.Anonymous && field.Type.Kind() == reflect.Struct) {
+				continue
+			}
+			if !stdFallbackDepthWalk(v.Field(i), remaining-1, 0, visited) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice, reflect.Array:
+		if remaining <= 0 {
+			return false
+		}
+		// Flat leaf-element containers ([]int, []string, []byte …) add one level and no
+		// deeper recursion — skip the per-element walk on potentially huge containers.
+		if stdFallbackLeafElem(v.Type().Elem().Kind()) {
+			return true
+		}
+		for i := 0; i < v.Len(); i++ {
+			if !stdFallbackDepthWalk(v.Index(i), remaining-1, 0, visited) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if remaining <= 0 {
+			return false
+		}
+		// Map keys cannot carry JSON container recursion (stdlib key kinds are scalars or
+		// TextMarshalers) — walk values only, mirroring the root validator.
+		if stdFallbackLeafElem(v.Type().Elem().Kind()) {
+			return true
+		}
+		iter := v.MapRange()
+		for iter.Next() {
+			if !stdFallbackDepthWalk(iter.Value(), remaining-1, 0, visited) {
+				return false
+			}
+		}
+		return true
+	}
+	return true // leaf kinds — no recursion
+}
+
+// stdFallbackLeafElem reports whether a container of element kind k holds only JSON leaves,
+// so its elements contribute no container depth (bool/string/numbers).
+func stdFallbackLeafElem(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool, reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uintptr, reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
 }
 
 // EncodeString encodes a JSON string. PERFORMANCE: Avoids reflection, uses inline escaping with combined UTF-8 validation.
@@ -1061,6 +1208,39 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 	return encodeSortedMap(e, m, 32, e.EncodeValue)
 }
 
+// preGrow ensures the buffer can absorb ~needed more bytes without a mid-encode
+// reallocation (the encoder's shared append-into-spare-capacity idiom — previously
+// hand-copied at nine call sites).
+func (e *FastEncoder) preGrow(needed int) {
+	if needed > 0 && cap(e.buf)-len(e.buf) < needed {
+		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
+	}
+}
+
+// encodeFlatSlice is the shared skeleton of the flat slice encoders: buffer pre-grow,
+// '[', comma-joined elements via the caller's per-element codec, then ']'. The integer
+// slice encoders were byte-identical apart from their element codec and grow estimate —
+// encodeSortedMap's slice sibling.
+func encodeFlatSlice[T any](e *FastEncoder, arr []T, perElemBytes int, encodeElem func(v T) error) error {
+	if n := len(arr); n > 8 {
+		e.preGrow(n * perElemBytes)
+	}
+
+	e.buf = append(e.buf, '[')
+
+	for i, v := range arr {
+		if i > 0 {
+			e.buf = append(e.buf, ',')
+		}
+		if err := encodeElem(v); err != nil {
+			return err
+		}
+	}
+
+	e.buf = append(e.buf, ']')
+	return nil
+}
+
 // encodeSortedMap is the shared skeleton of the EncodeMap* family: buffer pre-grow, '{',
 // sorted key iteration (output stays deterministic and encoding/json-compatible), an EncodeString'd key,
 // ':' and the caller's per-value encoder, then '}'.
@@ -1075,10 +1255,7 @@ func (e *FastEncoder) EncodeMap(m map[string]any) error {
 // helper would put a call boundary in the encoder's hottest loop.
 func encodeSortedMap[V any](e *FastEncoder, m map[string]V, bytesPerEntry int, encodeVal func(V) error) error {
 	// PERFORMANCE: Pre-grow buffer to reduce reallocations
-	needed := len(m) * bytesPerEntry
-	if cap(e.buf)-len(e.buf) < needed {
-		e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-	}
+	e.preGrow(len(m) * bytesPerEntry)
 
 	e.buf = append(e.buf, '{')
 
@@ -1183,13 +1360,8 @@ func (e *FastEncoder) EncodeArray(arr []any) error {
 	defer e.leaveContainer()
 
 	// PERFORMANCE: Pre-grow buffer to reduce reallocations for large arrays
-	n := len(arr)
-	if n > 8 {
-		// Estimate: each element needs ~16 bytes on average
-		needed := n * 16
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
+	if n := len(arr); n > 8 {
+		e.preGrow(n * 16) // estimate: each element needs ~16 bytes on average
 	}
 
 	e.buf = append(e.buf, '[')
@@ -1215,9 +1387,7 @@ func (e *FastEncoder) EncodeStringSlice(arr []string) {
 		for _, s := range arr {
 			totalLen += len(s) + 4 // quotes + potential escape overhead
 		}
-		if cap(e.buf)-len(e.buf) < totalLen {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, totalLen)...)[:len(e.buf)]
-		}
+		e.preGrow(totalLen)
 	}
 
 	e.buf = append(e.buf, '[')
@@ -1232,102 +1402,42 @@ func (e *FastEncoder) EncodeStringSlice(arr []string) {
 	e.buf = append(e.buf, ']')
 }
 
-// EncodeIntSlice encodes a []int. PERFORMANCE: Pre-allocates buffer for large slices
+// EncodeIntSlice encodes a []int. PERFORMANCE: Pre-allocates buffer for large slices.
+// Thin wrapper over the shared flat-slice skeleton (encodeFlatSlice) — the integer slice
+// encoders were byte-identical apart from their element codec and grow estimate.
 func (e *FastEncoder) EncodeIntSlice(arr []int) {
-	// Each int needs at most 20 bytes (max int64 digits + comma)
-	if n := len(arr); n > 8 {
-		needed := n * 12 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
+	// Intentional discard: digit encoding cannot fail (EncodeInt writes text unconditionally).
+	_ = encodeFlatSlice(e, arr, 12, func(v int) error {
 		e.EncodeInt(int64(v))
-	}
-
-	e.buf = append(e.buf, ']')
+		return nil
+	})
 }
 
 // EncodeFloatSlice encodes a []float64. PERFORMANCE: Pre-allocates buffer for large slices.
 // Propagates EncodeFloat's non-finite rejection.
 func (e *FastEncoder) EncodeFloatSlice(arr []float64) error {
-	// Each float needs at most 24 bytes
-	if n := len(arr); n > 8 {
-		needed := n * 16 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
-		if err := e.EncodeFloat(v, 64); err != nil {
-			return err
-		}
-	}
-
-	e.buf = append(e.buf, ']')
-	return nil
+	return encodeFlatSlice(e, arr, 16, func(v float64) error {
+		return e.EncodeFloat(v, 64)
+	})
 }
 
 // EncodeInt32Slice encodes a []int32. PERFORMANCE: Specialized encoder avoids interface conversion overhead;
 // pre-allocates buffer for large slices (same pattern as EncodeIntSlice).
 func (e *FastEncoder) EncodeInt32Slice(arr []int32) {
-	// Each int32 needs at most 11 bytes (max int32 digits + comma)
-	if n := len(arr); n > 8 {
-		needed := n * 8 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
+	// Intentional discard: digit encoding cannot fail (EncodeInt writes text unconditionally).
+	_ = encodeFlatSlice(e, arr, 8, func(v int32) error {
 		e.EncodeInt(int64(v))
-	}
-
-	e.buf = append(e.buf, ']')
+		return nil
+	})
 }
 
 // EncodeFloat32Slice encodes a []float32. PERFORMANCE: Specialized encoder avoids interface conversion overhead;
 // pre-allocates buffer for large slices (same pattern as EncodeFloatSlice).
 // Propagates EncodeFloat's non-finite rejection.
 func (e *FastEncoder) EncodeFloat32Slice(arr []float32) error {
-	// Each float needs at most 24 bytes
-	if n := len(arr); n > 8 {
-		needed := n * 16 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
-		if err := e.EncodeFloat(float64(v), 32); err != nil {
-			return err
-		}
-	}
-
-	e.buf = append(e.buf, ']')
-	return nil
+	return encodeFlatSlice(e, arr, 16, func(v float32) error {
+		return e.EncodeFloat(float64(v), 32)
+	})
 }
 
 // ============================================================================
@@ -1391,47 +1501,21 @@ func (e *FastEncoder) EncodeMapStringFloat64(m map[string]float64) error {
 // EncodeInt64Slice encodes a []int64. PERFORMANCE:
 // Pre-allocates buffer for large slices (same pattern as EncodeIntSlice).
 func (e *FastEncoder) EncodeInt64Slice(arr []int64) {
-	// Each int needs at most 20 bytes (max int64 digits + comma)
-	if n := len(arr); n > 8 {
-		needed := n * 12 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
+	// Intentional discard: digit encoding cannot fail (EncodeInt writes text unconditionally).
+	_ = encodeFlatSlice(e, arr, 12, func(v int64) error {
 		e.EncodeInt(v)
-	}
-
-	e.buf = append(e.buf, ']')
+		return nil
+	})
 }
 
 // EncodeUint64Slice encodes a []uint64. PERFORMANCE:
 // Pre-allocates buffer for large slices (same pattern as EncodeIntSlice).
 func (e *FastEncoder) EncodeUint64Slice(arr []uint64) {
-	// Each uint needs at most 20 bytes (max uint64 digits + comma)
-	if n := len(arr); n > 8 {
-		needed := n * 12 // average estimate
-		if cap(e.buf)-len(e.buf) < needed {
-			e.buf = append(e.buf[:cap(e.buf)], make([]byte, needed)...)[:len(e.buf)]
-		}
-	}
-
-	e.buf = append(e.buf, '[')
-
-	for i, v := range arr {
-		if i > 0 {
-			e.buf = append(e.buf, ',')
-		}
+	// Intentional discard: digit encoding cannot fail (EncodeUint writes text unconditionally).
+	_ = encodeFlatSlice(e, arr, 12, func(v uint64) error {
 		e.EncodeUint(v)
-	}
-
-	e.buf = append(e.buf, ']')
+		return nil
+	})
 }
 
 // ============================================================================
@@ -1486,8 +1570,14 @@ func FastParseInt(b []byte) (int64, error) {
 			//
 			// CRITICAL: The check "digit > 8" (not "digit >= 8") is intentional and correct.
 			// Changing to ">=" would incorrectly reject the valid MinInt64 value.
+			//
+			// RANGE FIX: digit 8 at the cutoff is representable ONLY as the FINAL digit —
+			// mid-literal it wraps n negative (922337203685477580*10+8 overflows int64), every
+			// later overflow check goes inert on the now-negative n, and out-of-range input
+			// silently produced garbage with a nil error. Same last-digit gate ParseIntFast
+			// applies to its negative arm.
 			const maxVal = 1 << 63 // 9223372036854775808
-			if n > maxVal/10 || (n == maxVal/10 && digit > 8) {
+			if n > maxVal/10 || (n == maxVal/10 && (digit > 8 || i != len(b)-1)) {
 				return 0, strconv.ErrRange
 			}
 		} else {

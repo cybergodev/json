@@ -335,6 +335,19 @@ func newSizeLimitError(operation string, actual, limit int64) error {
 	return &JsonsError{Op: operation, Message: sizeLimitMessage(actual, limit), Err: ErrSizeLimit}
 }
 
+// newBatchSizeLimitError is the shared over-limit rejection for the batch entry points
+// (ProcessBatch/GetMultiple/SetMultiple/WarmupCache). Four hand-copied literals had already
+// drifted — one site lost the "(Config.MaxBatchSize)" hint — so the text is single-sourced
+// here like sizeLimitMessage. Batch size is batch-specific, so it keeps its own subject
+// instead of the neutral "JSON size" one.
+func newBatchSizeLimitError(operation string, actual, maxBatchSize int) error {
+	return &JsonsError{
+		Op:      operation,
+		Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", actual, maxBatchSize),
+		Err:     ErrSizeLimit,
+	}
+}
+
 // newSecurityError creates a security-related error
 func newSecurityError(operation, message string) error {
 	return &JsonsError{Op: operation, Message: message, Err: ErrSecurityViolation}

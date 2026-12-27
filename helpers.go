@@ -602,7 +602,15 @@ func convertToSliceWithDepth(value any, targetType reflect.Type, depth int) (any
 	for i := 0; i < rv.Len(); i++ {
 		elem := rv.Index(i).Interface()
 		if converted, ok := convertValueWithDepth(elem, reflect.Zero(elemType).Interface(), depth+1); ok {
-			result.Index(i).Set(reflect.ValueOf(converted))
+			convertedRef := reflect.ValueOf(converted)
+			if !convertedRef.IsValid() {
+				// JSON null with an interface element type: ValueOf(nil) is the zero Value and
+				// Set would panic (the recover net then degraded the WHOLE result to the
+				// default). Store the element zero (nil interface) — stdlib unmarshal semantics.
+				result.Index(i).Set(reflect.Zero(elemType))
+			} else {
+				result.Index(i).Set(convertedRef)
+			}
 		} else {
 			return nil, false
 		}
@@ -637,7 +645,13 @@ func convertToMapWithDepth(value any, targetType reflect.Type, depth int) (any, 
 			if result.MapIndex(convertedKeyRef).IsValid() {
 				return nil, false
 			}
-			result.SetMapIndex(convertedKeyRef, reflect.ValueOf(convertedValue))
+			convertedValueRef := reflect.ValueOf(convertedValue)
+			if !convertedValueRef.IsValid() {
+				// SetMapIndex with the zero Value DELETES the key: a JSON null must store the
+				// element zero (nil interface) instead, or the key silently vanishes.
+				convertedValueRef = reflect.Zero(elemType)
+			}
+			result.SetMapIndex(convertedKeyRef, convertedValueRef)
 		} else {
 			return nil, false
 		}
@@ -1744,21 +1758,25 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 		return "", fmt.Errorf("merge failed at index 1: first JSON is not an object")
 	}
 
+	// The fold reports the failing document by its 1-BASED position (i+1), matching the
+	// required-fields precheck above and the first-document errors ("second argument" =
+	// jsons[i]); a 0-based i here made the same document report two different indices across
+	// failure classes and collided with the first document's "index 1" text.
 	for i := 1; i < len(jsons); i++ {
 		nextAny, decErr := decoder.decodeToAny(jsons[i])
 		if decErr != nil {
-			return "", fmt.Errorf("merge failed at index %d: invalid JSON in second argument: %w", i, decErr)
+			return "", fmt.Errorf("merge failed at index %d: invalid JSON in second argument: %w", i+1, decErr)
 		}
 		next, ok := nextAny.(map[string]any)
 		if !ok {
-			return "", fmt.Errorf("merge failed at index %d: second JSON is not an object", i)
+			return "", fmt.Errorf("merge failed at index %d: second JSON is not an object", i+1)
 		}
 		folded := internal.DeepMergeWithMode(merged, next, internal.MergeMode(mergeMode))
 		nextMerged, ok := folded.(map[string]any)
 		if !ok {
 			// Unreachable for two map inputs (every merge mode returns a map),
 			// kept defensive so the fold can never panic on a map.
-			return "", fmt.Errorf("merge failed at index %d: merge result is not an object", i)
+			return "", fmt.Errorf("merge failed at index %d: merge result is not an object", i+1)
 		}
 
 		// Normalize numbers exactly like MergeJSON's per-step encode/decode round trip: every
@@ -1769,7 +1787,7 @@ func (p *Processor) MergeMany(jsons []string, cfg ...Config) (result string, err
 		normalized := normalizeMergedNumbers(nextMerged)
 		merged, ok = normalized.(map[string]any)
 		if !ok {
-			return "", fmt.Errorf("merge failed at index %d: normalized merge result is not an object", i)
+			return "", fmt.Errorf("merge failed at index %d: normalized merge result is not an object", i+1)
 		}
 	}
 

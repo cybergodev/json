@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Processor logging helpers: structured error/operation logs with sensitive-data redaction (sanitizePath/sanitizeError) and shared truncation.
@@ -184,7 +185,14 @@ func truncateString(s string, maxLen int) string {
 	if maxLen <= 3 {
 		return s[:maxLen]
 	}
-	return s[:maxLen-3] + "..."
+	cut := maxLen - 3
+	// Rune-boundary fallback: a byte cut can land mid-rune and emit invalid UTF-8 into
+	// error text and logs (paths and messages routinely carry non-ASCII). Back up to a
+	// rune start; pure-ASCII text never engages the loop and keeps the exact length.
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // sanitizeQuoteKeepLen is the maximum quoted-span length sanitizeError keeps verbatim; longer spans are masked whole.

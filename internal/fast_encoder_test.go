@@ -2359,3 +2359,52 @@ func toAnyMap(m map[string]int) map[string]any {
 	}
 	return out
 }
+
+// leafNode/leafNodePtr emit their JSON through methods (value / pointer receivers
+// respectively), so stdlib encodes them as leaves without reflecting into fields.
+type leafNode struct {
+	Next *leafNode
+	S    string
+}
+
+func (leafNode) MarshalJSON() ([]byte, error) { return []byte(`"leaf"`), nil }
+
+type plainNode struct {
+	Next *plainNode
+	S    string
+}
+
+func buildChain[T any](n int, mk func() *T, setNext func(*T, *T)) *T {
+	root := mk()
+	cur := root
+	for i := 1; i < n; i++ {
+		nxt := mk()
+		setNext(cur, nxt)
+		cur = nxt
+	}
+	return root
+}
+
+// TestStdFallbackDepth_MarshalerLeafExemption pins the encode-shortcut exemption in the
+// stdlib-fallback depth pre-walk: a type whose encoded form is a leaf (MarshalJSON /
+// MarshalText — time.Time is the realistic case) must not be walked by field, so it passes
+// at any remaining budget, and a deep chain of such nodes is never falsely rejected. The
+// control arm confirms a NON-marshaler chain of the same depth is still bounded.
+func TestStdFallbackDepth_MarshalerLeafExemption(t *testing.T) {
+	if !stdFallbackDepthOK(time.Time{}, 0) {
+		t.Fatal("time.Time must encode as a leaf regardless of the remaining budget")
+	}
+
+	// leafNode's MarshalJSON emits a bare string — stdlib never reflects into Next,
+	// so a 500-node chain encodes shallow and must pass even with 5 levels of budget.
+	leaf500 := buildChain(500, func() *leafNode { return &leafNode{} }, func(c, n *leafNode) { c.Next = n })
+	if !stdFallbackDepthOK(leaf500, 5) {
+		t.Fatal("marshaler-emitting chain must be exempt from the field walk")
+	}
+
+	// Control: a non-marshaler chain of the same shape is bounded (fails closed).
+	plain10 := buildChain(10, func() *plainNode { return &plainNode{} }, func(c, n *plainNode) { c.Next = n })
+	if stdFallbackDepthOK(plain10, 5) {
+		t.Fatal("non-marshaler deep chain must still be bounded")
+	}
+}

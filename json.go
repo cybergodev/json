@@ -277,13 +277,25 @@ func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func
 	// scenario StreamJSONL's entry pin documents. The slot is held for the stream's duration:
 	// a callback performing nested governed ops on a MaxConcurrency=1 processor now sees the soft
 	// concurrency rejection, matching the rest of the family.
+	// counted flips once the op is registered (below); the recover pairs its error count
+	// with the operation count — the same accounting parity runJSONLOp keeps
+	// (GetStats() must not show an operation without its matching error).
+	counted := false
 	if err := p.beginGovernedOp(); err != nil {
 		return nil, err
 	}
 	defer p.endGovernedOp()
+	// Count the stream as ONE operation so this family is visible in GetStats()
+	// for capacity planning and health checks, like every other direct-stream JSONL engine
+	// (this entry predates runJSONLOp's shared preamble and previously contributed no stats).
+	p.incrementOperationCount()
+	counted = true
 	// SAFETY: a panicking user callback must not crash the program.
 	defer func() {
 		if r := recover(); r != nil {
+			if counted {
+				p.incrementErrorCount()
+			}
 			// Every other error path of this method returns
 			// (nil, err), so the panic branch nils the partially
 			// accumulated results to match the documented contract
@@ -299,82 +311,99 @@ func StreamLinesIntoWithProcessor[T any](p *Processor, reader io.Reader, fn func
 	// from configPool (see resolveJSONLOptions).
 	opts, err := p.resolveJSONLOptions(cfg...)
 	if err != nil {
+		// The operation was counted above, so the failure must be counted too — otherwise
+		// GetStats() shows an operation with no matching error (same accounting as runJSONLOp's
+		// resolve failure path).
+		p.incrementErrorCount()
 		return nil, err
 	}
 
-	// Shared JSONL scanner limits — same fallbacks and off-by-one-free token
-	// cap as the StreamJSONL family.
-	bufSize, maxToken := jsonlScanLimits(opts)
+	// The run body is a closure so the stream's ONE counted operation gets its matching
+	// error on any failure path (runJSONLOp's accounting parity), with context cancellation
+	// exempt as a lifecycle rejection, not an operation error.
+	runErr := func() error {
+		// Shared JSONL scanner limits — same fallbacks and off-by-one-free token
+		// cap as the StreamJSONL family.
+		bufSize, maxToken := jsonlScanLimits(opts)
 
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, bufSize), maxToken)
+		scanner := bufio.NewScanner(reader)
+		scanner.Buffer(make([]byte, bufSize), maxToken)
 
-	// Shared pre-decode pipeline helpers: memory cap and depth gate resolve exactly
-	// like the StreamJSONL family. A pathologically nested line fails with the family's depth
-	// error rather than a stdlib decode error; JSONLContinueOnErr downgrades it
-	// like the other engines.
-	memLimit := jsonlMemLimit(opts)
-	maxDepth := jsonlMaxDepth(opts)
-	lineScan := newJSONLLineValidator(opts)
+		// Shared pre-decode pipeline helpers: memory cap and depth gate resolve exactly
+		// like the StreamJSONL family. A pathologically nested line fails with the family's depth
+		// error rather than a stdlib decode error; JSONLContinueOnErr downgrades it
+		// like the other engines.
+		memLimit := jsonlMemLimit(opts)
+		maxDepth := jsonlMaxDepth(opts)
+		lineScan := newJSONLLineValidator(opts)
 
-	lineNum := 0
-	var totalBytes int64
+		lineNum := 0
+		var totalBytes int64
 
-	for scanner.Scan() {
-		lineNum++
-		line := scanner.Bytes()
+		for scanner.Scan() {
+			lineNum++
+			line := scanner.Bytes()
 
-		// Shared pipeline: skip filter → memory charge → depth gate.
-		status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_lines_into", lineScan, opts)
-		if perr != nil {
-			return nil, perr
-		}
-		if status == jsonlLineSkip {
-			continue
-		}
-
-		var data T
-		// Both per-line decodes are UNGOVERNED, exactly like the StreamJSONL family reference
-		// (which never routes lines through p.Unmarshal's governed funnel — its nested
-		// beginGovernedOp would need a SECOND MaxConcurrency slot under the one this stream
-		// already holds, so a MaxConcurrency=1 processor rejected every PreserveNumbers line,
-		// and its checkClosed would reject every line once a concurrent Close (config-cache
-		// eviction, ShutdownGlobalProcessor, forced teardown) flipped the state mid-stream).
-		// The gates above (line size, memory cap, depth) already bound each line. BEHAVIOR
-		// DISCLOSURE: both paths skip the per-line full document validation
-		// (dangerous-pattern/UTF-8 scan) the funnel performs — stream lines are stream elements,
-		// not documents, and no other JSONL engine pattern-scans them. The per-line size bound
-		// is JSONLMaxLineSize (the scanner token cap), NOT MaxJSONSize (visible only
-		// when MaxJSONSize < JSONLMaxLineSize). Syntax failures still surface as wrapped stdlib
-		// errors; number-preserving typed decode goes through the same ungoverned chain Parse's
-		// preserve branch uses (decodePreservingTyped).
-		var err error
-		if opts.PreserveNumbers {
-			err = decodePreservingTypedBytes(line, &data, opts.DisallowUnknown)
-		} else {
-			err = json.Unmarshal(line, &data)
-		}
-		if err != nil {
-			if opts.JSONLContinueOnErr {
+			// Shared pipeline: skip filter → memory charge → depth gate.
+			status, perr := prepareJSONLLine(line, lineNum, &totalBytes, memLimit, maxDepth, "stream_lines_into", lineScan, opts)
+			if perr != nil {
+				return perr
+			}
+			if status == jsonlLineSkip {
 				continue
 			}
-			return nil, fmt.Errorf("line %d: %w", lineNum, err)
-		}
 
-		if fn != nil {
-			if err := fn(lineNum, data); err != nil {
-				return nil, err
+			var data T
+			// Both per-line decodes are UNGOVERNED, exactly like the StreamJSONL family reference
+			// (which never routes lines through p.Unmarshal's governed funnel — its nested
+			// beginGovernedOp would need a SECOND MaxConcurrency slot under the one this stream
+			// already holds, so a MaxConcurrency=1 processor rejected every PreserveNumbers line,
+			// and its checkClosed would reject every line once a concurrent Close (config-cache
+			// eviction, ShutdownGlobalProcessor, forced teardown) flipped the state mid-stream).
+			// The gates above (line size, memory cap, depth) already bound each line. BEHAVIOR
+			// DISCLOSURE: both paths skip the per-line full document validation
+			// (dangerous-pattern/UTF-8 scan) the funnel performs — stream lines are stream elements,
+			// not documents, and no other JSONL engine pattern-scans them. The per-line size bound
+			// is JSONLMaxLineSize (the scanner token cap), NOT MaxJSONSize (visible only
+			// when MaxJSONSize < JSONLMaxLineSize). Syntax failures still surface as wrapped stdlib
+			// errors; number-preserving typed decode goes through the same ungoverned chain Parse's
+			// preserve branch uses (decodePreservingTyped).
+			var err error
+			if opts.PreserveNumbers {
+				err = decodePreservingTypedBytes(line, &data, opts.DisallowUnknown)
+			} else {
+				err = json.Unmarshal(line, &data)
 			}
+			if err != nil {
+				if opts.JSONLContinueOnErr {
+					continue
+				}
+				return fmt.Errorf("line %d: %w", lineNum, err)
+			}
+
+			if fn != nil {
+				if err := fn(lineNum, data); err != nil {
+					return err
+				}
+			}
+
+			results = append(results, data)
 		}
 
-		results = append(results, data)
-	}
+		if err := scanner.Err(); err != nil {
+			return wrapJSONLScannerError("stream_lines_into", err)
+		}
 
-	if err := scanner.Err(); err != nil {
-		return nil, wrapJSONLScannerError("stream_lines_into", err)
+		return nil
+	}()
+	if runErr != nil && !isContextCancellation(runErr) {
+		// Same accounting parity as runJSONLOp's run failure: the stream was counted as ONE
+		// operation, so a mid-run failure (size limit, callback error, scan error) must count
+		// its matching error or GetStats() shows the operation again. Context cancellation is
+		// the exemption (a lifecycle rejection, not an operation error — runJSONLOp's policy).
+		p.incrementErrorCount()
 	}
-
-	return results, nil
+	return results, runErr
 }
 
 // ============================================================================
@@ -587,11 +616,14 @@ func (w *JSONLWriter) WriteRaw(line []byte) (err error) {
 	// contract is zero-copy passthrough of pre-encoded lines, and combining would force a full
 	// copy of every line.
 	n, err := w.writer.Write(line)
+	// Byte-accounting convention (same as Write): bytes that REACHED the writer count even
+	// on failure, so a caller reconciling writer-side totals against Stats().BytesWritten
+	// after a failure reconciles exactly (this branch previously dropped n).
+	w.bytesOut += int64(n)
 	if err != nil {
 		w.err = err
 		return err
 	}
-	w.bytesOut += int64(n)
 
 	// Add newline if not present
 	if len(line) == 0 || line[len(line)-1] != '\n' {

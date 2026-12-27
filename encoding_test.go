@@ -6422,3 +6422,61 @@ func TestSchema_ExactIntegerBounds(t *testing.T) {
 		}
 	})
 }
+
+// TestFastPath_NestedTypedValueDepthCapped pins the encodeSlow boundary gate: a typed value
+// nested inside a JSON-native root is bounded by the remaining native-depth budget.
+// Previously the stdlib fallback had no depth cap of its own — a deep typed chain inside
+// map[string]any recursed toward fatal (unrecoverable) stack exhaustion while the full
+// custom path rejected the same value with ErrDepthLimit; the fast path now agrees.
+func TestFastPath_NestedTypedValueDepthCapped(t *testing.T) {
+	type chainNode struct {
+		Next *chainNode `json:"n,omitempty"`
+		Leaf string     `json:"l,omitempty"`
+	}
+	build := func(n int) *chainNode {
+		root := &chainNode{}
+		cur := root
+		for i := 1; i < n; i++ {
+			cur.Next = &chainNode{}
+			cur = cur.Next
+		}
+		return root
+	}
+
+	// 120 struct levels inside a native map root: 1 (map) + 120 > the 100-level
+	// default encode cap (effectiveEncodeDepth).
+	nested := map[string]any{"x": build(120)}
+	if _, err := Marshal(nested); err == nil {
+		t.Fatal("fast path must reject a typed chain exceeding the depth cap")
+	} else if !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("rejection must carry ErrDepthLimit, got: %v", err)
+	}
+	// Full custom-path parity: SortKeys on a DefaultConfig forces the custom encoder
+	// (compact output), whose pre-walk already rejected this shape before the fix.
+	// DefaultConfig bakes MaxDepth=100; a bare Config{SortKeys: true} would resolve
+	// MaxDepth=0 to the 200-level package cap and accept the chain.
+	sortCfg := DefaultConfig()
+	sortCfg.SortKeys = true
+	if _, err := Marshal(nested, sortCfg); err == nil || !errors.Is(err, ErrDepthLimit) {
+		t.Fatalf("full custom path parity: want ErrDepthLimit, got %v", err)
+	}
+
+	// Within the budget (native root + shallow typed chain): still encodes, and the fast
+	// path output matches the custom path byte-for-byte.
+	shallow := map[string]any{"x": build(90)}
+	fast, ferr := Marshal(shallow)
+	slow, serr := Marshal(shallow, sortCfg)
+	if ferr != nil || serr != nil {
+		t.Fatalf("shallow typed chain must encode: fast=%v slow=%v", ferr, serr)
+	}
+	if !bytes.Equal(fast, slow) {
+		t.Fatalf("fast/slow divergence:\nfast=%s\nslow=%s", fast, slow)
+	}
+
+	// Flat leaf-element containers inside a typed value contribute one level and must not
+	// pay (or exceed budget on) a per-element walk.
+	bulk := map[string]any{"b": make([]int64, 100_000)}
+	if out, err := Marshal(bulk); err != nil || !bytes.Contains(out, []byte("0,")) {
+		t.Fatalf("flat []int64 must encode: err=%v", err)
+	}
+}

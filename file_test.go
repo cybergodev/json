@@ -792,6 +792,12 @@ func TestFilePath_PlatformRejections(t *testing.T) {
 		{"reserved NUL", "NUL.txt"},
 		{"reserved COM range", "COM10.bin"},
 		{"reserved LPT range", "LPT11.log"},
+		// Win32's DOS-device matcher also accepts the Unicode superscript digits
+		// ¹²³ (U+00B9/B2/B3) as device digits after COM/LPT — "COM¹.json" resolves
+		// to the COM1 device at CreateFile despite failing the ASCII digit arms.
+		{"reserved COM superscript", "COM¹.json"},
+		{"reserved LPT superscript lowercase", "lpt².log"},
+		{"reserved COM superscript first-dot stem", "COM³.json.bak"},
 		{"ADS single", "file.txt:stream"},
 		{"ADS drive double colon", `C:\dir\file.txt:s`},
 		{"colon at position 0", ":stream"},
@@ -1683,4 +1689,91 @@ func TestForeachFileChunkedBreakStops(t *testing.T) {
 	if seen > 2 {
 		t.Errorf("break did not stop after the first chunk: visited %d items", seen)
 	}
+}
+
+// TestParentPin_ClassificationFailsClosed pins the TOCTOU pin's anchor classification:
+// a pin captured on (or re-checked against) a symlink/junction must be rejected — os.SameFile
+// alone would compare the link's own file ID against itself and pass while all I/O follows
+// the attacker's target. Covers the classification helper directly and the write path's
+// pre-temp + per-rename verification with a symlink-shaped parentBefore.
+func TestParentPin_ClassificationFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("helper classifies link-shaped anchors", func(t *testing.T) {
+		realDir := filepath.Join(dir, "real")
+		if err := os.Mkdir(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyParentDirClass(mustLstat(t, realDir)); err != nil {
+			t.Fatalf("real directory must pass classification: %v", err)
+		}
+
+		plainFile := filepath.Join(dir, "file.json")
+		if err := os.WriteFile(plainFile, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(realDir, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if err := verifyParentDirClass(mustLstat(t, link)); err == nil {
+			t.Fatal("symlink anchor must be rejected")
+		}
+		if err := verifyParentDirClass(mustLstat(t, plainFile)); err == nil {
+			t.Fatal("regular-file anchor must be rejected")
+		}
+	})
+
+	t.Run("atomicWriteFile rejects symlink parentBefore before any write", func(t *testing.T) {
+		payloadDir := filepath.Join(dir, "payload")
+		if err := os.Mkdir(payloadDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "swapped")
+		if err := os.Symlink(payloadDir, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		linkInfo := mustLstat(t, link)
+
+		// The pin baseline IS the link: every os.SameFile re-check would pass —
+		// only the classification gate can reject this shape.
+		err := atomicWriteFile(filepath.Join(payloadDir, "out.json"), []byte(`{"k":1}`), 0o600, false, linkInfo)
+		if err == nil {
+			t.Fatal("symlink-shaped parentBefore must be rejected")
+		}
+		if !errors.Is(err, ErrSecurityViolation) {
+			t.Fatalf("rejection must carry ErrSecurityViolation, got: %v", err)
+		}
+		entries, rerr := os.ReadDir(payloadDir)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("no artifact may exist before pin verification, found: %v", entries)
+		}
+	})
+
+	t.Run("atomicWriteFile accepts real-dir pin and writes", func(t *testing.T) {
+		outDir := filepath.Join(dir, "legit")
+		if err := os.Mkdir(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outPath := filepath.Join(outDir, "ok.json")
+		if err := atomicWriteFile(outPath, []byte(`{"k":1}`), 0o600, false, mustLstat(t, outDir)); err != nil {
+			t.Fatalf("real-directory pin must pass: %v", err)
+		}
+		if _, err := os.Stat(outPath); err != nil {
+			t.Fatalf("write did not land: %v", err)
+		}
+	})
+}
+
+// mustLstat returns the os.Lstat result for path or fails the test.
+func mustLstat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", path, err)
+	}
+	return fi
 }

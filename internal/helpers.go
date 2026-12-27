@@ -116,6 +116,14 @@ func mapPtr(m map[string]any) uintptr {
 
 // mergeObjects handles object merging based on mode
 func mergeObjects(baseMap, overrideMap map[string]any, mode MergeMode, depth int, visited map[uintptr]bool) map[string]any {
+	// Depth gate (defense-in-depth): union/intersection re-enter deepMergeWithMode every
+	// level (which caps at MaxDeepMergeDepth), but the difference branch recurses
+	// mergeObjects→mergeObjectsDifference directly and previously skipped the cap entirely —
+	// the same deep input truncated under two modes and sailed through under a third. The
+	// fail-open verdict matches deepMergeWithMode's.
+	if depth > MaxDeepMergeDepth {
+		return overrideMap
+	}
 	// Cycle detection — mapPtr yields the map header pointer as identity
 	// (see its comment for the allocation trade-off)
 	basePtr := mapPtr(baseMap)

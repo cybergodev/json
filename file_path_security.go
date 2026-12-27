@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -362,10 +363,13 @@ var criticalUnixDirs = []string{
 	"/etc/profile",
 	"/etc/profile.d/",
 	"/etc/environment",
+	"/etc/default/",
 	"/etc/pam.d/",
 	"/etc/ld.so.preload",
+	"/etc/ld.so.conf",
 	"/etc/ld.so.conf.d/",
 	"/etc/ssh/",
+	"/etc/xinetd.conf",
 	"/etc/xinetd.d/",
 	"/etc/inetd.conf",
 	"/etc/exports",
@@ -524,6 +528,14 @@ func validateWindowsPath(absPath string) error {
 			validDevice := false
 			if len(suffix) == 1 && suffix[0] >= '0' && suffix[0] <= '9' {
 				validDevice = true
+			} else if len(suffix) >= 1 && suffix[0] >= utf8.RuneSelf {
+				// Win32's DOS-device matcher also classifies the Unicode superscript digits
+				// ¹²³ (U+00B9/B2/B3) after COM/LPT as device digits — "COM¹.json" still
+				// resolves to the COM1 device. The ASCII byte arms cannot see the multi-byte
+				// spellings; reject them fail-closed (a 3-codepoint false-positive band).
+				if r, _ := utf8.DecodeRuneInString(suffix); r == '¹' || r == '²' || r == '³' {
+					validDevice = true
+				}
 			} else if len(suffix) == 2 {
 				// COM10-COM99, LPT10-LPT99 are reserved too — rejected like the single-digit range
 				if (suffix[0] >= '1' && suffix[0] <= '9') && (suffix[1] >= '0' && suffix[1] <= '9') {

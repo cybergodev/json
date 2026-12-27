@@ -104,8 +104,9 @@ func (vc *validationCache) disable() {
 }
 
 // lookup reports whether jsonStr was previously validated successfully under cacheKey.
-// The key is computed (or shared from Get's prehash) by the caller. Access time is not updated under the read lock;
-// the eviction still works with occasional access-time updates during store. Nil-cache safe (reports a miss).
+// The key is computed (or shared from Get's prehash) by the caller. lookup never refreshes
+// recency: eviction order is insertion-based (see the type doc), not LRU — there are no
+// access-time updates for it to maintain. Nil-cache safe (reports a miss).
 func (vc *validationCache) lookup(jsonStr string, cacheKey validationKey) bool {
 	if vc == nil {
 		return false

@@ -212,6 +212,7 @@ func (n Number) String() string
 func (n Number) Float64() (float64, error)
 func (n Number) Int64() (int64, error)
 func (n Number) MarshalJSON() ([]byte, error)
+func (n *Number) UnmarshalJSON(b []byte) error
 
 type Token any
 type Delim rune
@@ -259,7 +260,7 @@ Retrieves a value from JSON at the specified path.
 | Read shape | Missing/OOB behavior |
 |------------|----------------------|
 | Single path (`users[0].name`, `a[0][5]`, missing property `k[0]`) | `ErrPathNotFound` |
-| Wildcard `[*]` (`items[*].b`, `items[*][5]`) | Skipped per element; all-fail → empty `[]any` + nil error. Primitive/null elements keep positional nil slots under property/slice/wildcard tails |
+| Wildcard `[*]` (`items[*].b`, `items[*][5]`) | Skipped per element; all-fail → empty `[]any` + nil error. Primitive/null elements keep positional nil slots under property/slice/wildcard tails (index tails skip primitives instead of keeping nil slots) |
 | Index/slice/wildcard/property tail after a slice (`rows[0:2][5]`) | Navigates the SLICED array itself (single-path verdicts): OOB → `ErrPathNotFound`; per-element reads use the wildcard form (`rows[0:2][*].x`) |
 | Property over an array / index over a map without the key / slice over a non-array | `ErrTypeMismatch` — not a distribution; use the wildcard form for per-element reads |
 
@@ -267,7 +268,9 @@ Wildcard reads are **collection** reads: the data that matched is the result, an
 result is a valid outcome (check `len`), and per-element misses never fail the call — this
 tolerance is load-bearing for the batch operations' pre-checks. Partial hits keep the matched
 elements (`items[*].b` over `{"items":[{"b":1},{"a":2}]}` → `[1]`). Set/Delete distribution
-does NOT share this tolerance: a mutation that lands nowhere is an error.
+does NOT share this tolerance: a Set mutation that lands nowhere is an error (e.g. `items[*].b`
+on an empty array), while Delete distribution silently no-ops when nothing matches — only a
+single-path Delete on a missing target reports `ErrPathNotFound`.
 
 **Example:**
 ```go
@@ -477,7 +480,7 @@ result, err = json.Set(data, "new.nested.path", "value", cfg)
 
 ### Array Append with [+]
 
-The `[+]` syntax allows appending values to arrays in a single operation. It is **supported by Set only** — Get/Delete on an append marker return an error:
+The `[+]` syntax allows appending values to arrays in a single operation. It is **supported by Set only** — Get/Delete on an append marker return an error. Two placement constraints: `[+]` must be the **last** segment of the path (a property tail after it, e.g. `users[+].name`, is rejected — set the whole element object instead), and a parent path is required (a root-level array cannot be appended to via `[+]`; `[+]` at the start of a path reports "append operation requires a parent path"):
 
 ```go
 // Append single value to array
@@ -595,7 +598,7 @@ result, err = json.Delete(data, "user.temp", cfg)
 func DeleteClean(jsonStr, path string, cfg ...Config) (string, error)
 ```
 
-Deletes a value from JSON and removes null values. Equivalent to calling `Delete` with `CleanupNulls: true` **and** `CompactArrays: true` (cleans up null placeholders and empty array slots; the cleanup is document-wide — see the `Delete` note above).
+Deletes a value from JSON and removes null values. Equivalent to calling `Delete` with `CleanupNulls: true` **and** `CompactArrays: true` (the cleanup is document-wide — it also removes pre-existing nulls and empty containers anywhere in the document, e.g. nulls left by earlier Set gap-fills; plain `Delete` itself removes the targeted element outright and leaves no placeholder — see the `Delete` note above).
 
 **Example:**
 ```go
@@ -1037,7 +1040,7 @@ Iterates over a specific path within a JSON file.
 func ForeachFileChunked(filePath string, chunkSize int, fn func(chunk []*IterableValue) error, cfg ...Config) error
 ```
 
-Iterates over a JSON file in chunks; chunks are delivered after the whole file is loaded and parsed (memory is O(file size)); for memory-bounded streaming use `StreamJSONLChunked`.
+Iterates over a JSON file in chunks; chunks are delivered after the whole file is loaded and parsed (memory is O(file size)); for memory-bounded streaming use `StreamJSONLChunked`. The file's root must be a JSON array — a non-array root reports `ErrTypeMismatch`.
 
 ---
 
@@ -1756,6 +1759,8 @@ func NewSchema(cfg SchemaConfig) *Schema
 
 ## Processor Type
 
+> **Package-level mirrors:** most Processor methods have a same-named package-level function that operates on the lazily-created global processor (see `SetGlobalProcessor`/`ShutdownGlobalProcessor`) — e.g. `json.Get`, `json.CompilePath`, `json.PreParse`, `json.GetStats`. Processor-only methods: `Close`, `IsClosed`, `GetConfig`, `SetLogger`, `ValidBytes`, `CompactBuffer`. Package-only: `GetTyped[T]` / `StreamLinesInto[T]` (their Processor-bound forms `GetTypedWithProcessor[T]` / `StreamLinesIntoWithProcessor[T]` exist because Go methods cannot declare their own type parameters), plus `RedactedPath`, `SafeError`, the dangerous-pattern registration functions, and the hook constructors.
+
 ### New
 
 ```go
@@ -2238,13 +2243,12 @@ they served live on the explicit wildcard forms (`users[*].name`,
 arrays, maps, and slices — a documented write feature with no navigator
 counterpart.
 
-**Residual parity scope (disclosed):** for paths WITH a collection segment whose
-elements are themselves recursively collection-shaped (e.g. `items[*][0]` where
-each row is an array of object-bearing arrays), Get's index tail keeps the
-per-row distributed read while GetCompiled navigates plainly — the two engines
-answer differently for that shape. Direct wildcard/slice tails over plain
-containers (`m[*][0]` with object-array rows) agree. Unifying the recursive
-shape is a deliberate major-version follow-up, not an oversight.
+**Residual parity scope:** recursive collection shapes (`items[*][0]` where each
+row is an array of object-bearing arrays) were re-verified empirically after the
+index-distribution gate landed — `Get` and `GetCompiled` return identical values
+for the tested shapes (`items[*][0]`, `m[*][0]`, nested and mixed row shapes), and
+no residual engine divergence is currently known for paths both engines execute.
+Any divergence found in the wild should be treated as a bug and disclosed here.
 
 **Bracket index over a map — route-dependent semantics (disclosed):** the same
 final segment (map, numeric index) behaves differently per route: `Set("m[0]",
@@ -2616,8 +2620,11 @@ Convenience constructors (`LoggingHook`, `TimingHook`, `ValidationHook`,
 > (e.g., `json.Get(data, "")` returns the full document). The `$` symbol is
 > **not** supported as a root reference and will return a "path not found" error.
 >
-> **Not supported:** recursive descent (`..` — rejected as a path-traversal
-> attempt) and quoted keys (`user["name"]` — use `user.name` or escapes).
+> **Not supported:** recursive descent and quoted keys (`user["name"]` — use
+> `user.name` or escapes). A complete `..` segment (e.g. `".."`, `"a/.."`,
+> `"user/../name"`) is rejected as a path-traversal attempt
+> (`ErrSecurityViolation`); empty dot segments inside a name (`"a..b"`) are not
+> recursive-descent syntax — they are silently folded to `"a.b"`.
 > A bare numeric token in dot notation equals an array index (`"items.0"` ≡
 > `items[0]`) when it is canonical (no leading zeros); `"01"` is treated as a
 > string map key (RFC 6901 rule).

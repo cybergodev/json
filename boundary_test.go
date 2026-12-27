@@ -1367,6 +1367,13 @@ func TestValidateUnixPath_Boundary(t *testing.T) {
 		{"root blocked", "/root/.bashrc", true},
 		{"var log blocked", "/var/log/syslog", true},
 		{"case-insensitive etc passwd", "/ETC/PASSWD", true},
+		// Persistence-vector deny-list completions: the loader config itself, the
+		// Debian/systemd unit-environment directory, and the xinetd daemon config
+		// (its .d/ sibling and inetd.conf were already listed).
+		{"etc ld.so.conf blocked", "/etc/ld.so.conf", true},
+		{"etc ld.so.conf sibling prefix blocked", "/etc/ld.so.conf.local", true},
+		{"etc default subtree blocked", "/etc/default/app", true},
+		{"etc xinetd.conf blocked", "/etc/xinetd.conf", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -205,9 +205,9 @@ func NewEncoder(w io.Writer, cfg ...Config) *Encoder {
 }
 
 // encodeFastDepthOK reports whether the Encoder.Encode fast path may encode v within the effective MaxDepth baseline (constructor cfg wins; otherwise the current global processor's baked config).
-// Typed (non-JSON-native) roots are pre-walked here —
-// their stdlib fallback inside the fast encoder has no depth cap of its own (SetMaxEncodeDepth bounds only the fast encoder's native container recursion),
-// so without this gate Encode(deepStructChain) would succeed past MaxDepth while Marshal/Pretty reject the same value with ErrDepthLimit.
+// Typed (non-JSON-native) roots are pre-walked here so the rejection surfaces the full
+// path's ErrDepthLimit taxonomy (the fast encoder's encodeSlow pre-walk bounds typed values
+// one layer down, inside JSON-native roots, with the remaining native-depth budget).
 // Non-positive baselines resolve to the package cap (effectiveEncodeDepth) so a typed root cannot bypass the pre-walk.
 // Mirrors fastEncodeSimpleToBytes' typed-root gate.
 func encodeFastDepthOK(processor *Processor, enc *Encoder, v any) bool {
@@ -1219,6 +1219,11 @@ func (dec *Decoder) parseString() (string, error) {
 			if uerr := dec.buf.UnreadByte(); uerr != nil {
 				return "", fmt.Errorf("unread failed: %w", uerr)
 			}
+			// The lead byte was already counted at the loop's offset++ above; UnreadByte
+			// returns it to the buffer, so undo that count — the re-read below then counts
+			// every consumed byte exactly once (without this, each multi-byte rune drifted
+			// InputOffset and every later SyntaxError.Offset by +1).
+			dec.offset--
 			peek, _ := dec.buf.Peek(utf8.UTFMax)
 			r, size := utf8.DecodeRune(peek)
 			if r == utf8.RuneError && size == 1 {
@@ -1400,7 +1405,10 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 	// Gate BOTH modes with the shared RFC 8259 grammar.
 	if !internal.IsValidJSONNumber(numStr) {
 		return nil, &SyntaxError{
-			msg:    fmt.Sprintf("invalid number: %s", numStr),
+			// SECURITY (echo cap): numStr is bounded only by the maxBytes stream gate
+			// (up to MaxJSONSize) — a malformed megabyte-digit literal must not be copied
+			// whole into the error text (same policy as readPrimitiveValue).
+			msg:    fmt.Sprintf("invalid number: %s", truncateString(numStr, errTokenEchoMaxLen)),
 			Offset: dec.offset - int64(len(numStr)),
 		}
 	}
@@ -1414,7 +1422,7 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 	val, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		return nil, &SyntaxError{
-			msg:    fmt.Sprintf("invalid number: %s", numStr),
+			msg:    fmt.Sprintf("invalid number: %s", truncateString(numStr, errTokenEchoMaxLen)),
 			Offset: dec.offset - int64(len(numStr)),
 		}
 	}
@@ -1427,37 +1435,17 @@ func (dec *Decoder) parseNumber(first byte) (any, error) {
 // the same accounting as the fast encoder's enterContainer.
 // Checking depth at LEAF entry instead let a chain of exactly maxDepth+1 containers with an EMPTY innermost slip through here while the fast encoder rejected it.
 func (p *Processor) validateDepth(value any, maxDepth, currentDepth int) error {
-	switch v := value.(type) {
-	case map[string]any:
-		if err := checkContainerDepth(currentDepth+1, maxDepth); err != nil {
-			return err
-		}
-		for _, val := range v {
-			if err := p.validateDepth(val, maxDepth, currentDepth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	case []any:
-		if err := checkContainerDepth(currentDepth+1, maxDepth); err != nil {
-			return err
-		}
-		for _, val := range v {
-			if err := p.validateDepth(val, maxDepth, currentDepth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	case map[any]any:
-		if err := checkContainerDepth(currentDepth+1, maxDepth); err != nil {
-			return err
-		}
-		for _, val := range v {
-			if err := p.validateDepth(val, maxDepth, currentDepth+1); err != nil {
-				return err
-			}
-		}
-		return nil
+	return validateDepthAny(value, maxDepth, currentDepth, nil, nil)
+}
+
+// validateDepthAny dispatches one node to its walker: JSON-native containers share the
+// gray/black sets (validateDepthNative), leaves short-circuit on the hot path, and typed
+// containers fall to validateDepthReflect with its own fresh visited state — the same
+// per-boundary handoff the pre-DAG-fix walk had.
+func validateDepthAny(value any, maxDepth, currentDepth int, onStack, validated map[nativeContainerID]struct{}) error {
+	switch value.(type) {
+	case map[string]any, []any, map[any]any:
+		return validateDepthNative(value, maxDepth, currentDepth, onStack, validated)
 	case nil, bool, float64, string, json.Number, Number,
 		int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64, float32:
@@ -1471,6 +1459,83 @@ func (p *Processor) validateDepth(value any, maxDepth, currentDepth int) error {
 	// not re-walked and PURE-POINTER cycles are rejected (recursion is additionally bounded
 	// by maxDepth and maxPointerHops).
 	return validateDepthReflect(value, maxDepth, currentDepth, nil, nil)
+}
+
+// nativeContainerID identifies a JSON-native container for the gray/black sets: the runtime
+// header pointer plus the element count, so two slices aliasing one backing array at
+// different lengths stay distinct identities while a genuine re-entry (reference cycle) maps
+// to the same id.
+type nativeContainerID struct {
+	ptr uintptr
+	n   int
+}
+
+func nativeContainerIDOf(value any) nativeContainerID {
+	switch v := value.(type) {
+	case map[string]any:
+		return nativeContainerID{reflect.ValueOf(v).Pointer(), len(v)}
+	case []any:
+		return nativeContainerID{reflect.ValueOf(v).Pointer(), len(v)}
+	case map[any]any:
+		return nativeContainerID{reflect.ValueOf(v).Pointer(), len(v)}
+	}
+	return nativeContainerID{}
+}
+
+// validateDepthNative walks JSON-native containers with gray/black pointer-identity sets,
+// the same sharing semantics validateDepthReflect already applies to typed containers:
+// gray (onStack) = nodes on the CURRENT DFS path — a revisit there is a reference cycle and
+// keeps the ErrDepthLimit verdict; black (validated) = fully validated subtrees — a shared
+// (DAG) reference skips the re-walk so the walk stays O(nodes) instead of O(paths). Without
+// the sets a planted value whose every level holds two references to the same child
+// enumerated 2^k DFS paths and hung SetFromParsed/Marshal on legal, depth-bounded input.
+// BLACK-SET NUANCE (same approximation as validateDepthReflect): a subtree first validated
+// at a SHALLOWER prefix stays validated when a second, deeper reference would have exceeded
+// the cap — the encoder's own depth gate still rejects the over-deep encode downstream.
+func validateDepthNative(value any, maxDepth, currentDepth int, onStack, validated map[nativeContainerID]struct{}) error {
+	id := nativeContainerIDOf(value)
+	if _, cycle := onStack[id]; cycle {
+		// Same ErrDepthLimit verdict the depth cap previously produced once a planted cycle
+		// burned its levels; surfaced earlier and cheaper now.
+		return checkContainerDepth(maxDepth+1, maxDepth)
+	}
+	if _, seen := validated[id]; seen {
+		return nil
+	}
+	if err := checkContainerDepth(currentDepth+1, maxDepth); err != nil {
+		return err
+	}
+	if onStack == nil {
+		onStack = make(map[nativeContainerID]struct{}, 8)
+		validated = make(map[nativeContainerID]struct{}, 8)
+	}
+	onStack[id] = struct{}{}
+	var err error
+	switch v := value.(type) {
+	case map[string]any:
+		for _, val := range v {
+			if err = validateDepthAny(val, maxDepth, currentDepth+1, onStack, validated); err != nil {
+				break
+			}
+		}
+	case []any:
+		for _, val := range v {
+			if err = validateDepthAny(val, maxDepth, currentDepth+1, onStack, validated); err != nil {
+				break
+			}
+		}
+	case map[any]any:
+		for _, val := range v {
+			if err = validateDepthAny(val, maxDepth, currentDepth+1, onStack, validated); err != nil {
+				break
+			}
+		}
+	}
+	delete(onStack, id)
+	if err == nil {
+		validated[id] = struct{}{}
+	}
+	return err
 }
 
 // checkContainerDepth rejects a container occupying depth level (root = 1) beyond maxDepth —
@@ -2218,10 +2283,11 @@ func isJSONNativeValue(value any) bool {
 // Depth contract: maxDepth is Config.MaxDepth;
 // non-positive values are normalized to the package default by effectiveEncodeDepth
 // BEFORE the typed-root gate (a raw 0 would skip the pre-walk
-// and reach the encoder's uncapped stdlib fallback — the fast-path twin of the CR1 regression).
-// Typed (non-JSON-native) roots are depth-pre-walked here: the encoder's internal stdlib fallback for such values has no cap of its own.
-// KNOWN LIMITATION: a typed value NESTED inside a JSON-native root (e.g. map[string]any{"x": deepStructChain}) is not pre-walked —
-// only the FastEncoder's own container cap (SetMaxEncodeDepth) applies to the native layers around it.
+// and reach the encoder's stdlib fallback below its own depth budget — the fast-path twin of the CR1 regression).
+// Typed (non-JSON-native) roots are depth-pre-walked here so the rejection surfaces the full
+// path's ErrDepthLimit taxonomy; typed values NESTED inside a JSON-native root
+// (e.g. map[string]any{"x": deepStructChain}) are bounded one layer down, by the fast
+// encoder's own encodeSlow pre-walk against the remaining native-depth budget.
 func (p *Processor) fastEncodeSimpleCore(value any, maxDepth int) (encoder *internal.FastEncoder, fixupNeeded bool, ok bool) {
 	maxDepth = effectiveEncodeDepth(maxDepth)
 	if !isJSONNativeValue(value) {

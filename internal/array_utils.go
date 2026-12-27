@@ -19,6 +19,31 @@ func ParseArrayIndex(property string) (int, bool) {
 	return ParseIntFast(property)
 }
 
+// SliceSegmentPtrs extracts the [start:end:step] pointer triple from a parsed slice
+// segment: a pointer is set only when the segment explicitly carries the field, and each
+// value gets its own copy (Index stores START for slices — the raw form; the PerformArraySlice
+// family normalizes negatives). The pure-field extraction sites (compiled applySlice,
+// ParseSliceComponents) previously hand-copied this pattern. STEP-0 AND DEFAULT POLICIES
+// STAY AT THE CALL SITES: compiled paths reject step 0 outright, recursive.go's
+// sliceSegmentIndices normalizes 0→1 with a default of 1, and its buildSlicePtrs passes 0
+// through — those two bind caller-RESOLVED baselines, not segment fields, so they
+// deliberately do not route through here.
+func SliceSegmentPtrs(segment PathSegment) (start, end, step *int) {
+	if segment.HasStart() {
+		v := segment.Index // Index stores start for slices
+		start = &v
+	}
+	if segment.HasEnd() {
+		v := segment.End
+		end = &v
+	}
+	if segment.HasStep() {
+		v := segment.Step
+		step = &v
+	}
+	return start, end, step
+}
+
 // ParseSliceComponents parses a slice expression like "1:5:2" into start, end, step pointers.
 // Missing components are returned as nil.
 //
@@ -29,18 +54,7 @@ func ParseSliceComponents(slicePart string) (start, end, step *int, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if seg.HasStart() {
-		v := seg.Index // parseSliceAccess stores start in Index
-		start = &v
-	}
-	if seg.HasEnd() {
-		v := seg.End
-		end = &v
-	}
-	if seg.HasStep() {
-		v := seg.Step
-		step = &v
-	}
+	start, end, step = SliceSegmentPtrs(seg)
 	return start, end, step, nil
 }
 

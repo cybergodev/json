@@ -135,7 +135,9 @@ func (p *Processor) securityFieldsMatch(cfg *Config) bool {
 // per-config patterns).
 // Any other cfg builds a transient, cache-less validator.
 func (p *Processor) validateInputForOptions(jsonStr string, options *Config) error {
-	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
+	// nil-options guard for parity with the bytes variant below (current callers always
+	// pass prepareOptions products; the guard keeps the three entries' contracts aligned).
+	if options == nil || options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.validateInput(jsonStr)
 	}
 	return buildTransientValidator(options).validateJSONInput(jsonStr)
@@ -147,7 +149,8 @@ func (p *Processor) validateInputForOptions(jsonStr string, options *Config) err
 // the processor's cached validator and the per-call-cfg transient validator (whose cache is disabled anyway, so the shared hash only replaces its internal computation).
 // jsonHash MUST equal hashStringToUint64(jsonStr).
 func (p *Processor) validateInputForOptionsHashed(jsonStr string, options *Config, jsonHash uint64) error {
-	if options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
+	// nil-options guard for parity with the bytes variant below.
+	if options == nil || options == &defaultConfigSingleton || p.securityFieldsMatch(options) {
 		return p.securityValidator.validateJSONInputPrehashed(jsonStr, jsonHash)
 	}
 	return buildTransientValidator(options).validateJSONInputPrehashed(jsonStr, jsonHash)

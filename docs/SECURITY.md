@@ -109,7 +109,7 @@ Cache operations include security measures:
 
 - **Sensitive data detection**: Automatic exclusion of sensitive data from cache
 - **Secure hashing**: 64-bit identity-hash cache keys; the validation-cache layer re-verifies the exact input on every hit (result-cache hits trust the composite key)
-- **Injection-safe keys**: cache keys are fixed-size internal structs (operation, hashes, path), never caller-controlled strings, so cache injection is impossible by construction
+- **Injection-safe keys**: cache keys are comparable structs (operation tag, document hash, length-capped path, config hash) — no key string is ever composed, concatenated or formatted, so cache injection is impossible by construction
 - **TTL enforcement**: Automatic expiration of cached data
 
 ---
@@ -424,7 +424,7 @@ err = processor.SaveToFile("./output/result.json", data) // ✓ Safe
 
 // Unsafe operations (will be rejected)
 _, err = processor.LoadFromFile("../../../etc/passwd")     // ✗ Path traversal
-_, err = processor.LoadFromFile("/etc/shadow")             // ✗ System directory
+_, err = processor.LoadFromFile("/etc/shadow")             // ✗ System directory (Unix; on Windows the same path is rejected by the fail-closed parent-directory check)
 _, err = processor.LoadFromFile("file\x00.json")           // ✗ Null byte
 ```
 
@@ -433,7 +433,8 @@ _, err = processor.LoadFromFile("file\x00.json")           // ✗ Null byte
 Access to sensitive system directories is blocked:
 
 ```go
-// Blocked paths (Unix/Linux):
+// Blocked paths (Unix/Linux; representative, non-exhaustive — see the
+// full criticalUnixDirs list under System Directory Protection below):
 // - Directory-level: /dev/, /proc/, /sys/, /root/, /boot/, /var/log/,
 //   /usr/bin/, /usr/sbin/, /sbin/, /bin/
 // - Specific files under /etc/ (the /etc/ directory itself is not blocked):
@@ -538,7 +539,10 @@ defer processor.Close()
 
 // Cache will skip values containing sensitive patterns
 result, err := processor.Get(jsonString, "user.credentials")
-// The result won't be cached if it contains sensitive patterns
+// The result won't be cached if it contains sensitive patterns.
+// Scope note: detection inspects the KEYS and leaf values of the result
+// object itself; a query path merely named "user.credentials" does not
+// trigger exclusion (a string leaf without sensitive bytes is cacheable).
 ```
 
 ### Secure Cache Keys
@@ -569,10 +573,11 @@ cacheKey := validationKey{length: len(input), h1: h1}
 ### Cache Key Validation
 
 Cache injection is prevented **by construction**, not by validation: cache keys are
-fixed-size internal structs — `{op, jsonHash, path, optsHash}` for the result cache
-and `{length, h1}` for the validation cache — never caller-controlled strings.
-There are no string keys to validate, no concatenation to inject into, and path
-components are length-capped (`MaxPathLength`) before they reach a key.
+comparable structs — `{op, jsonHash, path, optsHash}` for the result cache (the
+`path` component is caller-controlled but length-capped via `MaxPathLength` before
+it enters the key) and `{length, h1}` for the validation cache. No key string is
+ever composed, concatenated or formatted, so there is nothing to inject into and
+no string keys to validate.
 (An older string-key validation step no longer exists.)
 
 ### Cache Size Limits
@@ -611,7 +616,7 @@ if err != nil {
 }
 defer processor.Close()
 
-_, err := processor.Get(jsonString, "user.password")
+_, err = processor.Get(jsonString, "user.password")
 if err != nil {
     // Default Error() includes full path - do NOT expose to clients
     fmt.Printf("Error: %v\n", err)
@@ -756,7 +761,9 @@ if err != nil {
 }
 defer processor.Close()
 
-// Operations will respect concurrency limits automatically
+// MaxConcurrency is a non-blocking, fail-fast limit: when the limit is already
+// in use, the incoming operation is rejected IMMEDIATELY with ErrConcurrencyLimit
+// (it is not queued). Callers must handle the error and retry (e.g. with backoff).
 var wg sync.WaitGroup
 for i := 0; i < 1000; i++ {
     wg.Add(1)
@@ -841,12 +848,15 @@ if err != nil {
 defer processor.Close()
 
 // Or use explicit cleanup
-processor, err := json.New()
-// ... use processor ...
-processor.Close()
+p2, err := json.New()
+if err != nil {
+    log.Fatal(err)
+}
+// ... use p2 ...
+_ = p2.Close() // explicit cleanup; check the error if callers depend on it
 
 // Check if processor is closed
-_, err := processor.Get(jsonString, "data")
+_, err = processor.Get(jsonString, "data")
 if errors.Is(err, json.ErrProcessorClosed) {
     log.Printf("Processor is closed")
 }
@@ -864,7 +874,9 @@ if err != nil {
 }
 defer processor.Close()
 
-// Safe concurrent access
+// Safe concurrent access: the processor is thread-safe. Note that with the
+// default MaxConcurrency (50), operations beyond the limit fail fast with
+// ErrConcurrencyLimit and must be retried by the caller.
 var wg sync.WaitGroup
 for i := 0; i < 100; i++ {
     wg.Add(1)
@@ -1639,7 +1651,7 @@ The library detects all zero-width and invisible Unicode characters:
 "/etc/dhcp/dhclient-enter-hooks.d/", "/etc/dhcp/dhclient-exit-hooks.d/",
 "/etc/sudoers.d/", "/etc/profile.d/", "/etc/pam.d/", "/etc/ld.so.conf.d/", "/etc/ssh/"
 
-// Protected system files (only these /etc/ files — the directory
+// Protected system files (the complete /etc/ file list — the directory
 // itself is not blocked, so /etc/myconfig.json remains readable).
 // Each per-file entry is a PREFIX match: same-prefix files are blocked
 // too (e.g. /etc/hosts.allow, /etc/passwd-, /etc/profile.bak) —
@@ -1647,7 +1659,8 @@ The library detects all zero-width and invisible Unicode characters:
 "/etc/passwd", "/etc/shadow", "/etc/sudoers",
 "/etc/hosts", "/etc/fstab", "/etc/crontab", "/etc/anacrontab",
 "/etc/rc.local", "/etc/profile", "/etc/environment",
-"/etc/ld.so.preload", "/etc/inetd.conf", "/etc/exports"
+"/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/inetd.conf",
+"/etc/xinetd.conf", "/etc/exports"
 ```
 
 ### Memory Safety Mechanisms
@@ -1825,7 +1838,7 @@ func validationCacheKeyFor(jsonStr string) validationKey {
 
 const securityCacheHighWatermark = 8000  // Fixed threshold for validation cache (independent of MaxCacheSize)
 
-func (vc *validationCache) evictLRU() {
+func (vc *validationCache) evictLRU(incomingBytes int) {
     // Evict entries with the oldest timestamps (insertion order)
     // Remove oldest 25%
     // Prevents cache thrashing
@@ -1927,11 +1940,11 @@ const (
 //    - Repeated separator detection (:::, [[[, }}})
 ```
 
-### Zero-Width Character Detection
+### Zero-Width Character Detection — Scope and Layer Applicability
 
 The library detects invisible Unicode characters that could bypass pattern
 matching. See the canonical list under
-[Zero-Width Character Detection](#zero-width-character-detection) above \u2014 the
+[Zero-Width Character Detection](#zero-width-character-detection) above — the
 `containsZeroWidthChars` function is used only in the path-validation layer
 (`validatePathSecurity`, security.go); the JSON content-validation layer
 (`validateJSONSecurity`) does not detect zero-width characters; it checks
@@ -1947,7 +1960,9 @@ character (`\uFFFD`).
 
 #### Unix/Linux Protected Paths
 ```go
-blockedPaths := []string{
+// criticalUnixDirs — representative excerpt; see file_path_security.go
+// (criticalUnixDirs) for the complete list.
+criticalUnixDirs := []string{
     "/dev/",       // Device files
     "/proc/",      // Process information
     "/sys/",       // System information
@@ -1970,8 +1985,9 @@ blockedPaths := []string{
     "/etc/rc.d/",  // Boot scripts
     "/etc/profile", // Shell startup
     "/etc/environment", // PAM environment injection
-    "/etc/ld.so.preload", // Preload rootkit vector
-    "/etc/xinetd.d/", // Legacy service persistence
+    "/etc/ld.so.preload", "/etc/ld.so.conf", // Preload/linker paths
+    "/etc/default/", // Pkg service config
+    "/etc/xinetd.conf", "/etc/xinetd.d/", // Legacy service persistence
     "/etc/inetd.conf", // Legacy service persistence
     "/etc/exports", // NFS share configuration
     "/etc/apt/",   // Package sources

@@ -118,10 +118,25 @@ func (p *Processor) ForeachWithPathAndControl(jsonStr, path string, fn func(key 
 //
 // GOVERNANCE NOTE: only the parse (iterRoot → Get) holds the governed slot.
 // The re-encode and output-guard tail runs after that slot is released —
-// an intentional exception to Close()'s drain model,
-// safe by construction because the tail touches only process-global pools and immutable config;
-// keep that property true when extending the tail.
-func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (string, error) {
+// an intentional exception to Close()'s drain model. The tail is safe against a
+// concurrent Close for an IMPLEMENTATION reason, not "immutable pools": guardMutationOutput
+// resolves the processor's own securityValidator, whose Close only CAS-swaps in a disabled
+// sentinel and never frees the immutable pattern tables — so a post-release Close can
+// disable the validation CACHE but cannot invalidate the tables the tail reads. Keep that
+// invariant (Close never releases pattern tables) true when extending the tail.
+func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *IterableValue), cfg ...Config) (result string, err error) {
+	// SAFETY: this is the mutation family's only (string, error) entry WITHOUT an entry
+	// recover net — Set/SetMultiple/Delete register one as their first statement, converting
+	// an unexpected internal panic into the family's error contract (original document +
+	// error) instead of crashing the caller's process. Same net, same label convention;
+	// the callback kernel has its own net above, so this one covers the re-encode and
+	// output-guard tail (mutationResultString / guardMutationOutput).
+	defer func() {
+		if r := recover(); r != nil {
+			result = jsonStr
+			err = recoverInternalPanic("ForeachReturn", r)
+		}
+	}()
 	// prepareOptions resolves the per-call cfg through Config.Validate — the same funnel
 	// Set/SetMultiple/Delete use. The previous hand-parsed reads diverged from the mutation
 	// family: with a zero cfg{} the output cap shrank to the processor's baked limit where
@@ -154,7 +169,7 @@ func (p *Processor) ForeachReturn(jsonStr string, fn func(key any, item *Iterabl
 	// wins, else the processor's setting (resolveBoolOption — the same rule
 	// Set applies). The escape is fused into the re-encode pass — see mutationResultString.
 	escapeHTML := resolveBoolOption(hasCfg, options.EscapeHTML, p.config.EscapeHTML)
-	result, err := mutationResultString(data, escapeHTML, p.effectiveMutationEncodeDepthFor(hasCfg, options))
+	result, err = mutationResultString(data, escapeHTML, p.effectiveMutationEncodeDepthFor(hasCfg, options))
 	if err != nil {
 		// Wrapped like every other mutation path's encode failure
 		// (Set/Delete/SetMultiple), so callers can errors.As a JsonsError.
@@ -296,11 +311,11 @@ func (p *Processor) CompilePath(path string) (cp *CompiledPath, err error) {
 // The path string was checked when CompilePath built it — full security scan for built-in syntax,
 // length bound only for custom parsers — and GetCompiled itself takes a *CompiledPath, so no path string is re-checked here.
 //
-// SCOPE: compiled navigation does not replicate Get's distributed reads,
-// and the two distributed shapes diverge differently: a property path over an array of objects fails loudly (ErrTypeMismatch),
-// while an index over nested arrays-of-objects SILENTLY returns the first inner array's element,
-// where Get returns the distributed result — a quiet wrong answer.
-// Migrate such paths to GetCompiled only after checking their shape (see CompiledPath.Get).
+// SCOPE: compiled navigation does not replicate Get's distributed reads — Get-only distribution
+// lives on the explicit wildcard forms (e.g. "arr[*].key", "m[*][0]"). For the non-wildcard shapes
+// both engines agree since the AUDIT-003 gate: a property path over an array errors on both
+// (ErrTypeMismatch), and a leading index over nested arrays reads the first inner array plainly on
+// both. Migrate such paths to GetCompiled only after checking their shape (see CompiledPath.Get).
 func (p *Processor) GetCompiled(jsonStr string, cp *CompiledPath) (result any, err error) {
 	// SAFETY: see Get — internal panics surface as an error, not a crash.
 	defer func() {

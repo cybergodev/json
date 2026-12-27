@@ -109,7 +109,8 @@ func (p *Processor) assignValueToSlice(arr []any, start, end, step int, value an
 
 	// SECURITY: clamp before `i += step` — a near-MaxInt step wraps past MinInt and indexes
 	// the array out of range. A step >= the range width writes only position start, so the clamp
-	// is semantically identical.
+	// is semantically identical. getSliceParameters applies the same clamp for the
+	// auto-extension path; this repeat is defensive and idempotent.
 	if step > end-start {
 		step = end - start
 	}

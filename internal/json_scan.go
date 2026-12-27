@@ -1,13 +1,32 @@
 package internal
 
+import "bytes"
+
 // JSONScanState tracks the string/escape/depth discipline of a byte-level JSON structure walker.
-// The inString/escaped state machine lives here once as the single source of truth: security.go's validateStructureLimits and file.go's checkNestingDepth consume its event stream,
+// The inString/escaped state machine lives here once as the single source of truth: security.go's scanStructureLimits and file.go's checkLineStructureLimits consume its event stream,
 // instead of carrying private copies, whose hand-mirrored fixes could let the JSONL depth cap silently diverge from the document cap.
 // Each walker keeps only its own accounting (duplicate keys, container counts, bracket defenses).
 type JSONScanState struct {
 	depth    int
 	inString bool
 	escaped  bool
+}
+
+// JSONScanLocateStringBodyEnd returns the offset RELATIVE TO body of the first structural
+// byte in a string BODY (the bytes after the opening quote): the closing quote, or an
+// escape backslash before it. -1 when the remainder holds neither — an unterminated body
+// keeps the caller's per-byte walk. Shared by the two structure gates' bulk-skip arms
+// (file.go's checkLineStructureLimits and security.go's scanStructureLimits long-body
+// path), which hand-copied the IndexByte pairing; each caller keeps its own short-body
+// probe, container counting, and error bookkeeping.
+func JSONScanLocateStringBodyEnd(body []byte) int {
+	if q := bytes.IndexByte(body, '"'); q >= 0 {
+		if bs := bytes.IndexByte(body[:q], '\\'); bs >= 0 {
+			return bs
+		}
+		return q
+	}
+	return -1
 }
 
 // JSONScanEvent classifies one consumed byte for the walkers' accounting.

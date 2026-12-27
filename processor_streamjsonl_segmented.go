@@ -280,9 +280,9 @@ func alignSegmentEnd(f *os.File, end, size int64, scratch []byte) (int64, error)
 // When small is true the caller must hand the file to its single-pass engine and return that result directly (no double governance, no double op count on that path).
 // The caller owns file (defer Close) and holds opts for the stream's duration (resolveJSONLOptions results are not drawn from the config pool).
 func (p *Processor) openJSONLSegmentTarget(filename string, cfg []Config) (file *os.File, st os.FileInfo, opts *Config, small bool, err error) {
-	file, err = openValidatedFile(filename,
-		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
-		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
+	// Shared validated open (see openJSONLFileStream — the closure pair was a hand copy
+	// of the StreamJSONLFile site).
+	file, err = p.openJSONLFileStream(filename, cfg)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
@@ -315,12 +315,9 @@ func (p *Processor) openJSONLSegmentTarget(filename string, cfg []Config) (file 
 //		return nil
 //	})
 func StreamJSONLFileSegmented(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLFileSegmented(filename, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLFileSegmented(filename, fn, cfg...)
+	})
 }
 
 // StreamJSONLParallelFileSegmented is the parallel-decode variant of StreamJSONLFileSegmented: a JSONL file of any size,
@@ -377,10 +374,7 @@ func (p *Processor) StreamJSONLParallelFileSegmented(ctx context.Context, filena
 //		return nil
 //	})
 func StreamJSONLParallelFileSegmented(ctx context.Context, filename string, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallelFileSegmented(ctx, filename, workers, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLParallelFileSegmented(ctx, filename, workers, fn, cfg...)
+	})
 }

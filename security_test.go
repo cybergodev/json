@@ -1232,6 +1232,20 @@ func TestSecurity_CustomDangerousPattern(t *testing.T) {
 	}
 }
 
+// TestSecurity_EmptyGlobalPatternDropped pins the global registry's empty-pattern guard:
+// an empty/whitespace-only Pattern can never match (IndexIgnoreCase returns -1 for an empty
+// needle), so registering one must not leave a silently inert entry in ListDangerousPatterns
+// — the same fail-open Config.Validate closes on AdditionalDangerousPatterns.
+func TestSecurity_EmptyGlobalPatternDropped(t *testing.T) {
+	before := len(ListDangerousPatterns())
+	RegisterDangerousPattern(DangerousPattern{Pattern: "", Name: "empty"})
+	RegisterDangerousPattern(DangerousPattern{Pattern: "   \t", Name: "whitespace"})
+	after := len(ListDangerousPatterns())
+	if after != before {
+		t.Fatalf("empty patterns must be dropped: before=%d after=%d", before, after)
+	}
+}
+
 // TestSecurity_NonASCIIPath exercises validatePathSecurity non-ASCII / NFC path
 // (security.go): must not panic and must remain usable.
 func TestSecurity_NonASCIIPath(t *testing.T) {
@@ -3589,17 +3603,8 @@ func TestInvalidateCachedResult(t *testing.T) {
 // report exactly the enforced set's presence - true for any built-in pattern
 // occurrence at any casing, false for clean input.
 func TestHasEnforcedPatternOccurrence(t *testing.T) {
-	sv := newSecurityValidator(
-		100*1024*1024, // maxJSONSize
-		1024,          // maxPathLength
-		200,           // maxNestingDepth
-		false,         // fullSecurityScan
-		false,         // disableDefaultPatterns
-		false,         // detectDuplicateKeys
-		nil,           // additionalPatterns
-		100000,        // maxObjectKeys
-		100000,        // maxArrayElements
-	)
+	// The wrapper is stateless (scanWindowPatterns with a nil recording slice), so no
+	// validator instance is needed here.
 
 	tests := []struct {
 		name string
@@ -3617,7 +3622,7 @@ func TestHasEnforcedPatternOccurrence(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := sv.hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
+			if got := hasEnforcedPatternOccurrence(tt.doc); got != tt.want {
 				t.Errorf("hasEnforcedPatternOccurrence(%q) = %v, want %v", tt.doc, got, tt.want)
 			}
 		})
@@ -3764,7 +3769,7 @@ func TestArmedGateProbeFusion(t *testing.T) {
 				}
 				orFlag = orFlag || found
 			}
-			probe := armed.hasEnforcedPatternOccurrence(doc)
+			probe := hasEnforcedPatternOccurrence(doc)
 			if orFlag != probe {
 				t.Fatalf("fused OR flag %v != probe %v for doc len %d", orFlag, probe, len(doc))
 			}

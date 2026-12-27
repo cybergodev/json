@@ -7,7 +7,7 @@
 [![Security](https://img.shields.io/badge/Security-Hardened-red.svg)](docs/SECURITY.md)
 
 > 一个线程安全的 Go JSON 库：`encoding/json` 兼容签名、基于路径的访问、流式处理，
-> 默认开启输入校验（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences-d-002)）。
+> 默认开启输入校验（见[兼容性说明](docs/COMPATIBILITY.md#security-hardening-differences)）。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -54,7 +54,7 @@
 
 ## 特性
 
-- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选的末尾配置参数；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences-d-002) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
+- **直接替换兼容** - 所有 `encoding/json` 函数签名支持，可选的末尾配置参数；[默认安全校验](docs/COMPATIBILITY.md#security-hardening-differences) 会拒绝 `encoding/json` 接受的部分文档（超大、超深、非法 UTF-8、含危险内容模式）
 - **路径操作** - 点号语法、数组切片、字段提取、JSON Pointer (RFC 6901)
 - **类型安全** - `GetTyped[T]` 泛型、带默认值的类型化获取器、`AccessResult` 类型转换
 - **流式处理** - 文件迭代、流式迭代器、JSONL/NDJSON 处理、并行 worker
@@ -370,7 +370,7 @@ cfg.MaxConcurrency = 50
 
 // 处理开关
 cfg.CreatePaths = true  // Set 自动创建缺失中间路径（默认开启）
-cfg.CleanupNulls = true // Delete 后清理残留 null（默认关闭）
+cfg.CleanupNulls = true // Delete 后全文档清理 null——包括既有 null 与 ""/[]/{} 值（默认关闭）
 
 processor, err := json.New(cfg)
 if err != nil {
@@ -922,7 +922,7 @@ import "github.com/cybergodev/json"
 
 **注意**：`RawMessage` 目前未重新导出。如需使用，请直接使用 `encoding/json.RawMessage`。
 
-**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（跳过内容/UTF-8/路径扫描——尺寸与深度的底线限制仍然生效）或 `DisableDefaultPatterns: true`（保留大小/深度限制，仅关闭内容模式）。
+**默认安全加固——一处真实行为差异**：与 `encoding/json` 不同，默认配置会对输入做校验。`Unmarshal` 会拒绝超过 `MaxJSONSize` / 嵌套深度限制、包含非法 UTF-8 或携带内置危险内容模式（`<script`、`javascript:`、`onerror`、`eval(` 等）的文档；`Valid` 对它们返回 `false`。若你的数据合法地包含此类内容（HTML 片段、代码示例），请设置 `SkipValidation: true`（跳过内容/UTF-8/路径扫描——尺寸与深度的底线限制仍然生效）或 `DisableDefaultPatterns: true`（保留大小/深度限制、关闭默认内容模式——临界原型污染三元组仍然强制执行）。
 
 详见 [兼容性指南](docs/COMPATIBILITY.md)。
 
@@ -937,7 +937,7 @@ secureConfig := json.SecurityConfig()
 // - MaxJSONSize 上限 10 MB（默认 100 MB）
 // - 嵌套深度上限 30（默认 200）
 // - MaxObjectKeys / MaxArrayElements 上限 5,000（默认 100,000）
-// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样；
+// - FullSecurityScan: 对完整载荷做模式扫描，而非分段采样
 // - 缓存为重复校验调优：256 条目 / 3 分钟 TTL
 
 processor, _ := json.New(secureConfig)
@@ -956,7 +956,7 @@ json.RegisterDangerousPattern(json.DangerousPattern{
     Level:   json.PatternLevelCritical,
 })
 
-// 列出所有已注册的模式
+// 列出已注册的自定义模式（不含内置模式）
 patterns := json.ListDangerousPatterns()
 
 // 安全错误报告（不泄露内部细节）

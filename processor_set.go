@@ -116,8 +116,9 @@ func (p *Processor) Set(jsonStr, path string, value any, cfg ...Config) (result 
 		}
 	}
 	// Note: We directly modify the parsed data without deep copy.
-	// Parse() always creates fresh data via json.Unmarshal, so the cached
-	// parse results from Get() are never shared with this scope.
+	// parseJSON builds a fresh tree per call (fast-line parser, or the number-preserving
+	// decoder under PreserveNumbers) and never reads a cache, so nothing Get() cached is
+	// shared with this mutation scope.
 	// If the operation fails, the original jsonStr string is returned unchanged.
 
 	if isRootPath {
@@ -221,11 +222,7 @@ func (p *Processor) SetMultiple(jsonStr string, updates map[string]any, cfg ...C
 	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(updates) > maxBatchSize {
 		p.incrementErrorCount()
-		return jsonStr, &JsonsError{
-			Op:      "set_multiple",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", len(updates), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return jsonStr, newBatchSizeLimitError("set_multiple", len(updates), maxBatchSize)
 	}
 
 	// Hash the document once when the result cache is enabled (mirrors

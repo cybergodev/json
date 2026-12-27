@@ -41,11 +41,7 @@ func (p *Processor) ProcessBatch(operations []BatchOperation, cfg ...Config) (re
 	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(operations) > maxBatchSize {
 		p.incrementErrorCount() // batch-level rejections surface in GetStats().ErrorCount — SetMultiple's byte-identical check counts
-		return nil, &JsonsError{
-			Op:      "process_batch",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d", len(operations), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return nil, newBatchSizeLimitError("process_batch", len(operations), maxBatchSize)
 	}
 
 	results = make([]BatchResult, len(operations))
@@ -133,11 +129,7 @@ func (p *Processor) WarmupCache(jsonStr string, paths []string, cfg ...Config) (
 	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(paths) > maxBatchSize {
 		p.incrementErrorCount()
-		return nil, &JsonsError{
-			Op:      "warmup_cache",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", len(paths), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return nil, newBatchSizeLimitError("warmup_cache", len(paths), maxBatchSize)
 	}
 
 	// Track warmup statistics
@@ -423,7 +415,15 @@ func (p *Processor) checkRateLimit() error {
 				Err:     ErrRateLimit,
 			}
 		}
-		if atomic.CompareAndSwapInt64(&p.metrics.lastOperationTime, lastOp, now) {
+		// STAMP-FORWARD GUARD: only CAS when this call's `now` is FRESHER than the current
+		// stamp. A descheduled goroutine holding a stale `now` would otherwise win the CAS
+		// against a fresher stamp and move it BACKWARD, admitting the next window's callers
+		// early (the throttle loosens by the queueing delay). A stale-`now` caller (now
+		// behind the current stamp) can neither reject nor restamp: it exhausts its retries
+		// and is admitted by the documented fallthrough below — one bounded extra admission,
+		// the same policy as the backward-clock arm, and strictly tighter than the old
+		// backward-writing CAS.
+		if now > lastOp && atomic.CompareAndSwapInt64(&p.metrics.lastOperationTime, lastOp, now) {
 			return nil
 		}
 	}

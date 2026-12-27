@@ -247,8 +247,15 @@ type patternRegistry struct {
 	patterns map[string]DangerousPattern
 }
 
-// add registers a new dangerous pattern.
+// add registers a new dangerous pattern. Empty/whitespace-only patterns are dropped:
+// internal.IndexIgnoreCase returns -1 for an empty needle, so such an entry would sit in
+// the registry silently inert — ListDangerousPatterns would report a control that never
+// matches anything (the same fail-open the Config.Validate drop-with-warning closes on the
+// per-config AdditionalDangerousPatterns surface).
 func (r *patternRegistry) add(pattern DangerousPattern) {
+	if len(strings.TrimSpace(pattern.Pattern)) == 0 {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.patterns[pattern.Pattern] = pattern
@@ -301,6 +308,8 @@ func (r *patternRegistry) clear() {
 // RegisterDangerousPattern adds a pattern to the global registry. Patterns registered here are checked in addition to default patterns,
 // and the registration takes effect for documents already in any processor's validation cache —
 // their entries are re-scanned on next use.
+// An empty or whitespace-only Pattern can never match and is DROPPED silently —
+// ListDangerousPatterns reflects what is actually enforced.
 //
 // Example:
 //
@@ -1112,9 +1121,29 @@ const maxParsedTreeScanDepth = DefaultMaxNestingDepth
 // and every one of those emits its text only at ENCODE time, invisible to a map/slice/string walk.
 // The default branch therefore encodes such subtrees with the library's own encoder and scans the encoded text,
 // keeping the contract holding by construction for every shape the encoder accepts (validateDepthReflect parity).
-func (sv *securityValidator) guardParsedTreeCritical(value any, depth int) error {
+func (sv *securityValidator) guardParsedTreeCritical(value any, depth int, validated map[nativeContainerID]struct{}) error {
 	if depth > maxParsedTreeScanDepth {
 		return nil // bounded above by the caller's validateDepth gate
+	}
+	// Shared (DAG) references: a fully scanned subtree yields the same verdict from any
+	// path, so skip the re-walk — without the black set a planted shared value enumerated
+	// 2^k DFS paths and hung the FromParsed family on legal, depth-bounded input. A cycle
+	// (which validateDepth already rejects at the boundary) would simply re-enter until
+	// this depth bound, exactly as before the set existed.
+	var id nativeContainerID
+	isContainer := false
+	switch value.(type) {
+	case map[string]any, []any:
+		id = nativeContainerIDOf(value)
+		isContainer = true
+		if _, seen := validated[id]; seen {
+			return nil
+		}
+		if validated == nil {
+			// Create BEFORE the child walk: the children must share this set for sibling
+			// dedup to work (a set created after the loop would stay local to this frame).
+			validated = make(map[nativeContainerID]struct{}, 8)
+		}
 	}
 	switch v := value.(type) {
 	case map[string]any:
@@ -1122,13 +1151,13 @@ func (sv *securityValidator) guardParsedTreeCritical(value any, depth int) error
 			if err := sv.checkPlantedText(k, "planted map key"); err != nil {
 				return err
 			}
-			if err := sv.guardParsedTreeCritical(val, depth+1); err != nil {
+			if err := sv.guardParsedTreeCritical(val, depth+1, validated); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, val := range v {
-			if err := sv.guardParsedTreeCritical(val, depth+1); err != nil {
+			if err := sv.guardParsedTreeCritical(val, depth+1, validated); err != nil {
 				return err
 			}
 		}
@@ -1152,11 +1181,19 @@ func (sv *securityValidator) guardParsedTreeCritical(value any, depth int) error
 		// at the encoder's MAXIMUM legal MaxDepth (1000), so everything 1..1000 encodes and
 		// is scanned here, and only a value that errors under EVERY legal Config fails open
 		// (a caller could not emit it via Encode at any depth either).
+		// MAINTENANCE INVARIANT: this fail-open is a property of ENCODER behavior, not
+		// enforced by construction — the fail-open set widens silently if a future encoder
+		// change makes new shapes error here while remaining encodable through the caller
+		// funnels. Any encoder change touching error classes must re-verify this branch
+		// (TestSetFromParsed_PlantedTreeGuard pins today's marshaler-error/panic arms).
 		data, err := encodePlantedSubtree(v)
 		if err != nil {
 			return nil
 		}
 		return sv.scanPlantedEncodedCritical("planted encoded value", string(data))
+	}
+	if isContainer {
+		validated[id] = struct{}{}
 	}
 	return nil
 }
@@ -1331,7 +1368,7 @@ func (sv *securityValidator) scanWithRollingWindow(jsonStr string) error {
 	if usedByteStride || overlapSize >= securityScanWindowSize {
 		seen := enforcedSeen
 		if sv.disableDefaultPatterns {
-			seen = sv.hasEnforcedPatternOccurrence(jsonStr)
+			seen = hasEnforcedPatternOccurrence(jsonStr)
 		}
 		if seen {
 			if _, err := sv.scanWindowForPatterns(jsonStr, globalPats); err != nil {
@@ -1529,7 +1566,8 @@ func (sv *securityValidator) hasSuspiciousCharacterDensity(jsonStr string) bool 
 // hasEnforcedPatternOccurrence reports whether any enforced dangerous pattern occurs anywhere in jsonStr (case-insensitive).
 // It gates the armed second pass of scanWithRollingWindow and runs as one fused,
 // first-byte-prefiltered existence pass (scanWindowPatterns with first == nil).
-func (sv *securityValidator) hasEnforcedPatternOccurrence(jsonStr string) bool {
+// A plain function: the body never touches validator state.
+func hasEnforcedPatternOccurrence(jsonStr string) bool {
 	return scanWindowPatterns(jsonStr, nil)
 }
 
@@ -1907,6 +1945,13 @@ func (sv *securityValidator) validateStructureLimits(jsonStr string) error {
 // shared with the merge entry points' essential floor (validateEssentialLimits).
 // The scan reads its input as read-only bytes: string callers hand a zero-copy view
 // (internal.StringToBytes), byte callers (validateEssentialLimitsBytes) pass their buffer directly.
+//
+// TWIN: file.go's checkLineStructureLimits (the JSONL line gate) drives the same
+// internal.JSONScanState machine and shares the string-body bulk-skip
+// (JSONScanLocateStringBodyEnd), but keeps its own packed-stack container bookkeeping —
+// and a KNOWN error-priority divergence: a container violation earlier in the text wins
+// THERE, while here a later nesting violation always wins (see the priority contract
+// above). An escape/counter fix here must be mirrored there (and vice versa).
 func scanStructureLimits(jsonStr []byte, maxNestingDepth, maxObjectKeys, maxArrayElements int, detectDuplicateKeys bool) error {
 	maxCheckDepth := maxNestingDepth
 	if maxCheckDepth <= 0 {
@@ -1931,7 +1976,7 @@ func scanStructureLimits(jsonStr []byte, maxNestingDepth, maxObjectKeys, maxArra
 	var containerErr error
 
 	// The string/escape/depth state machine lives in internal.JSONScanState, shared
-	// with file.go's checkNestingDepth; this loop drives its TABLE form
+	// with file.go's checkLineStructureLimits; this loop drives its TABLE form
 	// (internal.JSONScanStepTable — build-time equivalence to Step is pinned by
 	// internal.TestJSONScanTablesMatchStep) and keeps only its own accounting, keyed off
 	// the scanner's events. depth mirrors sc.Depth(): incremented/decremented on the
@@ -2031,18 +2076,11 @@ func scanStructureLimits(jsonStr []byte, maxNestingDepth, maxObjectKeys, maxArra
 					consecutiveOpens = 0
 				}
 				i += land // loop's i++ lands on the closing quote (hitQuote) or the escape backslash
-			} else if q := bytes.IndexByte(body, '"'); q >= 0 {
-				if bs := bytes.IndexByte(body[:q], '\\'); bs >= 0 {
-					if large && bs >= 1 {
-						consecutiveOpens = 0
-					}
-					i += bs // loop's i++ lands on the backslash
-				} else {
-					if large && q >= 1 {
-						consecutiveOpens = 0
-					}
-					i += q // loop's i++ lands on the closing quote
+			} else if land := internal.JSONScanLocateStringBodyEnd(body); land >= 0 {
+				if large && land >= 1 {
+					consecutiveOpens = 0
 				}
+				i += land // loop's i++ lands on the backslash or the closing quote
 			}
 
 		case internal.JSONScanContainerOpen:

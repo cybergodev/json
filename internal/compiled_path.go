@@ -142,6 +142,9 @@ func (cp *CompiledPath) Release() {
 }
 
 // Segments returns the parsed path segments. NIL SAFETY: a nil receiver returns nil.
+// ALIASING CONTRACT: the returned slice aliases pooled storage — it is invalid after
+// Release (the next checkout overwrites the same backing array). Copy it if it must
+// outlive the CompiledPath.
 func (cp *CompiledPath) Segments() []PathSegment {
 	if cp == nil {
 		return nil
@@ -390,19 +393,7 @@ func applySlice(arr []any, segment *PathSegment) ([]any, error) {
 	if segment.HasStep() && segment.Step == 0 {
 		return nil, NewPathError("", "slice step cannot be zero", ErrInvalidPath)
 	}
-	var start, end, step *int
-	if segment.HasStart() {
-		v := segment.Index // raw form; PerformArraySlice normalizes negatives
-		start = &v
-	}
-	if segment.HasEnd() {
-		v := segment.End
-		end = &v
-	}
-	if segment.HasStep() {
-		v := segment.Step
-		step = &v
-	}
+	start, end, step := SliceSegmentPtrs(*segment)
 	return PerformArraySlice(arr, start, end, step), nil
 }
 

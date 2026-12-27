@@ -121,9 +121,10 @@ func newStreamBufReader(reader io.Reader, cfg ...Config) *bufio.Reader {
 // It processes elements one at a time without loading the entire array into memory.
 //
 // Elements are extracted by the raw byte-level scanner (iterator_stream_scan.go) and
-// decoded through the pooled FastLineParser — value shapes, error verdicts, and error
-// texts match the stdlib decoder element-for-element (partial tokens like [12abc]
-// deliver 12 before the framing error; truncation keeps the two stdlib texts).
+// decoded through the pooled FastLineParser — value shapes and error verdicts match the
+// stdlib decoder element-for-element; truncation-class texts follow the json.Unmarshal
+// wording ("unexpected end of JSON input"), not the Decoder's ("unexpected EOF") —
+// stream_fuzz_test.go pins verdicts, not texts.
 //
 // CONCURRENCY: safe for single-goroutine use only — scanner/parser/index/current state are unguarded,
 // and the type has no Close or background goroutine to coordinate.
@@ -210,7 +211,7 @@ func (si *StreamIterator) Next() (hasNext bool) {
 			return false
 		case b == '[':
 			si.started = true
-			return si.nextElement(true)
+			return si.nextElement()
 		case b == '{':
 			// A top-level delimiter has no element to yield (mirrors the
 			// stdlib Token path, which surfaced the delimiter verbatim).
@@ -281,8 +282,9 @@ func (si *StreamIterator) Next() (hasNext bool) {
 }
 
 // nextElement scans the first array element: ']' ends the empty array cleanly,
-// anything else scans as an element.
-func (si *StreamIterator) nextElement(afterArrayOpen bool) bool {
+// anything else scans as an element. (Only ever called right after the array-open byte,
+// so the former afterArrayOpen parameter — always true at its single call site — is gone.)
+func (si *StreamIterator) nextElement() bool {
 	b, err := si.scanner.nextNonWS()
 	switch {
 	case err == io.EOF:
@@ -293,7 +295,7 @@ func (si *StreamIterator) nextElement(afterArrayOpen bool) bool {
 		si.err = err
 		si.done = true
 		return false
-	case b == ']' && afterArrayOpen:
+	case b == ']':
 		si.done = true
 		return false
 	}

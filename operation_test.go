@@ -3310,14 +3310,14 @@ func TestSet_WalkerDispatches(t *testing.T) {
 		// operation_set.go appendAndSetParent: map[any]any parent, array parent
 		// with a non-index segment, and unsupported parent type.
 		if err := p.appendAndSetParent(map[any]any{"k": []any{1}},
-			gapSeg("k"), []any{1}, 2); err != nil {
+			gapSeg("k"), []any{1}, 2, nil); err != nil {
 			t.Fatalf("map[any]any parent: %v", err)
 		}
 		if err := p.appendAndSetParent([]any{[]any{1}},
-			gapSeg("k"), []any{1}, 2); err == nil {
+			gapSeg("k"), []any{1}, 2, nil); err == nil {
 			t.Fatal("array parent with property segment must fail")
 		}
-		if err := p.appendAndSetParent("str", gapSeg("k"), []any{}, 2); err == nil {
+		if err := p.appendAndSetParent("str", gapSeg("k"), []any{}, 2, nil); err == nil {
 			t.Fatal("scalar parent must fail")
 		}
 	})
@@ -4175,25 +4175,25 @@ func TestSet_ExtendAndAppendGuardArms(t *testing.T) {
 	})
 
 	t.Run("append wildcard segment in map parent slot", func(t *testing.T) {
-		err := p.appendAndSetParent(map[string]any{"a": []any{1}}, internal.PathSegment{Type: internal.WildcardSegment}, []any{1}, 2)
+		err := p.appendAndSetParent(map[string]any{"a": []any{1}}, internal.PathSegment{Type: internal.WildcardSegment}, []any{1}, 2, nil)
 		if err == nil || !strings.Contains(err.Error(), "invalid segment type wildcard for map parent in append operation") {
 			t.Errorf("err = %v, want the append map-parent guard", err)
 		}
 	})
 	t.Run("append slice segment in any-key map parent slot", func(t *testing.T) {
-		err := p.appendAndSetParent(map[any]any{"a": []any{1}}, sliceSeg, []any{1}, 2)
+		err := p.appendAndSetParent(map[any]any{"a": []any{1}}, sliceSeg, []any{1}, 2, nil)
 		if err == nil || !strings.Contains(err.Error(), "invalid segment type slice for map parent in append operation") {
 			t.Errorf("err = %v, want the append any-map guard", err)
 		}
 	})
 	t.Run("append out-of-range parent index", func(t *testing.T) {
-		err := p.appendAndSetParent([]any{[]any{1}}, internal.PathSegment{Type: internal.ArrayIndexSegment, Index: -9}, []any{1}, 2)
+		err := p.appendAndSetParent([]any{[]any{1}}, internal.PathSegment{Type: internal.ArrayIndexSegment, Index: -9}, []any{1}, 2, nil)
 		if err == nil || !strings.Contains(err.Error(), "out of range") {
 			t.Errorf("err = %v, want the parent-index range guard", err)
 		}
 	})
 	t.Run("append into scalar parent", func(t *testing.T) {
-		err := p.appendAndSetParent(42, internal.PathSegment{Type: internal.PropertySegment, Key: "a"}, []any{1}, 2)
+		err := p.appendAndSetParent(42, internal.PathSegment{Type: internal.PropertySegment, Key: "a"}, []any{1}, 2, nil)
 		if err == nil || !strings.Contains(err.Error(), "cannot update array in parent type int") {
 			t.Errorf("err = %v, want the scalar-parent guard", err)
 		}
@@ -4332,5 +4332,45 @@ func TestAudit004_SetMultipleCallerIsolation(t *testing.T) {
 	}
 	if shared["mut"] != nil {
 		t.Errorf("caller's shared map mutated: %v", shared)
+	}
+}
+
+// TestSet_AppendChargesBudget pins the [+] append's budget charge semantics: a []any
+// append copies caller-owned elements (no amplification), so it charges the create-path
+// budget with fanOutSlotCopy's estimate-based copy convention (EstimateValueBytes/64+1),
+// NOT raw len(v) — a raw charge failed a single legal Set("a[+]", millionSlice) that the
+// property-plant route accepted, and double-charged the SetMultiple route. The charge is
+// still loud: a tiny budget with a real copy trips it (exercised via appendAndSetParent
+// directly), and normal appends stay legal at package level.
+func TestSet_AppendChargesBudget(t *testing.T) {
+	proc, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+
+	// Unit arm: estimate-based charge exceeds a deliberately tiny budget.
+	budget := int64(10)
+	small := make([]any, 100)
+	for i := range small {
+		small[i] = i
+	}
+	err = proc.appendAndSetParent(map[string]any{"a": []any{}}, gapSeg("a"), []any{}, small, &budget)
+	if err == nil {
+		t.Fatal("append must charge the budget (estimate of 100 elements exceeds budget 10)")
+	}
+	if !strings.Contains(err.Error(), "aggregated create-path allocation exceeds the operation budget") {
+		t.Fatalf("want the budget error text, got: %v", err)
+	}
+
+	// Package arm: a million-element legal append succeeds (the raw-len(v) charge of the
+	// first draft failed exactly this shape with ErrSizeLimit while the property-plant
+	// route accepted the same value).
+	million := make([]any, maxArrayCreateBudget)
+	for i := range million {
+		million[i] = i
+	}
+	if _, err := Set(`{"a":[]}`, "a[+]", million); err != nil {
+		t.Fatalf("within-budget append must succeed: %v", err)
 	}
 }

@@ -97,7 +97,8 @@ func (it *Iterator) HasNext() bool {
 		return it.position < len(arr)
 	}
 	if _, ok := it.data.(map[string]any); ok {
-		// PERFORMANCE: Use cached keys instead of calling len() on map
+		// PERFORMANCE: the cached key slice avoids re-running reflect's MapKeys (an
+		// allocation per call), not a len() — len is O(1) either way.
 		it.initKeysOnce()
 		return it.position < len(it.keys)
 	}
@@ -311,7 +312,8 @@ func ForeachWithPath(jsonStr, path string, fn func(key any, item *IterableValue)
 	})
 }
 
-// foreachWithPathIterableValue iterates with IterableValue and path information PERFORMANCE: Uses pooled IterableValue to reduce allocations
+// foreachWithPathIterableValue iterates with IterableValue and path information.
+// PERFORMANCE: Uses pooled IterableValue to reduce allocations.
 func foreachWithPathIterableValue(data any, currentPath string, fn func(key any, item *IterableValue, currentPath string) IteratorControl) (err error) {
 	// SAFETY: recover a panicking user callback and surface it as an error.
 	defer func() {
@@ -448,7 +450,8 @@ func ForeachNested(jsonStr string, fn func(key any, item *IterableValue), cfg ..
 // foreachNestedMaxDepth limits recursion depth for nested iteration to prevent stack overflow.
 const foreachNestedMaxDepth = 200
 
-// foreachNestedOnValue recursively iterates over nested values. PERFORMANCE: Uses pooled IterableValue to reduce allocations.
+// foreachNestedOnValue recursively iterates over nested values.
+// PERFORMANCE: Uses pooled IterableValue to reduce allocations.
 // SECURITY: Depth-limited to prevent stack overflow from deeply nested structures.
 func foreachNestedOnValue(data any, fn func(key any, item *IterableValue)) {
 	// SAFETY: recover is placed here (the entry), NOT in the recursive
@@ -517,7 +520,8 @@ func foreachNestedOnValueDepth(data any, fn func(key any, item *IterableValue), 
 	})
 }
 
-// foreachWithIterableValueError iterates with error-returning callback PERFORMANCE: Uses pooled IterableValue to reduce allocations
+// foreachWithIterableValueError iterates with error-returning callback.
+// PERFORMANCE: Uses pooled IterableValue to reduce allocations.
 func foreachWithIterableValueError(data any, fn func(key any, item *IterableValue) error) (err error) {
 	// SAFETY: recover a panicking user callback and surface it as an error.
 	defer func() {
@@ -567,7 +571,8 @@ func foreachNestedOnValueErrorDepth(data any, fn func(key any, item *IterableVal
 }
 
 // ============================================================================
-// BATCH ITERATOR - Efficient batch processing for large arrays PERFORMANCE: Processes arrays in batches to reduce per-element overhead
+// BATCH ITERATOR - Efficient batch processing for large arrays.
+// PERFORMANCE: Processes arrays in batches to reduce per-element overhead
 // ============================================================================
 
 // BatchIterator processes arrays in batches for efficient bulk operations

@@ -19,7 +19,7 @@ import (
 const (
 	configProcessorCacheLimit    = 64 // Maximum cached processors
 	configProcessorCacheEvictNum = 16 // Number to evict when limit reached
-	maxConcurrentCloses          = 8  // Limit concurrent async close goroutines
+	maxConcurrentCloses          = 8  // Soft concurrency budget for async closes (NOT a cap — see asyncCloseProcessor)
 )
 
 // Processor cache for config-based processor reuse
@@ -146,6 +146,14 @@ func recoverInternalPanic(op string, r any) error {
 	return fmt.Errorf("json: %w in %s: %v", errInternalPanic, op, r)
 }
 
+// logTypedGetterDegradation is the shared slog channel for typed-getter panic degradation
+// (SetLogger-redirectable). The package-level withTypedGetter and GetTypedWithProcessor
+// recover nets previously maintained this log call twice — the slog-ification was a
+// two-site edit; this helper makes it single-site so the telemetry wording cannot fork.
+func logTypedGetterDegradation(err error) {
+	slog.Warn("json: typed getter panic degraded to default value", slog.Any("error", err))
+}
+
 // withProcessor is a generic helper that handles processor retrieval and error checking.
 // This eliminates repetitive getProcessorOrFail() patterns across API functions.
 func withProcessor[T any](fn func(*Processor) (T, error)) (result T, err error) {
@@ -215,7 +223,7 @@ func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr
 			// like the GetTypedWithProcessor twin (returns are unchanged — the degradation
 			// itself stays documented behavior).
 			if err := recoverInternalPanic("package-level API", r); err != nil {
-				slog.Warn("json: typed getter panic degraded to default value", slog.Any("error", err))
+				logTypedGetterDegradation(err)
 			}
 		}
 	}()
@@ -238,7 +246,8 @@ func withTypedGetter[T any](fn func(*Processor, string, string, ...T) T, jsonStr
 // the configProcessorCache accepts that class rather than paying a configFieldsEqual verify on every hit.
 //
 // PERFORMANCE: For the common case of default configs,
-// uses a fast path that compares against default config using reflect-lite comparison.
+// uses a fast path that compares the candidate against the cached default via
+// configFieldsEqual (the configFieldList accessors — a hand-maintained table, not reflection).
 func hashConfig(cfg Config) uint64 {
 	// Fast path: check if this is a default config (most common case)
 	if isDefaultConfig(cfg) {
@@ -1443,11 +1452,12 @@ func CompilePath(path string) (*CompiledPath, error) {
 // This is the package-level mirror of Processor.GetCompiled. Validation follows the processor's own configuration —
 // the method takes no per-call Config, so construct json.New(cfg) for Config-controlled validation.
 //
-// SCOPE: compiled navigation does not replicate Get's distributed reads,
-// and the two distributed shapes diverge DIFFERENTLY: a property path over an array of objects fails LOUDLY (ErrTypeMismatch, "cannot access property on non-object"),
-// while an index over nested arrays-of-objects — e.g. "m[0]" on {"m":[[{"id":1}],[{"id":2}]]} —
-// SILENTLY returns the first inner array's element, where Get returns the distributed result —
-// a quiet wrong answer. Verify the target shape before migrating a hot Get to CompilePath/GetCompiled.
+// SCOPE: compiled navigation does not replicate Get's distributed reads — Get-only distribution
+// lives on the explicit wildcard forms (e.g. "arr[*].key", "m[*][0]"). For the non-wildcard shapes
+// both engines agree since the AUDIT-003 collection-producer gate: a property path over an array of
+// objects errors on both (ErrTypeMismatch), and a leading index over nested arrays — e.g. "m[0]" on
+// {"m":[[{"id":1}],[{"id":2}]]} — reads the first inner array plainly on both. Verify the target
+// shape before migrating a hot Get to CompilePath/GetCompiled.
 //
 // Errors:
 // - ErrProcessorClosed: the default processor has been closed

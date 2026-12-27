@@ -52,6 +52,26 @@ func (p *Processor) setValueAdvancedPath(data any, path string, value any, creat
 	return p.setValueDotNotationWithCreation(data, path, value, createPaths, budget)
 }
 
+// simpleBracketSpan locates the single unescaped bracket pair a simple slice/index path
+// must have: it counts UNESCAPED brackets (an escaped \[ is key DATA — the canonical parser
+// unescapes it, so raw counting misroutes keys like `a\[b][0]` away from the walker and its
+// slice/array-extension support; same escape model as isPreciseComplexPath), requires
+// exactly one pair, and returns the span of the bracketed part. ok=false when the pair
+// count or the span ordering fails. Shared by isSimpleArraySlicePath and
+// isSimpleArrayIndexPath, which previously hand-copied this block; each keeps its own
+// pre-filters (colon/brace/wildcard) ahead of the call.
+func simpleBracketSpan(path string) (bracketStart, bracketEnd int, ok bool) {
+	if countUnescaped(path, '[') != 1 || countUnescaped(path, ']') != 1 {
+		return 0, 0, false
+	}
+	bracketStart = internal.IndexUnescapedSpecial(path, "[")
+	bracketEnd = internal.IndexUnescapedSpecial(path, "]")
+	if bracketStart == len(path) || bracketEnd == len(path) || bracketEnd <= bracketStart {
+		return 0, 0, false
+	}
+	return bracketStart, bracketEnd, true
+}
+
 func (p *Processor) isSimpleArraySlicePath(path string) bool {
 	// Check for simple patterns like "property[start:end]" or "property.subprop[start:end]"
 	// These should use legacy handling for array extension support
@@ -66,23 +86,10 @@ func (p *Processor) isSimpleArraySlicePath(path string) bool {
 		return false
 	}
 
-	// Check if it's a simple property.array[slice] pattern
-	// Count UNESCAPED bracket pairs — an escaped \[ is key DATA (the canonical parser
-	// unescapes it), so raw counting misroutes keys like `a\[b][0:2]` away from the walker
-	// and its slice-extension support. Same escape model as isPreciseComplexPath.
-	openBrackets := countUnescaped(path, '[')
-	closeBrackets := countUnescaped(path, ']')
-
-	// Should have exactly one bracket pair for simple slice
-	if openBrackets != 1 || closeBrackets != 1 {
-		return false
-	}
-
-	// Find the bracket positions (unescaped occurrences only)
-	bracketStart := internal.IndexUnescapedSpecial(path, "[")
-	bracketEnd := internal.IndexUnescapedSpecial(path, "]")
-
-	if bracketStart == len(path) || bracketEnd == len(path) || bracketEnd <= bracketStart {
+	// Check if it's a simple property.array[slice] pattern (see simpleBracketSpan for the
+	// escape model)
+	bracketStart, bracketEnd, ok := simpleBracketSpan(path)
+	if !ok {
 		return false
 	}
 
@@ -150,26 +157,9 @@ func (p *Processor) isSimpleArrayIndexPath(path string) bool {
 	}
 
 	// Check if it's a simple pattern like "property[index]" or "property.subprop[index]"
-	// Count UNESCAPED bracket pairs — an escaped \[ is key DATA (the canonical parser
-	// unescapes it), so raw counting misroutes keys like `a\[b][0]` away from the walker
-	// and its array-extension support. Same escape model as isPreciseComplexPath.
-	openBrackets := countUnescaped(path, '[')
-	closeBrackets := countUnescaped(path, ']')
-
-	// Should have exactly one bracket pair for simple index access
-	if openBrackets != 1 || closeBrackets != 1 {
-		return false
-	}
-
-	// Find the bracket positions (unescaped occurrences only)
-	bracketStart := internal.IndexUnescapedSpecial(path, "[")
-	bracketEnd := internal.IndexUnescapedSpecial(path, "]")
-
-	if bracketStart == len(path) || bracketEnd == len(path) || bracketEnd <= bracketStart {
-		return false
-	}
-
-	return true
+	// (see simpleBracketSpan for the escape model)
+	_, _, ok := simpleBracketSpan(path)
+	return ok
 }
 
 // countUnescaped counts occurrences of target that are not escaped by a preceding backslash
@@ -305,7 +295,7 @@ func (p *Processor) handleAppendOperation(data any, segments []internal.PathSegm
 	arraySegment := segments[len(segments)-2]
 
 	// Perform the append and update the parent container
-	return p.appendAndSetParent(parent, arraySegment, arr, value)
+	return p.appendAndSetParent(parent, arraySegment, arr, value, budget)
 }
 
 // mapParentArrayKey resolves the map key a container segment addresses in a map parent: an ArrayIndexSegment addresses the digit-string key —
@@ -323,11 +313,20 @@ func mapParentArrayKey(segment internal.PathSegment, op string) (string, error) 
 	}
 }
 
-// appendAndSetParent appends value to arr and updates the parent container
-func (p *Processor) appendAndSetParent(parent any, arraySegment internal.PathSegment, arr []any, value any) error {
+// appendAndSetParent appends value to arr and updates the parent container.
+// A []any append COPIES caller-owned elements (no amplification — the caller already holds
+// that memory), so it charges the batch create-path budget with fanOutSlotCopy's
+// estimate-based copy convention (one element per 64 estimated bytes), NOT raw len(v):
+// a raw charge made a single legal Set("a[+]", millionSlice) fail while the same value
+// planted at a property path succeeded, and double-charged the SetMultiple route (the
+// fan-out copy already paid the estimate). Absurd sizes still trip the budget loudly.
+func (p *Processor) appendAndSetParent(parent any, arraySegment internal.PathSegment, arr []any, value any, budget *int64) error {
 	// Append the value(s) to the array
 	switch v := value.(type) {
 	case []any:
+		if err := reserveCreateBudget(budget, int64(internal.EstimateValueBytes(v)/64+1)); err != nil {
+			return err
+		}
 		// Expand slice and append all elements
 		arr = append(arr, v...)
 	default:
@@ -514,19 +513,16 @@ func (p *Processor) setValueForArraySliceWithAutoExtension(current any, segment 
 	return nil
 }
 
-func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength int) (start, end, step int, err error) {
-	// Default values
+// deriveSliceParams resolves the [start:end:step] defaults and segment fields against
+// arrayLength: negative indices normalize from the end, then a still-negative start clamps
+// to 0. The slice-parameter derivations hand-copied this block and drifted once already —
+// see extendParentArrayContainer's note. STEP POLICY STAYS WITH THE CALLERS:
+// getSliceParameters errors on step<=0 and clamps an over-wide step (auto-extension path);
+// setValueForArraySlice defers both to assignValueToSlice's identical checks (in-bounds path).
+func (p *Processor) deriveSliceParams(segment internal.PathSegment, arrayLength int) (start, end, step int) {
 	start = 0
 	end = arrayLength
 	step = 1
-	// Disclosure: this walker walks slices FORWARD only — a negative step would be silently read
-	// as +1 here. Built-in negative-step syntax is routed to the recursive engine
-	// before this point (isSimpleArraySlicePath), but a CustomPathParser segment with Step < 0
-	// that "looks like" a simple slice can still arrive: its reverse semantics are not honored.
-	// Mirror the routing guard if that combination matters for a custom grammar. A non-positive
-	// step ERRORS instead of silently clamping to 1 — the CreatePaths=false sibling
-	// (assignValueToSlice) rejects the same segment with "step must be positive", so the two
-	// slice-parameter derivations agree on the identical input.
 
 	// Get start
 	if segment.HasStart() {
@@ -549,13 +545,27 @@ func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength
 		step = segment.Step
 	}
 
-	if step <= 0 {
-		return 0, 0, 0, fmt.Errorf("step must be positive: %d", step)
-	}
-
 	// Ensure start is non-negative
 	if start < 0 {
 		start = 0
+	}
+
+	return start, end, step
+}
+
+func (p *Processor) getSliceParameters(segment internal.PathSegment, arrayLength int) (start, end, step int, err error) {
+	// Disclosure: this walker walks slices FORWARD only — a negative step would be silently read
+	// as +1 here. Built-in negative-step syntax is routed to the recursive engine
+	// before this point (isSimpleArraySlicePath), but a CustomPathParser segment with Step < 0
+	// that "looks like" a simple slice can still arrive: its reverse semantics are not honored.
+	// Mirror the routing guard if that combination matters for a custom grammar. A non-positive
+	// step ERRORS instead of silently clamping to 1 — the CreatePaths=false sibling
+	// (assignValueToSlice) rejects the same segment with "step must be positive", so the two
+	// slice-parameter derivations agree on the identical input.
+	start, end, step = p.deriveSliceParams(segment, arrayLength)
+
+	if step <= 0 {
+		return 0, 0, 0, fmt.Errorf("step must be positive: %d", step)
 	}
 
 	// SECURITY: clamp before the callers' i += step loops — a CustomPathParser supplies segments
@@ -788,33 +798,9 @@ func (p *Processor) setValueForArraySlice(current any, segment internal.PathSegm
 		return fmt.Errorf("cannot perform slice operation on type %T", current)
 	}
 
-	// Use slice parameters from segment
-	start := 0
-	end := len(arr)
-	step := 1
-
-	if segment.HasStart() {
-		start = segment.Index // Index stores start for slices
-	}
-	if segment.HasEnd() {
-		end = segment.End
-	}
-	if segment.HasStep() {
-		step = segment.Step
-	}
-
-	// Handle negative indices
-	if start < 0 {
-		start = len(arr) + start
-	}
-	if end < 0 {
-		end = len(arr) + end
-	}
-
-	// Bounds checking
-	if start < 0 {
-		start = 0
-	}
+	// Shared derivation (see deriveSliceParams) — this site previously re-rolled it inline,
+	// the exact drift-prone copy extendParentArrayContainer's note warns about.
+	start, end, step := p.deriveSliceParams(segment, len(arr))
 
 	// Check if we need to extend the array
 	if end > len(arr) {
@@ -827,7 +813,9 @@ func (p *Processor) setValueForArraySlice(current any, segment internal.PathSegm
 		return fmt.Errorf("invalid slice range [%d:%d]", start, end)
 	}
 
-	// Assign value to slice (within current bounds)
+	// Assign value to slice (within current bounds); step<=0 rejection and the over-wide
+	// step clamp live in assignValueToSlice — this path defers to them rather than keeping
+	// its own copy.
 	return p.assignValueToSlice(arr, start, end, step, value, budget)
 }
 
@@ -912,9 +900,12 @@ func (p *Processor) navigateToProperty(current any, property string, createPaths
 
 func (p *Processor) createContainerForNextSegment(allSegments []internal.PathSegment, currentIndex int, budget *int64) (any, error) {
 	if currentIndex+1 >= len(allSegments) {
-		// Defensive — unreachable via the current callers (both navigation loops enter
-		// with currentIndex <= len-2), but kept so a future caller cannot silently create
-		// for a NON-existent next segment.
+		// LOAD-BEARING nil (not dead defensive code): navigateToExtraction consumes this
+		// nil for the TERMINAL extract shape (the extract segment is the last segment and
+		// createPaths is set) — the nil container means "no next container to synthesize;
+		// the caller fills the slot with its own value", pinned by
+		// TestSetExtractHandlers/navigateToExtraction_on_missing_field_with_createPaths.
+		// navigateToProperty never enters here (it only creates for a REAL next segment).
 		return nil, nil
 	}
 

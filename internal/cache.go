@@ -808,8 +808,7 @@ func (cm *CacheManager) DeleteByJSONHash(jsonHash uint64) {
 		// Race window: a fill landing after this probe but before the sweep survives — the probe
 		// is a snapshot. CacheKey.JSONHash is the document's content identity, so any survivor
 		// is exact for its key — invalidation under concurrency is memory hygiene, never
-		// a correctness mechanism (see
-		// TestMutationInvalidatesPopulatedCache's correctness frame).
+		// a correctness mechanism.
 		if !shard.hasJSONHashEntries(jsonHash) {
 			continue
 		}
@@ -1172,6 +1171,39 @@ func estimateValueSize(value any, budget *int) int64 {
 			}
 		}
 		return maxEstimate
+	case map[any]any:
+		// Mirror the map[string]any walk: without it a planted any-key tree (deepCopy's
+		// Tier-3 any-key copy) would fall into the flat 128-byte default and defeat the
+		// admission gate for arbitrarily large cached trees.
+		total := int64(48)
+		visited := 0
+		for k, val := range v {
+			if *budget == 0 {
+				break
+			}
+			*budget--
+			visited++
+			entry := int64(64 + 16)
+			if ks, ok := k.(string); ok {
+				entry += int64(len(ks))
+			}
+			entry += estimateValueSize(val, budget)
+			entry = min(entry, maxEstimate)
+			if result, ok := safeAdd(total, entry, maxEstimate); ok {
+				total = result
+			} else {
+				return maxEstimate
+			}
+		}
+		if remaining := int64(len(v) - visited); remaining > 0 {
+			if cost, ok := safeMultiply(remaining, 64, maxEstimate); ok {
+				if result, ok := safeAdd(total, cost, maxEstimate); ok {
+					return result
+				}
+			}
+			return maxEstimate
+		}
+		return total
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return 8
 	case float32, float64:

@@ -124,8 +124,12 @@ result, err = json.SetMultiple(data, updates, cfg)
 ### Set with Explicit Create
 
 ```go
-// SetCreate always creates missing intermediate paths (ErrPathNotFound never occurs)
-result, err := json.SetCreate(data, "users[0].profile.name", "Alice")
+// SetCreate auto-creates missing intermediate OBJECT paths (ErrPathNotFound never occurs)
+result, err := json.SetCreate(data, "app.settings.theme", "dark")
+
+// Missing intermediate ARRAYS with an out-of-range index are NOT auto-created
+// (mid-path array extension is rejected). Append elements with Set + [+]:
+result, err = json.Set(data, "users[+]", map[string]any{"profile": map[string]any{"name": "Alice"}})
 ```
 
 ---
@@ -463,7 +467,8 @@ cfg.Pretty = true
 cfg.Indent = "  "
 result, err = json.Encode(data, cfg)
 
-// Pattern 4: Compact output (no nulls)
+// Pattern 4: Compact output (top-level null fields dropped; nulls inside
+// nested arrays are kept)
 cfg = json.DefaultConfig()
 cfg.IncludeNulls = false
 result, err = json.Encode(data, cfg)
@@ -529,8 +534,10 @@ if json.Valid([]byte(jsonStr)) {
 
 // Note: isValidJSON is unexported (internal).
 // Use json.Valid([]byte(jsonStr)) for public JSON validation.
-// Path operations validate paths internally before execution
-// (there is no public path-validation function).
+// Path operations validate paths internally before execution.
+// To pre-check a path without executing it, use json.CompilePath(path):
+// malformed paths report ErrInvalidPath. (CompilePath parses a superset of
+// Get's syntax, so some accepted paths can still fail at execution time.)
 ```
 
 ---

@@ -8,7 +8,7 @@
 
 > A thread-safe Go JSON library with `encoding/json`-compatible signatures, path-based
 > access, streaming processing, and input validation on by default
-> (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences-d-002)).
+> (see [compatibility notes](docs/COMPATIBILITY.md#security-hardening-differences)).
 
 **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/json](https://www.cybergo.dev/json)**
 
@@ -55,7 +55,7 @@
 
 ## Features
 
-- **Drop-in compatible** - All `encoding/json` function signatures supported with an optional trailing config parameter; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences-d-002) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
+- **Drop-in compatible** - All `encoding/json` function signatures supported with an optional trailing config parameter; [default security validation](docs/COMPATIBILITY.md#security-hardening-differences) rejects some payloads `encoding/json` accepts (oversize, over-deep, invalid UTF-8, dangerous content patterns)
 - **Path operations** - Dot notation, array slicing, field extraction, JSON Pointer (RFC 6901)
 - **Type safe** - `GetTyped[T]` generics, typed getters with defaults, `AccessResult` conversions
 - **Streaming** - File iteration, stream iterators, JSONL/NDJSON processing, parallel workers
@@ -934,7 +934,7 @@ Compatible types: `Encoder`, `Decoder`, `Number`, `Token`, `Delim`, `SyntaxError
 
 **Note**: `RawMessage` is not currently re-exported. Use `encoding/json.RawMessage` if needed.
 
-**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (skips the content/UTF-8/path scans — the size and depth baseline limits still apply) or `DisableDefaultPatterns: true` (keep size/depth limits, drop content patterns).
+**Security by default — one real behavioral difference**: unlike `encoding/json`, the default configuration validates input. `Unmarshal` rejects documents that exceed `MaxJSONSize` / nesting limits, contain invalid UTF-8, or carry built-in dangerous content patterns (`<script`, `javascript:`, `onerror`, `eval(`, …); `Valid` returns `false` for them. If your payloads legitimately embed such content (HTML fragments, code samples), set `SkipValidation: true` (skips the content/UTF-8/path scans — the size and depth baseline limits still apply) or `DisableDefaultPatterns: true` (keep size/depth limits and drop the default content patterns — the critical prototype-pollution trio stays enforced).
 
 See [Compatibility Guide](docs/COMPATIBILITY.md) for full details.
 
@@ -967,7 +967,7 @@ json.RegisterDangerousPattern(json.DangerousPattern{
     Level:   json.PatternLevelCritical,
 })
 
-// List all registered patterns
+// List registered custom patterns (built-in patterns are not included)
 patterns := json.ListDangerousPatterns()
 
 // Safe error reporting (no internal details leaked)

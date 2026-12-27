@@ -35,7 +35,7 @@ func HashStringIdentity(s string) uint64 {
 // (Processor.Unmarshal / Decoder.Decode / Indent) hash the caller's buffer directly instead of paying a string(data) copy to reach the string variant.
 // maphash documents Bytes and String as content-identical for the same seed, so a value here
 // matches the string-side hash of the same bytes — cache keys built on either side are interchangeable
-// (pinned by TestHashBytesStringIdentityParity).
+// (pinned by TestSP001HashBytesStringIdentityParity).
 func HashBytesIdentity(b []byte) uint64 {
 	return maphash.Bytes(identityHashSeed, b)
 }

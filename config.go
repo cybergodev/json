@@ -60,8 +60,9 @@ const (
 	// Arrays with more elements are rejected to prevent memory exhaustion.
 	DefaultMaxArrayElements = 100000
 
-	// DefaultMaxBatchSize is the maximum number of operations in a batch (2000).
-	// Larger batches are rejected to prevent memory exhaustion.
+	// DefaultMaxBatchSize is the DEFAULT batch-size cap (2000) applied when MaxBatchSize is
+	// unset; Validate accepts explicit values up to 10000 (larger clamp down to 10000), so
+	// 2000 is a default, not a hard maximum.
 	DefaultMaxBatchSize = 2000
 
 	// DefaultParallelThreshold is the threshold for parallel processing (10). Operations below this count use sequential processing.

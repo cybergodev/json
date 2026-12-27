@@ -294,6 +294,14 @@ func (p *Processor) releaseSemaphore() {
 // A returned func() escapes on every call (one heap allocation per governed op);
 // deferring the bound method p.endGovernedOp() instead is open-coded by the compiler — allocation-free on the hot path.
 func (p *Processor) beginGovernedOp() error {
+	// NIL-RECEIVER GUARD: sibling nil-tolerant methods (checkClosed/Close/GetStats/
+	// acquireSemaphore) turn a nil *Processor into ErrProcessorClosed; without this the
+	// activeOps deref panicked and the entry recover nets mis-classified the failure as
+	// errInternalPanic. Mirror checkClosed's contract so errors.Is(ErrProcessorClosed)
+	// classifies uniformly on every entry point.
+	if p == nil {
+		return &JsonsError{Op: "check_closed", Message: "processor is nil", Err: ErrProcessorClosed}
+	}
 	atomic.AddInt64(&p.activeOps, 1)
 	// Check after incrementing: back out if Close() has begun (or already finished) in the window.
 	if err := p.checkClosed(); err != nil {
@@ -602,7 +610,9 @@ func (p *Processor) beginSharedOpTail(operation, jsonStr, pathLabel string, valu
 // values (err == nil), and without conversion the epilogue would record a SUCCESS
 // metrics sample for a failed operation and After hooks would observe a clean run.
 // The closure therefore converts the in-flight panic with recover() FIRST (failedNow),
-// lets hooks/metrics observe it as a failure, and RE-PANICS the same value so the
+// so METRICS record a failure sample; After hooks still observe the caller's raw returns
+// (applyAfter runs before any conversion, so hooks see a clean run on the panic path — a
+// known, deliberate accuracy limit), and the closure RE-PANICS the same value so the
 // caller's recover net still converts it to the documented error unchanged. On the
 // normal path recover() returns nil and the closure behaves exactly as before.
 func (p *Processor) opEpilogue(tail *sharedOpTail, operation, label string, failed func() bool, applyAfter func()) func() {

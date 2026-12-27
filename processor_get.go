@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 
 	"github.com/cybergodev/json/internal"
 )
@@ -69,9 +68,11 @@ func typeName(v any) string {
 // so caller mutation does not poison the cache (Config.CacheSharedResults opts into shared, do-not-mutate results).
 //
 // JSON Pointer note: the "/" path reads the ROOT OBJECT's empty-key member per RFC 6901.
-// Set/Delete cannot address that member: "/" is treated as the root itself and rejected,
-// and "//" navigates INTO the empty-key member's own empty key (two segments) — there is no mutation spelling for it.
-// The split is pinned v1 behavior; aligning all operations would be a breaking change and is out of scope for v1.
+// The mutation operations disagree about "/" itself (pinned v1 behavior): Set replaces the
+// WHOLE document (root spelling), while Delete treats "/" as the root and rejects it — and
+// neither can address the empty-key member ("//" navigates INTO its own empty key, two
+// segments; there is no mutation spelling for it). Aligning all operations would be a
+// breaking change and is out of scope for v1.
 //
 // EXTRACT TOLERANCE: extract syntax ("{field}") is batch-shaped —
 // a MISSING single extract field returns (nil, nil), not ErrPathNotFound,
@@ -546,6 +547,10 @@ func (p *Processor) GetFromParsed(parsed *ParsedJSON, path string, cfg ...Config
 
 // SetFromParsed modifies a pre-parsed JSON document at the specified path.
 // Returns a new ParsedJSON with the modified data (original is not modified).
+// ALIASING CONTRACT: the planted value is stored BY REFERENCE (Set's single-slot
+// convention; the engine's first fan-out slot keeps it live). A later mutation of the
+// caller's own map/slice rewrites the returned document — copy before planting, or use
+// SetMultiple, whose contract deep-copies every update value.
 //
 // SEMANTIC NOTE: writing THROUGH a JSON null (an existing key whose value is null) succeeds WITHOUT CreatePaths on this route —
 // the recursive engine materializes the container at the parent while reads still see null.
@@ -604,7 +609,7 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		return nil, err
 	}
 
-	// SECURITY: the planted value enters the parsed tree verbatim and every later
+	// SECURITY: the planted value is scanned here and every later
 	// GetFromParsed/SetFromParsed/DeleteFromParsed navigates it with the recursive engine,
 	// whose segment-driven bounds cannot cap same-segment distribution through a reference
 	// cycle — a planted cycle (e.g. map[string]any containing itself, or a pure-pointer
@@ -638,16 +643,25 @@ func (p *Processor) SetFromParsed(parsed *ParsedJSON, path string, value any, cf
 		return nil, newOperationPathError("set_from_parsed", RedactedPath(path),
 			fmt.Sprintf("path contains dangerous pattern: %s", securityPatternDetail(err)), ErrSecurityViolation)
 	}
-	if err := gsv.guardParsedTreeCritical(value, 0); err != nil {
+	if err := gsv.guardParsedTreeCritical(value, 0, nil); err != nil {
 		return nil, err
 	}
+
+	// CONTRACT (verbatim plant, deliberate — do not "fix" to a copy): the caller's value is
+	// planted BY REFERENCE, matching Set's single-slot convention and the engine's fan-out
+	// slot contract (the first fan-out slot stores the caller's value live — pinned by
+	// TestAudit002_TerminalWildcardSetSlotDeterminism). Aliasing consequence: a later
+	// mutation of the caller's own map/slice rewrites the returned document. Callers that
+	// need isolation must copy before planting (or use SetMultiple, whose documented
+	// contract deep-copies every value). The validateDepth cycle gate above still cleared
+	// the planted shape at plant time.
 
 	// Root paths mirror Processor.Set's handling. The engine's opSet-on-empty-path returns
 	// the REPLACEMENT VALUE, which this method discards (it returns the modified document) —
 	// so ""/"." would be silent no-ops, and "/" (JSON Pointer root parses as an empty-key
 	// property segment) would write a "" key into the document. Replace the document outright
-	// instead. The root check runs BEFORE the deep copy — the root branch never reads dataCopy,
-	// so root replacement does not copy a multi-MB tree just to drop it for GC.
+	// instead. The root branch never reads dataCopy, so root replacement does not copy a
+	// multi-MB tree just to drop it for GC.
 	if path == "" || path == "." || path == "/" {
 		return &ParsedJSON{data: value}, nil
 	}
@@ -751,9 +765,10 @@ func GetTypedWithProcessor[T any](processor *Processor, jsonStr, path string, de
 			if err := recoverInternalPanic("GetTypedWithProcessor", r); err != nil {
 				// Route the degradation through the library's slog channel (SetLogger-
 				// redirectable) instead of a bare stderr write a GUI/service process may
-				// never surface (an earlier audit round; the package-level withTypedGetter twin
-				// in api.go logs the same way).
-				slog.Warn("json: typed getter panic degraded to default value", slog.Any("error", err))
+				// never surface (an earlier audit round; the shared wording lives in
+				// logTypedGetterDegradation — the package-level withTypedGetter twin logs
+				// through the same helper).
+				logTypedGetterDegradation(err)
 			}
 		}
 	}()
@@ -798,11 +813,7 @@ func (p *Processor) GetMultiple(jsonStr string, paths []string, cfg ...Config) (
 	maxBatchSize := p.effectiveMaxBatchSize(options, len(cfg) > 0)
 	if len(paths) > maxBatchSize {
 		p.incrementErrorCount()
-		return nil, &JsonsError{
-			Op:      "get_multiple",
-			Message: fmt.Sprintf("batch size %d exceeds maximum %d (Config.MaxBatchSize)", len(paths), maxBatchSize),
-			Err:     ErrSizeLimit,
-		}
+		return nil, newBatchSizeLimitError("get_multiple", len(paths), maxBatchSize)
 	}
 
 	// Validate input BEFORE the shared tail — Set/Delete's funnel order (see Get): invalid

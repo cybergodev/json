@@ -2783,3 +2783,90 @@ func TestRecursive_Extract_DistributedFlatten(t *testing.T) {
 	}
 	assertJSONEqual(t, `[["Alice","Bob","Carol"]]`, extractJSON(got))
 }
+
+// TestSet_EmptyContainerFanOutFailsClosed pins the four fan-out Set arms' empty-container
+// guards. The shapes are driven through SetFromParsed, the ENGINE-ONLY route: the package
+// Set dot-walker intercepts the simple property/slice spellings with its own pre-existing
+// type errors (a revert of the engine guards would NOT fail those assertions). Each case
+// pins the exact guard error text, so the specific arm under test is identified — not just
+// "some error".
+func TestSet_EmptyContainerFanOutFailsClosed(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	cases := []struct {
+		name      string
+		doc       string
+		path      string
+		errSubstr string
+	}{
+		{"property over empty array", `{"a":[]}`, "a.b", "property 'b' matches no elements in empty array"},
+		{"slice over empty object", `{"a":{"b":{}}}`, "a.b[*][0:2]", "wildcard [*] matches no entries in empty object"},
+		{"slice over empty object bracket", `{"a":{"b":{}}}`, "a.b[0:2]", "array slice [0:2] matches no entries in empty object"},
+		{"single-field extract over empty array", `{"a":[]}`, "a{x}", "property 'x' matches no elements in empty array"},
+		{"multi-field extract over empty array", `{"a":[]}`, "a{x,y}", "multi-field extract matches no elements in empty array"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pj, err := p.PreParse(tc.doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pj.Release()
+			_, err = p.SetFromParsed(pj, tc.path, map[string]any{"v": 1})
+			if err == nil {
+				t.Fatalf("SetFromParsed(%s, %s) over an empty container must fail closed, got success", tc.doc, tc.path)
+			}
+			if !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Fatalf("want guard text %q, got: %v", tc.errSubstr, err)
+			}
+		})
+	}
+
+	// Get and Delete keep their documented shapes over the same containers:
+	// extract-Get keeps collection semantics (empty collection, nil error — the
+	// "extract from empty array" contract pinned above), property-Get keeps the
+	// compiled-engine type-mismatch verdict, Delete keeps the idempotent no-op.
+	if v, err := Get(`{"a":[]}`, "a{x}"); err != nil {
+		t.Fatalf("extract-Get over empty array must stay a clean collection: %v", err)
+	} else {
+		if arr, ok := v.([]any); !ok || len(arr) != 0 {
+			t.Fatalf("extract-Get over empty array = %v (%T), want empty collection", v, v)
+		}
+	}
+	if _, err := Delete(`{"a":[]}`, "a{b}"); err != nil {
+		t.Fatalf("extract-Delete over empty array must stay an idempotent no-op: %v", err)
+	}
+}
+
+// TestSet_ExtractThenSliceEmptyFailsClosed pins the extract-then-slice Set guards:
+// {field}[slice] over an EMPTY container array (zero apply targets) and over elements whose
+// extracted array is EMPTY (or a slice range clamping to nothing) must error instead of
+// reporting success while writing nothing — the same silent-loss class the terminal
+// slice-Set arm's "matches no elements" contract rejects. Delete keeps its idempotent
+// no-op; the index form (items{tags}[0]) was already loud via the extract-arm guard and
+// the index arm's out-of-bounds error.
+func TestSet_ExtractThenSliceEmptyFailsClosed(t *testing.T) {
+	if _, err := Set(`{"items":[]}`, "items{tags}[0:2]", "v"); err == nil {
+		t.Fatal("Set over empty outer container must fail closed")
+	}
+	if _, err := Set(`{"items":[{"tags":[]}]}`, "items{tags}[0:2]", "v"); err == nil {
+		t.Fatal("Set over an empty extracted array must fail closed")
+	}
+	// Healthy shape keeps working.
+	out, err := Set(`{"items":[{"tags":["a","b"]}]}`, "items{tags}[0:2]", "v")
+	if err != nil {
+		t.Fatalf("healthy extract-then-slice set must succeed: %v", err)
+	}
+	want := `{"items":[{"tags":["v","v"]}]}`
+	if out != want {
+		t.Fatalf("out=%s, want %s", out, want)
+	}
+	// Delete keeps its idempotent no-op over the same empty shapes.
+	if _, err := Delete(`{"items":[]}`, "items{tags}[0:2]"); err != nil {
+		t.Fatalf("Delete over empty container must stay a no-op: %v", err)
+	}
+}

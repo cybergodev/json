@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -318,6 +319,10 @@ func (p *Processor) resolveJSONLOptions(cfg ...Config) (*Config, error) {
 // and is always active on a validated Config (DefaultConfig sets JSONLMaxMemory to 100MB; Validate clamps zero to the 10MB minimum),
 // so set JSONLMaxMemory to bound untrusted streams — StreamIterator, by contrast,
 // applies cfg.MaxJSONSize when positive and DefaultMaxJSONSize otherwise.
+// TRANSIENT BOUND NOTE: lines are buffered whole before the cap charges them, so a single
+// line can pin up to JSONLMaxLineSize bytes even on a tighter JSONLMaxMemory budget — the
+// effective short-term peak is roughly max(JSONLMaxMemory, JSONLMaxLineSize). Keep
+// JSONLMaxLineSize no larger than the peak memory you can afford.
 // For a FILE larger than the effective limit use StreamJSONLFileSegmented, which processes it in line-aligned,
 // per-segment-budgeted segments.
 //
@@ -1176,11 +1181,9 @@ func (p *Processor) StreamJSONLFile(filename string, fn func(lineNum int, item *
 	// so a per-call AllowedFileDirs override applies here too. validateJSONLStreamPath keeps
 	// every step of validateFilePath EXCEPT the whole-file size gate (see its comment).
 	// Validate → resolve symlinks → revalidate → open the resolved string — shared
-	// implementation (see openValidatedFile), so a leaf swapped between symlink resolution
+	// implementation (see openJSONLFileStream), so a leaf swapped between symlink resolution
 	// and the open cannot redirect it past every check.
-	file, err := openValidatedFile(filename,
-		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
-		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
+	file, err := p.openJSONLFileStream(filename, cfg)
 	if err != nil {
 		return err
 	}
@@ -1283,12 +1286,9 @@ func (p *Processor) FirstJSONL(reader io.Reader, predicate func(item *IterableVa
 //		return nil // continue processing
 //	})
 func StreamJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONL(reader, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONL(reader, fn, cfg...)
+	})
 }
 
 // StreamJSONLParallel processes JSONL data in parallel with multiple workers.
@@ -1300,12 +1300,9 @@ func StreamJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) err
 //		return nil
 //	})
 func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallel(reader, workers, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLParallel(reader, workers, fn, cfg...)
+	})
 }
 
 // StreamJSONLParallelWithContext processes JSONL data in parallel, with context support for cancellation.
@@ -1320,12 +1317,9 @@ func StreamJSONLParallel(reader io.Reader, workers int, fn func(lineNum int, ite
 // - ctx.Err() (e.g. context.Canceled): the context is cancelled
 // - any error returned by fn
 func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, workers int, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLParallelWithContext(ctx, reader, workers, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLParallelWithContext(ctx, reader, workers, fn, cfg...)
+	})
 }
 
 // StreamJSONLChunked processes JSONL data in chunks for memory-efficient processing.
@@ -1337,12 +1331,9 @@ func StreamJSONLParallelWithContext(ctx context.Context, reader io.Reader, worke
 //		return nil
 //	})
 func StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(chunk []*IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLChunked(reader, chunkSize, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLChunked(reader, chunkSize, fn, cfg...)
+	})
 }
 
 // ForeachJSONL iterates over JSONL data with IterableValue callback.
@@ -1354,12 +1345,9 @@ func StreamJSONLChunked(reader io.Reader, chunkSize int, fn func(chunk []*Iterab
 //		return nil
 //	})
 func ForeachJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.ForeachJSONL(reader, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.ForeachJSONL(reader, fn, cfg...)
+	})
 }
 
 // MapJSONL maps JSONL data into a new format using a mapping function.
@@ -1373,12 +1361,9 @@ func ForeachJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) er
 //		}, nil
 //	})
 func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, error), cfg ...Config) ([]any, error) {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the mapping completes
-	return p.MapJSONL(reader, fn, cfg...)
+	return withLeasedProcessorForCfgValue(cfg, func(p *Processor) ([]any, error) {
+		return p.MapJSONL(reader, fn, cfg...)
+	})
 }
 
 // ReduceJSONL reduces JSONL data to a single aggregated result using a reducer function.
@@ -1396,14 +1381,15 @@ func MapJSONL(reader io.Reader, fn func(lineNum int, item *IterableValue) (any, 
 //		return acc.(int64) + int64(item.GetInt("age"))
 //	})
 func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableValue) any, cfg ...Config) (any, error) {
-	// Note: Cannot use withProcessor because it returns zero-value on error,
-	// but ReduceJSONL must return the initial accumulator on error.
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return initial, err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the reduce completes
-	return p.ReduceJSONL(reader, initial, fn, cfg...)
+	// Note: ReduceJSONL must return the initial accumulator on error (not the zero value),
+	// so the error mapping happens inside fn.
+	return withLeasedProcessorForCfgValue(cfg, func(p *Processor) (any, error) {
+		res, err := p.ReduceJSONL(reader, initial, fn, cfg...)
+		if err != nil {
+			return initial, err
+		}
+		return res, nil
+	})
 }
 
 // FilterJSONL filters JSONL data based on a predicate function.
@@ -1420,12 +1406,9 @@ func ReduceJSONL(reader io.Reader, initial any, fn func(acc any, item *IterableV
 // - ErrSizeLimit: a line exceeds JSONLMaxLineSize, a container exceeds MaxObjectKeys/MaxArrayElements, or total input exceeds the size cap
 // - ErrDepthLimit: a line exceeds the nesting cap
 func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg ...Config) ([]*IterableValue, error) {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the filter completes
-	return p.FilterJSONL(reader, predicate, cfg...)
+	return withLeasedProcessorForCfgValue(cfg, func(p *Processor) ([]*IterableValue, error) {
+		return p.FilterJSONL(reader, predicate, cfg...)
+	})
 }
 
 // StreamJSONLFile streams JSONL data from a file with IterableValue callback.
@@ -1437,12 +1420,20 @@ func FilterJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg
 //		return nil
 //	})
 func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) error, cfg ...Config) error {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the stream completes
-	return p.StreamJSONLFile(filename, fn, cfg...)
+	return withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		return p.StreamJSONLFile(filename, fn, cfg...)
+	})
+}
+
+// openJSONLFileStream is the shared validated-open of the two direct file-stream entries
+// (the method above and runJSONLFileSegmented via openJSONLSegmentTarget): the validator and
+// wrap closures were byte-identical hand copies, so a future security-sequence fix (e.g. a
+// new re-verification step) landing in only one copy would fork the two file windows
+// silently. The recover nets and checkClosed stay at the entries (labels differ).
+func (p *Processor) openJSONLFileStream(filename string, cfg []Config) (*os.File, error) {
+	return openValidatedFile(filename,
+		func(s string) error { return p.validateJSONLStreamPath(s, cfg...) },
+		func(e error) error { return fmt.Errorf("failed to open file: %w", e) })
 }
 
 // CollectJSONL collects all JSONL items into a slice.
@@ -1460,12 +1451,9 @@ func StreamJSONLFile(filename string, fn func(lineNum int, item *IterableValue) 
 //		fmt.Println(item.GetString("name"))
 //	}
 func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
-	p, err := processorForCfg(cfg...)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the collection completes
-	return p.CollectJSONL(reader, cfg...)
+	return withLeasedProcessorForCfgValue(cfg, func(p *Processor) ([]*IterableValue, error) {
+		return p.CollectJSONL(reader, cfg...)
+	})
 }
 
 // FirstJSONL returns the first JSONL item that matches a predicate. found is false when no item matches; that is not an error.
@@ -1481,13 +1469,40 @@ func CollectJSONL(reader io.Reader, cfg ...Config) ([]*IterableValue, error) {
 //	user, found, err := json.FirstJSONL(reader, func(item *json.IterableValue) bool {
 //		return item.GetString("name") == "Alice"
 //	})
-func FirstJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg ...Config) (*IterableValue, bool, error) {
-	// Note: Cannot use withProcessor because it only supports (T, error) return,
-	// but FirstJSONL returns (*IterableValue, bool, error).
+func FirstJSONL(reader io.Reader, predicate func(item *IterableValue) bool, cfg ...Config) (item *IterableValue, found bool, err error) {
+	// Note: (v, bool, error) has no (T, error) shape, so the lease helper carries the two
+	// extra values through this closure instead.
+	err = withLeasedProcessorForCfg(cfg, func(p *Processor) error {
+		var ferr error
+		item, found, ferr = p.FirstJSONL(reader, predicate, cfg...)
+		return ferr
+	})
+	return item, found, err
+}
+
+// withLeasedProcessorForCfg is the shared body of the package-level JSONL wrappers: resolve
+// the cfg-keyed cached processor, hold its handout lease for fn's duration, release after.
+// Thirteen wrappers (eleven here plus the two segmented file entries) previously hand-copied
+// the preamble — a future wrapper missing the release defer would pin the retired processor
+// until the eviction fallback timer. Error-shaping wrappers (ReduceJSONL's
+// initial-accumulator, FirstJSONL's (v, bool, error)) convert inside their fn; the helpers
+// own resolve/lease/release only.
+func withLeasedProcessorForCfg(cfg []Config, fn func(p *Processor) error) error {
 	p, err := processorForCfg(cfg...)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	defer releaseProcessorLease(p) // drop the config-cache handout lease after the scan completes
-	return p.FirstJSONL(reader, predicate, cfg...)
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the op completes
+	return fn(p)
+}
+
+// withLeasedProcessorForCfgValue is withLeasedProcessorForCfg's (T, error) variant.
+func withLeasedProcessorForCfgValue[T any](cfg []Config, fn func(p *Processor) (T, error)) (T, error) {
+	p, err := processorForCfg(cfg...)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer releaseProcessorLease(p) // drop the config-cache handout lease after the op completes
+	return fn(p)
 }

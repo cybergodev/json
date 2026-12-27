@@ -48,7 +48,6 @@ func releaseIterableValues(items []*IterableValue) {
 
 // IterableValue wraps a value to provide convenient access methods during iteration.
 // Used by the Foreach* family of callback functions to provide structured access.
-// Note: Simplified to avoid resource leaks from holding processor/iterator references.
 //
 // Example:
 //
@@ -107,13 +106,20 @@ func (iv *IterableValue) Get(path string) any {
 // Multi-segment Pointer paths ("/a/b") are NOT Pointer grammar here — '/' is outside isComplexPathIterator's charset,
 // so they resolve as literal keys,
 // diverging from Processor.Get's parseJSONPointer verdicts (see isComplexPathIterator's disclosure).
-// EMPTY DOT SEGMENTS are skipped ("a..b" resolves as "a.b") where Processor.Get rejects the path
-// outright (traversal gate on "..") — a third disclosed divergence; read-only on already-parsed
-// trees, so the looser grammar carries no security surface.
+// EMPTY DOT SEGMENTS are skipped ("a..b" resolves as "a.b") — Processor.Get folds them the same
+// way; only a COMPLETE ".." segment (e.g. "a/..") trips the traversal gate. Read-only on
+// already-parsed trees, so the folding carries no security surface.
 func (iv *IterableValue) lookup(path string) (any, bool) {
 	// NIL SAFETY (house convention, see Processor): a nil receiver reports a miss —
 	// guards here cover Get/Exists/IsNull/IsEmpty and the whole typed-accessor family,
 	// which all funnel through lookup/resolveValue.
+	//
+	// TWIN (deliberate, tested parity): this simple-path loop mirrors Processor.Get's
+	// resolution semantics step for step (dot split, canonical index tokens, JSON-Pointer
+	// root) instead of delegating to it — an IterableValue must resolve without a processor
+	// and without re-parsing. Consolidating the step primitive into internal is a tracked
+	// follow-up; until then, ANY resolution-rule change lands in both engines plus their
+	// parity pins (see the per-branch parity notes below).
 	if iv == nil {
 		return nil, false
 	}
@@ -220,12 +226,6 @@ func (iv *IterableValue) resolveValue(key string) (any, bool) {
 	return iv.lookup(key)
 }
 
-// getTypedValue resolves a value and applies a type conversion function. Returns the converted value on success,
-// or the provided zero value on failure. The zero-value special case of getTypedValueWithDefault — one implementation, two names.
-func getTypedValue[T any](iv *IterableValue, key string, convert func(any) (T, bool), zero T) T {
-	return getTypedValueWithDefault(iv, key, convert, zero)
-}
-
 // getTypedValueWithDefault resolves a value and applies a type conversion function.
 // Returns the converted value on success, or the provided default on failure.
 func getTypedValueWithDefault[T any](iv *IterableValue, key string, convert func(any) (T, bool), defaultVal T) T {
@@ -253,22 +253,22 @@ func (iv *IterableValue) GetString(key string) string {
 
 // GetInt returns an int value by key or path.
 func (iv *IterableValue) GetInt(key string) int {
-	return getTypedValue(iv, key, convertToInt, 0)
+	return getTypedValueWithDefault(iv, key, convertToInt, 0)
 }
 
 // GetFloat64 returns a float64 value by key or path.
 func (iv *IterableValue) GetFloat64(key string) float64 {
-	return getTypedValue(iv, key, convertToFloat64, 0.0)
+	return getTypedValueWithDefault(iv, key, convertToFloat64, 0.0)
 }
 
 // GetBool returns a bool value by key or path.
 func (iv *IterableValue) GetBool(key string) bool {
-	return getTypedValue(iv, key, convertToBool, false)
+	return getTypedValueWithDefault(iv, key, convertToBool, false)
 }
 
 // GetArray returns an array value by key or path.
 func (iv *IterableValue) GetArray(key string) []any {
-	return getTypedValue(iv, key, func(v any) ([]any, bool) {
+	return getTypedValueWithDefault(iv, key, func(v any) ([]any, bool) {
 		arr, ok := v.([]any)
 		return arr, ok
 	}, nil)
@@ -276,7 +276,7 @@ func (iv *IterableValue) GetArray(key string) []any {
 
 // GetObject returns an object value by key or path.
 func (iv *IterableValue) GetObject(key string) map[string]any {
-	return getTypedValue(iv, key, func(v any) (map[string]any, bool) {
+	return getTypedValueWithDefault(iv, key, func(v any) (map[string]any, bool) {
 		m, ok := v.(map[string]any)
 		return m, ok
 	}, nil)

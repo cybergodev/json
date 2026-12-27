@@ -20,7 +20,20 @@ type pathSegmentProvider interface {
 // recursiveProcessor implements true recursive processing for all ops
 type recursiveProcessor struct {
 	provider pathSegmentProvider
+	// Fan-out dispatch accounting — carried ONLY by per-operation instances
+	// (withDispatchBudget); the shared processor-level instance keeps managed=false and
+	// stays concurrency-stateless as before.
+	managed        bool
+	dispatchBudget int64
 }
+
+// maxDispatchCount bounds one operation's TOTAL fan-out dispatches across all segments.
+// maxDistributionDepth caps same-segment recursion DEPTH only, so a planted shared-DAG
+// value (a legal Go shape under the BY-REFERENCE plant contract) multiplied slot dispatches
+// exponentially at legal depth once the boundary walks gained their visited sets. Legitimate
+// documents dispatch at most ~tree-size slots — the size/element caps hold that far below
+// this line; the cap converts the exponential blast into a bounded ErrDepthLimit error.
+const maxDispatchCount = 10_000_000
 
 // newRecursiveProcessor creates a new unified recursive processor. The provider must implement pathSegmentProvider interface.
 // Note: *Processor implicitly implements this interface.
@@ -30,6 +43,29 @@ func newRecursiveProcessor(provider pathSegmentProvider) *recursiveProcessor {
 	}
 }
 
+// withDispatchBudget returns a per-operation instance carrying a fresh dispatch budget.
+// Call it ONLY at the engine's operation entry funnels (processRecursivelyWithOptions /
+// processRecursivelyAtSegmentsWithOptionsBudget): mid-recursion calls must keep the same
+// instance, or sibling slots would reset each other's accounting, and concurrent operations
+// sharing the processor-level instance would drain each other's budgets.
+func (urp *recursiveProcessor) withDispatchBudget() *recursiveProcessor {
+	return &recursiveProcessor{provider: urp.provider, managed: true, dispatchBudget: maxDispatchCount}
+}
+
+// chargeDispatch accounts one fan-out slot dispatch against the operation budget
+// (see maxDispatchCount).
+func (urp *recursiveProcessor) chargeDispatch() error {
+	if !urp.managed {
+		// Zero-value / direct-method instances predate per-op accounting: uncapped.
+		return nil
+	}
+	if urp.dispatchBudget <= 0 {
+		return fmt.Errorf("distributed dispatch exceeds maximum count %d (possible shared-reference fan-out in input data): %w", maxDispatchCount, ErrDepthLimit)
+	}
+	urp.dispatchBudget--
+	return nil
+}
+
 // processRecursively performs recursive processing for any op
 func (urp *recursiveProcessor) processRecursively(data any, path string, op operation, value any) (any, error) {
 	return urp.processRecursivelyWithOptions(data, path, op, value, false)
@@ -37,6 +73,8 @@ func (urp *recursiveProcessor) processRecursively(data any, path string, op oper
 
 // processRecursivelyWithOptions performs recursive processing with path creation options
 func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path string, op operation, value any, createPaths bool) (any, error) {
+	// Per-operation instance: the dispatch budget is per-op state (see withDispatchBudget).
+	urp = urp.withDispatchBudget()
 	// Parse path into segments using cached parsing
 	segments, err := urp.provider.getCachedPathSegments(path)
 	if err != nil {
@@ -99,6 +137,8 @@ func (urp *recursiveProcessor) processRecursivelyWithOptions(data any, path stri
 // cannot multiply into a gigabyte-scale allocation before the output-size gate fires.
 // A nil budget means "charge nothing" (the per-site maxArrayExtension caps still apply) — the single-Set default.
 func (urp *recursiveProcessor) processRecursivelyAtSegmentsWithOptionsBudget(data any, path string, op operation, value any, createPaths bool, budget *int64) (any, error) {
+	// Per-operation instance: the dispatch budget is per-op state (see withDispatchBudget).
+	urp = urp.withDispatchBudget()
 	segments, err := urp.provider.getCachedPathSegments(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse path '%s': %w", path, err)
@@ -408,6 +448,10 @@ func (urp *recursiveProcessor) handleArrayIndexSegmentUnified(data any, segment 
 			if serr != nil {
 				return nil, serr
 			}
+			// Anti-blast accounting: one dispatch unit per slot (see maxDispatchCount).
+			if serr := urp.chargeDispatch(); serr != nil {
+				return nil, serr
+			}
 			if _, err := urp.handleArrayIndexSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1); err != nil {
 				// Set/Delete distribution keeps error aggregation: a write that silently
 				// lands nowhere is the silent-loss class.
@@ -603,6 +647,12 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 		if container == nil && op == opSet {
 			return nil, fmt.Errorf("cannot set property '%s' on JSON null: %w", segment.Key, ErrTypeMismatch)
 		}
+		// A non-nil EMPTY array iterates zero elements — same silent-loss class as the
+		// index-over-empty-map guard: Set must say so explicitly, Delete keeps its
+		// idempotent no-op.
+		if op == opSet && len(container) == 0 {
+			return nil, fmt.Errorf("property '%s' matches no elements in empty array", segment.Key)
+		}
 		// Compiled-engine parity: a property segment over an ARRAY no longer distributes
 		// the read across elements (the former broadcast/collect — positional collection
 		// for object elements, [null,null,null] for scalars) — Get reports the compiled
@@ -621,6 +671,10 @@ func (urp *recursiveProcessor) handlePropertySegmentUnified(data any, segment in
 		for i, item := range container {
 			slotValue, serr := fanOutSlot(i, value, budget)
 			if serr != nil {
+				return nil, serr
+			}
+			// Anti-blast accounting: one dispatch unit per slot (see maxDispatchCount).
+			if serr := urp.chargeDispatch(); serr != nil {
 				return nil, serr
 			}
 			if _, err := urp.handlePropertySegmentUnified(item, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1); err != nil {
@@ -1020,6 +1074,15 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 		}
 		var errs []error
 
+		// An EMPTY map iterates zero entries: same silent-loss class as the
+		// index-over-empty-map guard — Set must say so explicitly, Delete keeps its
+		// idempotent no-op. sliceBounds normalizes the raw segment fields (a bare [:]
+		// carries zero values) so the text matches the sibling []any arm's shape.
+		if op == opSet && len(container) == 0 {
+			startVal, endVal := sliceBounds(segment, 0)
+			return nil, fmt.Errorf("array slice [%d:%d] matches no entries in empty object", startVal, endVal)
+		}
+
 		// Deterministic order: collect values in sorted key order (see sortedMapKeys).
 		// opSet fans one value out to N slots (one per map value): pass the caller's
 		// value to the first, a budget-charged deep copy to every later one — see
@@ -1028,6 +1091,10 @@ func (urp *recursiveProcessor) handleArraySliceSegmentUnified(data any, segment 
 			mapValue := container[key]
 			slotValue, serr := fanOutSlot(i, value, budget)
 			if serr != nil {
+				return nil, serr
+			}
+			// Anti-blast accounting: one dispatch unit per slot (see maxDispatchCount).
+			if serr := urp.chargeDispatch(); serr != nil {
 				return nil, serr
 			}
 			result, err := urp.handleArraySliceSegmentUnified(mapValue, segment, segments, segmentIndex, isLastSegment, op, slotValue, createPaths, budget, distDepth+1)
@@ -1092,6 +1159,12 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 		// empty-collection family contract.
 		if container == nil && op == opSet {
 			return nil, fmt.Errorf("cannot set property '%s' on JSON null: %w", actualKey, ErrTypeMismatch)
+		}
+		// A non-nil EMPTY array iterates zero elements — same silent-loss class as the
+		// index-over-empty-map guard: Set must say so explicitly, Delete keeps its
+		// idempotent no-op.
+		if op == opSet && len(container) == 0 {
+			return nil, fmt.Errorf("property '%s' matches no elements in empty array", actualKey)
 		}
 		// Extract from each array element.
 		// opGet-only pre-allocation: opSet/opDelete never read `results` (in-place mutation).
@@ -1263,14 +1336,10 @@ func (urp *recursiveProcessor) handleExtractSegmentUnified(data any, segment int
 
 					// For distributed array ops, apply deep flattening to match expected behavior
 					// This flattens nested arrays from distributed ops like {name}[0]
+					// (the branch above already proved the next segment is an array index —
+					// the former re-check here was tautological)
 					if resultArray, ok := result.([]any); ok {
-						// Check if the next segment is an array index op (not slice)
-						nextSegment := segments[nextSegmentIndex]
-						if nextSegment.Type == internal.ArrayIndexSegment {
-							// For array index ops, apply deep flattening
-							flattened := urp.deepFlattenDistributedResults(resultArray)
-							return flattened, nil
-						}
+						return urp.deepFlattenDistributedResults(resultArray), nil
 					}
 					return result, nil
 				}
@@ -1467,6 +1536,11 @@ func (urp *recursiveProcessor) handleMultiFieldExtractSegment(data any, fieldsSt
 			// elements and report silent success — reject with the shared null wording.
 			if container == nil {
 				return nil, fmt.Errorf("cannot set fields on JSON null: %w", ErrTypeMismatch)
+			}
+			// A non-nil EMPTY array iterates zero elements — same silent-loss class; Set
+			// must say so explicitly (the Delete branch keeps its idempotent no-op above).
+			if len(container) == 0 {
+				return nil, fmt.Errorf("multi-field extract matches no elements in empty array")
 			}
 			// Slot independence: the first element stores the caller's field values by
 			// reference, later elements get budget-charged deep copies (fanOutSlot — the
@@ -1756,13 +1830,28 @@ func (urp *recursiveProcessor) handleExtractThenSliceSet(data any, extractSegmen
 	// failure (the tree is discarded on error anyway).
 	copyErr := error(nil)
 	slotIdx := 0
+	// Silent-loss guards (Set wrapper only — Delete keeps its idempotent no-op below):
+	// (1) an EMPTY container array gives the apply pass zero targets and would report
+	// success while writing NOTHING — the class the engine rejects on every other Set
+	// fan-out (extract-over-empty-array guard among them);
+	// (2) an element whose extracted array is empty, or a slice range that clamps to
+	// nothing, writes nothing for that element — mirror the terminal slice-Set arm's
+	// "matches no elements" contract instead of skipping silently.
+	if arr, ok := data.([]any); ok && len(arr) == 0 {
+		return nil, fmt.Errorf("extract '%s' matches no elements in empty array", extractSegment.Key)
+	}
 	applyTo := func(arr []any) {
 		if copyErr != nil {
 			return
 		}
 		startVal := sliceSegment.Index // valid only when HasStart
 		endVal := sliceSegment.End     // valid only when HasEnd
-		for _, i := range sliceSegmentIndices(arr, sliceSegment, startVal, endVal) {
+		indices := sliceSegmentIndices(arr, sliceSegment, startVal, endVal)
+		if len(indices) == 0 {
+			copyErr = fmt.Errorf("array slice [%d:%d] matches no elements in array of length %d", startVal, endVal, len(arr))
+			return
+		}
+		for _, i := range indices {
 			slot, serr := fanOutSlot(slotIdx, value, budget)
 			if serr != nil {
 				copyErr = serr
@@ -1902,6 +1991,12 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 			if serr != nil {
 				return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
 			}
+			// Anti-blast accounting: one dispatch unit per element (see maxDispatchCount) —
+			// shared (DAG) elements multiply across wildcard segments just like the
+			// same-segment arms.
+			if serr := urp.chargeDispatch(); serr != nil {
+				return nil, serr
+			}
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(item, segments, segmentIndex+1, op, slotValue, createPaths, budget)
 			if err != nil {
 				errs = append(errs, err)
@@ -1998,6 +2093,10 @@ func (urp *recursiveProcessor) handleWildcardSegmentUnified(data any, _ internal
 			slotValue, serr := fanOutSlot(i, value, budget)
 			if serr != nil {
 				return nil, serr // fail fast: the budget is exhausted, every remaining slot repeats the error
+			}
+			// Anti-blast accounting: one dispatch unit per entry (see maxDispatchCount).
+			if serr := urp.chargeDispatch(); serr != nil {
+				return nil, serr
 			}
 			result, err := urp.processRecursivelyAtSegmentsWithOptions(mapValue, segments, segmentIndex+1, op, slotValue, createPaths, budget)
 			if err != nil {
